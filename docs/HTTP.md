@@ -416,7 +416,7 @@ pub fun listen_and_serve(config: ServerConfig, router: &Router) -> void ! HttpEr
 - `bind` opens the listener via `net.listen(config.host, config.port)` and queries `net.local_port(&listener)`, enabling tests to pass `port = 0` and read `http.local_port(&srv)` before serving.
 - `serve` consumes `Server`. The main thread only accepts clients and hands each one to the network thread that has the fewest ([Network threads](NET.md#8-network-threads)).
 - **When every slot is taken,** some clients [give way](#52-slots-and-places).
-- **Shutdown:** `serve` returns after `SIGINT` or `SIGTERM`. It stops accepting, closes clients that have no complete request, and gives replies that are on their way 5 s to finish. See `examples/http_stats_server.tin`.
+- **Shutdown:** `serve` returns after `SIGINT` or `SIGTERM`. It stops accepting, closes clients that have no complete request, and gives replies that are on their way 5 s to finish. See `examples/http/http_stats_server.tin`.
 
 ## 5. Connections, keep-alive, and panic isolation
 
@@ -618,6 +618,6 @@ Not part of this version:
   - `Transfer-Encoding: chunked` request body decoding and opt-in streaming response writer.
   - Route prefix groups.
   - Percent-decoding (`%XX`) and `application/x-www-form-urlencoded` parsing helpers.
-  - Built-in static file handler (to simplify `examples/file_server.tin`).
+  - Built-in static file handler (to simplify `examples/http/file_server.tin`).
   - HTTP/1.1 client (`std/http/client`).
   - TLS (HTTPS) once a TLS library or binding is available.

@@ -7,14 +7,14 @@ Use [std/simd](../lib/std/simd.tin) for explicit four-lane FP32 arithmetic, [std
 From the repository root after `scripts/selfhost.sh`, run any of these programs.
 
 ```sh
-build/release2/tinfold run --release examples/simd_dot.tin
-build/release2/tinfold run --release examples/simd_matmul.tin
-build/release2/tinfold run --release examples/simd_weights.tin
+build/release2/tinfold run --release examples/simd/dot.tin
+build/release2/tinfold run --release examples/simd/matmul.tin
+build/release2/tinfold run --release examples/simd/weights.tin
 ```
 
-- [Dot product](../examples/simd_dot.tin) handles six elements with a four-lane accumulator and two scalar tail operations.
-- [Matrix multiplication](../examples/simd_matmul.tin) shows how to pack columns of A and rows of B to compute a 4×4 result.
-- [Quantized weights](../examples/simd_weights.tin) shows the effect of rounding a weight of 5 to 4 in FP4. The score drops from 34 to 30.
+- [Dot product](../examples/simd/dot.tin) handles six elements with a four-lane accumulator and two scalar tail operations.
+- [Matrix multiplication](../examples/simd/matmul.tin) shows how to pack columns of A and rows of B to compute a 4×4 result.
+- [Quantized weights](../examples/simd/weights.tin) shows the effect of rounding a weight of 5 to 4 in FP4. The score drops from 34 to 30.
 
 ## Vector operations
 

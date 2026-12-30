@@ -4,7 +4,7 @@
 
 ## Current implementation
 
-The compiler recognizes an FP32 product written as `dot(k) { a[i,k], b[k,j] }`, an optional leading `bias[j] +` and an optional outer `max(0.0, ...)`. All four forms use one checked library entry and one kernel family. See the [example](../examples/tensor_matmul.tin). For an existing destination, the normal unhinted path performs one shape and overlap preflight and one native dispatch. There is no per-cell backend lookup, intermediate product matrix or runtime expression interpreter.
+The compiler recognizes an FP32 product written as `dot(k) { a[i,k], b[k,j] }`, an optional leading `bias[j] +` and an optional outer `max(0.0, ...)`. All four forms use one checked library entry and one kernel family. See the [example](../examples/tensor/matmul.tin). For an existing destination, the normal unhinted path performs one shape and overlap preflight and one native dispatch. There is no per-cell backend lookup, intermediate product matrix or runtime expression interpreter.
 
 On arm64 macOS, reachable products require the Xcode Metal toolchain at build time. The driver compiles [product.metal](../lib/runtime/product.metal) with fast math disabled and embeds the library in the executable’s `__TEXT,__tfmetal` section. No shader source, external shader file or source compiler is needed at execution. A missing build tool fails the build. Programs without a live native product, native pointwise region or resident operation skip the shader and device runtime. Keep precompilation a build invariant.
 
@@ -25,7 +25,7 @@ format checks. See the [kernel benchmark](../benchmarks/tensor/README.md#metal-g
 
 ### Automatic shared storage
 
-[Ordinary products](../examples/tensor_automatic.tin) can reuse the same memory on the CPU and a unified-memory GPU. No explicit transfers or preparation are required. In programs linked with the product backend, the allocator tries page-backed storage for heap blocks and arena chunks of at least 64 KiB, including unrelated large allocations. This can cost extra space for page rounding and bookkeeping even on a CPU path. Allocation alone never initializes Metal.
+[Ordinary products](../examples/tensor/automatic.tin) can reuse the same memory on the CPU and a unified-memory GPU. No explicit transfers or preparation are required. In programs linked with the product backend, the allocator tries page-backed storage for heap blocks and arena chunks of at least 64 KiB, including unrelated large allocations. This can cost extra space for page rounding and bookkeeping even on a CPU path. Allocation alone never initializes Metal.
 
 On first GPU use the runtime [wraps the owning mapping](../lib/runtime/tensor-pages.h) in a shared Metal buffer. Later calls reuse that binding with the view's byte offset. The allocator removes the entry on release. The mapping stays live until Metal also releases it. The runtime checks bounds, contiguity and 16-byte alignment per operand. Unsupported devices, foreign storage, unaligned slices, padded rows and failed bindings use scratch for the affected operands. A small bias may still be staged. Preparation may reserve scratch even when the actual product binds directly.
 
@@ -125,7 +125,7 @@ These are payload limits. Page rounding, allocator metadata, application allocat
 
 ### Programmatic backend selection
 
-[Runnable example](../examples/tensor_policy.tin) · [Configuration](../lib/std/tensor/config.tin)
+[Runnable example](../examples/tensor/policy.tin) · [Configuration](../lib/std/tensor/config.tin)
 
 In a production binary, set policy on the calling thread before its first operation. This also works between calls. Use `t.Backend.Auto`, `Scalar`, `Vector`, `Sme2` or `Gpu`. The four arguments are the allowlist, denylist, forced backend and trace level, in that order.
 
@@ -200,7 +200,7 @@ t.prepare[f32](spec)!;
 tensor c[i, j] { dot(k) { a[i, k], b[k, j] } }!;
 ```
 
-Ranks 1 and 2 support `Elementwise` and `Reduction`. Their CPU loops need no setup. Rank 2 also supports `Matmul`, `MatmulBias`, `MatmulRelu` and `MatmulBiasRelu`. A rank mismatch or empty list returns `TensorErr.ShapeMismatch`. Only FP32 is supported. The [runnable example](../examples/tensor_plans.tin) uses `comptime t.workload(...)!` to reject invalid constant rank and operation combinations at build time. With dynamic inputs the same function can return a recoverable error. A release comparison of the literal form with and without `comptime` produced the same constant arguments and executable size. Device detection, allocation and pipeline creation happen at execution.
+Ranks 1 and 2 support `Elementwise` and `Reduction`. Their CPU loops need no setup. Rank 2 also supports `Matmul`, `MatmulBias`, `MatmulRelu` and `MatmulBiasRelu`. A rank mismatch or empty list returns `TensorErr.ShapeMismatch`. Only FP32 is supported. The [runnable example](../examples/tensor/plans.tin) uses `comptime t.workload(...)!` to reject invalid constant rank and operation combinations at build time. With dynamic inputs the same function can return a recoverable error. A release comparison of the literal form with and without `comptime` produced the same constant arguments and executable size. Device detection, allocation and pipeline creation happen at execution.
 
 Preparation checks for byte-size overflow and considers the largest eligible square product, capped at 8192 per side. GPU candidates queue device initialization and shared buffer reservation. Pending requests coalesce. GPU memory capacity for bound B is approximately 12B² bytes for two inputs and an output plus up to 4B bytes for bias. At 2048 this is about 48 MiB plus 8 KiB for bias. Use a realistic bound, especially on rectangular workloads. Buffers are shared across calls and kept at their largest sizes. The worker receives sizes only. Returning from `prepare` means the request was accepted. Hardware or allocation failure still allows CPU execution.
 
@@ -232,7 +232,7 @@ Full mode runs three square products of zeros on the actual pipeline, using the 
 
 ### Resident FP32 matrices
 
-[The resident example](../examples/tensor_resident.tin) chains a fused bias and ReLU product with another matrix multiplication. Import `std/tensor/resident` as `r` for this API.
+[The resident example](../examples/tensor/resident.tin) chains a fused bias and ReLU product with another matrix multiplication. Import `std/tensor/resident` as `r` for this API.
 
 ```tin
 a := r.upload(left, rows, depth)!;
@@ -247,7 +247,7 @@ r.download(&output, destination)!;
 - `r.matmul` and `r.matmul_relu` write an existing, distinct output of the correct dimensions. A resident output may become an input to the next product. Download copies into an exact-length mutable slice. Shape and alias checks precede writes. The matrix is move-only and its destructor releases its native allocation.
 - On a usable GPU, resident storage uses shared Metal buffers, which can also be accessed by the CPU. For matrices smaller than 262,144 elements, upload reserves page-backed storage and defers Metal binding until a GPU dispatch. Automatic selection with matrix instructions available extends deferred binding through 1,048,576 elements. Larger uploads can initialize Metal even when the next product selects the CPU. Masking the GPU, allocation limits or missing Metal support allow host storage. A product requires compatible Metal storage for every operand to execute on the GPU. Otherwise the same policy selects a CPU kernel. Forced test backends still reject unavailable execution.
 - Upload checks the numerical range while copying. A written output is checked on its next use as a GPU input. This scan preserves the FP32 fallback contract without copying the intermediate. Individual product calls wait for completion. Resident operations currently serialize on one registry lock. There is no implicit host-data cache, asynchronous graph or copy of user buffers retained by reference.
-- [Two dependent products](../examples/tensor_batch.tin) can use `r.matmul_pair(&a, &b, &c, &!tmp, &!out)`. This computes `tmp = a × b` and `out = tmp × c`. All shapes and aliases are checked before writes. When both products select Metal and their inputs qualify, one command buffer contains both dispatches and an intermediate range check. A single wait makes both results visible. The second dispatch checks the validation flag before writing. If the intermediate is rejected, ordinary dispatch retries in order and leaves the second output intact on failure. The CPU path runs the products in order.
+- [Two dependent products](../examples/tensor/batch.tin) can use `r.matmul_pair(&a, &b, &c, &!tmp, &!out)`. This computes `tmp = a × b` and `out = tmp × c`. All shapes and aliases are checked before writes. When both products select Metal and their inputs qualify, one command buffer contains both dispatches and an intermediate range check. A single wait makes both results visible. The second dispatch checks the validation flag before writing. If the intermediate is rejected, ordinary dispatch retries in order and leaves the second output intact on failure. The CPU path runs the products in order.
 - Warmup scratch and resident matrices are separate allocations. For a square fused product at 2048 the staging pool and four resident buffers together can reach about 96 MiB before source and readback storage. For a single small CPU product, ordinary views avoid this cost.
 
 See [the storage comparison](../benchmarks/tensor/RESIDENCY.md) for upload, first dispatch, readback and repeated execution measurements.
@@ -313,7 +313,7 @@ Keep streaming state inside an ABI-managed kernel with private ZA state. Use [LL
 
 ## Phase 2. Packed execution
 
-[Runnable example](../examples/tensor_packed.tin) · [Packed types](../lib/std/tensor/packed.tin) · [Blocked kernels](../lib/std/tensor/blocked.tin)
+[Runnable example](../examples/tensor/packed.tin) · [Packed types](../lib/std/tensor/packed.tin) · [Blocked kernels](../lib/std/tensor/blocked.tin)
 
 **Implemented subset.** Import `std/tensor/packed` as `p` and `std/tensor` as `t`. Both sides accept ordinary FP32 views, packed owners and shared packed views. The compiler selects the orientation through the `LeftInput` and `RightInput` traits. Use `p.pack_lhs[T]`, `p.pack_rhs[T]`, `p.lhs_view[T]` and `p.rhs_view[T]`. The `borrow_lhs` and `borrow_rhs` constructors take an exact block slice, rows and columns. Project the stored blocks with `lhs_blocks` or `rhs_blocks`. Choose T from the table below. There is no implicit quantization.
 
@@ -389,7 +389,7 @@ Affine offsets need a boundary policy, checked index arithmetic and a new alias 
 
 ## Phase 3. Explicit fusion
 
-[Runnable example](../examples/tensor_fusion.tin) · [Fusion lowering](../compiler/src/syntax/tensor_fusion.tin)
+[Runnable example](../examples/tensor/fusion.tin) · [Fusion lowering](../compiler/src/syntax/tensor_fusion.tin)
 
 **Implemented subset.** The region must contain one or more bindings and a fresh yield. Each binding feeds the next node at identical coordinates, with repeated uses at that coordinate served by one local. The chain can contain one ordered reduction. A producer entering a row reduction must use `[i,k]`. An ordered reduction can feed pointwise epilogues. The compiler validates each node in order and emits a single checked helper. Only the final output owns storage. [Recognition](../compiler/src/syntax/tensor_accel.tin) selects native code for two complete three-node regions. The rank-one chain computes `x[i] * scale`, adds `bias[i]` and applies `max(0.0, value)`, with a named FP32 scale and separate rounding. The rank-two chain computes the canonical matrix product, adds `bias[j]` on the left and applies the same ReLU. It uses ordinary FP32 product selection. Other valid regions retain the CPU loop lowering. Separate ordinary statements retain their own effects.
 
