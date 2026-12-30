@@ -32,7 +32,7 @@ Launch TinCode on the repository or on the `examples/` directory:
 tools/tincode/run.sh examples/
 
 # Open a specific example file
-tools/tincode/run.sh examples/http_server.tin
+tools/tincode/run.sh examples/http/http_server.tin
 
 # Rebuild the CodeMirror web bundle before launching (requires Node)
 tools/tincode/run.sh --web examples/
