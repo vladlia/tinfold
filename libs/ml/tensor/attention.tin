@@ -1,0 +1,161 @@
+
+import tensor_rt "std/tensor_rt"
+import t "ml/tensor"
+import simd "std/simd"
+import num "std/num"
+
+pub type Shape struct {
+    heads: usize;
+    kv_heads: usize;
+    width: usize;
+}
+
+fun mul(x: usize, y: usize) -> usize ! TensorErr {
+    return num.checked_mul[usize](x,y) or { return TensorErr.Overflow; };
+}
+
+fun add(x: usize, y: usize) -> usize ! TensorErr {
+    return num.checked_add[usize](x,y) or { return TensorErr.Overflow; };
+}
+
+// Counts are in FP32 elements. Reuse the suffix for at most two query rows.
+pub fun workspace(s: Shape, rows: usize, positions: usize) -> usize ! TensorErr {
+    if positions < rows { return TensorErr.ShapeMismatch; }
+    if rows > 1 { return elements(s, rows, mul(2, positions)?, 0); }
+    return elements(s, rows, positions, 0)?;
+}
+
+fun descriptor(s: Shape, rows: usize, start: usize) -> [usize;10] {
+    return [rows,s.heads,s.kv_heads,s.width,start,0,275,0,0,0];
+}
+
+pub fun scratch_size(s: Shape, rows: usize, positions: usize) -> usize ! TensorErr {
+    return elements(s, rows, positions, mul(2, rows)?)?;
+}
+
+fun elements(s: Shape, rows: usize, positions: usize, metadata: usize) -> usize ! TensorErr {
+    if s.kv_heads == 0 || s.heads == 0 || s.width == 0 || s.heads % s.kv_heads != 0 {
+        return TensorErr.InvalidLayout;
+    }
+    if rows == 0 || positions == 0 {
+        return TensorErr.ShapeMismatch;
+    }
+    per_head := add(mul(rows, s.width)?, positions)?;
+    total := add(mul(per_head, s.heads)?, metadata)?;
+    _bytes := mul(total, 4)?;
+    return total;
+}
+
+// For multi-query attention, reserve disjoint score pairs for concurrent
+// prompt rows. Bound extra scratch by the output size.
+pub fun prefill_workspace(s: Shape, rows: usize, positions: usize) -> usize ! TensorErr {
+    basic := workspace(s, rows, positions)?;
+    if s.kv_heads != 1 || rows <= 2 { return basic; }
+    return add(basic, mul(mul(rows, s.heads)?, s.width)?)?;
+}
+
+pub fun grouped_prefill(
+    s: Shape, start: usize, queries: &Slice[f32], keys: &Slice[f32], values: &Slice[f32], work: &!Slice[f32]
+) -> void ! TensorErr {
+    execute(s, start, queries, keys, values, work, true)?;
+}
+
+// The output is work[..queries.len]. Only the visible KV prefix is read.
+pub fun grouped(
+    s: Shape, start: usize, queries: &Slice[f32], keys: &Slice[f32], values: &Slice[f32], work: &!Slice[f32]
+) -> void ! TensorErr {
+    execute(s, start, queries, keys, values, work, false)?;
+}
+
+fun execute(
+    s: Shape, start: usize, queries: &Slice[f32], keys: &Slice[f32], values: &Slice[f32],
+    work: &!Slice[f32], parallel: bool
+) -> void ! TensorErr {
+    stride := mul(s.heads, s.width)?;
+    if stride == 0 { return TensorErr.InvalidLayout; }
+    rows := queries.len / stride;
+    positions := add(start, rows)?;
+    count := workspace(s, rows, positions)?;
+    needed := mul(mul(positions, s.kv_heads)?, s.width)?;
+    if queries.len % stride != 0 || work.len < count || keys.len < needed || values.len < needed {
+        return TensorErr.ShapeMismatch;
+    }
+    args := [&Slice[f32]; 3] { queries, keys, values };
+    plan := descriptor(s, rows, start);
+    if parallel && s.kv_heads == 1 && rows > 2 {
+        plan[5] = (work.len - queries.len) / (count - queries.len);
+    }
+    invoke(&args, work, &plan)?;
+}
+
+fun invoke(args: &[&Slice[f32];3], work: &!Slice[f32], plan: &[usize;10]) -> void ! TensorErr {
+    status := tensor_rt.chain(*args,work,*plan);
+    if status == 2 { return TensorErr.AliasingConflict; }
+    if status == 4 { return TensorErr.BackendUnavailable; }
+    if status != 0 { return TensorErr.InvalidLayout; }
+}
+
+fun longest(prefix: &Slice[usize], capacity: usize) -> usize ! TensorErr {
+    n: usize = 0;
+    for i in 0..prefix.len {
+        if prefix[i] == 0 || prefix[i] > capacity { return TensorErr.ShapeMismatch; }
+        if prefix[i] > n { n = prefix[i]; }
+    }
+    return n;
+}
+
+fun validate_views(
+    s: Shape, q: View2[f32], k: View2[f32], v: View2[f32], dst: View2[f32], scratch: &Slice[f32]
+) -> void ! TensorErr {
+    cols := mul(s.heads, s.width)?;
+    cache := mul(s.kv_heads, s.width)?;
+    if t.cols(&q) != cols || t.cols(&dst) != cols || t.rows(&q) != t.rows(&dst) {
+        return TensorErr.ShapeMismatch;
+    }
+    if t.cols(&k) != cache || t.cols(&v) != cache || t.rows(&k) != t.rows(&v) {
+        return TensorErr.ShapeMismatch;
+    }
+    out := t.occupied(dst);
+    t.disjoint(out, scratch, false)?;
+    t.disjoint(out, t.occupied(q), false)?;
+    t.disjoint(out, t.occupied(k), false)?;
+    t.disjoint(out, t.occupied(v), false)?;
+    t.disjoint(scratch, t.occupied(q), false)?;
+    t.disjoint(scratch, t.occupied(k), false)?;
+    t.disjoint(scratch, t.occupied(v), false)?;
+}
+
+// Row outputs are staged in scratch until every dispatch has succeeded.
+pub fun grouped_into(
+    s: Shape, scale: f32, prefix: &Slice[usize], q: View2[f32], k: View2[f32], v: View2[f32],
+    dst: MutView2[f32], scratch: &!Slice[f32]
+) -> void ! TensorErr {
+    n := longest(prefix, t.rows(&k))?;
+    need := scratch_size(s, prefix.len, n)?;
+    if prefix.len != t.rows(&q) || scratch.len < need { return TensorErr.ShapeMismatch; }
+    validate_views(s, q, k, v, t.shared(&dst), t.readonly(scratch))?;
+    bits := simd.to_bits(simd.splat(scale))[0];
+    if (bits & 0x7fffffff) >= 0x7f800000 { return TensorErr.InvalidLayout; }
+    cols := t.cols(&q);
+    // Preserve each usize as two raw words in the scratch tail. The native
+    // call borrows this table for the entire batch, including Metal staging.
+    base := need - 2 * prefix.len;
+    pair := [f32; _] { 0.0; 4 };
+    for r in 0..prefix.len {
+        lo := @cast(u32, prefix[r] & 0xffffffff);
+        hi := @cast(u32, prefix[r] >> 32);
+        pair = simd.to_array(simd.from_bits([lo,hi,0,0]));
+        scratch[base+r*2] = pair[0];
+        scratch[base+r*2+1] = pair[1];
+    }
+    plan := descriptor(s, prefix.len, n);
+    plan[5] = @cast(usize,bits);
+    plan[7] = t.stride(&k);
+    plan[8] = t.stride(&v);
+    plan[9] = t.stride(&q);
+    args := [&Slice[f32]; 3] { t.occupied(q), t.occupied(k), t.occupied(v) };
+    invoke(&args, scratch, &plan)?;
+    for r in 0..prefix.len {
+        for j in 0..cols { t.write(dst, r, j, scratch[r*cols+j]); }
+    }
+}

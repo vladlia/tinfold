@@ -1,0 +1,355 @@
+// Field chains and reflected field properties.
+import chunked "std/chunked"
+import bytes "std/bytes"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import ctype "check/properties"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import placeemit "check/place_emit"
+import descriptors "check/descriptors"
+import meta_info "check/meta_info"
+import coerce "check/coerce"
+import avail "check/availability"
+import checkcache "check/cache"
+import ide_rec "ide/record"
+
+pub fun field_is_moved(slot: LocalSlot, fi: usize) -> bool {
+    return ctype.field_is_moved(slot, fi);
+}
+
+pub fun check_var_field_live(c: &!Checker, target_expr: usize, fi: usize, span: Span) -> void ! Fail {
+    match chunked.at[Expr](c.exprs, target_expr) {
+        Var(vname) -> {
+            if vidx := checklookup.find_local(c, vname) {
+                avail.check_field(c, checkcache.at[LocalSlot](c.locals, vidx), fi, span)?;
+            }
+        }
+        _ -> {}
+    }
+}
+
+// The name a chain of field accesses starts from, if any.
+pub fun field_root(c: &!Checker, e: usize) -> ?Span {
+    match chunked.at[Expr](c.exprs, e) {
+        Var(vname) -> {
+            return vname;
+        }
+        Field(f) -> {
+            return field_root(c, f.target);
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+// The type a field chain rooted at a local names, resolved without
+// lowering it, and whether the chain reads through a `&!` or `&` reference.
+pub type FieldChain struct {
+    ty: TypeId;
+    via_ref: bool;
+    via_shared: bool;
+}
+
+pub fun field_chain(c: &!Checker, e: usize) -> ?FieldChain {
+    match chunked.at[Expr](c.exprs, e) {
+        Var(vname) -> {
+            idx := checklookup.find_local(c, vname) or {
+                return none;
+            };
+            return FieldChain {
+                ty = c.locals[idx].ty,
+                via_ref = false,
+                via_shared = false,
+            };
+        }
+        Field(f) -> {
+            base := field_chain(c, f.target)?;
+            return field_step(c, base, f.field);
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+// One `.field` step of a chain, through a `&!` or `&` reference if there is one.
+fun field_step(c: &!Checker, base: FieldChain, field: Span) -> ?FieldChain {
+    ty := base.ty;
+    via_ref := base.via_ref;
+    via_shared := base.via_shared;
+    if ty.kind == TypeKind.MutRef {
+        ty = c.mut_refs[ty.id];
+        via_ref = true;
+    } else {
+        if ty.kind == TypeKind.Ref {
+            ty = c.refs[ty.id];
+            via_ref = true;
+            via_shared = true;
+        }
+    }
+    if ty.kind != TypeKind.Struct {
+        return none;
+    }
+    sdef := checkcache.at[StructDef](c.struct_defs, ty.id);
+    fname := checkslots.span_text(c, field);
+    fi := checklookup.find_sym(c, SymKind.Field, ty.id, fname)?;
+    fdef := c.struct_fdefs[sdef.fields_start + fi];
+    ide_rec.record_ref_to_span(c, field, fdef.name);
+    return FieldChain {
+        ty = fdef.ty,
+        via_ref,
+        via_shared,
+    };
+}
+
+fun try_variant_binding_prop(c: &!Checker, vspan: Span, f: FieldExpr, expected: ?TypeId) -> ?TypedPlace ! Fail {
+    vb := meta_info.find_variant_binding(c, vspan) or {
+        return none;
+    };
+    prop := checkslots.span_text(c, f.field);
+    if bytes.same[u8](prop, b"name") {
+        sp := meta_info.push_rodata_text(c, descriptors.variant_name_text(c, vb.sum_ty, vb.variant_idx));
+        sl_ty := typeintern.intern_slice(c, mir.prim(TypeKind.U8));
+        dst := checkslots.alloc_slot(c, sl_ty);
+        inst := checkslots.dst_inst(MirOp.StoreSlice, dst.offset, mir.slice_width(), sp.start);
+        inst.imm = sp.end - sp.start;
+        _i := checkslots.emit_inst(c, inst);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = sl_ty,
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, b"index") {
+        dst := placeemit.emit_const(c, mir.prim(TypeKind.Usize), vb.variant_idx);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = mir.prim(TypeKind.Usize),
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, b"tag") {
+        dst := placeemit.emit_const(
+            c,
+            mir.prim(TypeKind.Usize),
+            descriptors.variant_tag_val(c, vb.sum_ty, vb.variant_idx)
+        );
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = mir.prim(TypeKind.Usize),
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, b"has_payload") {
+        iv: usize = 0;
+        if descriptors.variant_has_payload(c, vb.sum_ty, vb.variant_idx) {
+            iv = 1;
+        }
+        dst := placeemit.emit_const(c, mir.prim(TypeKind.Bool), iv);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = mir.prim(TypeKind.Bool),
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, c.t.names.meta_is_struct) {
+        iv: usize = 0;
+        if descriptors.variant_is_struct(c, vb.sum_ty, vb.variant_idx) {
+            iv = 1;
+        }
+        dst := placeemit.emit_const(c, mir.prim(TypeKind.Bool), iv);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = mir.prim(TypeKind.Bool),
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, c.t.names.meta_payload_type) {
+        return diag.fail(
+            c.pending,
+            diag.named(
+                DiagCode.MetaFieldTypeAsValue,
+                Span {
+                    start = vspan.start,
+                    end = f.field.end,
+                }
+            )
+        );
+    }
+    return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.UnknownField, f.field, vb.sum_ty));
+}
+
+pub fun try_field_binding_prop(c: &!Checker, f: FieldExpr, expected: ?TypeId) -> ?TypedPlace ! Fail {
+    vspan := diag.none_span();
+    is_var := false;
+    match chunked.at[Expr](c.exprs, f.target) {
+        Expr.Var(s) -> {
+            vspan = s;
+            is_var = true;
+        }
+        _ -> {}
+    }
+    if !is_var {
+        return none;
+    }
+    if vp := try_variant_binding_prop(c, vspan, f, expected)? {
+        return vp;
+    }
+    fb := meta_info.find_field_binding(c, vspan) or {
+        return none;
+    };
+    fdef := c.struct_fdefs[c.struct_defs[fb.struct_ty.id].fields_start + fb.field_idx];
+    prop := checkslots.span_text(c, f.field);
+    if bytes.same[u8](prop, b"name") {
+        sp := meta_info.push_rodata_text(c, checkslots.span_text(c, fdef.name));
+        sl_ty := typeintern.intern_slice(c, mir.prim(TypeKind.U8));
+        dst := checkslots.alloc_slot(c, sl_ty);
+        inst := checkslots.dst_inst(MirOp.StoreSlice, dst.offset, mir.slice_width(), sp.start);
+        inst.imm = sp.end - sp.start;
+        _i := checkslots.emit_inst(c, inst);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = sl_ty,
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, b"offset") {
+        dst := placeemit.emit_const(c, mir.prim(TypeKind.Usize), fdef.offset);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = mir.prim(TypeKind.Usize),
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, b"index") {
+        dst := placeemit.emit_const(c, mir.prim(TypeKind.Usize), fb.field_idx);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = mir.prim(TypeKind.Usize),
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, b"is_priv") {
+        iv: usize = 0;
+        if fdef.is_priv {
+            iv = 1;
+        }
+        dst := placeemit.emit_const(c, mir.prim(TypeKind.Bool), iv);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = mir.prim(TypeKind.Bool),
+            },
+            expected,
+            f.span
+        )?;
+    }
+    if bytes.same[u8](prop, c.t.names.meta_field_type) {
+        return diag.fail(
+            c.pending,
+            diag.named(
+                DiagCode.MetaFieldTypeAsValue,
+                Span {
+                    start = vspan.start,
+                    end = f.field.end,
+                }
+            )
+        );
+    }
+    return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.UnknownField, f.field, fb.struct_ty));
+}
+
+// The header offset of a buffer's `len` (8) or `cap` (16) field.
+pub fun buffer_field_offset(c: &!Checker, field: Span) -> ?usize {
+    name := checkslots.span_text(c, field);
+    if bytes.same[u8](name, c.t.names.len_field) {
+        return 8;
+    }
+    if bytes.same[u8](name, c.t.names.cap_field) {
+        return 16;
+    }
+    return none;
+}
+
+pub fun struct_field_offset(c: &!Checker, struct_id: usize, name: &Slice[u8]) -> ?usize {
+    fdef := checklookup.field_def(c, struct_id, name)?;
+    return fdef.offset;
+}
+
+pub fun word_field_offset(c: &!Checker, struct_id: usize, name: &Slice[u8]) -> ?usize {
+    field := checklookup.field_def(c, struct_id, name)?;
+    if field.ty.kind != TypeKind.Usize {
+        return none;
+    }
+    return field.offset;
+}
+
+// The `len` or `cap` of the buffer at `off` in the frame, or behind the pointer
+// there. None if `field` names neither.
+pub fun buffer_word(c: &!Checker, off: usize, in_frame: bool, field: Span) -> ?TypedPlace {
+    at := buffer_field_offset(c, field)?;
+    word := mir.prim(TypeKind.Usize);
+    dst := checkslots.alloc_slot(c, word);
+    read := checkslots.dst_inst(MirOp.LoadPtr, dst.offset, dst.width, off);
+    read.imm = at;
+    if in_frame {
+        read = checkslots.dst_inst(MirOp.Copy, dst.offset, dst.width, off + at);
+    }
+    _read := checkslots.emit_inst(c, read);
+    return TypedPlace {
+        place = dst,
+        ty = word,
+    };
+}
+
+// Whether `e` names a place, and not a part of a temporary.
+pub fun is_place(c: &Checker, e: usize) -> bool {
+    match chunked.at[Expr](c.exprs, e) {
+        Var | Deref | Index -> {
+            return true;
+        }
+        Field(f) -> {
+            return is_place(c, f.target);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}

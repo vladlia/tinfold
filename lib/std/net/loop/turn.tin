@@ -1,0 +1,490 @@
+// Per-turn write draining, kernel event dispatch, and fair reading for std/net/loop.
+enable @internals
+
+import bytes "std/bytes"
+import api "std/net/loop/api"
+import ctl "std/net/loop/ctl"
+import direct_mod "std/net/loop/direct"
+import io "std/net/loop/io"
+import process "std/process"
+import queues "std/net/loop/queues"
+import reg "std/net/loop/reg"
+import ty "std/net/loop/types"
+import vec "std/vec"
+
+fun report_room(l: &!LoopState, idx: usize) {
+    if (l.slots[idx].extra & ty.extra_wants_room()) == 0 {
+        return;
+    }
+    l.slots[idx].extra = l.slots[idx].extra & (255 - ty.extra_wants_room());
+    conn := Conn {
+        slot = idx,
+        gen = @cast(usize, l.slots[idx].gen),
+    };
+    _ok := ty.enqueue_event(l, api.Event.Room(conn));
+}
+
+fun update_lt(l: &!LoopState, idx: usize) {
+    if !reg.sync_lt_interest(l, idx) {
+        io.close_slot(l, idx, CloseReason.IoError, true);
+    }
+}
+
+@internal
+fun step_write_slot(l: &!LoopState, idx: usize) -> bool {
+    kind := l.slots[idx].kind;
+    if kind == ty.kind_free() || kind == ty.kind_connecting() {
+        return false;
+    }
+    flags := l.slots[idx].flags;
+    slen := @cast(usize, l.slots[idx].send_len);
+    if (flags & ty.flag_writable()) == 0 {
+        return false;
+    }
+    if slen == 0 {
+        report_room(l, idx);
+        update_lt(l, idx);
+        return false;
+    }
+    head := @cast(usize, l.slots[idx].send_head);
+    cap := l.send_cap;
+    chunk := ty.min_u(slen, cap - head);
+    base := idx * l.send_stride;
+    fd := @cast(usize, l.slots[idx].fd);
+    slab: &Slice[u8] = &l.send_slab;
+    n := @sys_loop_write(fd, slab[(base + head)..(base + head + chunk)]);
+    if n > 0 {
+        wrote := @cast(usize, n);
+        new_len := slen - wrote;
+        l.slots[idx].send_len = @cast(u32, new_len);
+        if new_len == 0 {
+            l.slots[idx].send_head = 0;
+            io.discard_conn_pages(l, idx, false);
+            if (l.slots[idx].flags & ty.flag_finishing()) != 0 {
+                io.close_slot(l, idx, CloseReason.Finished, true);
+            } else {
+                l.slots[idx].extra = l.slots[idx].extra | ty.extra_wants_room();
+                report_room(l, idx);
+                update_lt(l, idx);
+            }
+            return false;
+        }
+        l.slots[idx].send_head = @cast(u32, (head + wrote) % cap);
+        return true;
+    }
+    if n == -1 {
+        l.slots[idx].flags = l.slots[idx].flags & (255 - ty.flag_writable());
+        update_lt(l, idx);
+        return false;
+    }
+    if n == -3 {
+        return true;
+    }
+    io.close_slot(l, idx, io.write_failure(n), true);
+    return false;
+}
+
+// Sends queued bytes of the connections that can write, and reports `Room`.
+pub fun drain_writes(l: &!LoopState) {
+    i: usize = 0;
+    for i < l.rw_len {
+        if !ty.has_event_room(l, 1) {
+            return;
+        }
+        idx := @cast(usize, l.ready_write[i]);
+        keep := step_write_slot(l, idx);
+        if keep {
+            i = i + 1;
+        } else if i < l.rw_len && @cast(usize, l.ready_write[i]) == idx {
+            l.slots[idx].extra = l.slots[idx].extra & (255 - ty.extra_in_rw());
+            last := l.rw_len - 1;
+            l.rw_len = last;
+            if i < last {
+                rw := &!l.ready_write;
+                rw[i] = rw[last];
+            }
+        }
+    }
+}
+
+@internal
+fun drain_listener(l: &!LoopState, idx: usize) -> bool {
+    fd := @cast(usize, l.slots[idx].fd);
+    is_accept_for := l.slots[idx].kind == ty.kind_accept_for();
+    accepted: usize = 0;
+    for true {
+        if (l.slots[idx].flags & ty.flag_paused()) != 0 {
+            return true;
+        }
+        if !ty.has_event_room(l, 8) {
+            io.push_rr_front(l, idx);
+            return false;
+        }
+        if accepted >= ty.max_accept_per_turn() {
+            io.push_rr(l, idx);
+            return true;
+        }
+        if !is_accept_for && !io.has_free_slot(l) {
+            l.slots[idx].extra = l.slots[idx].extra | ty.extra_waiting_slot();
+            l.has_resting = true;
+            return true;
+        }
+        raw := @sys_loop_accept(fd);
+        if raw >= 0 {
+            accepted = accepted + 1;
+            cfd := @cast(usize, raw);
+            if is_accept_for {
+                _ok := ty.enqueue_event(
+                    l,
+                    api.Event.Accepted(
+                        AcceptedConn {
+                            fd = cfd,
+                        }
+                    )
+                );
+            } else {
+                cidx := io.alloc_slot(l) or {
+                    @sys_close(cfd);
+                    return true;
+                };
+                flags := ty.flag_can_read() | ty.flag_can_write() | ty.flag_writable();
+                conn := io.init_slot(l, cidx, cfd, ty.kind_stream(), flags, 0);
+                tok := ty.pack_token(cidx, conn.gen, false);
+                if !@sys_loop_ctl(l.loop_fd, (cfd << 4) | 0, tok) {
+                    io.close_slot(l, cidx, CloseReason.IoError, false);
+                } else {
+                    _ok := ty.enqueue_event(l, api.Event.Opened(conn));
+                }
+            }
+            continue;
+        }
+        if raw == -1 {
+            l.slots[idx].flags = l.slots[idx].flags & (255 - ty.flag_readable());
+            return true;
+        }
+        if raw == -2 {
+            l.slots[idx].extra = l.slots[idx].extra | ty.extra_resting();
+            l.slots[idx].rest_until_ms = @cast(u64, process.clock_ms() + 1000);
+            l.has_resting = true;
+            return true;
+        }
+        if raw == -3 {
+            continue;
+        }
+        io.close_slot(l, idx, CloseReason.IoError, true);
+        return true;
+    }
+    return true;
+}
+
+type ReadOutcome struct {
+    total: usize;
+    hit_eof: bool;
+    hit_err: ?CloseReason;
+}
+
+@internal
+fun read_stream_loop(l: &!LoopState, idx: usize, start: usize, budget: usize) -> ReadOutcome {
+    total: usize = 0;
+    fd := @cast(usize, l.slots[idx].fd);
+    hit_eof := false;
+    hit_err: ?CloseReason = none;
+    is_lt := (l.slots[idx].reg & reg.REG_LT) != 0;
+    for total < budget {
+        req_len := budget - total;
+        rb: &!Slice[u8] = &!l.recv_buf;
+        n := @sys_loop_read(fd, &!rb[(start + total)..(start + budget)]);
+        if n > 0 {
+            got := @cast(usize, n);
+            total = total + got;
+            if is_lt && got < req_len {
+                if (l.slots[idx].reg & reg.REG_LAZY) == 0 {
+                    l.slots[idx].flags = l.slots[idx].flags & (255 - ty.flag_readable());
+                }
+                break;
+            }
+            continue;
+        }
+        if n == 0 {
+            l.slots[idx].flags = (l.slots[idx].flags & (255 - ty.flag_readable())) | ty.flag_read_eof();
+            hit_eof = true;
+            break;
+        }
+        if n == -1 {
+            l.slots[idx].flags = l.slots[idx].flags & (255 - ty.flag_readable());
+            break;
+        }
+        if n == -3 {
+            continue;
+        }
+        hit_err = io.write_failure(n);
+        break;
+    }
+    return ReadOutcome {
+        total,
+        hit_eof,
+        hit_err,
+    };
+}
+
+// Performs the first nonblocking read for a just-handed socket right after `Opened` is
+// enqueued. Defers `close_slot` on immediate read errors so `is_client` stays true until
+// the caller consumes `Opened` (docs/NET.md §8).
+@internal
+pub fun drain_handed_read(l: &!LoopState, idx: usize) {
+    _ok := read_stream_now(l, idx, true);
+}
+
+fun read_stream_now(l: &!LoopState, idx: usize, inline_handed: bool) -> bool {
+    if l.recv_used >= l.recv_cap || !ty.has_event_room(l, 2) {
+        if inline_handed {
+            io.push_rr(l, idx);
+        } else {
+            io.push_rr_front(l, idx);
+        }
+        return false;
+    }
+    budget := ty.min_u(ty.max_read_per_turn(), l.recv_cap - l.recv_used);
+    start := l.recv_used;
+    out := read_stream_loop(l, idx, start, budget);
+    conn := Conn {
+        slot = idx,
+        gen = @cast(usize, l.slots[idx].gen),
+    };
+    if out.total > 0 {
+        l.recv_used = start + out.total;
+        ev := api.Event.Received(
+            Received {
+                conn,
+                offset = start,
+                len = out.total,
+                turn = l.turn,
+            }
+        );
+        _ok := ty.enqueue_event(l, ev);
+    }
+    if reason := out.hit_err {
+        if inline_handed {
+            err_bit := if reason == CloseReason.Reset {
+                reg.REG_ERR_RESET
+            } else {
+                reg.REG_ERR_IO
+            };
+            l.slots[idx].reg = l.slots[idx].reg | err_bit;
+            io.push_rr(l, idx);
+        } else {
+            io.close_slot(l, idx, reason, true);
+        }
+        return true;
+    }
+    if out.hit_eof {
+        update_lt(l, idx);
+        if l.slots[idx].kind != ty.kind_free() {
+            _ev := ty.enqueue_event(l, api.Event.Ended(conn));
+        }
+        return true;
+    }
+    if (l.slots[idx].flags & ty.flag_readable()) != 0 {
+        if !inline_handed && (l.slots[idx].reg & reg.REG_LAZY) == 0 {
+            io.push_rr(l, idx);
+        } else if inline_handed && out.total == budget {
+            io.push_rr(l, idx);
+        }
+    } else if (l.slots[idx].reg & reg.REG_LAZY) != 0 {
+        update_lt(l, idx);
+    }
+    return true;
+}
+
+@internal
+fun drain_stream_read(l: &!LoopState, idx: usize) -> bool {
+    bits := l.slots[idx].reg;
+    if (bits & (reg.REG_ERR_RESET | reg.REG_ERR_IO)) != 0 {
+        reason := if (bits & reg.REG_ERR_RESET) != 0 {
+            CloseReason.Reset
+        } else {
+            CloseReason.IoError
+        };
+        io.close_slot(l, idx, reason, true);
+        return true;
+    }
+    if (l.slots[idx].flags & ty.flag_eof_pending()) != 0 {
+        if !ty.has_event_room(l, 1) {
+            io.push_rr_front(l, idx);
+            return false;
+        }
+        l.slots[idx].flags = (l.slots[idx].flags & (255 - ty.flag_eof_pending())) | ty.flag_read_eof();
+        conn := Conn {
+            slot = idx,
+            gen = @cast(usize, l.slots[idx].gen),
+        };
+        _ok := ty.enqueue_event(l, api.Event.Ended(conn));
+        return true;
+    }
+    return read_stream_now(l, idx, false);
+}
+
+// Reads from connections and accepts from listeners that are ready, each in its turn.
+pub fun drain_reads(l: &!LoopState) {
+    count := l.rr_len;
+    for _step in 0..count {
+        idx := io.pop_rr(l) or {
+            return;
+        };
+        k := l.slots[idx].kind;
+        if k == ty.kind_free() || k == ty.kind_connecting() {
+            continue;
+        }
+        flags := l.slots[idx].flags;
+        if (flags & ty.flag_paused()) != 0 || (flags & ty.flag_finishing()) != 0 {
+            continue;
+        }
+        if k == ty.kind_listener() || k == ty.kind_accept_for() {
+            park := ty.extra_resting() | ty.extra_waiting_slot();
+            if (flags & ty.flag_readable()) != 0 && (l.slots[idx].extra & park) == 0 {
+                if !drain_listener(l, idx) {
+                    return;
+                }
+            }
+            continue;
+        }
+        if (flags & ty.flag_can_read()) == 0 || (flags & ty.flag_read_eof()) != 0 {
+            continue;
+        }
+        if (flags & ty.flag_readable()) == 0 && (flags & ty.flag_eof_pending()) == 0 {
+            continue;
+        }
+        if !drain_stream_read(l, idx) {
+            return;
+        }
+    }
+}
+
+// Whether the loop has something to do without waiting.
+pub fun has_work(l: &LoopState) -> bool {
+    if l.event_head < l.event_len || l.stop_pending || l.lazy_len > 0 {
+        return true;
+    }
+    if l.pending_closed_len > 0 || l.has_pending_opens || l.has_pending_exits {
+        return true;
+    }
+    for i in 0..l.rw_len {
+        idx := @cast(usize, l.ready_write[i]);
+        s := l.slots[idx];
+        wants := s.send_len > 0 || (s.extra & ty.extra_wants_room()) != 0;
+        if s.kind != ty.kind_free() && wants && (s.flags & ty.flag_writable()) != 0 {
+            return true;
+        }
+    }
+    rr_cap := vec.len[u32](&l.ready_read);
+    for step in 0..l.rr_len {
+        pos := queues.wrap_add(l.rr_head, step, rr_cap);
+        idx := @cast(usize, l.ready_read[pos]);
+        s := l.slots[idx];
+        if s.kind == ty.kind_free() || (s.flags & ty.flag_paused()) != 0 || (s.flags & ty.flag_finishing()) != 0 {
+            continue;
+        }
+        if (s.extra & (ty.extra_resting() | ty.extra_waiting_slot())) != 0 {
+            continue;
+        }
+        if (s.flags & ty.flag_readable()) != 0 || (s.flags & ty.flag_eof_pending()) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+@internal
+fun handle_connecting_event(l: &!LoopState, idx: usize, gen: usize, ev_flags: usize) {
+    err := @sys_loop_sock_err(@cast(usize, l.slots[idx].fd));
+    if err != 0 {
+        io.close_slot(l, idx, CloseReason.ConnectFailed, true);
+        return;
+    }
+    l.slots[idx].kind = ty.kind_stream();
+    l.slots[idx].flags = l.slots[idx].flags | ty.flag_writable();
+    if l.slots[idx].send_len > 0 || (l.slots[idx].extra & ty.extra_wants_room()) != 0 {
+        io.push_rw(l, idx);
+    }
+    conn := Conn {
+        slot = idx,
+        gen,
+    };
+    if !ty.enqueue_event(l, api.Event.Opened(conn)) {
+        l.slots[idx].extra = l.slots[idx].extra | ty.extra_pending_open();
+        l.has_pending_opens = true;
+    }
+    if (ev_flags & (ty.ev_read() | ty.ev_eof())) != 0 {
+        l.slots[idx].flags = l.slots[idx].flags | ty.flag_readable();
+        if (l.slots[idx].flags & ty.flag_paused()) == 0 {
+            io.push_rr(l, idx);
+        }
+    }
+}
+
+@internal
+fun handle_conn_event(l: &!LoopState, tok: usize, ev_flags: usize) {
+    slot := tok & 4294967295;
+    if slot == 0 {
+        return;
+    }
+    idx := slot - 1;
+    gen := (tok >> 32) & 2147483647;
+    if idx >= vec.len[ConnSlot](&l.slots) {
+        return;
+    }
+    if l.slots[idx].kind == ty.kind_free() || @cast(usize, l.slots[idx].gen) != gen {
+        return;
+    }
+    if l.slots[idx].kind == ty.kind_connecting() {
+        handle_connecting_event(l, idx, gen, ev_flags);
+        return;
+    }
+    if (ev_flags & (ty.ev_read() | ty.ev_eof() | ty.ev_err())) != 0 {
+        if (l.slots[idx].flags & ty.flag_can_read()) != 0 && (l.slots[idx].flags & ty.flag_read_eof()) == 0 {
+            l.slots[idx].flags = l.slots[idx].flags | ty.flag_readable();
+            if (l.slots[idx].flags & ty.flag_paused()) == 0 && (l.slots[idx].extra & ty.extra_resting()) == 0 {
+                io.push_rr(l, idx);
+            }
+        } else if (ev_flags & ty.ev_err()) != 0 || (
+            (ev_flags & ty.ev_eof()) != 0 && (l.slots[idx].flags & ty.flag_can_read()) == 0 && (
+                l.slots[idx].flags & ty.flag_finishing()
+            ) == 0
+        ) {
+            io.close_slot(l, idx, CloseReason.Reset, true);
+            return;
+        }
+    }
+    if (ev_flags & ty.ev_write()) != 0 && (l.slots[idx].flags & ty.flag_can_write()) != 0 {
+        l.slots[idx].flags = l.slots[idx].flags | ty.flag_writable();
+        if l.slots[idx].send_len > 0 || (l.slots[idx].extra & ty.extra_wants_room()) != 0 {
+            io.push_rw(l, idx);
+        }
+    }
+}
+
+// Notes which connections are ready, from the first `count` events of the system.
+pub fun process_kernel_events(l: &!LoopState, count: usize) {
+    for i in 0..count {
+        tok := bytes.read_u64_le(&l.raw_events, i * 16);
+        ev_flags := bytes.read_u64_le(&l.raw_events, i * 16 + 8);
+        if (ev_flags & ty.ev_wake()) != 0 {
+            continue;
+        }
+        if (ev_flags & ty.ev_signal()) != 0 {
+            if !l.stop_reported {
+                l.stop_pending = true;
+            }
+            continue;
+        }
+        if (ev_flags & ty.ev_exit()) != 0 || (tok & ty.watch_tag()) != 0 {
+            ctl.handle_watch_event(l, tok);
+            continue;
+        }
+        if tok == ty.direct_listener_token() {
+            direct_mod.handle_event(l, ev_flags);
+            continue;
+        }
+        handle_conn_event(l, tok, ev_flags);
+    }
+}

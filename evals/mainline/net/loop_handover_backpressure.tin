@@ -1,0 +1,300 @@
+// Covers gated ring release wakeups (suppressed release preserves shared `sleeping`,
+// armed release wakes, and close wakes unconditionally) plus multi-worker burst handover.
+import accept "std/net/loop/accept"
+import atomic "std/atomic"
+import connect "support/connect"
+import io "std/io"
+import loop "std/net/loop"
+import net "std/net"
+import ring "std/ring"
+import thread "std/thread"
+import vec "std/vec"
+
+fun test_release_gate() -> bool {
+    sleeping := atomic.new[bool](true);
+    wakes := atomic.new[usize](0);
+    with arena a(4096) {
+        ends := ring.open(128)<a>!;
+        tx := ring.take_sender(&!ends)!;
+        rx := ring.take_receiver(&!ends)!;
+        ring.set_receiver_wakeup(
+            &!rx,
+            ring.Wakeup {
+                sleeping = &sleeping,
+                wakes = &wakes,
+                wake = none,
+                token = 0,
+            }
+        );
+        ring.set_release_wake_needed(&tx, false);
+        filled: usize = 0;
+        for ring.can_reserve(&tx, 16) {
+            slot := ring.reserve(&!tx, 16)!!;
+            slot[0] = @cast(u8, filled);
+            ring.commit(&!tx);
+            filled = filled + 1;
+        }
+        if filled == 0 || ring.can_reserve(&tx, 16) {
+            return false;
+        }
+        _msg := ring.receive(&!rx)!;
+        ring.release(&!rx);
+        // Suppressed release must leave `sleeping` true and emit zero wakes.
+        if !atomic.load[bool](&sleeping) || atomic.load[usize](&wakes) != 0 {
+            return false;
+        }
+        // Release a second record to clear the ring's wrap-around slack so a 24-byte slot fits.
+        _msg_wrap := ring.receive(&!rx)!;
+        ring.release(&!rx);
+        if !atomic.load[bool](&sleeping) || atomic.load[usize](&wakes) != 0 || !ring.can_reserve(&tx, 16) {
+            return false;
+        }
+        ring.set_release_wake_needed(&tx, true);
+        slot2 := ring.reserve(&!tx, 16)!!;
+        slot2[0] = 99;
+        ring.commit(&!tx);
+        _msg2 := ring.receive(&!rx)!;
+        ring.release(&!rx);
+        if atomic.load[bool](&sleeping) || atomic.load[usize](&wakes) != 1 {
+            return false;
+        }
+        // Close must wake unconditionally even when the release gate is disarmed.
+        ring.set_release_wake_needed(&tx, false);
+        atomic.store[bool](&sleeping, true);
+        ring.close_receiver(&!rx);
+        if atomic.load[bool](&sleeping) || atomic.load[usize](&wakes) != 2 {
+            return false;
+        }
+        ring.close_sender(&!tx);
+    }
+    return true;
+}
+
+fun test_ring_full_worker() -> bool {
+    sleeping := atomic.new[bool](true);
+    wakes := atomic.new[usize](0);
+    taken_seq := atomic.new[usize](0);
+    with arena a(4096) {
+        down := ring.open(128)<a>!;
+        down_tx := ring.take_sender(&!down)!;
+        down_rx := ring.take_receiver(&!down)!;
+        up := ring.open(64)<a>!;
+        up_tx := ring.take_sender(&!up)!;
+        up_rx := ring.take_receiver(&!up)!;
+        ring.set_receiver_wakeup(
+            &!down_rx,
+            ring.Wakeup {
+                sleeping = &sleeping,
+                wakes = &wakes,
+                wake = none,
+                token = 0,
+            }
+        );
+        handed := vec.alloc[u64](8)<heap>!;
+        node := accept.WorkerNode {
+            id = 0,
+            loop_fd = 0,
+            wake_fd = 0,
+            sleeping = &sleeping,
+            taken_seq = &taken_seq,
+            down_tx,
+            up_rx,
+            active = 0,
+            next_seq = 0,
+            handed,
+            dead = false,
+            asked = false,
+            next = none,
+        };
+        // Fill `down_tx` with 16-byte handover records while `active < max_conns` (0 < 4).
+        filled: usize = 0;
+        for ring.can_reserve(&node.down_tx, 16) {
+            slot := ring.reserve(&!node.down_tx, 16)!!;
+            slot[0] = @cast(u8, filled);
+            ring.commit(&!node.down_tx);
+            filled = filled + 1;
+        }
+        ring.set_release_wake_needed(&node.down_tx, true);
+        full_blocked := filled > 0 && accept.pick_least_loaded(&!node, 4, none, 0) is None && !accept.workers_have_news(
+            &!node,
+            4,
+            true
+        );
+        // Releasing two records clears wrap-around slack, wakes main, and re-enables handover.
+        _m1 := ring.receive(&!down_rx)!;
+        ring.release(&!down_rx);
+        _m2 := ring.receive(&!down_rx)!;
+        ring.release(&!down_rx);
+        woke := !atomic.load[bool](&sleeping) && atomic.load[usize](&wakes) >= 1;
+        reopened := accept.workers_have_news(&!node, 4, true) && accept.pick_least_loaded(&!node, 4, none, 0) is Some;
+        ring.close_receiver(&!down_rx);
+        ring.close_sender(&!up_tx);
+        ring.close_sender(&!node.down_tx);
+        ring.close_receiver(&!node.up_rx);
+        return full_blocked && woke && reopened;
+    }
+    return false;
+}
+
+const MAX_PER_WORKER: usize = 4;
+
+const TOTAL_CONNS: usize = 16;
+
+const INITIAL_FULL: usize = 8;
+
+type App struct {
+    done: Atomic[usize];
+}
+
+fun worker(seat: loop.Seat[App]) -> usize {
+    app := loop.seat_app[App](&seat);
+    l := loop.join[App](seat) or (_e) {
+        return 1;
+    };
+    defer loop.close(l);
+    for true {
+        loop.wait(&!l) or (_e) {
+            return 1;
+        };
+        for true {
+            ev := loop.next(&!l) or {
+                break;
+            };
+            match ev {
+                loop.Event.Received(r) -> {
+                    loop.send(&!l, r.conn, loop.received(&l, r)) or (_e) {
+                        loop.abort(&!l, r.conn);
+                        continue;
+                    };
+                }
+                loop.Event.Ended(c) -> {
+                    _prev := atomic.wrapping_add(&app.done, 1);
+                    loop.finish(&!l, c);
+                    if atomic.load[usize](&app.done) >= TOTAL_CONNS {
+                        return 0;
+                    }
+                }
+                loop.Event.Stop -> {
+                    return 0;
+                }
+                _ -> {}
+            }
+        }
+    }
+    return 0;
+}
+
+type ServeArgs struct {
+    listener: TcpListener;
+    app: &App;
+}
+
+fun run_serve(args: ServeArgs) -> bool {
+    let ServeArgs{listener, app} = args;
+    on := loop.ServeOn {
+        threads = 2,
+        clients = MAX_PER_WORKER,
+        accepts = TOTAL_CONNS,
+        loop = loop.Config {
+            connections = MAX_PER_WORKER,
+            receive = 4096,
+            send = 1024,
+        },
+    };
+    loop.serve_on[App](listener, on, app, worker) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun read_exact_ok(c: &TcpStream, buf: &!VecBuffer[u8]) -> bool {
+    vec.clear[u8](buf);
+    for buf.len < 2 {
+        n := net.read(c, buf) or (_e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    return buf.len == 2 && buf[0] == b'o' && buf[1] == b'k';
+}
+
+fun echo_ok(c: &TcpStream, buf: &!VecBuffer[u8]) -> bool {
+    net.write_all(c, b"ok") or (_e) {
+        return false;
+    };
+    return read_exact_ok(c, buf);
+}
+
+fun close_all(clients: &!VecBuffer[TcpStream]) {
+    for true {
+        c := vec.pop[TcpStream](clients) or {
+            break;
+        };
+        net.close_stream(c);
+    }
+}
+
+fun run_clients(port: usize) -> bool {
+    held := vec.with_cap[TcpStream](INITIAL_FULL)<heap>!;
+    waiting := vec.with_cap[TcpStream](TOTAL_CONNS - INITIAL_FULL)<heap>!;
+    buf := vec.with_cap[u8](16)<heap>!;
+    ok := true;
+    // Occupy all 8 worker slots first, confirmed by their synchronous echoes (low fd count, no sleeps).
+    for _i in 0..INITIAL_FULL {
+        c := connect.when_ready(port);
+        if !echo_ok(&c, &!buf) {
+            ok = false;
+        }
+        vec.push[TcpStream](&!held, c)!;
+    }
+    // Open the next batch while all slots are full so main queues them until room opens.
+    for _i in INITIAL_FULL..TOTAL_CONNS {
+        c := connect.when_ready(port);
+        vec.push[TcpStream](&!waiting, c)!;
+        net.write_all(&waiting[waiting.len - 1], b"ok") or (_e) {
+            ok = false;
+            continue;
+        };
+    }
+    close_all(&!held);
+    for i in 0..waiting.len {
+        if !read_exact_ok(&waiting[i], &!buf) {
+            ok = false;
+        }
+    }
+    close_all(&!waiting);
+    return ok;
+}
+
+fun test_burst_handover() -> bool {
+    listener := net.listen(b"127.0.0.1", 0)!;
+    port := net.local_port(&listener)!;
+    app := App {
+        done = atomic.new[usize](0),
+    };
+    s := thread.scope();
+    defer thread.join_all(s);
+    sh := thread.spawn_in(
+        &!s,
+        ServeArgs {
+            listener,
+            app = &app,
+        },
+        run_serve
+    )!;
+    ok := run_clients(port);
+    srv_ok := thread.join_scoped(sh) or (_p) {
+        return false;
+    };
+    return ok && srv_ok && atomic.load[usize](&app.done) == TOTAL_CONNS;
+}
+
+fun main() {
+    if test_release_gate() && test_ring_full_worker() && test_burst_handover() {
+        io.println("ok")!;
+    } else {
+        io.println("fail")!;
+    }
+}

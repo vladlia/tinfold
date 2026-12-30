@@ -1,0 +1,357 @@
+// Pure-Tinfold WebP VP8L (lossless, RFC 9649) and ALPH chunk decoder.
+import _drop "std/drop"
+import it "image/types"
+import num "std/num"
+import vh "image/webp_vp8l_huff"
+import vt "image/webp_vp8l_transforms"
+import vec "std/vec"
+
+pub type ImageErr = it.ImageErr;
+
+const HASH_MUL: u32 = 0x1e35a7bd;
+
+type HuffGroup struct {
+    green: vh.PrefixCode;
+    red: vh.PrefixCode;
+    blue: vh.PrefixCode;
+    alpha: vh.PrefixCode;
+    dist: vh.PrefixCode;
+}
+
+fun sub_size(n: usize, bits: usize) -> usize {
+    return (n + (1 << bits) - 1) >> bits;
+}
+
+fun read_huff_group(br: &!vh.BitReader, cache_size: usize) -> HuffGroup<out> ! ImageErr {
+    green := vh.decode_prefix_code(br, 256 + 24 + cache_size)<out>?;
+    red := vh.decode_prefix_code(br, 256)<out>?;
+    blue := vh.decode_prefix_code(br, 256)<out>?;
+    alpha := vh.decode_prefix_code(br, 256)<out>?;
+    dist := vh.decode_prefix_code(br, 40)<out>?;
+    return HuffGroup { green, red, blue, alpha, dist };
+}
+
+type MetaInfo struct {
+    huff_bits: usize;
+    huff_bw: usize;
+    num_groups: usize;
+}
+
+fun read_meta_info(br: &!vh.BitReader, w: usize, h: usize, meta: &!VecBuffer[u32]) -> MetaInfo ! ImageErr {
+    huff_bits := vh.br_read(br, 3)? + 2;
+    huff_bw := sub_size(w, huff_bits);
+    huff_bh := sub_size(h, huff_bits);
+    with arena scratch {
+        m := decode_image_data(br, huff_bw, huff_bh, false)?;
+        vec.extend[u32](meta, &m) or (_e) { return ImageErr.OutOfMemory; };
+    }
+    num_groups: usize = 1;
+    for i in 0..meta.len {
+        gid := @cast(usize, (meta[i] >> 8) & 0xffff);
+        if gid + 1 > num_groups { num_groups = gid + 1; }
+    }
+    return MetaInfo { huff_bits, huff_bw, num_groups };
+}
+
+fun decode_image_data(
+    br: &!vh.BitReader,
+    w: usize,
+    h: usize,
+    is_main: bool
+) -> VecBuffer[u32]<out> ! ImageErr {
+    cache_bits: usize = 0;
+    if vh.br_read(br, 1)? == 1 {
+        cache_bits = vh.br_read(br, 4)?;
+        if cache_bits < 1 || cache_bits > 11 { return ImageErr.Corrupt; }
+    }
+    cache_size: usize = if cache_bits > 0 { 1 << cache_bits } else { 0 };
+    with arena scratch(65536) {
+        mi := MetaInfo { huff_bits = 0, huff_bw = 0, num_groups = 1 };
+        meta := vec.new[u32]();
+        if is_main && vh.br_read(br, 1)? == 1 {
+            mi = read_meta_info(br, w, h, &!meta)?;
+            if mi.num_groups > 1024 { return ImageErr.LimitExceeded; }
+        }
+        groups := vec.new[HuffGroup]();
+        for _g in 0..mi.num_groups {
+            grp := read_huff_group(br, cache_size)?;
+            vec.push[HuffGroup](&!groups, grp) or (_e) { return ImageErr.OutOfMemory; };
+        }
+        cache := vec.new[u32]();
+        if cache_size > 0 {
+            vec.fill[u32](&!cache, 0, cache_size) or (_e) { return ImageErr.OutOfMemory; };
+        }
+        total := w * h;
+        pix := vec.new[u32]()<out>;
+        vec.fill[u32](&!pix, 0, total) or (_e) { return ImageErr.OutOfMemory; };
+        decode_pixels(br, w, total, mi.huff_bits, mi.huff_bw, &meta, &groups, cache_bits, &!cache, &!pix)?;
+        return pix;
+    }
+}
+
+@inline
+fun cache_put(px: u32, shift: u64, cache: &!Slice[u32]) {
+    h := num.wrapping_mul[u32](px, HASH_MUL);
+    cache[@cast(usize, @cast(u64, h) >> shift)] = px;
+}
+
+@inline
+fun decode_match(
+    br: &!vh.BitReader,
+    g: &HuffGroup,
+    w: usize,
+    total: usize,
+    sym: usize,
+    has_cache: bool,
+    shift: u64,
+    cache: &!Slice[u32],
+    pix: &!Slice[u32],
+    pos: &!usize
+) -> usize ! ImageErr {
+    length := vh.read_lz77_val(br, sym - 256)?;
+    dcode := vh.read_sym(br, &g.dist)?;
+    dist := vh.plane_to_dist(w, vh.read_lz77_val(br, dcode)?);
+    if dist > *pos || *pos + length > total { return ImageErr.Corrupt; }
+    p := *pos;
+    for _k in 0..length {
+        px := pix[num.wrapping_sub[usize](p, dist)];
+        pix[p] = px;
+        if has_cache { cache_put(px, shift, cache); }
+        p = num.wrapping_add[usize](p, 1);
+    }
+    *pos = p;
+    return length;
+}
+
+@inline
+fun update_meta_tile(
+    meta: &Slice[u32],
+    w: usize,
+    huff_bits: usize,
+    huff_bw: usize,
+    tile_w: usize,
+    x: &!usize,
+    y: &!usize,
+    gid: &!usize,
+    tile_end: &!usize
+) {
+    for *x >= w { *x = num.wrapping_sub[usize](*x, w); *y = num.wrapping_add[usize](*y, 1); }
+    mi := num.wrapping_add[usize](num.wrapping_mul[usize](*y >> huff_bits, huff_bw), *x >> huff_bits);
+    *gid = @cast(usize, (meta[mi] >> 8) & 0xffff);
+    next_end := num.wrapping_add[usize](*x & num.wrapping_sub[usize](0, tile_w), tile_w);
+    *tile_end = if next_end < w { next_end } else { w };
+}
+
+fun decode_pixels(
+    br: &!vh.BitReader,
+    w: usize,
+    total: usize,
+    huff_bits: usize,
+    huff_bw: usize,
+    meta: &Slice[u32],
+    groups: &Slice[HuffGroup],
+    cache_bits: usize,
+    cache: &!Slice[u32],
+    pix: &!Slice[u32]
+) -> void ! ImageErr {
+    has_meta := meta.len > 0;
+    has_cache := cache_bits > 0;
+    shift: u64 = if has_cache { @cast(u64, 32 - cache_bits) } else { 0 };
+    tile_w: usize = if has_meta { 1 << huff_bits } else { 0 };
+    pos: usize = 0;
+    x: usize = 0;
+    y: usize = 0;
+    gid: usize = if has_meta && total > 0 { @cast(usize, (meta[0] >> 8) & 0xffff) } else { 0 };
+    tile_end: usize = if has_meta { if tile_w < w { tile_w } else { w } } else { 0 };
+    bits := br.bits;
+    nbits := br.nbits;
+    for pos < total {
+        g := &groups[gid];
+        sym := vh.read_sym_local(br, &g.green, &!bits, &!nbits)?;
+        adv: usize = 1;
+        if sym < 256 {
+            r := vh.read_sym_local(br, &g.red, &!bits, &!nbits)?;
+            b := vh.read_sym_local(br, &g.blue, &!bits, &!nbits)?;
+            a := vh.read_sym_local(br, &g.alpha, &!bits, &!nbits)?;
+            px := (@cast(u32, a) << 24) | (@cast(u32, r) << 16) | (@cast(u32, sym) << 8) | @cast(u32, b);
+            pix[pos] = px;
+            if has_cache { cache_put(px, shift, cache); }
+            pos = num.wrapping_add[usize](pos, 1);
+        } else if sym < 256 + 24 {
+            br.bits = bits; br.nbits = nbits;
+            adv = decode_match(br, g, w, total, sym, has_cache, shift, cache, pix, &!pos)?;
+            bits = br.bits; nbits = br.nbits;
+        } else {
+            cidx := sym - 256 - 24;
+            if cidx >= cache.len { br.bits = bits; br.nbits = nbits; return ImageErr.Corrupt; }
+            pix[pos] = cache[cidx];
+            pos = num.wrapping_add[usize](pos, 1);
+        }
+        if has_meta {
+            x = num.wrapping_add[usize](x, adv);
+            if x >= tile_end && pos < total {
+                update_meta_tile(meta, w, huff_bits, huff_bw, tile_w, &!x, &!y, &!gid, &!tile_end);
+            }
+        }
+    }
+    br.bits = bits;
+    br.nbits = nbits;
+}
+
+fun read_one_transform(br: &!vh.BitReader, cur_w: usize, h: usize) -> vt.Transform<out> ! ImageErr {
+    kind := @cast(u8, vh.br_read(br, 2)?);
+    if kind == 0 || kind == 1 {
+        sb := vh.br_read(br, 3)? + 2;
+        bw := sub_size(cur_w, sb);
+        bh := sub_size(h, sb);
+        tdata := decode_image_data(br, bw, bh, false)<out>?;
+        return vt.Transform { kind, size_bits = sb, orig_w = cur_w, bw, data = tdata };
+    }
+    if kind == 2 {
+        return vt.Transform { kind, size_bits = 0, orig_w = cur_w, bw = 0, data = vec.new[u32]()<out> };
+    }
+    psize := vh.br_read(br, 8)? + 1;
+    pal := decode_image_data(br, psize, 1, false)<out>?;
+    for i in 1..psize {
+        pal[i] = vt.add_argb(pal[i], pal[i - 1]);
+    }
+    wb: usize = if psize <= 2 { 3 } else if psize <= 4 { 2 } else if psize <= 16 { 1 } else { 0 };
+    return vt.Transform { kind, size_bits = wb, orig_w = cur_w, bw = 0, data = pal };
+}
+
+fun apply_inplace_transform(buf: &!Slice[u32], cur_w: usize, h: usize, t: &vt.Transform) {
+    if t.kind == 0 { vt.inv_predictor(buf, cur_w, h, t); }
+    else if t.kind == 1 { vt.inv_color(buf, cur_w, h, t); }
+    else if t.kind == 2 { vt.inv_subtract_green(buf); }
+}
+
+// Decodes a raw VP8L image stream (without the 5-byte `0x2f` header) into `w * h` ARGB `u32` pixels.
+pub fun decode_stream(data: &Slice[u8], w: usize, h: usize) -> VecBuffer[u32]<out> ! ImageErr {
+    br := vh.br_new(data);
+    with arena scratch {
+        transforms := vec.new[vt.Transform]();
+        seen := [bool; 4] { false, false, false, false };
+        cur_w := w;
+        for vh.br_read(&!br, 1)? == 1 {
+            tr := read_one_transform(&!br, cur_w, h)?;
+            if seen[@cast(usize, tr.kind)] { return ImageErr.Corrupt; }
+            seen[@cast(usize, tr.kind)] = true;
+            if tr.kind == 3 { cur_w = sub_size(cur_w, tr.size_bits); }
+            vec.push[vt.Transform](&!transforms, tr) or (_e) { return ImageErr.OutOfMemory; };
+        }
+        if !seen[3] {
+            pix := decode_image_data(&!br, cur_w, h, true)<out>?;
+            i := transforms.len;
+            for i > 0 {
+                i = i - 1;
+                apply_inplace_transform(&!pix[..], cur_w, h, &transforms[i]);
+            }
+            return pix;
+        }
+        pix := decode_image_data(&!br, cur_w, h, true)?;
+        out := vec.new[u32]()<out>;
+        has_out := false;
+        i := transforms.len;
+        for i > 0 {
+            i = i - 1;
+            t := &transforms[i];
+            if t.kind == 3 {
+                out = vt.inv_palette(&pix, cur_w, h, t)<out>?;
+                cur_w = t.orig_w;
+                has_out = true;
+            } else {
+                apply_inplace_transform(if has_out { &!out[..] } else { &!pix[..] }, cur_w, h, t);
+            }
+        }
+        return out;
+    }
+}
+
+// Decodes a complete VP8L chunk payload (starting with `0x2f`) into an RGBA8 `Image`.
+pub fun decode_vp8l_chunk(payload: &Slice[u8], lim: &it.Limits) -> it.Image<out> ! ImageErr {
+    if payload.len < 5 || payload[0] != 0x2f { return ImageErr.InvalidHeader; }
+    bits := @cast(usize, payload[1])
+        | (@cast(usize, payload[2]) << 8)
+        | (@cast(usize, payload[3]) << 16)
+        | (@cast(usize, payload[4]) << 24);
+    w := (bits & 0x3fff) + 1;
+    h := ((bits >> 14) & 0x3fff) + 1;
+    if (bits >> 29) != 0 { return ImageErr.Unsupported; }
+    _npix := it.check_dims(w, h, lim)?;
+    with arena scratch {
+        argb := decode_stream(payload[5..], w, h)?;
+        total := w * h * 4;
+        rgba := vec.raw_bytes(total)<out> or (_e) { return ImageErr.OutOfMemory; };
+        dst := &!rgba[..];
+        for i in 0..argb.len {
+            px := argb[i];
+            tail := &!dst[i << 2..];
+            opx := &!tail[..4];
+            opx[3] = @cast(u8, (px >> 24) & 0xff);
+            opx[2] = @cast(u8, px & 0xff);
+            opx[1] = @cast(u8, (px >> 8) & 0xff);
+            opx[0] = @cast(u8, (px >> 16) & 0xff);
+        }
+        return it.Image { width = w, height = h, pixels = rgba };
+    }
+}
+
+// Decodes a WebP `ALPH` chunk payload into `w * h` alpha bytes.
+pub fun decode_alph(payload: &Slice[u8], w: usize, h: usize) -> VecBuffer[u8]<out> ! ImageErr {
+    if payload.len < 1 { return ImageErr.Corrupt; }
+    hdr := payload[0];
+    comp := hdr & 0x03;
+    filt := (hdr >> 2) & 0x03;
+    total := w * h;
+    alpha := vec.raw_bytes(total)<out> or (_e) { return ImageErr.OutOfMemory; };
+    if comp == 0 {
+        if payload.len - 1 < total { Drop.drop(alpha); return ImageErr.Corrupt; }
+        dst := &!alpha[..];
+        src := payload[1..1 + total];
+        for i in 0..total { dst[i] = src[i]; }
+    } else if comp == 1 {
+        with arena scratch {
+            argb := decode_stream(payload[1..], w, h) or (err) { Drop.drop(alpha); return err; };
+            if argb.len != total { Drop.drop(alpha); return ImageErr.Corrupt; }
+            dst := &!alpha[..];
+            for i in 0..total {
+                dst[i] = @cast(u8, (argb[i] >> 8) & 0xff);
+            }
+        }
+    } else {
+        Drop.drop(alpha);
+        return ImageErr.Unsupported;
+    }
+    unfilter_alpha(&!alpha[..], w, h, filt);
+    return alpha;
+}
+
+fun alpha_pred(a: &Slice[u8], idx: usize, x: usize, y: usize, w: usize, filt: u8) -> i32 {
+    if filt == 1 {
+        if x > 0 { return @cast(i32, a[idx - 1]); }
+        return if y > 0 { @cast(i32, a[idx - w]) } else { 0 };
+    }
+    if filt == 2 {
+        if y > 0 { return @cast(i32, a[idx - w]); }
+        return if x > 0 { @cast(i32, a[idx - 1]) } else { 0 };
+    }
+    if x == 0 && y == 0 { return 0; }
+    if y == 0 { return @cast(i32, a[idx - 1]); }
+    if x == 0 { return @cast(i32, a[idx - w]); }
+    g := @cast(i32, a[idx - 1]) + @cast(i32, a[idx - w]) - @cast(i32, a[idx - w - 1]);
+    if g < 0 { return 0; }
+    if g > 255 { return 255; }
+    return g;
+}
+
+fun unfilter_alpha(a: &!Slice[u8], w: usize, h: usize, filt: u8) {
+    if filt == 0 { return; }
+    for y in 0..h {
+        row := y * w;
+        for x in 0..w {
+            idx := row + x;
+            pred := alpha_pred(a, idx, x, y, w, filt);
+            a[idx] = @cast(u8, (@cast(i32, a[idx]) + pred) & 0xff);
+        }
+    }
+}

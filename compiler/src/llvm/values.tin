@@ -1,0 +1,583 @@
+// Value instructions: checked arithmetic, compares, casts, optionals and
+// pointers (docs/COMPILER.md §5).
+import mir "mir"
+import gen "llvm/builder"
+import signature "llvm/signature"
+import integers "llvm/integers"
+import mem "llvm/memory"
+import heap "llvm/heap"
+import thr "llvm/threads"
+import sync "llvm/sync"
+import floats "llvm/floats"
+
+fun overflow_op(bin_op: BinOp) -> ?&Slice[u8] {
+    if bin_op == BinOp.Add {
+        return b"add";
+    }
+    if bin_op == BinOp.Sub {
+        return b"sub";
+    }
+    if bin_op == BinOp.Mul {
+        return b"mul";
+    }
+    return none;
+}
+
+fun width_max(width: usize) -> usize {
+    if width == 1 {
+        return 255;
+    }
+    if width == 2 {
+        return 65535;
+    }
+    if width == 4 {
+        return 4294967295;
+    }
+    return 18446744073709551615;
+}
+
+fun signed_max(width: usize) -> usize {
+    if width == 1 {
+        return 127;
+    }
+    if width == 2 {
+        return 32767;
+    }
+    if width == 4 {
+        return 2147483647;
+    }
+    return 9223372036854775807;
+}
+
+fun signed_min64(width: usize) -> usize {
+    if width == 1 {
+        return 0xffffffffffffff80;
+    }
+    if width == 2 {
+        return 0xffffffffffff8000;
+    }
+    if width == 4 {
+        return 0xffffffff80000000;
+    }
+    return 0x8000000000000000;
+}
+
+fun signed_min_local(width: usize) -> usize {
+    if width == 1 {
+        return 128;
+    }
+    if width == 2 {
+        return 32768;
+    }
+    if width == 4 {
+        return 2147483648;
+    }
+    return 0x8000000000000000;
+}
+
+fun division_overflows(g: &!Gen, width: usize, a: Val, b: Val) -> usize {
+    is_min := mem.icmp(g, b"eq", width, a, gen.k(signed_min_local(width)));
+    is_neg1 := mem.icmp(g, b"eq", width, b, gen.k(width_max(width)));
+    return integers.combine(g, b"and i1 ", is_min, is_neg1);
+}
+
+// Traps on a zero divisor (or signed INT_MIN / -1), then divides.
+fun divide(g: &!Gen, bin_op: BinOp, width: usize, a: Val, b: Val, signed: bool, at: usize) -> usize {
+    gen.trap_if(g, mem.icmp(g, b"eq", width, b, gen.k(0)), at);
+    if signed {
+        gen.trap_if(g, division_overflows(g, width, a, b), at);
+        if bin_op == BinOp.Div {
+            return mem.arith(g, b"sdiv", width, a, b);
+        }
+        return mem.arith(g, b"srem", width, a, b);
+    }
+    if bin_op == BinOp.Div {
+        return mem.arith(g, b"udiv", width, a, b);
+    }
+    return mem.arith(g, b"urem", width, a, b);
+}
+
+fun overflow_op_nuw(bin_op: BinOp) -> &Slice[u8] {
+    if bin_op == BinOp.Add {
+        return b"add nuw";
+    }
+    if bin_op == BinOp.Sub {
+        return b"sub nuw";
+    }
+    return b"mul nuw";
+}
+
+fun emit_bit_count(g: &!Gen, bin_op: BinOp, a: Val) -> usize {
+    r := gen.def(g);
+    if bin_op == BinOp.Ctz {
+        gen.put(g, b"call i64 @llvm.cttz.i64(i64 ");
+    } else {
+        gen.put(g, b"call i64 @llvm.ctlz.i64(i64 ");
+    }
+    gen.put_val(g, a);
+    gen.put(g, b", i1 false)");
+    gen.eol(g);
+    return r;
+}
+
+fun emit_binary(g: &!Gen, inst: MirInst, at: usize) {
+    if inst.callee == 2 {
+        floats.emit_float_binary(g, inst);
+        return;
+    }
+    w := gen.word_width(inst.dst_width);
+    signed := inst.callee != 0;
+    a := mem.ldf_val(g, w, inst.lhs_off);
+    if inst.bin_op is Ctz | Clz {
+        mem.stf(g, w, gen.v(emit_bit_count(g, inst.bin_op, a)), inst.dst_off);
+        return;
+    }
+    b := mem.ldf_val(g, w, inst.rhs_off);
+    r: usize = 0;
+    if op := overflow_op(inst.bin_op) {
+        if inst.imm != 0 {
+            if inst.imm == 1 && !signed {
+                r = mem.arith(g, overflow_op_nuw(inst.bin_op), w, a, b);
+            } else {
+                r = mem.arith(g, op, w, a, b);
+            }
+        } else {
+            pair := mem.with_overflow_signed(g, op, w, a, b, signed);
+            gen.trap_if(g, pair.failed, at);
+            r = pair.value;
+        }
+    } else {
+        if inst.bin_op is Div | Rem {
+            if inst.imm != 0 {
+                if signed {
+                    if inst.bin_op == BinOp.Div {
+                        r = mem.arith(g, b"sdiv", w, a, b);
+                    } else {
+                        r = mem.arith(g, b"srem", w, a, b);
+                    }
+                } else {
+                    if inst.bin_op == BinOp.Div {
+                        r = mem.arith(g, b"udiv", w, a, b);
+                    } else {
+                        r = mem.arith(g, b"urem", w, a, b);
+                    }
+                }
+            } else {
+                r = divide(g, inst.bin_op, w, a, b, signed, at);
+            }
+        } else {
+            r = integers.plain(g, inst.bin_op, w, a, b, signed);
+        }
+    }
+    mem.stf(g, w, gen.v(r), inst.dst_off);
+}
+
+// Checked builtins write an optional: tag 1 and the value, or tag 0 when
+// the operation overflows or divides by zero.
+fun emit_checked_binary(g: &!Gen, inst: MirInst) {
+    w := gen.word_width(inst.dst_width);
+    signed := inst.callee != 0;
+    mem.stf(g, 1, gen.k(0), inst.dst_off);
+    a := mem.ldf(g, w, inst.lhs_off);
+    b := mem.ldf(g, w, inst.rhs_off);
+    r := a;
+    failed: usize = 0;
+    if op := overflow_op(inst.bin_op) {
+        pair := mem.with_overflow_signed(g, op, w, gen.v(a), gen.v(b), signed);
+        r = pair.value;
+        failed = pair.failed;
+    } else {
+        failed = mem.icmp(g, b"eq", w, gen.v(b), gen.k(0));
+        if signed {
+            overflow := division_overflows(g, w, gen.v(a), gen.v(b));
+            failed = integers.combine(g, b"or i1 ", failed, overflow);
+        }
+    }
+    ok := gen.new_inner(g);
+    done := gen.new_inner(g);
+    gen.br_if(g, failed, done, ok, true);
+    gen.start(g, ok);
+    if inst.bin_op == BinOp.Div {
+        if signed {
+            r = mem.arith(g, b"sdiv", w, gen.v(a), gen.v(b));
+        } else {
+            r = mem.arith(g, b"udiv", w, gen.v(a), gen.v(b));
+        }
+    }
+    mem.stf(g, 1, gen.k(1), inst.dst_off);
+    mem.stf(g, w, gen.v(r), inst.dst_off + inst.imm);
+    gen.start(g, done);
+}
+
+fun cond_for(bin_op: BinOp, signed: bool) -> &Slice[u8] {
+    match bin_op {
+        Eq -> {
+            return b"eq";
+        }
+        Ne -> {
+            return b"ne";
+        }
+        Lt -> {
+            if signed {
+                return b"slt";
+            }
+            return b"ult";
+        }
+        Le -> {
+            if signed {
+                return b"sle";
+            }
+            return b"ule";
+        }
+        Gt -> {
+            if signed {
+                return b"sgt";
+            }
+            return b"ugt";
+        }
+        Ge -> {
+            if signed {
+                return b"sge";
+            }
+            return b"uge";
+        }
+        _ -> {
+            return b"ne";
+        }
+    }
+}
+
+fun emit_cmp(g: &!Gen, inst: MirInst) {
+    if inst.callee == 2 {
+        floats.emit_float_cmp(g, inst);
+        return;
+    }
+    w := gen.word_width(inst.dst_width);
+    a := mem.ldf_val(g, w, inst.lhs_off);
+    b := mem.ldf_val(g, w, inst.rhs_off);
+    c := mem.icmp(g, cond_for(inst.bin_op, inst.callee != 0), w, a, b);
+    mem.stf(g, 1, gen.v(mem.flag_byte(g, c)), inst.dst_off);
+}
+
+// Source width `rhs_off`, target width `dst_width`; narrowing checks range.
+fun emit_cast(g: &!Gen, inst: MirInst, at: usize) {
+    if (inst.callee & 12) != 0 {
+        floats.emit_float_cast(g, inst, at);
+        return;
+    }
+    from := gen.word_width(inst.rhs_off);
+    to := gen.word_width(inst.dst_width);
+    from_s := (inst.callee & 1) != 0;
+    to_s := (inst.callee & 2) != 0;
+    src := mem.ldf_val(g, from, inst.lhs_off);
+    if inst.imm != 0 {
+        mem.stf(g, to, mem.resize_ext_val(g, src, from, to, from_s), inst.dst_off);
+        return;
+    }
+    wide := mem.resize_ext_val(g, src, from, 8, from_s);
+    if !from_s && !to_s {
+        if to < 8 {
+            gen.trap_if(g, mem.icmp(g, b"ugt", 8, wide, gen.k(width_max(to))), at);
+        }
+    } else if from_s && !to_s {
+        gen.trap_if(g, mem.icmp(g, b"slt", 8, wide, gen.k(0)), at);
+        if to < 8 {
+            gen.trap_if(g, mem.icmp(g, b"ugt", 8, wide, gen.k(width_max(to))), at);
+        }
+    } else if !from_s && to_s {
+        gen.trap_if(g, mem.icmp(g, b"ugt", 8, wide, gen.k(signed_max(to))), at);
+    } else if to < 8 {
+        gen.trap_if(g, mem.icmp(g, b"slt", 8, wide, gen.k(signed_min64(to))), at);
+        gen.trap_if(g, mem.icmp(g, b"sgt", 8, wide, gen.k(signed_max(to))), at);
+    }
+    mem.stf(g, to, mem.resize_ext_val(g, wide, 8, to, false), inst.dst_off);
+}
+
+// `!x`, or whether an optional's tag is set.
+fun emit_flag(g: &!Gen, inst: MirInst, cond: &Slice[u8]) {
+    c := mem.icmp(g, cond, 1, mem.ldf_val(g, 1, inst.lhs_off), gen.k(0));
+    mem.stf(g, 1, gen.v(mem.flag_byte(g, c)), inst.dst_off);
+}
+
+// Slices and buffers. A slice is (addr, len) and a buffer is
+// (addr, len, cap, arena); element i is at addr + i * width.
+fun emit_atomic_load(g: &!Gen, inst: MirInst) {
+    w := gen.word_width(inst.dst_width);
+    p := mem.ldf_ptr(g, inst.lhs_off);
+    r := gen.def(g);
+    gen.put(g, b"load atomic ");
+    gen.ity(g, w);
+    gen.put(g, b", ptr ");
+    gen.put_tmp(g, p);
+    gen.put(g, b" seq_cst, align ");
+    gen.num(g, w);
+    gen.eol(g);
+    mem.stf(g, w, gen.v(r), inst.dst_off);
+}
+
+fun emit_atomic_store(g: &!Gen, inst: MirInst) {
+    w := gen.word_width(inst.imm);
+    p := mem.ldf_ptr(g, inst.lhs_off);
+    v := mem.ldf(g, w, inst.rhs_off);
+    gen.put(g, b"  store atomic ");
+    gen.ity(g, w);
+    gen.put(g, b" ");
+    gen.put_tmp(g, v);
+    gen.put(g, b", ptr ");
+    gen.put_tmp(g, p);
+    gen.put(g, b" seq_cst, align ");
+    gen.num(g, w);
+    gen.eol(g);
+}
+
+fun emit_atomic_rmw(g: &!Gen, inst: MirInst, op: &Slice[u8]) {
+    w := gen.word_width(inst.dst_width);
+    p := mem.ldf_ptr(g, inst.lhs_off);
+    v := mem.ldf(g, w, inst.rhs_off);
+    r := gen.def(g);
+    gen.put(g, b"atomicrmw ");
+    gen.put(g, op);
+    gen.put(g, b" ptr ");
+    gen.put_tmp(g, p);
+    gen.put(g, b", ");
+    gen.ity(g, w);
+    gen.put(g, b" ");
+    gen.put_tmp(g, v);
+    gen.put(g, b" seq_cst, align ");
+    gen.num(g, w);
+    gen.eol(g);
+    mem.stf(g, w, gen.v(r), inst.dst_off);
+}
+
+fun emit_atomic_cas(g: &!Gen, inst: MirInst) {
+    w := gen.word_width(inst.imm);
+    p := mem.ldf_ptr(g, inst.lhs_off);
+    exp := mem.ldf(g, w, inst.rhs_off);
+    nv := mem.ldf(g, w, inst.callee);
+    pair := gen.def(g);
+    gen.put(g, b"cmpxchg ptr ");
+    gen.put_tmp(g, p);
+    gen.put(g, b", ");
+    gen.ity(g, w);
+    gen.put(g, b" ");
+    gen.put_tmp(g, exp);
+    gen.put(g, b", ");
+    gen.ity(g, w);
+    gen.put(g, b" ");
+    gen.put_tmp(g, nv);
+    gen.put(g, b" seq_cst seq_cst, align ");
+    gen.num(g, w);
+    gen.eol(g);
+    ok := gen.def(g);
+    gen.put(g, b"extractvalue { ");
+    gen.ity(g, w);
+    gen.put(g, b", i1 } ");
+    gen.put_tmp(g, pair);
+    gen.put(g, b", 1");
+    gen.eol(g);
+    mem.stf(g, 1, gen.v(mem.flag_byte(g, ok)), inst.dst_off);
+}
+
+fun emit_sync_op(g: &!Gen, inst: MirInst, at: usize) {
+    match inst.op {
+        ChanOpen -> {
+            sync.emit_chan_open(g, inst);
+        }
+        ChanClone -> {
+            sync.emit_chan_clone(g, inst);
+        }
+        ChanSend -> {
+            sync.emit_chan_send(g, inst);
+        }
+        ChanRecv -> {
+            sync.emit_chan_recv(g, inst);
+        }
+        ChanClose -> {
+            sync.emit_chan_close(g, inst);
+        }
+        ChanRelease -> {
+            sync.emit_chan_release(g, inst, at);
+        }
+        MutexNew -> {
+            sync.emit_mutex_new(g, inst);
+        }
+        MutexLock -> {
+            sync.emit_mutex_lock(g, inst);
+        }
+        MutexValue -> {
+            sync.emit_mutex_value(g, inst);
+        }
+        MutexUnlock -> {
+            sync.emit_mutex_unlock(g, inst);
+        }
+        MutexIntoInner -> {
+            sync.emit_mutex_into_inner(g, inst);
+        }
+        _ -> {}
+    }
+}
+
+fun emit_concurrency_op(g: &!Gen, inst: MirInst, at: usize) {
+    match inst.op {
+        AtomicLoad -> {
+            emit_atomic_load(g, inst);
+        }
+        AtomicStore -> {
+            emit_atomic_store(g, inst);
+        }
+        AtomicSwap -> {
+            emit_atomic_rmw(g, inst, b"xchg");
+        }
+        AtomicCas -> {
+            emit_atomic_cas(g, inst);
+        }
+        AtomicAdd -> {
+            emit_atomic_rmw(g, inst, b"add");
+        }
+        ThreadSpawn -> {
+            thr.emit_thread_spawn(g, inst);
+        }
+        ThreadJoin -> {
+            thr.emit_thread_join(g, inst);
+        }
+        ThreadScope -> {
+            thr.emit_thread_scope(g, inst);
+        }
+        ThreadSpawnIn -> {
+            thr.emit_thread_spawn_in(g, inst);
+        }
+        ThreadJoinScoped -> {
+            thr.emit_thread_join_scoped(g, inst);
+        }
+        ThreadJoinAll -> {
+            thr.emit_thread_join_all(g, inst);
+        }
+        _ -> {
+            emit_sync_op(g, inst, at);
+        }
+    }
+}
+
+fun emit_store_const(g: &!Gen, inst: MirInst) {
+    if inst.dst_width > 0 {
+        mem.stf(g, gen.word_width(inst.dst_width), gen.k(inst.imm), inst.dst_off);
+    }
+}
+
+// `@f<callee>` plus its header tags, or its static object `@f<callee>.obj`.
+fun emit_fun_addr(g: &!Gen, inst: MirInst) {
+    n := gen.def(g);
+    gen.put(g, b"getelementptr i8, ptr @f");
+    gen.num(g, inst.callee);
+    tags := inst.imm;
+    if inst.imm == mir.fun_static_object() {
+        gen.put(g, b".obj");
+        tags = 0;
+    }
+    gen.put(g, b", i64 ");
+    gen.num(g, tags);
+    gen.eol(g);
+    mem.stp(g, gen.tmp_ref(n), mem.addr(g, inst.dst_off));
+}
+
+fun emit_store_static_ptr(g: &!Gen, inst: MirInst) {
+    n := gen.def(g);
+    gen.put(g, b"getelementptr i8, ptr @tf_sdata_");
+    gen.num(g, inst.lhs_off);
+    gen.put(g, b", i64 ");
+    gen.num(g, inst.imm);
+    gen.eol(g);
+    mem.stp(g, gen.tmp_ref(n), mem.addr(g, inst.dst_off));
+}
+
+fun emit_store_rodata(g: &!Gen, inst: MirInst) {
+    if inst.dst_width == 0 {
+        return;
+    }
+    n := gen.def(g);
+    gen.put(g, b"getelementptr i8, ptr ");
+    gen.put(g, g.rt.rodata);
+    gen.put(g, b", i64 ");
+    gen.num(g, inst.lhs_off);
+    gen.eol(g);
+    mem.copy(g, mem.addr(g, inst.dst_off), gen.tmp_ref(n), inst.dst_width);
+}
+
+pub fun emit_value_op(g: &!Gen, inst: MirInst, at: usize, forward_ret: bool, ret_fwd_base: usize) {
+    match inst.op {
+        StoreConst -> {
+            emit_store_const(g, inst);
+        }
+        StoreFloat -> {
+            floats.emit_store_float(g, inst);
+        }
+        StoreRodata -> {
+            emit_store_rodata(g, inst);
+        }
+        StoreStaticPtr -> {
+            emit_store_static_ptr(g, inst);
+        }
+        FunAddr -> {
+            emit_fun_addr(g, inst);
+        }
+        Copy -> {
+            if forward_ret {
+                signature.emit_ret_copy(g, inst, inst.dst_off - ret_fwd_base);
+            } else {
+                mem.copy_frame(g, inst.dst_off, inst.lhs_off, inst.dst_width);
+            }
+        }
+        Binary -> {
+            emit_binary(g, inst, at);
+        }
+        CheckedBinary -> {
+            emit_checked_binary(g, inst);
+        }
+        Cmp -> {
+            emit_cmp(g, inst);
+        }
+        Cast -> {
+            emit_cast(g, inst, at);
+        }
+        Not -> {
+            emit_flag(g, inst, b"eq");
+        }
+        IsSome -> {
+            mem.stf(g, 1, gen.v(mem.present(g, inst)), inst.dst_off);
+        }
+        StoreNone -> {
+            signature.emit_store_none(g, inst, forward_ret);
+        }
+        WrapSome -> {
+            mem.store_present(g, inst);
+            mem.copy_frame(g, inst.dst_off + inst.imm, inst.lhs_off, inst.dst_width);
+        }
+        UnwrapSome -> {
+            mem.unwrap_some(g, inst);
+        }
+        _ -> {
+            emit_pointer_op(g, inst, at);
+        }
+    }
+}
+
+fun emit_pointer_op(g: &!Gen, inst: MirInst, at: usize) {
+    match inst.op {
+        AddrOf -> {
+            mem.stp(g, mem.addr(g, inst.lhs_off), mem.addr(g, inst.dst_off));
+        }
+        PtrOffset -> {
+            p := mem.ldf_ptr(g, inst.lhs_off);
+            mem.stp(g, mem.offset(g, gen.tmp_ref(p), inst.imm), mem.addr(g, inst.dst_off));
+        }
+        LoadPtr -> {
+            heap.emit_load_ptr(g, inst);
+        }
+        StorePtr -> {
+            heap.emit_store_ptr(g, inst);
+        }
+        _ -> {
+            emit_concurrency_op(g, inst, at);
+        }
+    }
+}

@@ -1,0 +1,490 @@
+// Borrow-checking pass and interprocedural worklist.
+import arenas "arena_sizes"
+import borrowescapes "borrow/escapes"
+import borrowinvalidate "borrow/invalidation"
+import _invalsc "borrow/inval_scratch"
+import borroworigins "borrow/origins"
+import bslots "borrow/slots"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import facts "borrow/facts"
+import lends "borrow/summary/lends"
+import liveness "borrow/liveness"
+import loans "borrow/loans"
+import mir "mir"
+import ownviews "borrow/summary/own_views"
+import proven "mir/proven"
+import queue "std/queue"
+import reachability "borrow/reachability"
+import returnproof "borrow/returnproof"
+import summary "borrow/summary"
+import textfacts "borrow/summary/text"
+import users "borrow/closure_users"
+import vec "std/vec"
+import _borrowcontext "borrow/context"
+
+fun check_tagged_mask(
+    f: &!BorrowFn,
+    unproven: &!Slice[bool],
+    known_error: &!Slice[bool],
+    reachable: &Slice[bool],
+    mask: usize,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    for i in 0..f.function.slots_len {
+        unproven[i] = false;
+        known_error[i] = false;
+    }
+    mf := f.function;
+    proof := ReturnProof {
+        program = f.program,
+        function = &mf,
+        unproven,
+        known_error,
+        reachable,
+        proven_out_mask = mask,
+        any_exact = false,
+        replacements = f.summaries.replacements,
+    };
+    returnproof.prove(proof);
+    borrowescapes.check_escapes(f, proof, text)?;
+}
+
+// Whether the last report is the same one. A function that is checked once for
+// each kind of backing it can receive fails the same way each time.
+fun was_reported(errors: &!VecBuffer[Diagnostic], next: Diagnostic) -> bool {
+    if errors.len == 0 {
+        return false;
+    }
+    last := errors[errors.len - 1];
+    return last.code == next.code && last.span.start == next.span.start && last.span.end == next.span.end;
+}
+
+fun check_fn(
+    f: &!BorrowFn,
+    text: &!VecBuffer[u8],
+    unproven: &!Slice[bool],
+    known_error: &!Slice[bool],
+    reachable: &!Slice[bool],
+    inv_sc: &!InvalidationScratch,
+    lsc: &!LivenessScratch
+) -> void ! Fail {
+    if effects := f.summaries.replacements {
+        for i in f.function.slots_start..f.function.slots_start + f.function.slots_len {
+            cell := f.program.slots[i];
+            if cell.backing == BackingPolicy.Preserve && effects.slots[i] != 0 {
+                slot := mir.unpack_slot(cell);
+                return diag.fail(f.program.pending, diag.at(DiagCode.StorageConflict, slot.name));
+            }
+        }
+    }
+    if f.function.storage == ReturnStorage.Unspecified {
+        borrowescapes.check_escapes(f, none, text)?;
+        return borrowinvalidate.check_invalidations_with(f, text, inv_sc, lsc);
+    }
+    ns := f.function.slots_len;
+    declared := facts.scope_assumptions(f.function);
+    pmask := proven.proven_params(f.function, f.program.insts);
+    if pmask == 0 {
+        check_tagged_mask(f, &!unproven[0..ns], &!known_error[0..ns], [], declared, text)?;
+    } else {
+        ni := f.function.insts_len;
+        sub := pmask;
+        for true {
+            with arena reach_scratch {
+                proven.mark_reachable(
+                    f.program.slots,
+                    f.program.params,
+                    f.function,
+                    f.program.insts,
+                    sub | declared,
+                    &!reachable[0..ni]
+                ) or (_err) {
+                    return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+                };
+            }
+            check_tagged_mask(f, &!unproven[0..ns], &!known_error[0..ns], reachable[0..ni], sub | declared, text)?;
+            if sub == 0 {
+                break;
+            }
+            sub = (sub - 1) & pmask;
+        }
+    }
+    borrowinvalidate.check_invalidations_with(f, text, inv_sc, lsc)?;
+}
+
+// Builds a CSR reverse call-graph (callee -> direct callers) and per-function
+// outgoing call counts so summary propagation seeds callees before callers and
+// only revisits callers of functions whose summary changed.
+fun count_callers(program: &!BorrowProgram, counts: &!Slice[usize], out_deg: &!Slice[usize]) -> usize {
+    n := program.funs.len;
+    total: usize = 0;
+    for fi in 0..n {
+        mf := &program.funs[fi];
+        for pc in 0..mf.insts_len {
+            cell := program.insts[mf.insts_start + pc];
+            if cell.op == MirOp.Call && @cast(usize, cell.callee) < n {
+                callee := @cast(usize, cell.callee);
+                counts[callee] = counts[callee] + 1;
+                out_deg[fi] = out_deg[fi] + 1;
+                total = total + 1;
+            }
+        }
+    }
+    return total;
+}
+
+fun fill_callers(program: &!BorrowProgram, first: &Slice[usize], cursor: &!Slice[usize], edges: &!Slice[usize]) {
+    n := program.funs.len;
+    for fi in 0..n {
+        mf := &program.funs[fi];
+        for pc in 0..mf.insts_len {
+            cell := program.insts[mf.insts_start + pc];
+            if cell.op == MirOp.Call && @cast(usize, cell.callee) < n {
+                callee := @cast(usize, cell.callee);
+                pos := first[callee] + cursor[callee];
+                edges[pos] = fi;
+                cursor[callee] = cursor[callee] + 1;
+            }
+        }
+    }
+}
+
+// Bottom-up topological order (leaves first) via Kahn's algorithm on the
+// reverse call graph; any cyclic functions follow at the end.
+fun seed_bottom_up(
+    n: usize,
+    out_deg: &!Slice[usize],
+    first: &Slice[usize],
+    edges: &Slice[usize],
+    q: &!Queue[usize],
+    in_queue: &!Slice[u8]
+) -> void ! AllocErr {
+    kq := queue.with_cap[usize](n + 8, 0) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    for fi in 0..n {
+        if out_deg[fi] == 0 {
+            queue.push_back[usize](&!kq, fi) or (err) {
+                return AllocErr.OutOfMemory;
+            };
+        }
+    }
+    for !queue.is_empty[usize](&!kq) {
+        cur := queue.pop_front[usize](&!kq) or {
+            break;
+        };
+        in_queue[cur] = 1;
+        queue.push_back[usize](q, cur) or (err) {
+            return AllocErr.OutOfMemory;
+        };
+        for e in first[cur]..first[cur + 1] {
+            caller := edges[e];
+            if out_deg[caller] > 0 {
+                out_deg[caller] = out_deg[caller] - 1;
+                if out_deg[caller] == 0 {
+                    queue.push_back[usize](&!kq, caller) or (err) {
+                        return AllocErr.OutOfMemory;
+                    };
+                }
+            }
+        }
+    }
+    fi := n;
+    for fi > 0 {
+        fi = fi - 1;
+        if in_queue[fi] == 0 {
+            in_queue[fi] = 1;
+            queue.push_back[usize](q, fi) or (err) {
+                return AllocErr.OutOfMemory;
+            };
+        }
+    }
+}
+
+fun run_worklist(
+    program: &!BorrowProgram,
+    sums: &!Summaries,
+    regions: &!FnRegions,
+    out_deg: &!Slice[usize],
+    first: &Slice[usize],
+    edges: &Slice[usize]
+) -> void ! Fail {
+    n := program.funs.len;
+    in_queue := vec.alloc[u8](n) or (err) {
+        return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+    };
+    uses_closure := vec.alloc[u8](n) or (err) {
+        return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+    };
+    users.mark(program, &!uses_closure);
+    q := queue.with_cap[usize](n + 8, 0) or (err) {
+        return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+    };
+    seed_bottom_up(n, out_deg, first, edges, &!q, &!in_queue) or (_e) {
+        return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+    };
+    vsc := ownviews.new_scratch() or (_e) {
+        return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+    };
+    lsc := liveness.new_scratch();
+    for fi in 0..n {
+        out_deg[fi] = 0;
+    }
+    for !queue.is_empty[usize](&!q) {
+        cur := queue.pop_front[usize](&!q) or {
+            break;
+        };
+        in_queue[cur] = 0;
+        cursor := out_deg[cur];
+        out_deg[cur] = sums.invs.used;
+        returns := sums.rets.used;
+        stores := sums.stores.used;
+        lends := sums.lends.used;
+        if summary.propagate_delta_with(program, cur, sums, regions, cursor, &!vsc, &!lsc) {
+            replay := returns != sums.rets.used || stores != sums.stores.used || lends != sums.lends.used;
+            for e in first[cur]..first[cur + 1] {
+                caller := edges[e];
+                if replay {
+                    out_deg[caller] = 0;
+                }
+                if in_queue[caller] == 0 {
+                    in_queue[caller] = 1;
+                    queue.push_back[usize](&!q, caller) or (err) {
+                        return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+                    };
+                }
+            }
+            if program.funs[cur].addr_taken {
+                users.enqueue(&uses_closure, &!in_queue, &!q, out_deg, replay) or (_e) {
+                    return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+                };
+            }
+        }
+    }
+}
+
+fun propagate_all(program: &!BorrowProgram, sums: &!Summaries, regions: &!FnRegions) -> void ! Fail {
+    n := program.funs.len;
+    with arena scratch(arenas.scaled(n, 112, 252 * 1024)) {
+        counts := vec.alloc[usize](n) or (err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        out_deg := vec.alloc[usize](n) or (err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        total := count_callers(program, &!counts, &!out_deg);
+        first := vec.alloc[usize](n + 1) or (err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        off: usize = 0;
+        for i in 0..n {
+            first[i] = off;
+            off = off + counts[i];
+        }
+        first[n] = off;
+        cursor := vec.alloc[usize](n) or (err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        edges := vec.alloc[usize](total + 1) or (err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        fill_callers(program, &first, &!cursor, &!edges);
+        run_worklist(program, sums, regions, &!out_deg, &first, &edges)?;
+    }
+}
+
+fun fn_needs_borrow_check(program: &!BorrowProgram, mf: &MirFun) -> bool {
+    if mf.storage != ReturnStorage.Unspecified {
+        return true;
+    }
+    for i in 0..mf.slots_len {
+        cell := program.slots[mf.slots_start + i];
+        if bslots.has_borrow(cell) || bslots.is_arena(cell) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun most_slots(funs: &Slice[MirFun]) -> usize {
+    most: usize = 1;
+    for i in 0..funs.len {
+        if funs[i].slots_len > most {
+            most = funs[i].slots_len;
+        }
+    }
+    return most;
+}
+
+fun most_insts(funs: &Slice[MirFun]) -> usize {
+    most: usize = 1;
+    for i in 0..funs.len {
+        if funs[i].insts_len > most {
+            most = funs[i].insts_len;
+        }
+    }
+    return most;
+}
+
+fun check_functions(
+    program: &!BorrowProgram,
+    sums: &!Summaries,
+    regions: &!FnRegions,
+    origins: &!OriginCache,
+    max_slots: usize,
+    arena: &!VecBuffer[u8],
+    errors: &!VecBuffer[Diagnostic]
+) -> void ! Fail {
+    max_insts := most_insts(program.funs);
+    with arena check_scratch(arenas.scaled(max_insts, 32, 60 * 1024)) {
+        inv_sc := borrowinvalidate.new_scratch();
+        lsc := liveness.new_scratch();
+        unproven := vec.alloc[bool](max_slots) or (_err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        known_error := vec.alloc[bool](max_slots) or (_err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        reachable := vec.alloc[bool](max_insts) or (_err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        for fi in 0..program.funs.len {
+            mf := program.funs[fi];
+            if !fn_needs_borrow_check(program, &mf) {
+                continue;
+            }
+            summary.rebuild_regions(program, fi, sums, regions);
+            lends.collect_all(program, &!mf, regions, sums);
+            found := sums.loans;
+            if facts.table_failed(regions.table) || found.failed {
+                return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+            }
+            borroworigins.clear_origins(origins);
+            function := BorrowFn {
+                program,
+                function = mf,
+                regions,
+                summaries = sums,
+                origins,
+            };
+            check_fn(&!function, arena, &!unproven, &!known_error, &!reachable, &!inv_sc, &!lsc) or (_err) {
+                if errors.len < errors.cap && !was_reported(errors, program.pending.diag) {
+                    vec.push[Diagnostic](errors, program.pending.diag) or (err) {
+                        return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+                    };
+                }
+                continue;
+            };
+        }
+    }
+}
+
+fun new_table(rows: usize, pending: &!Pending) -> RowTable<out> ! Fail {
+    return facts.new_row_table(rows)<out> or (_e) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+fun alloc_masks(n: usize, pending: &!Pending) -> VecBuffer[usize]<out> ! Fail {
+    return vec.alloc[usize](n)<out> or (_e) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+pub fun check_program(program: BorrowProgram, arena: &!VecBuffer[u8], errors: &!VecBuffer[Diagnostic]) -> void ! Fail {
+    if program.funs.len == 0 {
+        return;
+    }
+    prog := program;
+    n := prog.funs.len;
+    max_slots := most_slots(prog.funs);
+    with arena scratch(arenas.scaled(n, 192, 380 * 1024)) {
+        rets := new_table(n, prog.pending)?;
+        invs := new_table(n, prog.pending)?;
+        stores := new_table(n, prog.pending)?;
+        send_masks := alloc_masks(n, prog.pending)?;
+        work_masks := alloc_masks(n, prog.pending)?;
+        write_masks := alloc_masks(n, prog.pending)?;
+        text := textfacts.new_facts(n) or (_e) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        view_writes := new_table(n, prog.pending)?;
+        spawn_in_scopes := alloc_masks(n, prog.pending)?;
+        spawn_in_args := alloc_masks(n, prog.pending)?;
+        spawn_shared_args := alloc_masks(n, prog.pending)?;
+        spawn_concurrent_args := alloc_masks(n, prog.pending)?;
+        inv_index := facts.new_inv_index() or (_e) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        replaced := alloc_masks(prog.slots.len, prog.pending)?;
+        replaced_params := alloc_masks(n, prog.pending)?;
+        live := vec.alloc[bool](prog.insts.len) or (_e) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        lends := new_table(n, prog.pending)?;
+        loan_facts := loans.new_facts(n) or (err) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        bslots.init_program_facts(&!loan_facts, &!prog) or (_err) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        offs := &loan_facts.slot_offsets;
+        reachability.mark(&!prog, offs[0..offs.len], &!live)?;
+        effects := ReplacementFacts {
+            slots = &!replaced,
+            live = &!live,
+            replaced_params = &!replaced_params,
+        };
+        sums := Summaries {
+            loans = &!loan_facts,
+            lends = &!lends,
+            replacements = effects,
+            rets = &!rets,
+            invs = &!invs,
+            stores = &!stores,
+            send_masks = &!send_masks,
+            work_masks = &!work_masks,
+            write_masks = &!write_masks,
+            text = &!text,
+            view_writes = &!view_writes,
+            spawn_in_scopes = &!spawn_in_scopes,
+            spawn_in_args = &!spawn_in_args,
+            spawn_shared_args = &!spawn_shared_args,
+            spawn_concurrent_args = &!spawn_concurrent_args,
+            inv_index = &!inv_index,
+        };
+        regs := facts.new_row_table(max_slots) or (err) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        bspans := vec.alloc[Span](max_slots) or (err) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        regions := FnRegions {
+            table = &!regs,
+            spans = &!bspans,
+        };
+        propagate_all(&!prog, &!sums, &!regions)?;
+        origin_keys := vec.with_cap[usize](16) or (_e) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        origin_starts := vec.with_cap[usize](16) or (_e) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        origin_bits := chunked.init[usize](12) or (_e) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        };
+        origin_sc := borroworigins.new_scratch();
+        origins := OriginCache {
+            keys = &!origin_keys,
+            starts = &!origin_starts,
+            bits = &!origin_bits,
+            scratch = &!origin_sc,
+            used = 0,
+        };
+        if summary.tables_failed(&regs, &!sums) {
+            return diag.fail(prog.pending, diag.bare(DiagCode.Internal));
+        }
+        check_functions(&!prog, &!sums, &!regions, &!origins, max_slots, arena, errors)?;
+    }
+}

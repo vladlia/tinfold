@@ -1,0 +1,465 @@
+import backing "check/backing"
+import ref_tags "check/ref_tags"
+import asttype "syntax/asttype"
+import bytes "std/bytes"
+import ctype "check/properties"
+import diag "diagnostics/diagnostic"
+import tables "tables"
+import mir "mir"
+
+fun span_text(c: &!Checker, span: Span) -> &Slice[u8] {
+    return c.source[span.start..span.end];
+}
+
+pub fun declared_storage(f: &FunDecl) -> ReturnStorage {
+    if tag := f.return_tag {
+        return tag.storage;
+    }
+    return ReturnStorage.Unspecified;
+}
+
+fun storage_name_index(c: &!Checker, f: &FunDecl, name: &Slice[u8]) -> ?usize {
+    for i in 0..f.storage_names_len {
+        if bytes.same[u8](span_text(c, c.decl_param_names[f.storage_names_start + i]), name) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun storage_param_index(c: &!Checker, f: &FunDecl, name: &Slice[u8]) -> ?usize {
+    for i in 0..f.params_len {
+        if backing.binds(c, c.params[f.params_start + i].ty, name) {
+            return i;
+        }
+        if tag := c.params[f.params_start + i].storage_tag {
+            if bytes.same[u8](span_text(c, tag), name) {
+                return i;
+            }
+        }
+    }
+    return none;
+}
+
+// Whether a parameter after `source` names the same storage.
+fun names_again(c: &!Checker, f: &FunDecl, source: usize, name: &Slice[u8]) -> bool {
+    for i in source + 1..f.params_len {
+        param := c.params[f.params_start + i];
+        if backing.binds(c, param.ty, name) {
+            return true;
+        }
+        if tag := param.storage_tag {
+            if bytes.same[u8](span_text(c, tag), name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// MIR scope masks identify one whole argument. A component of an
+// aggregate, an element or a referent cannot use that argument's proof.
+pub fun component_only(c: &!Checker, f: &FunDecl, i: usize, name: Span) -> bool {
+    ty := c.params[f.params_start + i].ty;
+    if !backing.binds(c, ty, span_text(c, name)) {
+        return false;
+    }
+    return !(ty is TypeRef.Path) || backing.arguments(c, ty).len != 1;
+}
+
+pub type StorageInput struct {
+    param: usize;
+    elements: bool;
+}
+
+fun element_tag(c: &!Checker, ty: TypeRef) -> ?Span {
+    match ty {
+        Result(r) -> {
+            return element_tag(c, c.type_refs[r.ok]);
+        }
+        Opt(o) -> {
+            return element_tag(c, c.type_refs[o.inner]);
+        }
+        Container(t) -> {
+            idx := t.inner?;
+            elem := c.type_refs[idx];
+            if (t.kind is Ref | MutRef) && asttype.is_container(elem, ContainerKind.Buffer) {
+                return element_tag(c, elem);
+            }
+            if elem is TypeRef.Container(item) {
+                if item.storage.end != 0 {
+                    return item.storage;
+                }
+            }
+        }
+        _ -> {}
+    }
+    return none;
+}
+
+fun storage_input(c: &!Checker, f: &FunDecl, name: &Slice[u8]) -> ?StorageInput {
+    for i in 0..f.params_len {
+        p := c.params[f.params_start + i];
+        if tag := p.storage_tag {
+            if bytes.same[u8](name, span_text(c, tag)) {
+                return StorageInput {
+                    param = i,
+                    elements = false,
+                };
+            }
+        }
+        if backing.binds(c, p.ty, name) {
+            return StorageInput {
+                param = i,
+                elements = false,
+            };
+        }
+        if tag := element_tag(c, p.ty) {
+            if bytes.same[u8](name, span_text(c, tag)) {
+                return StorageInput {
+                    param = i,
+                    elements = true,
+                };
+            }
+        }
+    }
+    return none;
+}
+
+fun validate_name_binding(c: &!Checker, f: &FunDecl, tag: Span, i: usize, elements: bool) -> void ! Fail {
+    name := span_text(c, tag);
+    _decl := storage_name_index(c, f, name) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, tag));
+    };
+    first := storage_input(c, f, name) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    if first.param != i || first.elements != elements {
+        return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, tag));
+    }
+}
+
+pub fun check_storage_names(c: &!Checker, f: &FunDecl) -> void ! Fail {
+    for i in 0..f.storage_names_len {
+        span := c.decl_param_names[f.storage_names_start + i];
+        name := span_text(c, span);
+        if _reserved := tables.find_return_storage(name) {
+            return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, span));
+        }
+        first := storage_name_index(c, f, name) or {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+        if first != i {
+            return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, span));
+        }
+        _param := storage_input(c, f, name) or {
+            return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, span));
+        };
+    }
+}
+
+pub fun check_mut_container_tag(c: &!Checker, ty: TypeRef, allow_mut_out: bool) -> void ! Fail {
+    return ref_tags.check_mut_container_tag(c, ty, allow_mut_out);
+}
+
+pub fun check_storage_param_bindings(c: &!Checker, f: &FunDecl) -> void ! Fail {
+    names_text := ref_tags.returns_text(c, f);
+    for i in 0..f.params_len {
+        param := c.params[f.params_start + i];
+        ref_tags.check_param_tags(c, param.ty, names_text)?;
+        if bad := ref_tags.wrapped_ref_loan_tag(c, param.ty) {
+            return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, bad));
+        }
+        if bad := ref_tags.wrapped_input_backing(c, param.ty) {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageArity, bad));
+        }
+        if bad := ref_tags.direct_ref_buffer_backing(c, param.ty) {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageArity, bad));
+        }
+        backing.input(c, f, param.ty)?;
+        if tag := param.storage_tag {
+            if backing.binds(c, param.ty, span_text(c, tag)) {
+                return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, tag));
+            }
+            validate_name_binding(c, f, tag, i, false)?;
+        }
+        if tag := element_tag(c, param.ty) {
+            known := tables.find_return_storage(span_text(c, tag));
+            if st := known {
+                if st != ReturnStorage.Static {
+                    return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+                }
+            } else {
+                validate_name_binding(c, f, tag, i, true)?;
+            }
+        }
+    }
+    if f.has_ret {
+        ref_tags.check_mut_ref_tags(c, f.ret_ty, true)?;
+        ref_tags.check_returned_ref_backing(c, f.ret_ty)?;
+    }
+}
+
+pub fun check_storage_param_types(c: &!Checker, f: &FunDecl, params_start: usize) -> void ! Fail {
+    if f.storage_names_len == 0 {
+        return;
+    }
+    for i in 0..f.params_len {
+        if tag := c.params[f.params_start + i].storage_tag {
+            kind := c.sig_params[params_start + i].kind;
+            if !(kind is SliceU8 | MutSlice | Ref | MutRef | Buffer) {
+                return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, tag));
+            }
+        }
+    }
+}
+
+pub fun named_return_source(c: &!Checker, f: &FunDecl) -> usize ! Fail {
+    if tag := f.return_tag {
+        if tag.storage == ReturnStorage.Named {
+            name := span_text(c, tag.span);
+            idx := storage_param_index(c, f, name) or {
+                return diag.fail(c.pending, diag.named(DiagCode.UnknownName, tag.span));
+            };
+            if component_only(c, f, idx, tag.span) {
+                return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, tag.span));
+            }
+            return idx;
+        }
+    }
+    return 0;
+}
+
+// An owning result can only name the storage of an owner the call consumes.
+pub fun check_owner_source(c: &!Checker, f: &FunDecl, params: usize, source: usize, result: TypeId) -> void ! Fail {
+    tag := f.return_tag or {
+        return;
+    };
+    if tag.storage != ReturnStorage.Named || !ctype.returns_owner(c, result) {
+        return;
+    }
+    if !(c.sig_params[params + source].kind is Buffer | Struct) || source >= 32 {
+        return diag.fail(c.pending, diag.at(DiagCode.NamedResultType, tag.span));
+    }
+    if names_again(c, f, source, span_text(c, tag.span)) {
+        return diag.fail(c.pending, diag.at(DiagCode.NamedSignature, tag.span));
+    }
+}
+
+pub fun owner_return(c: &!Checker, tag: ReturnStorage, params: usize, source: usize, result: TypeId) -> OwnerReturn {
+    if tag != ReturnStorage.Named || !(c.sig_params[params + source].kind is Ref | MutRef) {
+        return OwnerReturn.No;
+    }
+    if result.kind == TypeKind.Optional {
+        return OwnerReturn.Optional;
+    }
+    return OwnerReturn.Required;
+}
+
+fun element_type_tag(c: &!Checker, ty: TypeRef) -> ?Span ! Fail {
+    tag := element_tag(c, ty) or {
+        return none;
+    };
+    if ty is TypeRef.Result(r) {
+        ty = c.type_refs[r.ok];
+    }
+    if ty is TypeRef.Container(t) {
+        if t.kind is Slice | Buffer {
+            return tag;
+        }
+        if t.kind == ContainerKind.Ref {
+            if idx := t.inner {
+                if asttype.is_container(c.type_refs[idx], ContainerKind.Buffer) {
+                    return tag;
+                }
+            }
+        }
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+}
+
+pub fun element_scopes(c: &!Checker, f: &FunDecl) -> ElementScopes ! Fail {
+    scopes := mir.empty_element_scopes();
+    for i in 0..f.params_len {
+        if tag := element_type_tag(c, c.params[f.params_start + i].ty)? {
+            if i >= 64 {
+                return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+            }
+            if _st := tables.find_return_storage(span_text(c, tag)) {
+                scopes.static_params = scopes.static_params | (1 << i);
+            } else {
+                scopes.named_params = scopes.named_params | (1 << i);
+            }
+        }
+    }
+    result := element_type_tag(c, f.ret_ty)? or {
+        return scopes;
+    };
+    _outer := f.return_tag or {
+        return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, result));
+    };
+    name := span_text(c, result);
+    if st := tables.find_return_storage(name) {
+        if st != ReturnStorage.Static {
+            return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, result));
+        }
+        scopes.result = ElementScope {
+            is_static = true,
+            param = 0,
+        };
+    } else {
+        input := storage_input(c, f, name) or {
+            return diag.fail(c.pending, diag.named(DiagCode.UnknownName, result));
+        };
+        if !input.elements {
+            return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, result));
+        }
+        scopes.result = ElementScope {
+            is_static = false,
+            param = input.param,
+        };
+    }
+    return scopes;
+}
+
+fun bound_parameter(t: TypeRef, projection: bool) -> bool {
+    if t is TypeRef.Container(v) {
+        if _idx := v.inner {
+            return false;
+        }
+        if projection {
+            return v.kind == ContainerKind.Ref;
+        }
+        return v.kind == ContainerKind.Slice;
+    }
+    return false;
+}
+
+pub fun named_scope_bound(c: &!Checker, f: &FunDecl) -> ?ScopeConstraint ! Fail {
+    bound := f.scope_bound or {
+        return none;
+    };
+    if _member := bound.assoc {
+        return none;
+    }
+    input := storage_input(c, f, span_text(c, bound.name)) or {
+        return none;
+    };
+    i := input.param;
+    tag := f.return_tag or {
+        return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, bound.name));
+    };
+    if tag.storage != ReturnStorage.Out || i >= 32 || component_only(c, f, i, bound.name) {
+        return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, bound.name));
+    }
+    return ScopeConstraint {
+        param = i,
+        elements = input.elements,
+        relation = bound.relation,
+    };
+}
+
+pub fun element_outlives(
+    c: &!Checker,
+    f: &FunDecl,
+    params_start: usize,
+    scope: ?ScopeConstraint,
+    item_type: ?TypeId
+) -> usize ! Fail {
+    bound := f.scope_bound or {
+        return 0;
+    };
+    if _named := scope {
+        return 0;
+    }
+    tag := bound.name;
+    if bound.relation != ScopeRelation.InputOutlives {
+        return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+    }
+    declared := f.return_tag or {
+        return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+    };
+    if declared.storage != ReturnStorage.Out {
+        return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+    }
+    name := span_text(c, tag);
+    generic := false;
+    for i in 0..f.tparams_len {
+        if bytes.same[u8](name, span_text(c, c.decl_param_names[f.tparams_start + i])) {
+            generic = true;
+        }
+    }
+    if !generic {
+        return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+    }
+    mask: usize = 0;
+    projection := false;
+    if _item := item_type {
+        projection = true;
+    }
+    found := false;
+    for i in 0..f.params_len {
+        t := c.params[f.params_start + i].ty;
+        if !bytes.same[u8](name, span_text(c, asttype.name(t))) || !bound_parameter(t, projection) {
+            continue;
+        }
+        if i >= 64 {
+            return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+        }
+        found = true;
+        if item := item_type {
+            if ctype.has_borrow(c, item) {
+                mask = mask | (1 << i);
+            }
+        } else {
+            pty := c.sig_params[params_start + i];
+            if pty.kind != TypeKind.SliceU8 {
+                return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+            }
+            if ctype.has_borrow(c, c.slices[pty.id]) {
+                mask = mask | (1 << i);
+            }
+        }
+    }
+    if !found {
+        return diag.fail(c.pending, diag.at(DiagCode.ElementStorageBound, tag));
+    }
+    return mask;
+}
+
+pub fun returns_buffer(c: &!Checker, ty: TypeId) -> bool {
+    if ty.kind == TypeKind.Result {
+        return c.result_defs[ty.id].ok.kind == TypeKind.Buffer;
+    }
+    return ty.kind == TypeKind.Buffer;
+}
+
+pub fun has_heap_fields(c: &!Checker, f: &FunDecl, ty: TypeId) -> bool {
+    if ty.kind == TypeKind.Result {
+        ty = c.result_defs[ty.id].ok;
+    }
+    if ty.kind != TypeKind.Struct {
+        return false;
+    }
+    def := c.struct_defs[ty.id];
+    if def.is_tuple {
+        return false;
+    }
+    sd := c.struct_decls[def.decl];
+    for i in 0..sd.fields_len {
+        if backing.field_pinned_heap(c, c.struct_fields[sd.fields_start + i].ty) {
+            return true;
+        }
+    }
+    base := f.ret_ty;
+    if base is TypeRef.Result(r) {
+        base = c.type_refs[r.ok];
+    }
+    args := backing.arguments(c, base);
+    for i in 0..args.len {
+        if backing.is_heap_pin(c, c.decl_param_names[args.start + i]) {
+            return true;
+        }
+    }
+    return false;
+}

@@ -1,0 +1,476 @@
+// Cloud Firestore v1 transaction, aggregation, batchGet, emulator endpoint, timestamp-ms,
+// serverTimestamp transform, and extended value (`doubleValue`, `arrayValue`, `mapValue`) helpers.
+import _drop "std/drop"
+import bytes "std/bytes"
+import client "std/http/client"
+import fmt "std/fmt"
+import fs "firebase/firestore"
+import json "std/json"
+import math "std/math"
+import num "std/num"
+import time "std/time"
+import url "std/url"
+import vec "std/vec"
+
+pub type FirestoreErr = fs.FirestoreErr;
+
+// Configurable Firestore endpoint (supports production or local Firebase Emulator).
+pub type Endpoint struct {
+    base: &Slice[u8];
+    project_id: &Slice[u8];
+    access_token: &Slice[u8];
+}
+
+pub fun default_endpoint(project_id: &Slice[u8], access_token: &Slice[u8]) -> Endpoint {
+    return Endpoint { base = fs.DEFAULT_BASE, project_id, access_token };
+}
+
+// `base_url` e.g. `"http://127.0.0.1:8080/v1/projects/"` for the local Firestore Emulator.
+pub fun custom_endpoint(base_url: &Slice[u8], project_id: &Slice[u8], access_token: &Slice[u8]) -> Endpoint {
+    return Endpoint { base = base_url, project_id, access_token };
+}
+
+// Present Firestore `arrayValue`; `values` is `none` for an empty `{"arrayValue":{}}`.
+pub type ArrayRef struct {
+    values: ?json.JsonVal;
+}
+
+// Present Firestore `mapValue`; `fields` is `none` for an empty `{"mapValue":{}}`.
+pub type MapRef struct {
+    fields: ?json.JsonVal;
+}
+
+// Deterministic transaction retry/backoff policy (caller owns I/O and rollback on failure).
+pub type RetryPolicy struct {
+    max_attempts: usize;
+    base_delay_ms: usize;
+    max_delay_ms: usize;
+}
+
+pub fun default_retry_policy() -> RetryPolicy {
+    return RetryPolicy { max_attempts = 5, base_delay_ms = 50, max_delay_ms = 1000 };
+}
+
+// True for transient Firestore transaction errors (`Aborted`, `RateLimited`, `ServerError`).
+pub fun is_retryable(err: FirestoreErr) -> bool {
+    return err is Aborted | RateLimited | ServerError;
+}
+
+// Exponential backoff in milliseconds for 0-based retry `attempt` (capped at `max_delay_ms`).
+pub fun backoff_ms(policy: &RetryPolicy, attempt: usize) -> usize {
+    delay := policy.base_delay_ms;
+    if delay >= policy.max_delay_ms {
+        return policy.max_delay_ms;
+    }
+    half_max := policy.max_delay_ms / 2;
+    for _i in 0..attempt {
+        if delay >= half_max {
+            return policy.max_delay_ms;
+        }
+        delay = delay * 2;
+    }
+    return delay;
+}
+
+// --- Configurable-Endpoint CRUD & Transactions ---
+
+pub fun get_doc_ep(ep: &Endpoint, doc_path: &Slice[u8]) -> fs.Prepared<out> ! FirestoreErr {
+    u := fs.base_documents_url_at(ep.base, ep.project_id)<out>?;
+    fs.append_doc_path(&!u, doc_path)?;
+    auth_value := fs.make_auth(ep.access_token)<out>?;
+    return fs.Prepared { method = client.Method.Get, url = u, auth_value, body = vec.new[u8]()<out> };
+}
+
+pub fun begin_transaction(
+    project_id: &Slice[u8], access_token: &Slice[u8], read_only: bool
+) -> fs.Prepared<out> ! FirestoreErr {
+    ep := default_endpoint(project_id, access_token);
+    return begin_transaction_ep(&ep, read_only)<out>;
+}
+
+pub fun begin_transaction_ep(ep: &Endpoint, read_only: bool) -> fs.Prepared<out> ! FirestoreErr {
+    u := fs.base_documents_url_at(ep.base, ep.project_id)<out>?;
+    fs.push_raw(&!u, b":beginTransaction")?;
+    auth_value := fs.make_auth(ep.access_token)<out>?;
+    body := vec.new[u8]()<out>;
+    opts := if read_only { b"{\"options\":{\"readOnly\":{}}}" } else { b"{\"options\":{\"readWrite\":{}}}" };
+    fs.push_raw(&!body, opts)?;
+    return fs.Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+pub fun read_transaction(status: usize, body: &Slice[u8]) -> VecBuffer[u8]<out> ! FirestoreErr {
+    fs.check_status(status, body)?;
+    with arena scratch {
+        doc := json.parse(body) or (err) {
+            if err == JsonErr.AllocFailed { return FirestoreErr.OutOfMemory; }
+            return FirestoreErr.Malformed;
+        };
+        v := json.object_get(&doc, json.root(&doc), b"transaction") or { return FirestoreErr.Malformed; };
+        tx := json.as_str(&doc, v) or { return FirestoreErr.Malformed; };
+        if tx.len == 0 { return FirestoreErr.Malformed; }
+        return vec.from[u8](tx)<out> or (_e) { return FirestoreErr.OutOfMemory; };
+    }
+}
+
+pub fun get_doc_tx(
+    project_id: &Slice[u8], access_token: &Slice[u8], doc_path: &Slice[u8], tx_id: &Slice[u8]
+) -> fs.Prepared<out> ! FirestoreErr {
+    ep := default_endpoint(project_id, access_token);
+    return get_doc_tx_ep(&ep, doc_path, tx_id)<out>;
+}
+
+pub fun get_doc_tx_ep(ep: &Endpoint, doc_path: &Slice[u8], tx_id: &Slice[u8]) -> fs.Prepared<out> ! FirestoreErr {
+    if tx_id.len == 0 { return FirestoreErr.InvalidArgument; }
+    u := fs.base_documents_url_at(ep.base, ep.project_id)<out>?;
+    fs.append_doc_path(&!u, doc_path)?;
+    fs.push_raw(&!u, b"?transaction=")?;
+    url.encode(&!u, tx_id) or (_e) { return FirestoreErr.OutOfMemory; };
+    auth_value := fs.make_auth(ep.access_token)<out>?;
+    return fs.Prepared { method = client.Method.Get, url = u, auth_value, body = vec.new[u8]()<out> };
+}
+
+pub fun commit_tx(
+    project_id: &Slice[u8], access_token: &Slice[u8], tx_id: &Slice[u8], writes_array_json: &Slice[u8]
+) -> fs.Prepared<out> ! FirestoreErr {
+    ep := default_endpoint(project_id, access_token);
+    return commit_tx_ep(&ep, tx_id, writes_array_json)<out>;
+}
+
+pub fun commit_tx_ep(
+    ep: &Endpoint, tx_id: &Slice[u8], writes_array_json: &Slice[u8]
+) -> fs.Prepared<out> ! FirestoreErr {
+    if tx_id.len == 0 { return FirestoreErr.InvalidArgument; }
+    u := fs.base_documents_url_at(ep.base, ep.project_id)<out>?;
+    fs.push_raw(&!u, b":commit")?;
+    auth_value := fs.make_auth(ep.access_token)<out>?;
+    body := vec.new[u8]()<out>;
+    fs.push_raw(&!body, b"{\"transaction\":")?;
+    fs.push_json_str(&!body, tx_id)?;
+    fs.push_raw(&!body, b",\"writes\":")?;
+    fs.push_raw(&!body, writes_array_json)?;
+    fs.push_raw(&!body, b"}")?;
+    return fs.Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+pub fun rollback(
+    project_id: &Slice[u8], access_token: &Slice[u8], tx_id: &Slice[u8]
+) -> fs.Prepared<out> ! FirestoreErr {
+    ep := default_endpoint(project_id, access_token);
+    return rollback_ep(&ep, tx_id)<out>;
+}
+
+pub fun rollback_ep(ep: &Endpoint, tx_id: &Slice[u8]) -> fs.Prepared<out> ! FirestoreErr {
+    if tx_id.len == 0 { return FirestoreErr.InvalidArgument; }
+    u := fs.base_documents_url_at(ep.base, ep.project_id)<out>?;
+    fs.push_raw(&!u, b":rollback")?;
+    auth_value := fs.make_auth(ep.access_token)<out>?;
+    body := vec.new[u8]()<out>;
+    fs.push_raw(&!body, b"{\"transaction\":")?;
+    fs.push_json_str(&!body, tx_id)?;
+    fs.push_raw(&!body, b"}")?;
+    return fs.Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// --- Transactional Queries, Aggregations, BatchGet, and Transforms ---
+
+// `POST .../documents/{parent_path}:runQuery` bound to `tx_id`.
+pub fun run_query_tx(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    parent_path: &Slice[u8],
+    tx_id: &Slice[u8],
+    structured_query_json: &Slice[u8]
+) -> fs.Prepared<out> ! FirestoreErr {
+    ep := default_endpoint(project_id, access_token);
+    return run_query_tx_ep(&ep, parent_path, tx_id, structured_query_json)<out>;
+}
+
+pub fun run_query_tx_ep(
+    ep: &Endpoint,
+    parent_path: &Slice[u8],
+    tx_id: &Slice[u8],
+    structured_query_json: &Slice[u8]
+) -> fs.Prepared<out> ! FirestoreErr {
+    if tx_id.len == 0 {
+        return FirestoreErr.InvalidArgument;
+    }
+    u := fs.base_documents_url_at(ep.base, ep.project_id)<out>?;
+    if parent_path.len > 0 {
+        fs.append_doc_path(&!u, parent_path)?;
+    }
+    fs.push_raw(&!u, b":runQuery")?;
+    auth_value := fs.make_auth(ep.access_token)<out>?;
+    body := vec.new[u8]()<out>;
+    fs.push_raw(&!body, b"{\"transaction\":")?;
+    fs.push_json_str(&!body, tx_id)?;
+    fs.push_raw(&!body, b",\"structuredQuery\":")?;
+    fs.push_raw(&!body, structured_query_json)?;
+    fs.push_raw(&!body, b"}")?;
+    return fs.Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// `POST .../documents/{parent_path}:runAggregationQuery` (e.g. `COUNT` aggregations).
+pub fun run_aggregation_query(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    parent_path: &Slice[u8],
+    structured_query_json: &Slice[u8],
+    alias: &Slice[u8]
+) -> fs.Prepared<out> ! FirestoreErr {
+    ep := default_endpoint(project_id, access_token);
+    return run_aggregation_query_ep(&ep, parent_path, structured_query_json, alias)<out>;
+}
+
+pub fun run_aggregation_query_ep(
+    ep: &Endpoint,
+    parent_path: &Slice[u8],
+    structured_query_json: &Slice[u8],
+    alias: &Slice[u8]
+) -> fs.Prepared<out> ! FirestoreErr {
+    if alias.len == 0 {
+        return FirestoreErr.InvalidArgument;
+    }
+    u := fs.base_documents_url_at(ep.base, ep.project_id)<out>?;
+    if parent_path.len > 0 {
+        fs.append_doc_path(&!u, parent_path)?;
+    }
+    fs.push_raw(&!u, b":runAggregationQuery")?;
+    auth_value := fs.make_auth(ep.access_token)<out>?;
+    body := vec.new[u8]()<out>;
+    fs.push_raw(&!body, b"{\"structuredAggregationQuery\":{\"structuredQuery\":")?;
+    fs.push_raw(&!body, structured_query_json)?;
+    fs.push_raw(&!body, b",\"aggregations\":[{\"alias\":")?;
+    fs.push_json_str(&!body, alias)?;
+    fs.push_raw(&!body, b",\"count\":{}}]}}")?;
+    return fs.Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// Parses a `:runAggregationQuery` count reply (skipping `readTime`-only progress entries).
+pub fun read_aggregation_count(status: usize, body: &Slice[u8], alias: &Slice[u8]) -> usize ! FirestoreErr {
+    fs.check_status(status, body)?;
+    with arena scratch {
+        doc := json.parse(body) or (err) {
+            if err == JsonErr.AllocFailed { return FirestoreErr.OutOfMemory; }
+            return FirestoreErr.Malformed;
+        };
+        top := json.root(&doc);
+        if json.kind(&doc, top) != json.JsonKind.Array { return FirestoreErr.Malformed; }
+        n := json.array_len(&doc, top);
+        for i in 0..n {
+            item := json.array_get(&doc, top, i) or { continue; };
+            res := json.object_get(&doc, item, b"result") or { continue; };
+            agg := json.object_get(&doc, res, b"aggregateFields") or { return FirestoreErr.Malformed; };
+            v := fs.get_i64(&doc, agg, alias) or { return FirestoreErr.Malformed; };
+            if v < 0 { return FirestoreErr.Malformed; }
+            return @cast(usize, v);
+        }
+        return FirestoreErr.Malformed;
+    }
+}
+
+// `POST .../documents:batchGet` for multi-document lookups.
+pub fun batch_get(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    doc_paths: &Slice[&Slice[u8]]
+) -> fs.Prepared<out> ! FirestoreErr {
+    ep := default_endpoint(project_id, access_token);
+    return batch_get_ep(&ep, doc_paths)<out>;
+}
+
+pub fun batch_get_ep(ep: &Endpoint, doc_paths: &Slice[&Slice[u8]]) -> fs.Prepared<out> ! FirestoreErr {
+    if doc_paths.len == 0 { return FirestoreErr.InvalidArgument; }
+    u := fs.base_documents_url_at(ep.base, ep.project_id)<out>?;
+    fs.push_raw(&!u, b":batchGet")?;
+    auth_value := fs.make_auth(ep.access_token)<out>?;
+    body := vec.new[u8]()<out>;
+    fs.push_raw(&!body, b"{\"documents\":[")?;
+    with arena scratch {
+        full := vec.new[u8]();
+        fs.push_raw(&!full, b"projects/")?;
+        fs.push_raw(&!full, ep.project_id)?;
+        fs.push_raw(&!full, b"/databases/(default)/documents/")?;
+        prefix_len := full.len;
+        for i in 0..doc_paths.len {
+            p := doc_paths[i];
+            if p.len == 0 { return FirestoreErr.InvalidArgument; }
+            if i > 0 { fs.push_raw(&!body, b",")?; }
+            vec.truncate[u8](&!full, prefix_len);
+            fs.push_raw(&!full, if p[0] == b'/' { p[1..] } else { p })?;
+            fs.push_json_str(&!body, &full)?;
+        }
+    }
+    fs.push_raw(&!body, b"]}")?;
+    return fs.Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// Writes `"updateTransforms":[{"fieldPath":"...","setToServerValue":"REQUEST_TIME"}, ...]`
+// into a `:commit` write object (e.g. `FieldValue.serverTimestamp()`).
+pub fun write_server_timestamp_transforms(
+    out: &!VecBuffer[u8],
+    field_paths: &Slice[&Slice[u8]]
+) -> void ! FirestoreErr {
+    if field_paths.len == 0 {
+        return FirestoreErr.InvalidArgument;
+    }
+    fs.push_raw(out, b"\"updateTransforms\":[")?;
+    for i in 0..field_paths.len {
+        if field_paths[i].len == 0 {
+            return FirestoreErr.InvalidArgument;
+        }
+        if i > 0 {
+            fs.push_raw(out, b",")?;
+        }
+        fs.push_raw(out, b"{\"fieldPath\":")?;
+        fs.push_json_str(out, field_paths[i])?;
+        fs.push_raw(out, b",\"setToServerValue\":\"REQUEST_TIME\"}")?;
+    }
+    fs.push_raw(out, b"]")?;
+}
+
+// --- Millisecond Timestamps & Extended Value Writers/Readers ---
+
+// Encodes Unix epoch milliseconds as RFC 3339 UTC `{"timestampValue":"YYYY-MM-DDTHH:MM:SS.mmmZ"}`.
+pub fun put_timestamp_ms(
+    w: &!fs.FieldsWriter,
+    out: &!VecBuffer[u8],
+    key: &Slice[u8],
+    unix_ms: usize
+) -> void ! FirestoreErr {
+    date := time.date_of(unix_ms / 1000) or { return FirestoreErr.InvalidArgument; };
+    ms := unix_ms % 1000;
+    fs.write_field_key(w, out, key)?;
+    fs.push_raw(out, b"{\"timestampValue\":\"")?;
+    fs.push_rfc3339(out, &date)?;
+    _z := vec.pop[u8](out);
+    frac := [u8; 5] {
+        b'.',
+        b'0' + @cast(u8, (ms / 100) % 10),
+        b'0' + @cast(u8, (ms / 10) % 10),
+        b'0' + @cast(u8, ms % 10),
+        b'Z',
+    };
+    fs.push_raw(out, frac[..])?;
+    fs.push_raw(out, b"\"}")?;
+}
+
+// Parses `{"timestampValue":"YYYY-MM-DDTHH:MM:SS[.fff...]Z"}` into Unix epoch milliseconds.
+pub fun get_timestamp_ms(doc: &json.JsonDoc, fields: json.JsonVal, key: &Slice[u8]) -> ?usize {
+    return parse_rfc3339_ms(fs.get_timestamp(doc, fields, key)?);
+}
+
+fun has_rfc3339_seps(s: &Slice[u8]) -> bool {
+    return s.len >= 20 && s[4] == b'-' && s[7] == b'-'
+        && (s[10] == b'T' || s[10] == b't') && s[13] == b':' && s[16] == b':';
+}
+
+fun parse_rfc3339_tail(s: &Slice[u8]) -> ?usize {
+    pos: usize = 19;
+    ms: usize = 0;
+    if pos < s.len && s[pos] == b'.' {
+        pos = pos + 1;
+        fstart := pos;
+        for pos < s.len && bytes.is_digit(s[pos]) {
+            pos = pos + 1;
+        }
+        flen := pos - fstart;
+        if flen == 0 || flen > 9 { return none; }
+        ms = frac_to_ms(s[fstart..pos]);
+    }
+    if pos + 1 != s.len || (s[pos] != b'Z' && s[pos] != b'z') { return none; }
+    return ms;
+}
+
+pub fun parse_rfc3339_ms(s: &Slice[u8]) -> ?usize {
+    if !has_rfc3339_seps(s) { return none; }
+    year := num.parse_uint[usize](s[0..4], 10)?;
+    month := num.parse_uint[usize](s[5..7], 10)?;
+    day := num.parse_uint[usize](s[8..10], 10)?;
+    hour := num.parse_uint[usize](s[11..13], 10)?;
+    minute := num.parse_uint[usize](s[14..16], 10)?;
+    second := num.parse_uint[usize](s[17..19], 10)?;
+    secs := time.unix_of(time.Date { year, month, day, hour, minute, second })?;
+    ms := parse_rfc3339_tail(s)?;
+    return secs * 1000 + ms;
+}
+
+fun frac_to_ms(digits: &Slice[u8]) -> usize {
+    d0: usize = @cast(usize, digits[0] - b'0');
+    d1: usize = if digits.len >= 2 { @cast(usize, digits[1] - b'0') } else { 0 };
+    d2: usize = if digits.len >= 3 { @cast(usize, digits[2] - b'0') } else { 0 };
+    return d0 * 100 + d1 * 10 + d2;
+}
+
+pub fun put_f64(w: &!fs.FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8], val: f64) -> void ! FirestoreErr {
+    fs.write_field_key(w, out, key)?;
+    if math.is_nan(val) {
+        fs.push_raw(out, b"{\"doubleValue\":\"NaN\"}")?;
+    } else if math.is_infinite(val) {
+        lit := if val < 0.0 { b"{\"doubleValue\":\"-Infinity\"}" } else { b"{\"doubleValue\":\"Infinity\"}" };
+        fs.push_raw(out, lit)?;
+    } else {
+        fs.push_raw(out, b"{\"doubleValue\":")?;
+        fmt.format(out, b"{}", [val]) or (_e) { return FirestoreErr.OutOfMemory; };
+        fs.push_raw(out, b"}")?;
+    }
+}
+
+pub fun put_array_raw(
+    w: &!fs.FieldsWriter,
+    out: &!VecBuffer[u8],
+    key: &Slice[u8],
+    values_array_json: &Slice[u8]
+) -> void ! FirestoreErr {
+    fs.write_field_key(w, out, key)?;
+    fs.push_raw(out, b"{\"arrayValue\":{\"values\":")?;
+    fs.push_raw(out, values_array_json)?;
+    fs.push_raw(out, b"}}")?;
+}
+
+pub fun put_map_raw(
+    w: &!fs.FieldsWriter,
+    out: &!VecBuffer[u8],
+    key: &Slice[u8],
+    fields_obj_json: &Slice[u8]
+) -> void ! FirestoreErr {
+    fs.write_field_key(w, out, key)?;
+    fs.push_raw(out, b"{\"mapValue\":{\"fields\":")?;
+    fs.push_raw(out, fields_obj_json)?;
+    fs.push_raw(out, b"}}")?;
+}
+
+pub fun get_f64(doc: &json.JsonDoc, fields: json.JsonVal, key: &Slice[u8]) -> ?f64 {
+    obj := json.object_get(doc, fields, key)?;
+    v := json.object_get(doc, obj, b"doubleValue")?;
+    if f := json.as_f64(doc, v) {
+        return f;
+    }
+    if s := json.as_str(doc, v) {
+        if bytes.same[u8](s, b"NaN") { return 0.0 / 0.0; }
+        if bytes.same[u8](s, b"Infinity") { return 1.0 / 0.0; }
+        if bytes.same[u8](s, b"-Infinity") { return -1.0 / 0.0; }
+    }
+    return none;
+}
+
+pub fun get_array(doc: &json.JsonDoc, fields: json.JsonVal, key: &Slice[u8]) -> ?ArrayRef {
+    obj := json.object_get(doc, fields, key)?;
+    arr_obj := json.object_get(doc, obj, b"arrayValue")?;
+    if json.kind(doc, arr_obj) != json.JsonKind.Object { return none; }
+    if vals := json.object_get(doc, arr_obj, b"values") {
+        if json.kind(doc, vals) != json.JsonKind.Array { return none; }
+        return ArrayRef { values = vals };
+    }
+    return ArrayRef { values = none };
+}
+
+pub fun get_map(doc: &json.JsonDoc, fields: json.JsonVal, key: &Slice[u8]) -> ?MapRef {
+    obj := json.object_get(doc, fields, key)?;
+    map_obj := json.object_get(doc, obj, b"mapValue")?;
+    if json.kind(doc, map_obj) != json.JsonKind.Object { return none; }
+    if flds := json.object_get(doc, map_obj, b"fields") {
+        if json.kind(doc, flds) != json.JsonKind.Object { return none; }
+        return MapRef { fields = flds };
+    }
+    return MapRef { fields = none };
+}

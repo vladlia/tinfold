@@ -1,0 +1,333 @@
+// One-shot direct-output DEFLATE driver writing straight into caller `VecBuffer[u8]`
+// without allocating a 64 KiB ring window. Shares parsing/Huffman/bit-reader state via `SharedState`.
+enable @internals
+
+import blocks "std/deflate/blocks"
+import bytes "std/bytes"
+import fast "std/deflate/fast"
+import huff "std/deflate/huffman"
+import num "std/num"
+import st "std/deflate/state"
+import vec "std/vec"
+
+pub fun open(max_out: usize) -> st.DirectDecoder<out> ! st.FlateErr {
+    shared := st.open_shared(max_out)<out>?;
+    return st.DirectDecoder {
+        shared,
+        member_start = 0,
+        wp = 0,
+        member_limit = max_out,
+    };
+}
+
+pub fun reset<s>(d: &!st.DirectDecoder<s>, member_start: usize, max_out: usize) {
+    st.reset_shared(&!d.shared, max_out);
+    d.member_start = member_start;
+    d.wp = member_start;
+    d.member_limit = max_out;
+}
+
+@inline
+fun rem_limit_of<s>(d: &st.DirectDecoder<s>) -> usize {
+    return d.member_limit - (d.wp - d.member_start);
+}
+
+// Commits the initialized prefix `0..wp` before any capacity growth so growth copies only live bytes.
+@internal
+fun ensure_dst_cap(dst: &!VecBuffer[u8], wp: usize, need_extra: usize, rem_limit: usize) -> void ! st.FlateErr {
+    if need_extra > rem_limit {
+        return st.FlateErr.LimitExceeded;
+    }
+    if need_extra == 0 {
+        return;
+    }
+    @buf_truncate_slots(dst, wp);
+    needed := num.checked_add[usize](wp, need_extra) or {
+        return st.FlateErr.OutOfMemory;
+    };
+    if needed <= dst.cap {
+        return;
+    }
+    vec.ensure_cap[u8](dst, needed) or {
+        return st.FlateErr.OutOfMemory;
+    };
+}
+
+@internal
+fun step_stored<s>(d: &!st.DirectDecoder<s>, src: &Slice[u8], sp: &!usize, dst: &!VecBuffer[u8]) -> void ! st.FlateErr {
+    s := &!d.shared;
+    for s.nbits >= 8 && s.stored_rem > 0 {
+        rem := rem_limit_of(d);
+        if rem == 0 {
+            return st.set_fail_shared(s, st.FlateErr.LimitExceeded);
+        }
+        ensure_dst_cap(dst, d.wp, 1, rem) or (err) {
+            return st.set_fail_shared(s, err);
+        };
+        raw := @buf_raw_view(dst);
+        raw[d.wp] = @cast(u8, s.bits & 0xff);
+        st.drop_bits(s, 8);
+        d.wp = d.wp + 1;
+        s.stored_rem = s.stored_rem - 1;
+    }
+    @buf_truncate_slots(dst, d.wp);
+    if blocks.finish_stored_if_done(s) {
+        return;
+    }
+    in_avail := src.len - *sp;
+    if in_avail == 0 {
+        return st.set_fail_shared(s, st.FlateErr.UnexpectedEof);
+    }
+    srem := @cast(usize, s.stored_rem);
+    take := if in_avail < srem {
+        in_avail
+    } else {
+        srem
+    };
+    rem := rem_limit_of(d);
+    if take > rem {
+        return st.set_fail_shared(s, st.FlateErr.LimitExceeded);
+    }
+    ensure_dst_cap(dst, d.wp, take, rem) or (err) {
+        return st.set_fail_shared(s, err);
+    };
+    raw := @buf_raw_view(dst);
+    bytes.copy[u8](&!raw[d.wp..d.wp + take], src[*sp..*sp + take]);
+    *sp = *sp + take;
+    d.wp = d.wp + take;
+    s.stored_rem = @cast(u16, srem - take);
+    @buf_truncate_slots(dst, d.wp);
+    _done := blocks.finish_stored_if_done(s);
+}
+
+@internal
+fun step_copy_match_direct<s>(d: &!st.DirectDecoder<s>, dst: &!VecBuffer[u8]) -> void ! st.FlateErr {
+    s := &!d.shared;
+    mlen := @cast(usize, s.match_len);
+    mdist := @cast(usize, s.match_dist);
+    rem := rem_limit_of(d);
+    if mlen > rem {
+        return st.set_fail_shared(s, st.FlateErr.LimitExceeded);
+    }
+    ensure_dst_cap(dst, d.wp, mlen, rem) or (err) {
+        return st.set_fail_shared(s, err);
+    };
+    raw := @buf_raw_view(dst);
+    wp := d.wp;
+    if raw.len - wp >= mlen + 15 {
+        fast.copy_match_wide(raw, wp, mdist, mlen);
+    } else {
+        for i in 0..mlen {
+            raw[wp + i] = raw[wp + i - mdist];
+        }
+    }
+    d.wp = wp + mlen;
+    @buf_truncate_slots(dst, d.wp);
+    s.match_len = 0;
+    s.phase = st.Phase.Decode;
+    s.sub = st.DecodeSub.LitLen;
+}
+
+@internal
+fun tail_litlen_direct<s>(
+    d: &!st.DirectDecoder<s>,
+    ll_tbl: &Slice[u32],
+    src: &Slice[u8],
+    src_pos: &!usize,
+    dst: &!VecBuffer[u8]
+) -> bool ! st.FlateErr {
+    s := &!d.shared;
+    st.refill(s, src, src_pos);
+    e := st.decode_huffman(s, ll_tbl, huff.LITLEN_ROOT) or {
+        return st.set_fail_shared(s, st.FlateErr.UnexpectedEof);
+    };
+    kind := huff.entry_kind(e);
+    if kind == huff.KIND_LITERAL || kind == huff.KIND_LITERAL2 {
+        rem := rem_limit_of(d);
+        if rem == 0 {
+            return st.set_fail_shared(s, st.FlateErr.LimitExceeded);
+        }
+        ensure_dst_cap(dst, d.wp, 1, rem) or (err) {
+            return st.set_fail_shared(s, err);
+        };
+        raw := @buf_raw_view(dst);
+        raw[d.wp] = @cast(u8, huff.entry_val(e) & 0xff);
+        d.wp = d.wp + 1;
+        @buf_truncate_slots(dst, d.wp);
+        return rem_limit_of(d) >= fast.FAST_HEADROOM && src.len - *src_pos >= 8;
+    }
+    if kind == huff.KIND_EOB {
+        s.phase = if s.bfinal {
+            st.Phase.Done
+        } else {
+            st.Phase.BlockHeader
+        };
+        return true;
+    }
+    if kind == huff.KIND_LENGTH {
+        s.match_len = @cast(u16, huff.entry_val(e));
+        s.extra_bits = @cast(u8, huff.entry_extra(e));
+        s.sub = if s.extra_bits > 0 {
+            st.DecodeSub.LenExtra
+        } else {
+            st.DecodeSub.Dist
+        };
+        return false;
+    }
+    return st.set_fail_shared(s, st.FlateErr.InvalidSymbol);
+}
+
+@internal
+fun step_tail<s>(d: &!st.DirectDecoder<s>, src: &Slice[u8], sp: &!usize, dst: &!VecBuffer[u8]) -> void ! st.FlateErr {
+    s := &!d.shared;
+    ll_tbl := if s.use_fixed {
+        huff.FIXED_LITLEN
+    } else {
+        s.tables[huff.LITLEN_OFF..huff.LITLEN_OFF + huff.LITLEN_CAP]
+    };
+    dist_tbl := if s.use_fixed {
+        huff.FIXED_DIST
+    } else {
+        s.tables[huff.DIST_OFF..huff.DIST_OFF + huff.DIST_CAP]
+    };
+    for true {
+        if s.sub == st.DecodeSub.LitLen {
+            if tail_litlen_direct(d, ll_tbl, src, sp, dst)? {
+                return;
+            }
+            continue;
+        }
+        st.refill(s, src, sp);
+        if s.sub == st.DecodeSub.LenExtra {
+            if s.nbits < s.extra_bits {
+                return st.set_fail_shared(s, st.FlateErr.UnexpectedEof);
+            }
+            s.match_len = s.match_len + @cast(u16, s.bits & st.bit_mask(s.extra_bits));
+            st.drop_bits(s, s.extra_bits);
+            s.sub = st.DecodeSub.Dist;
+            continue;
+        }
+        if s.sub == st.DecodeSub.Dist {
+            de := st.decode_huffman(s, dist_tbl, huff.DIST_ROOT) or {
+                return st.set_fail_shared(s, st.FlateErr.UnexpectedEof);
+            };
+            if huff.entry_kind(de) != huff.KIND_DISTANCE {
+                return st.set_fail_shared(s, st.FlateErr.InvalidSymbol);
+            }
+            s.match_dist = @cast(u16, huff.entry_val(de));
+            s.extra_bits = @cast(u8, huff.entry_extra(de));
+            if s.extra_bits > 0 {
+                s.sub = st.DecodeSub.DistExtra;
+                continue;
+            }
+        } else {
+            if s.nbits < s.extra_bits {
+                return st.set_fail_shared(s, st.FlateErr.UnexpectedEof);
+            }
+            s.match_dist = s.match_dist + @cast(u16, s.bits & st.bit_mask(s.extra_bits));
+            st.drop_bits(s, s.extra_bits);
+        }
+        s.sub = st.DecodeSub.LitLen;
+        if @cast(usize, s.match_dist) > d.wp - d.member_start {
+            return st.set_fail_shared(s, st.FlateErr.InvalidDistance);
+        }
+        s.phase = st.Phase.CopyMatch;
+        return;
+    }
+}
+
+fun step_header_shared<s>(s: &!st.SharedState<s>, src: &Slice[u8], src_pos: &!usize) -> void ! st.FlateErr {
+    ok := match s.phase {
+        st.Phase.BlockHeader -> blocks.step_block_header(s, src, src_pos)?,
+        st.Phase.StoredLen -> blocks.step_stored_len(s, src, src_pos)?,
+        st.Phase.DynCounts -> blocks.step_dyn_counts(s, src, src_pos)?,
+        st.Phase.DynPrecodeLens -> blocks.step_dyn_precode(s, src, src_pos)?,
+        _ -> blocks.step_dyn_code_lens(s, src, src_pos)?,
+    };
+    if !ok {
+        return st.set_fail_shared(s, st.FlateErr.UnexpectedEof);
+    }
+}
+
+@internal
+fun step_decode_phase_direct<s>(
+    d: &!st.DirectDecoder<s>,
+    src: &Slice[u8],
+    src_pos: &!usize,
+    dst: &!VecBuffer[u8],
+    chunk_end: usize
+) -> bool ! st.FlateErr {
+    if d.shared.sub == st.DecodeSub.LitLen {
+        rem := rem_limit_of(d);
+        if rem >= fast.FAST_HEADROOM && dst.cap - d.wp < fast.FAST_HEADROOM && src.len - *src_pos >= 8 {
+            // Fall back to tail decoding if speculative fast-loop headroom doesn't fit.
+            ensure_dst_cap(dst, d.wp, fast.FAST_HEADROOM, rem) or (_err) {
+                step_tail(d, src, src_pos, dst)?;
+                return false;
+            };
+        }
+        raw := @buf_raw_view(dst);
+        fast.decode_fast_direct(d, src, src_pos, raw, chunk_end) or (err) {
+            @buf_truncate_slots(dst, d.wp);
+            return err;
+        };
+        @buf_truncate_slots(dst, d.wp);
+        if d.shared.phase != st.Phase.Decode {
+            return false;
+        }
+        if chunk_end > 0 && d.wp >= chunk_end {
+            return true;
+        }
+        rem_after := rem_limit_of(d);
+        if rem_after >= fast.FAST_HEADROOM && dst.cap - d.wp < fast.FAST_HEADROOM && src.len - *src_pos >= 8 {
+            return false;
+        }
+    }
+    step_tail(d, src, src_pos, dst)?;
+    return false;
+}
+
+// Advances direct-output decoding into `dst`. Returns `true` when the stream reaches `Phase.Done`,
+// or `false` when yielding after crossing `chunk_bytes` so `std/gzip` can hash warm output bytes.
+@internal
+pub fun step_to_vec<s>(
+    d: &!st.DirectDecoder<s>,
+    src: &Slice[u8],
+    src_pos: &!usize,
+    dst: &!VecBuffer[u8],
+    chunk_bytes: usize
+) -> bool ! st.FlateErr {
+    if d.shared.phase == st.Phase.Failed {
+        return d.shared.fail_err;
+    }
+    chunk_end: usize = 0;
+    if chunk_bytes > 0 {
+        end := num.wrapping_add[usize](d.wp, chunk_bytes);
+        if end >= d.wp {
+            chunk_end = end;
+        }
+    }
+    for d.shared.phase != st.Phase.Done {
+        match d.shared.phase {
+            st.Phase.Decode -> {
+                _yield := step_decode_phase_direct(d, src, src_pos, dst, chunk_end)?;
+            }
+            st.Phase.CopyMatch -> {
+                step_copy_match_direct(d, dst)?;
+            }
+            st.Phase.StoredData -> {
+                step_stored(d, src, src_pos, dst)?;
+            }
+            st.Phase.Done | st.Phase.Failed -> {}
+            _ -> {
+                step_header_shared(&!d.shared, src, src_pos)?;
+            }
+        }
+        if chunk_end > 0 && d.wp >= chunk_end && d.shared.phase != st.Phase.Done {
+            return false;
+        }
+    }
+    st.align_to_byte(&!d.shared, src_pos);
+    @buf_truncate_slots(dst, d.wp);
+    return true;
+}

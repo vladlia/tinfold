@@ -1,0 +1,470 @@
+// A question about the whole root: references, rename or workspace symbols. It is answered in small
+// steps, one checked file at a time, so that messages are answered while it runs. An edit starts it
+// again, because the answer may be another one.
+import _drop "std/drop"
+import bytes "std/bytes"
+import fmt "std/fmt"
+import json "std/json"
+import vec "std/vec"
+import importrules "driver/import_rules"
+import _module_model "driver/module_model"
+import moduleload "driver/modules"
+import ide "ide/index"
+import lookup "ide/lookup"
+import diagnostics "diagnostics"
+import _analyze "ide/analyze"
+import pos "pos"
+import references "references"
+import renames "rename"
+import rootindex "root_index"
+import symbols "workspace_symbols"
+import vfs "vfs"
+import state "search_state"
+
+// --- Steps ---
+// Checks at most one file.
+pub fun step(s: &!state.Search, cx: state.Context) -> state.Progress ! JsonErr {
+    if s.ended {
+        return state.Progress.Answered;
+    }
+    if s.question == state.Question.Symbols {
+        if !rootindex.is_ready(cx.root) {
+            return state.Progress.NeedsRoot;
+        }
+        symbols.write(cx.root, cx.store, &s.name, &!s.answer)?;
+        return state.send_answer(s);
+    }
+    if !s.prepared {
+        return prepare(s, cx);
+    }
+    state.tell_progress(s)?;
+    if s.next < vec.len[state.Candidate](&s.candidates) {
+        return check_next(s, cx);
+    }
+    if s.verified < vec.len[state.Renamed](&s.renamed) {
+        return verify_next(s, cx);
+    }
+    return state.send_answer(s);
+}
+
+// Whether other files can use the name.
+fun is_shared(d: DefInfo) -> bool {
+    if d.kind is Local | Param | StorageParam | Import {
+        return false;
+    }
+    if d.kind == DefKind.Field {
+        return !d.is_priv;
+    }
+    return d.is_pub || d.kind is EnumVariant | ErrorVariant | TraitFun | ImplFun;
+}
+
+fun file_of(idx: &IdeIndex, d: DefInfo) -> IdeFile {
+    files: &Slice[IdeFile] = &idx.files;
+    return files[d.file_id];
+}
+
+// Why the declaration can't be renamed.
+fun objection(
+    s: &state.Search,
+    cx: state.Context,
+    file: IdeFile,
+    name: &Slice[u8],
+    shared: bool,
+    message: &!VecBuffer[u8]
+) -> void ! AllocErr {
+    if !renames.is_name(&s.name, *cx.tables) {
+        return state.add_parts(message, [b"`", &s.name, b"` can't be a name"]);
+    }
+    if file.is_std {
+        return state.add_parts(message, [b"`", name, b"` belongs to the standard library"]);
+    }
+    if shared && !rootindex.covers(cx.root, ide.str_of(&cx.indices[s.slot], file.path)) {
+        return state.add_parts(
+            message,
+            [b"`", name, b"` is declared outside this folder, where other files may use it"]
+        );
+    }
+    if file.hidden {
+        return state.add_parts(message, [b"`", name, b"` belongs to a module that this one can't import"]);
+    }
+}
+
+fun prepare(s: &!state.Search, cx: state.Context) -> state.Progress ! JsonErr {
+    idx := &cx.indices[s.slot];
+    renames_it := s.question == state.Question.Rename;
+    at := lookup.def_at(idx, 0, s.offset) or {
+        if renames_it {
+            return state.refuse(s, b"there is no name to change here");
+        }
+        return state.send_answer(s);
+    };
+    defs: &Slice[DefInfo] = &idx.defs;
+    d := defs[lookup.implemented(idx, at)];
+    file := file_of(idx, d);
+    name := ide.str_of(idx, d.name);
+    if renames_it {
+        if bytes.same[u8](name, &s.name) {
+            return state.send_answer(s);
+        }
+        with arena scratch(256) {
+            message := vec.new[u8]()<scratch>;
+            objection(s, cx, file, name, is_shared(d), &!message) or (_err) {
+                return JsonErr.AllocFailed;
+            };
+            if message.len > 0 {
+                return state.refuse(s, &message);
+            }
+        }
+    }
+    if is_shared(d) && !rootindex.is_ready(cx.root) {
+        return state.Progress.NeedsRoot;
+    }
+    s.old = state.keep(s, name)?;
+    s.target = d.name_span;
+    add_candidates(s, cx, ide.str_of(idx, file.path), is_shared(d), file.is_std)?;
+    s.prepared = true;
+    return state.Progress.Working;
+}
+
+// Whether an import list keeps the file at `path` from the module that asks.
+fun is_hidden(idx: &IdeIndex, cx: state.Context, path: &Slice[u8]) -> bool {
+    files: &Slice[IdeFile] = &idx.files;
+    fid := ide.find_file_by_path(idx, path) or {
+        return importrules.is_limited(
+            vfs.import_rules(cx.store),
+            importrules.stem(ide.str_of(idx, files[0].logical_path), *cx.tables)
+        );
+    };
+    return files[fid].hidden;
+}
+
+fun add_candidate(s: &!state.Search, cx: state.Context, path: &Slice[u8]) -> void ! JsonErr {
+    vec.push[state.Candidate](
+        &!s.candidates,
+        state.Candidate {
+            path = state.keep(s, path)?,
+            hidden = is_hidden(&cx.indices[s.slot], cx, path),
+        }
+    ) or (_err) {
+        return JsonErr.AllocFailed;
+    };
+}
+
+// The files that may use a declaration of the file at `target`, which comes first.
+fun add_candidates(s: &!state.Search, cx: state.Context, target: &Slice[u8], shared: bool, is_std: bool) -> void ! JsonErr {
+    add_candidate(s, cx, target)?;
+    if !shared {
+        return;
+    }
+    files: &Slice[rootindex.RootFile] = &cx.root.files;
+    with arena scratch(files.len + 1024) {
+        marks := rootindex.importers(cx.root, target)<scratch> or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        for i in 0..files.len {
+            file := &files[i];
+            if !file.alive || file.domain != rootindex.Domain.Workspace {
+                continue;
+            }
+            // The compiler imports parts of the standard library into every file.
+            if (marks[i] || is_std) && !bytes.same[u8](rootindex.path_of(file), target) {
+                add_candidate(s, cx, rootindex.path_of(file))?;
+            }
+        }
+    }
+    // An open document can be outside the root.
+    for i in 0..cx.indices.len {
+        doc := vfs.doc_ref(cx.store, i);
+        if doc.open && !rootindex.covers(cx.root, &doc.canonical_path) && !bytes.same[u8](&doc.canonical_path, target) && ide.find_file_by_path(
+            &cx.indices[i],
+            target
+        ) is Some {
+            add_candidate(s, cx, &doc.canonical_path)?;
+        }
+    }
+}
+
+fun candidate(s: &state.Search, at: usize) -> state.Candidate {
+    candidates: &Slice[state.Candidate] = &s.candidates;
+    return candidates[at];
+}
+
+fun target_of(s: &state.Search, span: Span) -> references.Target {
+    return references.Target {
+        path = state.part(s, candidate(s, 0).path),
+        span,
+    };
+}
+
+// One file, as a step sees it.
+type Checked struct {
+    path: Span;
+    text: &Slice[u8];
+    idx: &IdeIndex;
+}
+
+fun check_next(s: &!state.Search, cx: state.Context) -> state.Progress ! JsonErr {
+    c := candidate(s, s.next);
+    s.next = s.next + 1;
+    if c.hidden && s.question == state.Question.References {
+        return state.Progress.Working;
+    }
+    with arena scratch(64 * 1024) {
+        path := vec.new[u8]()<scratch>;
+        state.add_parts(&!path, [state.part(s, c.path)]) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        text := rootindex.text_of(cx.store, &path)<scratch> or (_err) {
+            if s.question == state.Question.Rename {
+                return state.refuse(s, b"can't read a file that may use the name");
+            }
+            return state.Progress.Working;
+        };
+        if !references.has_word(&text, state.part(s, s.old)) {
+            return without_uses(s, c.path, &text);
+        }
+        if slot := vfs.find_by_path(cx.store, &path) {
+            return check_file(
+                s,
+                cx,
+                c,
+                Checked {
+                    path = c.path,
+                    text = &text,
+                    idx = &cx.indices[slot],
+                }
+            );
+        }
+        root := vec.new[u8]()<scratch>;
+        vfs.discover_source_root(cx.store, &path, &text, cx.tables.names.source_ext, &!root);
+        entries := vec.new[OverlaySpan]()<scratch>;
+        unsaved := vec.new[u8]()<scratch>;
+        diagnostics.build_overlay(cx.store, &!unsaved, &!entries);
+        overlay := SourceOverlay {
+            bytes = &unsaved,
+            entries = &entries,
+        };
+        idx := diagnostics.analyzed_text(&path, &root, &text, &overlay, cx.store, AnalysisDepth.Names, *cx.tables);
+        defer Drop.drop(idx);
+        return check_file(
+            s,
+            cx,
+            c,
+            Checked {
+                path = c.path,
+                text = &text,
+                idx = &idx,
+            }
+        );
+    }
+}
+
+// A file that already has the new name could take it for the renamed one.
+fun without_uses(s: &!state.Search, path: Span, text: &Slice[u8]) -> state.Progress ! JsonErr {
+    if s.question == state.Question.Rename && references.has_word(text, &s.name) {
+        vec.push[state.Renamed](
+            &!s.renamed,
+            state.Renamed {
+                path,
+                uses = 0,
+            }
+        ) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+    }
+    return state.Progress.Working;
+}
+
+fun check_file(s: &!state.Search, cx: state.Context, c: state.Candidate, file: Checked) -> state.Progress ! JsonErr {
+    with arena scratch(16384) {
+        if s.question == state.Question.Rename {
+            message := vec.new[u8]()<scratch>;
+            doubt(s, cx, c, file, &!message) or (_err) {
+                return JsonErr.AllocFailed;
+            };
+            if message.len > 0 {
+                return state.refuse(s, &message);
+            }
+        }
+        found := references.uses(file.idx, file.text, target_of(s, s.target))<scratch> or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        if found.len == 0 {
+            return without_uses(s, file.path, file.text);
+        }
+        uri := vec.new[u8]()<scratch>;
+        pos.path_to_uri(state.part(s, file.path), &!uri);
+        lines := vec.new[usize]()<scratch>;
+        pos.build_line_starts(file.text, &!lines);
+        site := references.SiteFile {
+            uri = &uri,
+            text = file.text,
+            lines = &lines,
+            encoding = cx.store.encoding,
+        };
+        if s.question == state.Question.Rename {
+            write_edits(s, file, site, &found)?;
+        } else {
+            write_locations(s, site, &found)?;
+        }
+    }
+    return state.Progress.Working;
+}
+
+fun write_locations(s: &!state.Search, site: references.SiteFile, found: &Slice[references.Use]) -> void ! JsonErr {
+    more := vec.len[u8](&s.answer) > 0;
+    w := json.writer(&!s.answer);
+    w.need_comma = more;
+    for i in 0..found.len {
+        if !found[i].declares || s.with_declaration {
+            references.write_location(&!w, site, found[i].span)?;
+        }
+    }
+}
+
+// Why the file may have uses that the rename would miss.
+fun doubt(s: &state.Search, cx: state.Context, c: state.Candidate, file: Checked, message: &!VecBuffer[u8]) -> void ! AllocErr {
+    old := state.part(s, s.old);
+    if problem := renames.first_error(file.idx) {
+        files: &Slice[IdeFile] = &file.idx.files;
+        where := ide.str_of(file.idx, files[problem.file_id].path);
+        if c.hidden || files[problem.file_id].hidden {
+            where = b"a module that this one can't import";
+        }
+        return state.add_parts(message, [b"can't rename `", old, b"` while ", where, b" has an error"]);
+    }
+    wanted := references.find(file.idx, target_of(s, s.target)) or {
+        return;
+    };
+    if c.hidden && references.is_used(file.idx, wanted) {
+        return state.add_parts(message, [b"a module that this one can't import uses `", old, b"`"]);
+    }
+    if use := renames.unknown_use(file.idx, file.text, wanted, *cx.tables) {
+        line: usize = 1;
+        for i in 0..use.start {
+            if file.text[i] == b'\n' {
+                line += 1;
+            }
+        }
+        state.add_parts(message, [b"can't tell whether ", state.part(s, file.path), b":"])?;
+        fmt.push_dec[usize](message, line);
+        return state.add_parts(message, [b" means this `", old, b"`"]);
+    }
+}
+
+fun write_edits(s: &!state.Search, file: Checked, site: references.SiteFile, found: &Slice[references.Use]) -> void ! JsonErr {
+    with arena scratch(file.text.len + 4096) {
+        renamed := vec.new[u8]()<scratch>;
+        written := vec.new[u8]()<scratch>;
+        wanted := references.find(file.idx, target_of(s, s.target));
+        more := vec.len[u8](&s.answer) > 0;
+        w := json.writer(&!written);
+        w.need_comma = more;
+        json.field_key(&!w, site.uri)?;
+        json.begin_array(&!w)?;
+        from: usize = 0;
+        for i in 0..found.len {
+            use := found[i];
+            place := references.place(file.idx, file.text, use);
+            state.add_parts(&!renamed, [file.text[from..place.start]]) or (_err) {
+                return JsonErr.AllocFailed;
+            };
+            start := renamed.len;
+            references.replace(file.idx, use, &s.name, &!renamed) or (_err) {
+                return JsonErr.AllocFailed;
+            };
+            if use.declares && wanted is Some(id) {
+                if id == use.def_id && s.next == 1 {
+                    // A pun declares its local after the field: `field = local`.
+                    s.renamed_target = Span {
+                        start = renamed.len - vec.len[u8](&s.name),
+                        end = renamed.len,
+                    };
+                }
+            }
+            references.write_edit(&!w, site, place, renamed[start..renamed.len])?;
+            from = place.end;
+        }
+        json.end_array(&!w)?;
+        state.add_parts(&!renamed, [file.text[from..file.text.len]]) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        vec.extend[u8](&!s.answer, &written) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        content := state.keep(s, &renamed)?;
+        vec.push[OverlaySpan](
+            &!s.overlay,
+            OverlaySpan {
+                path = file.path,
+                content,
+            }
+        ) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        vec.push[state.Renamed](
+            &!s.renamed,
+            state.Renamed {
+                path = file.path,
+                uses = found.len,
+            }
+        ) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+    }
+}
+
+// Checks a file again as the rename would leave it.
+fun verify_next(s: &!state.Search, cx: state.Context) -> state.Progress ! JsonErr {
+    if s.verified == 0 {
+        // The renamed text of a file comes before the text in the editor.
+        diagnostics.build_overlay(cx.store, &!s.text, &!s.overlay);
+    }
+    renamed: &Slice[state.Renamed] = &s.renamed;
+    r := renamed[s.verified];
+    s.verified = s.verified + 1;
+    with arena scratch(1024) {
+        message := vec.new[u8]()<scratch>;
+        clash(s, cx, r, &!message) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        if message.len > 0 {
+            return state.refuse(s, &message);
+        }
+    }
+    return state.Progress.Working;
+}
+
+// What would go wrong in a file with the new name.
+fun clash(s: &state.Search, cx: state.Context, r: state.Renamed, message: &!VecBuffer[u8]) -> void ! AllocErr {
+    path := state.part(s, r.path);
+    overlay := SourceOverlay {
+        bytes = &s.text,
+        entries = &s.overlay,
+    };
+    with arena scratch(64 * 1024) {
+        text := vec.new[u8]()<scratch>;
+        if content := moduleload.lookup_overlay(&overlay, path) {
+            vec.extend[u8](&!text, content)?;
+        } else {
+            saved := rootindex.text_of(cx.store, path)<scratch> or (_err) {
+                return state.add_parts(message, [b"can't read ", path]);
+            };
+            vec.extend[u8](&!text, &saved)?;
+        }
+        root := vec.new[u8]()<scratch>;
+        vfs.discover_source_root(cx.store, path, &text, cx.tables.names.source_ext, &!root);
+        idx := diagnostics.analyzed_text(path, &root, &text, &overlay, cx.store, AnalysisDepth.Names, *cx.tables);
+        defer Drop.drop(idx);
+        if problem := renames.first_error(&idx) {
+            return state.add_parts(
+                message,
+                [b"`", &s.name, b"` would clash in ", path, b": ", ide.str_of(&idx, problem.message)]
+            );
+        }
+        found := references.uses(&idx, &text, target_of(s, s.renamed_target))<scratch>?;
+        if found.len != r.uses {
+            return state.add_parts(message, [b"`", &s.name, b"` already means something else in ", path]);
+        }
+    }
+}

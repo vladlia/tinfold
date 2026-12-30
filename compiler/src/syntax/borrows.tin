@@ -1,0 +1,343 @@
+import ranges "syntax/edit_ranges"
+// Borrow, element-borrow, and slice-range expression parsing.
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import parsecursor "syntax/cursor"
+import _scratch "syntax/scratch"
+import arguments "syntax/arguments"
+import _grammar "syntax/grammar"
+
+fun expect_member_tok(p: &!Parser) -> Token ! Fail {
+    if parsecursor.peek_kind(p) is Ident | Integer | KwError {
+        return parsecursor.advance(p);
+    }
+    return diag.fail(p.pending, diag.expected(parsecursor.peek(p), TokenKind.Ident, Expectation.Token));
+}
+
+// Finishes a `..end]` slice range after `..` is seen.
+fun range_tail[G: BodyGrammar](
+    p: &!Parser,
+    scratch: &!ParseScratch,
+    target: usize,
+    lo: ?usize,
+    is_mut: bool,
+    start: usize
+) -> usize ! Fail {
+    _dd := parsecursor.advance(p);
+    end_e: ?usize = none;
+    if parsecursor.peek_kind(p) != TokenKind.RBracket {
+        end_e = BodyGrammar.expression[G](p, scratch)?;
+    }
+    rb := parsecursor.expect_close(p, TokenKind.RBracket)?;
+    return parsecursor.push_expr(
+        p,
+        Expr.Slice(
+            SliceExpr {
+                target,
+                start = lo,
+                end = end_e,
+                is_mut,
+                span = Span {
+                    start,
+                    end = rb.span.end,
+                },
+            }
+        )
+    );
+}
+
+// Finishes `[idx]` (and optional call suffix) after `idx` is parsed.
+fun finish_index[G: BodyGrammar](p: &!Parser, s: &!ParseScratch, tgt: usize, idx: usize, span: Span) -> usize ! Fail {
+    ix := IndexExpr {
+        target = tgt,
+        index = idx,
+        span,
+    };
+    if parsecursor.starts_call(parsecursor.peek_kind(p)) {
+        args := arguments.parse_arg_list[G](p, s)?;
+        return parsecursor.push_expr(
+            p,
+            Expr.IndexCall(
+                IndexCallExpr {
+                    place = ix,
+                    args_start = args.start,
+                    args_len = args.len,
+                }
+            )
+        );
+    }
+    return parsecursor.push_expr(p, Expr.Index(ix));
+}
+
+// `&a.b[lo..hi]` (subslice) or `&a.b[i]` (element borrow), and the same with `&!`.
+fun place_bracket[G: BodyGrammar](
+    p: &!Parser,
+    scratch: &!ParseScratch,
+    amp: Token,
+    place: Span,
+    target: usize,
+    is_mut: bool
+) -> usize ! Fail {
+    _lb := parsecursor.advance_as(p, FormatRole.SuffixOpen);
+    lo: ?usize = none;
+    if parsecursor.peek_kind(p) != TokenKind.DotDot {
+        lo = BodyGrammar.expression[G](p, scratch)?;
+    }
+    if parsecursor.peek_kind(p) == TokenKind.DotDot {
+        return range_tail[G](p, scratch, target, lo, is_mut, amp.span.start);
+    }
+    rb := parsecursor.expect_close(p, TokenKind.RBracket)?;
+    index := lo or {
+        return diag.fail(p.pending, diag.expected(rb, TokenKind.DotDot, Expectation.Token));
+    };
+    span := Span {
+        start = place.start,
+        end = rb.span.end,
+    };
+    element := parsecursor.push_expr(
+        p,
+        Expr.Index(
+            IndexExpr {
+                target,
+                index,
+                span,
+            }
+        )
+    );
+    ranges.set_expr_range(p, element, span);
+    id := parsecursor.push_expr(
+        p,
+        Expr.PlaceBorrow(
+            PlaceBorrowExpr {
+                target = element,
+                is_mut,
+                span,
+            }
+        )
+    );
+    ranges.record_expr_range(p, id, amp.span.start);
+    return id;
+}
+
+// `&name[i]`, `&!name[i]`, or `&!name[lo..hi]`, after the name.
+fun elem_borrow[G: BodyGrammar](p: &!Parser, s: &!ParseScratch, amp: Token, name: Token, is_mut: bool) -> usize ! Fail {
+    _lb := parsecursor.advance_as(p, FormatRole.SuffixOpen);
+    lo: ?usize = none;
+    if parsecursor.peek_kind(p) != TokenKind.DotDot {
+        lo = BodyGrammar.expression[G](p, s)?;
+    }
+    if is_mut && parsecursor.peek_kind(p) == TokenKind.DotDot {
+        target := parsecursor.push_expr(p, Expr.Var(name.span));
+        ranges.set_expr_range(p, target, name.span);
+        return range_tail[G](p, s, target, lo, true, amp.span.start);
+    }
+    rb := parsecursor.expect_close(p, TokenKind.RBracket)?;
+    index := lo or {
+        return diag.fail(p.pending, diag.expected(rb, TokenKind.DotDot, Expectation.Token));
+    };
+    return parsecursor.push_expr(
+        p,
+        Expr.ElemBorrow(
+            ElemBorrowExpr {
+                target = name.span,
+                index,
+                is_mut,
+                span = Span {
+                    start = amp.span.start,
+                    end = rb.span.end,
+                },
+            }
+        )
+    );
+}
+
+// Whether the name or path at the cursor is called: `f(`, `a.f(` or `a.f[T](`.
+fun names_call(p: &Parser) -> bool {
+    at := p.pos + 1;
+    for at + 1 < p.tokens.len && p.tokens[at].kind == TokenKind.Dot {
+        if !(p.tokens[at + 1].kind is Ident | Integer | KwError) {
+            return false;
+        }
+        at = at + 2;
+    }
+    if at < p.tokens.len && p.tokens[at].kind == TokenKind.LBracket {
+        depth: usize = 1;
+        at = at + 1;
+        for at < p.tokens.len && depth > 0 {
+            if p.tokens[at].kind == TokenKind.LBracket {
+                depth = depth + 1;
+            } else if p.tokens[at].kind == TokenKind.RBracket {
+                depth = depth - 1;
+            }
+            at = at + 1;
+        }
+        if depth != 0 {
+            return false;
+        }
+    }
+    return at < p.tokens.len && parsecursor.starts_call(p.tokens[at].kind);
+}
+
+// `&f(x)`, with everything that follows the call: `&f(x)!`, `&f(x)[i]`, `&f(x).g`.
+fun call_borrow[G: BodyGrammar](p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := parsecursor.peek(p).span.start;
+    target := BodyGrammar.postfix[G](p, sc)?;
+    // `&f(x)[lo..hi]` is a slice, which borrows already.
+    if chunked.at[Expr](p.exprs, target) is Slice {
+        return target;
+    }
+    return parsecursor.push_expr(
+        p,
+        Expr.PlaceBorrow(
+            PlaceBorrowExpr {
+                target,
+                is_mut = false,
+                span = Span {
+                    start,
+                    end = p.tokens[p.pos - 1].span.end,
+                },
+            }
+        )
+    );
+}
+
+// `&name`, `&!name`, `&name[i]`, `&!name[i]`, `&!name[lo..hi]`, `&name.f.g`, `&!name.f.g`,
+// `&name.f.g[i]`, `&!name.f.g[i]`, `&!name.f.g[lo..hi]`, or `&f(x)`.
+pub fun borrow[G: BodyGrammar](p: &!Parser, sc: &!ParseScratch, amp: Token, is_mut: bool) -> usize ! Fail {
+    if !is_mut && parsecursor.peek_kind(p) == TokenKind.Ident && names_call(p) {
+        return call_borrow[G](p, sc);
+    }
+    var_tok := parsecursor.expect(p, TokenKind.Ident)?;
+    if parsecursor.peek_kind(p) == TokenKind.LBracket {
+        return elem_borrow[G](p, sc, amp, var_tok, is_mut);
+    }
+    if parsecursor.peek_kind(p) == TokenKind.Dot {
+        target := parsecursor.push_expr(p, Expr.Var(var_tok.span));
+        ranges.set_expr_range(p, target, var_tok.span);
+        last_end := var_tok.span.end;
+        for parsecursor.peek_kind(p) == TokenKind.Dot {
+            _d := parsecursor.advance(p);
+            field := expect_member_tok(p)?;
+            last_end = field.span.end;
+            target = parsecursor.push_expr(
+                p,
+                Expr.Field(
+                    FieldExpr {
+                        target,
+                        field = field.span,
+                        span = field.span,
+                    }
+                )
+            );
+            ranges.set_expr_range(
+                p,
+                target,
+                Span {
+                    start = var_tok.span.start,
+                    end = last_end,
+                }
+            );
+        }
+        place := Span {
+            start = var_tok.span.start,
+            end = last_end,
+        };
+        if parsecursor.peek_kind(p) == TokenKind.LBracket {
+            return place_bracket[G](p, sc, amp, place, target, is_mut);
+        }
+        return parsecursor.push_expr(
+            p,
+            Expr.PlaceBorrow(
+                PlaceBorrowExpr {
+                    target,
+                    is_mut,
+                    span = place,
+                }
+            )
+        );
+    }
+    if is_mut {
+        return parsecursor.push_expr(p, Expr.BorrowMut(var_tok.span));
+    }
+    return parsecursor.push_expr(p, Expr.Borrow(var_tok.span));
+}
+
+fun projected_index(p: &!Parser, target: usize, index: usize, span: Span) -> usize {
+    return parsecursor.push_expr(
+        p,
+        Expr.Index(
+            IndexExpr {
+                target,
+                index,
+                span,
+            }
+        )
+    );
+}
+
+// A range after `&!rows[i]` borrows the projected place. Until a range appears,
+// leave the element borrow intact so ordinary postfix indexing keeps its type.
+fun slice_place(p: &!Parser, id: usize) -> ?usize {
+    match chunked.at[Expr](p.exprs, id) {
+        ElemBorrow(b) -> {
+            if !b.is_mut {
+                return none;
+            }
+            base := parsecursor.push_expr(p, Expr.Var(b.target));
+            return projected_index(p, base, b.index, b.span);
+        }
+        PlaceBorrow(b) -> {
+            if b.is_mut && chunked.at[Expr](p.exprs, b.target) is Index {
+                return b.target;
+            }
+            return none;
+        }
+        Field(f) -> {
+            base := slice_place(p, f.target)?;
+            return parsecursor.push_expr(
+                p,
+                Expr.Field(
+                    FieldExpr {
+                        target = base,
+                        field = f.field,
+                        span = f.span,
+                    }
+                )
+            );
+        }
+        Index(ix) -> {
+            base := slice_place(p, ix.target)?;
+            return projected_index(p, base, ix.index, ix.span);
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+pub fun bracket_postfix[G: BodyGrammar](
+    p: &!Parser,
+    scratch_buf: &!ParseScratch,
+    target_id: usize,
+    lb: Span,
+    first: Token
+) -> usize ! Fail {
+    _lb := parsecursor.advance_as(p, FormatRole.SuffixOpen);
+    lo: ?usize = none;
+    if parsecursor.peek_kind(p) != TokenKind.DotDot {
+        lo = BodyGrammar.expression[G](p, scratch_buf)?;
+    }
+    if parsecursor.peek_kind(p) == TokenKind.DotDot {
+        if first.kind == TokenKind.Amp {
+            if place := slice_place(p, target_id) {
+                return range_tail[G](p, scratch_buf, place, lo, true, first.span.start);
+            }
+        }
+        return range_tail[G](p, scratch_buf, target_id, lo, false, lb.start);
+    }
+    rb := parsecursor.expect_close(p, TokenKind.RBracket)?;
+    idx := lo or {
+        return diag.fail(p.pending, diag.expected(rb, TokenKind.DotDot, Expectation.Token));
+    };
+    return finish_index[G](p, scratch_buf, target_id, idx, diag.range(lb.start, rb.span.end));
+}

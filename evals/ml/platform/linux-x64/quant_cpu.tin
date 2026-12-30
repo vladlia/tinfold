@@ -1,0 +1,108 @@
+// A quantized matrix without a GPU: every operation runs on the CPU, and an
+// explicit Metal request fails before it writes.
+import q "ml/tensor/quant"
+import t "ml/tensor"
+import tcfg "ml/tensor/config"
+import vec "std/vec"
+
+fun push_u16_le(dst: &!VecBuffer[u8], v: u16) {
+    vec.push(dst, @cast(u8, v & 0xff))!;
+    vec.push(dst, @cast(u8, (v >> 8) & 0xff))!;
+}
+
+fun push_u32_le(dst: &!VecBuffer[u8], v: u32) {
+    vec.push(dst, @cast(u8, v & 0xff))!;
+    vec.push(dst, @cast(u8, (v >> 8) & 0xff))!;
+    vec.push(dst, @cast(u8, (v >> 16) & 0xff))!;
+    vec.push(dst, @cast(u8, (v >> 24) & 0xff))!;
+}
+
+fun build_q4(rows: usize, cols: usize, gs: usize, cap: usize) -> q.QuantMatrix {
+    m := q.create_capped(rows, cols, 4, gs, q.ScaleDtype.BF16, cap)!;
+    w_words := cols / 8;
+    groups := cols / gs;
+    wb := vec.with_cap[u8](rows * w_words * 4)!;
+    sb := vec.with_cap[u8](rows * groups * 2)!;
+    bb := vec.with_cap[u8](rows * groups * 2)!;
+    for r in 0..rows {
+        for wi in 0..w_words {
+            word: u32 = 0;
+            for j in 0..8 {
+                nib := @cast(u32, (r * 3 + wi * 5 + j) % 16);
+                word = word | (nib << @cast(u32, j * 4));
+            }
+            push_u32_le(&!wb, word);
+        }
+        for g in 0..groups {
+            // BF16 0.5 = 0x3f00, 0.25 = 0x3e80; bias -1.0 = 0xbf80, -0.5 = 0xbf00
+            sc: u16 = if (r + g) % 2 == 0 { 0x3f00 } else { 0x3e80 };
+            bi: u16 = if (r + g) % 2 == 0 { 0xbf80 } else { 0xbf00 };
+            push_u16_le(&!sb, sc);
+            push_u16_le(&!bb, bi);
+        }
+    }
+    q.write_weights(&!m, 0, rows, &wb)!;
+    q.write_scales(&!m, 0, rows, &sb)!;
+    q.write_biases(&!m, 0, rows, &bb)!;
+    return m;
+}
+
+fun near(a: f32, b: f32) -> bool {
+    return a - b < 0.002 && b - a < 0.002;
+}
+
+// `embed` decodes a row, so its dot product with `x` is what a projection returns.
+fun expected(m: &q.QuantMatrix, row: usize, x: &Slice[f32]) -> f32 {
+    weights := vec.alloc[f32](m.in_cols)!;
+    ids: [usize; 1] = [row];
+    q.embed(m, ids[..], &!weights)!;
+    sum: f32 = 0.0;
+    for i in 0..m.in_cols {
+        sum = sum + weights[i] * x[i];
+    }
+    return sum;
+}
+
+fun refuses_metal(m: &q.QuantMatrix, x: &Slice[f32]) {
+    y := vec.alloc[f32](m.out_rows)!;
+    y[0] = 7.0;
+    q.project_metal(m, 1, x, &!y) or (err) {
+        if err != t.TensorErr.BackendUnavailable || y[0] != 7.0 {
+            @panic("wrong refusal");
+        }
+        return;
+    };
+    @panic("projected without a GPU");
+}
+
+fun check(m: &q.QuantMatrix) {
+    x := vec.alloc[f32](m.in_cols)!;
+    for i in 0..x.len {
+        x[i] = @cast(f32, i % 11) * 0.125 - 0.5;
+    }
+    cpu := vec.alloc[f32](m.out_rows)!;
+    automatic := vec.alloc[f32](m.out_rows)!;
+    q.project_cpu(m, 1, &x, &!cpu)!;
+    q.project(m, 1, &x, &!automatic)!;
+    for row in 0..m.out_rows {
+        if !near(cpu[row], expected(m, row, &x)) || automatic[row] != cpu[row] {
+            @panic("projection");
+        }
+    }
+    refuses_metal(m, &x);
+}
+
+fun main() {
+    base := tcfg.usage().resident;
+    {
+        whole := build_q4(19, 128, 64, 0);
+        segmented := build_q4(19, 128, 64, 512);
+        check(&whole);
+        check(&segmented);
+        shared := q.share(&segmented)!;
+        check(&shared);
+    }
+    if tcfg.usage().resident != base {
+        @panic("leaked a matrix");
+    }
+}

@@ -1,0 +1,200 @@
+// A niche is an inclusive interval in one unsigned scalar of the value.
+import num "std/num"
+import mir "mir"
+import slots "check/emit"
+import vec "std/vec"
+import sort "std/sort"
+
+pub fun scalar_width(kind: TypeKind) -> ?usize {
+    if kind is U8 | I8 | Bool | Str {
+        return 1;
+    }
+    if kind is U16 | I16 | Error {
+        return 2;
+    }
+    if kind is U32 | I32 | F32 | Char {
+        return 4;
+    }
+    return none;
+}
+
+fun gap(offset: usize, width: usize, start: usize, end: usize) -> Niche {
+    return Niche {
+        offset,
+        width,
+        start,
+        end,
+    };
+}
+
+fun larger(best: ?Niche, candidate: Niche) -> Niche {
+    if prev := best {
+        if prev.end - prev.start >= candidate.end - candidate.start {
+            return prev;
+        }
+    }
+    return candidate;
+}
+
+// Visit gaps in ascending order without changing declaration order or
+// computing max + 1. Equal capacities keep the first interval.
+fun enum_niche(c: &!Checker, def: EnumDef) -> ?Niche {
+    if def.variants_len == 0 {
+        return none;
+    }
+    tags := vec.with_cap[usize](def.variants_len) or (err) {
+        c.alloc_failed = true;
+        return none;
+    };
+    for i in 0..def.variants_len {
+        slots.grow_push[usize](c, &!tags, c.enum_vdefs[def.variants_start + i].value);
+    }
+    sort.sort[usize](&!tags);
+    repr := def.repr;
+    if repr.kind == TypeKind.Enum {
+        repr = c.enum_defs[repr.id].repr;
+    }
+    w := scalar_width(repr.kind) or 8;
+    max: usize = 18446744073709551615;
+    if w < 8 {
+        max = (1 << (w * 8)) - 1;
+    }
+    start: usize = 0;
+    best: ?Niche = none;
+    for i in 0..tags.len {
+        next := tags[i];
+        if next > start {
+            best = larger(best, gap(0, w, start, next - 1));
+        }
+        if next == max {
+            return best;
+        }
+        start = next + 1;
+    }
+    return larger(best, gap(0, w, start, max));
+}
+
+fun struct_niche(c: &!Checker, id: usize) -> ?Niche {
+    def := c.struct_defs[id];
+    if def.bit_word is Some {
+        return none;
+    }
+    if cached := def.niche {
+        return cached;
+    }
+    best: ?Niche = none;
+    for i in 0..def.fields_len {
+        f := c.struct_fdefs[def.fields_start + i];
+        if n := type_niche(c, f.ty) {
+            n.offset = n.offset + f.offset;
+            best = larger(best, n);
+        }
+    }
+    def.niche = best;
+    c.struct_defs[id] = def;
+    return best;
+}
+
+pub fun requires_non_null(ty: TypeId) -> bool {
+    return ty.kind is Ref | MutRef | Fun | FunRef | FunHeap | Thread | Scoped | Channel | Sender | Receiver | Guard;
+}
+
+fun type_niche(c: &!Checker, ty: TypeId) -> ?Niche {
+    if requires_non_null(ty) {
+        return gap(0, 8, 0, 0);
+    }
+    match ty.kind {
+        // Error variants are dense u16 codes, including the panic boundary.
+        Error -> {
+            if ty.id >= c.t.errors.len {
+                count := c.error_defs[ty.id].variants_len;
+                if count > 0 && count <= 65535 {
+                    return gap(0, 2, count, 65535);
+                }
+            }
+            return none;
+        }
+        Bool | Result -> {
+            return gap(0, 1, 2, 255);
+        }
+        // Surrogates are invalid too, but a niche is a single interval.
+        Char -> {
+            return gap(0, 4, 0x110000, 0xffffffff);
+        }
+        Optional -> {
+            return c.optional_layouts[ty.id].remaining;
+        }
+        Enum | PayloadEnum -> {
+            return enum_niche(c, c.enum_defs[ty.id]);
+        }
+        Struct -> {
+            return struct_niche(c, ty.id);
+        }
+        Array -> {
+            if c.array_defs[ty.id].len > 0 {
+                return type_niche(c, c.array_defs[ty.id].elem);
+            }
+            return none;
+        }
+        // Slice `addr` at offset 0 is always 0 (empty) or >= 4096 across native,
+        // interp, and comptime producers, so 1..=4095 is free even for ZST slices.
+        SliceU8 | MutSlice -> {
+            return gap(0, 8, 1, 4095);
+        }
+        // The allocator word is null or an aligned arena address. The VM
+        // uses bounded arena indices. Neither can be all ones.
+        Buffer -> {
+            return gap(24, 8, 18446744073709551615, 18446744073709551615);
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun intern(c: &!Checker, payload: usize, n: Niche, bool_payload: bool) -> usize {
+    for i in 0..c.opt_layouts.len {
+        row := c.opt_layouts[i];
+        if row.bool_payload != bool_payload || row.payload_offset != payload || row.tag_offset != n.offset {
+            continue;
+        }
+        if row.tag_width == n.width && row.none_value == n.start {
+            return i + 1;
+        }
+    }
+    slots.grow_push[MirOptLayout](
+        c,
+        c.opt_layouts,
+        MirOptLayout {
+            payload_offset = payload,
+            tag_offset = n.offset,
+            tag_width = n.width,
+            none_value = n.start,
+            bool_payload,
+        }
+    );
+    return c.opt_layouts.len;
+}
+
+pub fun compute(c: &!Checker, inner: TypeId, w: usize, al: usize) -> OptionalLayout {
+    if n := type_niche(c, inner) {
+        index := intern(c, 0, n, inner.kind == TypeKind.Bool);
+        remaining: ?Niche = none;
+        if n.start < n.end {
+            remaining = gap(n.offset, n.width, n.start + 1, n.end);
+        }
+        return OptionalLayout {
+            size = w,
+            align = al,
+            remaining,
+            index,
+        };
+    }
+    payload := num.align_up[usize](1, al);
+    return OptionalLayout {
+        size = num.align_up[usize](payload + w, al),
+        align = al,
+        remaining = gap(0, 1, 2, 255),
+        index = intern(c, payload, gap(0, 1, 0, 0), false),
+    };
+}

@@ -1,0 +1,684 @@
+// LSP navigation handlers: hover, go-to-definition, and documentSymbol.
+import _drop "std/drop"
+import bytes "std/bytes"
+import fs "std/fs"
+import json "std/json"
+import vec "std/vec"
+import ide "ide/index"
+import lookup "ide/lookup"
+import _shape_model "ide/shape_model"
+import pos "pos"
+import references "references"
+import sig "signature"
+import built "built_in"
+import local_hover "local_hover"
+import names "names"
+import vfs "vfs"
+
+fun ownership_label(o: OwnershipKind) -> &Slice[u8] {
+    match o {
+        Copy -> {
+            return b"Copy";
+        }
+        MoveOnly -> {
+            return b"move-only";
+        }
+        Linear -> {
+            return b"linear";
+        }
+        HasDrop -> {
+            return b"Drop";
+        }
+        Unknown -> {
+            return b"";
+        }
+    }
+}
+
+fun write_hover_markdown(code_text: &Slice[u8], ownership: OwnershipKind, doc_text: &Slice[u8], out: &!VecBuffer[u8],) {
+    vec.extend[u8](out, b"```tinfold\n") or (_err) {
+        return;
+    };
+    vec.extend[u8](out, code_text) or (_err) {
+        return;
+    };
+    vec.extend[u8](out, b"\n```") or (_err) {
+        return;
+    };
+    own := ownership_label(ownership);
+    if own.len > 0 {
+        vec.extend[u8](out, b"\n\n*Ownership:* `") or (_err) {
+            return;
+        };
+        vec.extend[u8](out, own) or (_err) {
+            return;
+        };
+        vec.extend[u8](out, b"`") or (_err) {
+            return;
+        };
+    }
+    if doc_text.len > 0 {
+        vec.extend[u8](out, b"\n\n---\n\n") or (_err) {
+            return;
+        };
+        vec.extend[u8](out, doc_text) or (_err) {
+            return;
+        };
+    }
+}
+
+fun write_def(idx: &IdeIndex, def: DefInfo, md: &!VecBuffer[u8]) {
+    sig_text := ide.str_of(idx, def.signature);
+    if sig_text.len == 0 {
+        sig_text = ide.str_of(idx, def.name);
+    }
+    write_hover_markdown(sig_text, def.ownership, ide.doc_of(idx, def), md);
+}
+
+fun write_local(text: &Slice[u8], name: Span, ty: &Slice[u8], ownership: OwnershipKind, md: &!VecBuffer[u8]) {
+    with arena scratch(1024) {
+        code := vec.new[u8]()<scratch>;
+        local_hover.write_local(text, name, ty, &!code) or (_err) {
+            return;
+        };
+        write_hover_markdown(&code, ownership, b"", md);
+    }
+}
+
+// A name that the index has a reference or a definition for.
+fun hover_indexed(text: &Slice[u8], idx: &IdeIndex, fid: usize, offset: usize, md: &!VecBuffer[u8]) -> ?Span {
+    defs: &Slice[DefInfo] = &idx.defs;
+    hit := lookup.def_and_ref_at(idx, fid, offset)?;
+    def_id := hit.def_id;
+    if def_id >= defs.len {
+        return none;
+    }
+    def := defs[def_id];
+    if def.kind is Local | Param && def.file_id == fid && def.name_span.end <= text.len {
+        write_local(text, def.name_span, ide.str_of(idx, def.signature), def.ownership, md);
+    } else {
+        write_def(idx, def, md);
+    }
+    rspan := hit.ref_span or def.name_span;
+    if peer := references.pun_peer(idx, fid, rspan, def_id) {
+        vec.extend[u8](md, b"\n\n") or (_err) {
+            return rspan;
+        };
+        write_hover_markdown(ide.str_of(idx, defs[peer].signature), defs[peer].ownership, b"", md);
+    }
+    return rspan;
+}
+
+// The type of the first use of a local variable, for a variable without a record.
+fun used_type(text: &Slice[u8], idx: &IdeIndex, fid: usize, name: Span) -> &Slice[u8] {
+    uses: &Slice[ExprTypeEntry] = &idx.expr_types;
+    best: ?usize = none;
+    for i in 0..uses.len {
+        sp := uses[i].span;
+        if uses[i].file_id != fid || sp.start < name.end || sp.end > text.len {
+            continue;
+        }
+        if !bytes.same[u8](text[sp.start..sp.end], text[name.start..name.end]) {
+            continue;
+        }
+        if b := best {
+            if sp.start >= uses[b].span.start {
+                continue;
+            }
+        }
+        // Another variable can have the same name.
+        if bound := names.local_at(text, idx, fid, sp.start) {
+            if bound.start == name.start {
+                best = i;
+            }
+        }
+    }
+    if found := best {
+        return ide.str_of(idx, uses[found].type_text);
+    }
+    return b"";
+}
+
+// A name that only the text explains.
+fun hover_named(text: &Slice[u8], idx: &IdeIndex, fid: usize, offset: usize, t: Tables, md: &!VecBuffer[u8],) -> ?Span {
+    word := names.word_at(text, offset)?;
+    defs: &Slice[DefInfo] = &idx.defs;
+    if local := names.local_at(text, idx, fid, offset) {
+        if id := lookup.def_at(idx, fid, local.start) {
+            write_local(text, local, ide.str_of(idx, defs[id].signature), defs[id].ownership, md);
+        } else {
+            write_local(text, local, used_type(text, idx, fid, local), OwnershipKind.Unknown, md);
+        }
+        return word;
+    }
+    if id := names.declared_at(text, idx, fid, offset) {
+        write_def(idx, defs[id], md);
+        return word;
+    }
+    found := built.built_in(text[word.start..word.end], t)?;
+    write_hover_markdown(found.code, found.ownership, found.doc, md);
+    return word;
+}
+
+// The name under the cursor comes first, then the call around it.
+fun build_hover_content(text: &Slice[u8], idx: &IdeIndex, fid: usize, offset: usize, t: Tables, md: &!VecBuffer[u8],) -> ?Span {
+    if span := hover_indexed(text, idx, fid, offset, md) {
+        return span;
+    }
+    if span := hover_named(text, idx, fid, offset, t, md) {
+        return span;
+    }
+    defs: &Slice[DefInfo] = &idx.defs;
+    if callee_id := sig.enclosing_callee_def(text, offset, idx, fid) {
+        if callee_id < defs.len {
+            write_def(idx, defs[callee_id], md);
+            return none;
+        }
+    }
+    ets: &Slice[ExprTypeEntry] = &idx.expr_types;
+    if et_idx := lookup.expr_type_at(idx, fid, offset) {
+        if et_idx < ets.len {
+            et := ets[et_idx];
+            ttext := ide.str_of(idx, et.type_text);
+            if ttext.len > 0 {
+                write_hover_markdown(ttext, et.ownership, b"", md);
+                return et.span;
+            }
+        }
+    }
+    return none;
+}
+
+fun write_hover_json(
+    doc: &vfs.OpenDoc,
+    md: &Slice[u8],
+    span_opt: ?Span,
+    encoding: pos.PositionEncoding,
+    out: &!VecBuffer[u8],
+) -> void ! JsonErr {
+    w := json.writer(out);
+    json.begin_obj(&!w)?;
+    json.field_key(&!w, b"contents")?;
+    json.begin_obj(&!w)?;
+    json.field_str(&!w, b"kind", b"markdown")?;
+    json.field_str(&!w, b"value", md)?;
+    json.end_obj(&!w)?;
+    if sp := span_opt {
+        s_pos := pos.offset_to_pos(&doc.text, &doc.line_starts, sp.start, encoding);
+        e_pos := pos.offset_to_pos(&doc.text, &doc.line_starts, sp.end, encoding);
+        json.field_key(&!w, b"range")?;
+        pos.write_lsp_range(&!w, s_pos, e_pos)?;
+    }
+    json.end_obj(&!w)?;
+}
+
+// Writes `textDocument/hover` result JSON (or `null`) into `out`.
+pub fun handle_hover(
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    offset: usize,
+    encoding: pos.PositionEncoding,
+    t: Tables,
+    out: &!VecBuffer[u8],
+) {
+    fid := ide.find_file_by_path(idx, &doc.canonical_path) or 0;
+    with arena scratch(2048) {
+        md := vec.new[u8]()<scratch>;
+        span_opt := build_hover_content(&doc.text, idx, fid, offset, t, &!md);
+        if vec.len[u8](&md) == 0 {
+            vec.extend[u8](out, b"null") or (_err) {
+                return;
+            };
+            return;
+        }
+        write_hover_json(doc, &md, span_opt, encoding, out) or (_err) {
+            return;
+        };
+    }
+}
+
+fun def_range_from_disk(path: &Slice[u8], sp: Span, encoding: pos.PositionEncoding) -> pos.LspRange {
+    fallback := pos.LspRange {
+        start = pos.LspPos {
+            line = 0,
+            character = 0,
+        },
+        end = pos.LspPos {
+            line = 0,
+            character = 0,
+        },
+    };
+    with arena fbuf(4096) {
+        disk := fs.read_file(path)<fbuf> or (_err) {
+            return fallback;
+        };
+        ls := vec.new[usize]()<fbuf>;
+        pos.build_line_starts(&disk, &!ls);
+        return pos.LspRange {
+            start = pos.offset_to_pos(&disk, &ls, sp.start, encoding),
+            end = pos.offset_to_pos(&disk, &ls, sp.end, encoding),
+        };
+    }
+}
+
+fun write_def_location(idx: &IdeIndex, store: &vfs.Vfs, def_id: usize, out: &!VecBuffer[u8]) {
+    defs: &Slice[DefInfo] = &idx.defs;
+    if def_id >= defs.len {
+        vec.extend[u8](out, b"null") or (_err) {
+            return;
+        };
+        return;
+    }
+    def := defs[def_id];
+    target_fid := def.file_id;
+    target_span := def.name_span;
+    if def.kind == DefKind.Import {
+        if tf := def.target_file {
+            target_fid = tf;
+            target_span = Span {
+                start = 0,
+                end = 0,
+            };
+        }
+    }
+    files: &Slice[IdeFile] = &idx.files;
+    if target_fid >= files.len || files[target_fid].hidden {
+        vec.extend[u8](out, b"null") or (_err) {
+            return;
+        };
+        return;
+    }
+    target_path := ide.str_of(idx, files[target_fid].path);
+    with arena scratch(4096) {
+        uri_buf := vec.new[u8]()<scratch>;
+        pos.path_to_uri(target_path, &!uri_buf);
+        rng := pos.LspRange {
+            start = pos.LspPos {
+                line = 0,
+                character = 0,
+            },
+            end = pos.LspPos {
+                line = 0,
+                character = 0,
+            },
+        };
+        if target_span.end > target_span.start || target_span.start > 0 {
+            if open_idx := vfs.find_by_path(store, target_path) {
+                od := vfs.doc_ref(store, open_idx);
+                rng = pos.LspRange {
+                    start = pos.offset_to_pos(&od.text, &od.line_starts, target_span.start, store.encoding),
+                    end = pos.offset_to_pos(&od.text, &od.line_starts, target_span.end, store.encoding),
+                };
+            } else {
+                rng = def_range_from_disk(target_path, target_span, store.encoding);
+            }
+        }
+        w := json.writer(out);
+        json.begin_obj(&!w) or (_err) {
+            return;
+        };
+        json.field_str(&!w, b"uri", &uri_buf) or (_err) {
+            return;
+        };
+        json.field_key(&!w, b"range") or (_err) {
+            return;
+        };
+        pos.write_lsp_range(&!w, rng.start, rng.end) or (_err) {
+            return;
+        };
+        json.end_obj(&!w) or (_err) {
+            return;
+        };
+    }
+}
+
+// Writes `textDocument/definition` result JSON (Location or `null`) into `out`.
+pub fun handle_definition(doc: &vfs.OpenDoc, idx: &IdeIndex, store: &vfs.Vfs, offset: usize, out: &!VecBuffer[u8],) {
+    fid := ide.find_file_by_path(idx, &doc.canonical_path) or 0;
+    def_id := lookup.def_at(idx, fid, offset) or {
+        vec.extend[u8](out, b"null") or (_err) {
+            return;
+        };
+        return;
+    };
+    write_def_location(idx, store, def_id, out);
+}
+
+fun unwrap_index_shape(idx: &IdeIndex, shape_id: u32) -> u32 {
+    cur := shape_id;
+    shapes: &Slice[ShapeNode] = &idx.type_shapes;
+    for _step in 0..4 {
+        if cur == NO_SHAPE || @cast(usize, cur) >= shapes.len {
+            return NO_SHAPE;
+        }
+        n := shapes[@cast(usize, cur)];
+        if n.kind is Ref | MutRef | Optional {
+            cur = n.a;
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
+
+fun def_for_nominal_shape(idx: &IdeIndex, shape_id: u32) -> ?usize {
+    cur := unwrap_index_shape(idx, shape_id);
+    shapes: &Slice[ShapeNode] = &idx.type_shapes;
+    if cur == NO_SHAPE || @cast(usize, cur) >= shapes.len {
+        return none;
+    }
+    n := shapes[@cast(usize, cur)];
+    if n.kind != IdeShapeKind.Nominal {
+        return none;
+    }
+    mod_path := ide.str_of(idx, n.mod_path);
+    decl_name := ide.str_of(idx, n.decl_name);
+    if decl_name.len == 0 {
+        return none;
+    }
+    target_fid := ide.find_file_by_path(idx, mod_path)?;
+    defs: &Slice[DefInfo] = &idx.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id == target_fid && (d.kind is Struct | Enum | Error | Trait | TypeAlias) && bytes.same[u8](
+            ide.str_of(idx, d.name),
+            decl_name
+        ) {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun field_type_def(idx: &IdeIndex, def: DefInfo) -> ?usize {
+    sig_len := def.signature.end - def.signature.start;
+    if sig_len == 0 {
+        return none;
+    }
+    lo := def.name_span.end;
+    hi := def.name_span.start + sig_len;
+    refs: &Slice[RefEntry] = &idx.refs;
+    defs: &Slice[DefInfo] = &idx.defs;
+    best: ?usize = none;
+    best_start: usize = hi;
+    for i in 0..refs.len {
+        r := refs[i];
+        if r.file_id != def.file_id || r.use_span.start < lo || r.use_span.end > hi || r.def_id >= defs.len {
+            continue;
+        }
+        if defs[r.def_id].kind is Struct | Enum | Error | Trait | TypeAlias && r.use_span.start < best_start {
+            best = r.def_id;
+            best_start = r.use_span.start;
+        }
+    }
+    return best;
+}
+
+fun type_def_at(text: &Slice[u8], idx: &IdeIndex, fid: usize, offset: usize) -> ?usize {
+    ets: &Slice[ExprTypeEntry] = &idx.expr_types;
+    if et_idx := lookup.expr_type_at(idx, fid, offset) {
+        if et_idx < ets.len {
+            et := ets[et_idx];
+            if td := et.type_def {
+                return td;
+            }
+            if td := def_for_nominal_shape(idx, et.type_shape) {
+                return td;
+            }
+        }
+    }
+    defs: &Slice[DefInfo] = &idx.defs;
+    if def_id := lookup.def_at(idx, fid, offset) {
+        if def_id < defs.len {
+            def := defs[def_id];
+            if def.kind is Struct | Enum | Error | Trait | TypeAlias {
+                return def_id;
+            }
+            if def.kind == DefKind.Field {
+                if td := field_type_def(idx, def) {
+                    return td;
+                }
+            }
+            if td := def_for_nominal_shape(idx, lookup.def_shape_of(idx, def_id)) {
+                return td;
+            }
+        }
+    }
+    if local := names.local_at(text, idx, fid, offset) {
+        if def_id := lookup.def_at(idx, fid, local.start) {
+            if td := def_for_nominal_shape(idx, lookup.def_shape_of(idx, def_id)) {
+                return td;
+            }
+        }
+    }
+    return none;
+}
+
+// Writes `textDocument/typeDefinition` result JSON (Location or `null`) into `out`.
+pub fun handle_type_definition(doc: &vfs.OpenDoc, idx: &IdeIndex, store: &vfs.Vfs, offset: usize, out: &!VecBuffer[u8],) {
+    fid := ide.find_file_by_path(idx, &doc.canonical_path) or 0;
+    def_id := type_def_at(&doc.text, idx, fid, offset) or {
+        vec.extend[u8](out, b"null") or (_err) {
+            return;
+        };
+        return;
+    };
+    write_def_location(idx, store, def_id, out);
+}
+
+// --- Document Symbols ---
+pub fun symbol_kind(k: DefKind) -> i64 {
+    match k {
+        Function -> {
+            return 12;
+        }
+        Struct -> {
+            return 23;
+        }
+        Enum -> {
+            return 10;
+        }
+        Error -> {
+            return 10;
+        }
+        Trait -> {
+            return 11;
+        }
+        TypeAlias -> {
+            return 26;
+        }
+        Const -> {
+            return 14;
+        }
+        Field -> {
+            return 8;
+        }
+        EnumVariant -> {
+            return 22;
+        }
+        ErrorVariant -> {
+            return 22;
+        }
+        TraitFun -> {
+            return 6;
+        }
+        ImplFun -> {
+            return 6;
+        }
+        Local -> {
+            return 13;
+        }
+        Param -> {
+            return 13;
+        }
+        Import -> {
+            return 2;
+        }
+        StorageParam -> {
+            return 26;
+        }
+    }
+}
+
+fun is_top_level_symbol(k: DefKind) -> bool {
+    return k is Function | Struct | Enum | Error | Trait | TypeAlias | Const | ImplFun;
+}
+
+fun can_have_children(k: DefKind) -> bool {
+    return k is Struct | Enum | EnumVariant | Field | Error | Trait;
+}
+
+fun write_indexed_children(
+    w: &!JsonWriter,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    parent_id: usize,
+    child_head: &Slice[usize],
+    child_next: &Slice[usize],
+    encoding: pos.PositionEncoding,
+) -> void ! JsonErr {
+    cur := child_head[parent_id];
+    if cur == 0 {
+        return;
+    }
+    json.field_key(w, b"children")?;
+    json.begin_array(w)?;
+    for cur != 0 {
+        c := cur - 1;
+        write_doc_symbol(w, doc, idx, c, child_head, child_next, encoding, true)?;
+        cur = child_next[c];
+    }
+    json.end_array(w)?;
+}
+
+fun write_doc_symbol(
+    w: &!JsonWriter,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    def_id: usize,
+    child_head: &Slice[usize],
+    child_next: &Slice[usize],
+    encoding: pos.PositionEncoding,
+    include_children: bool,
+) -> void ! JsonErr {
+    defs: &Slice[DefInfo] = &idx.defs;
+    def := defs[def_id];
+    name := ide.str_of(idx, def.name);
+    if name.len == 0 {
+        return;
+    }
+    decl := def.decl_span;
+    sel := def.name_span;
+    if decl.end < decl.start {
+        decl.end = decl.start;
+    }
+    if sel.start < decl.start {
+        decl.start = sel.start;
+    }
+    if sel.end > decl.end {
+        decl.end = sel.end;
+    }
+    json.begin_obj(w)?;
+    json.field_str(w, b"name", name)?;
+    sig := ide.str_of(idx, def.signature);
+    if sig.len > 0 {
+        json.field_str(w, b"detail", sig)?;
+    }
+    json.field_i64(w, b"kind", symbol_kind(def.kind))?;
+    json.field_key(w, b"range")?;
+    pos.write_lsp_range(
+        w,
+        pos.offset_to_pos(&doc.text, &doc.line_starts, decl.start, encoding),
+        pos.offset_to_pos(&doc.text, &doc.line_starts, decl.end, encoding),
+    )?;
+    json.field_key(w, b"selectionRange")?;
+    pos.write_lsp_range(
+        w,
+        pos.offset_to_pos(&doc.text, &doc.line_starts, sel.start, encoding),
+        pos.offset_to_pos(&doc.text, &doc.line_starts, sel.end, encoding),
+    )?;
+    if include_children && can_have_children(def.kind) {
+        write_indexed_children(w, doc, idx, def_id, child_head, child_next, encoding)?;
+    }
+    json.end_obj(w)?;
+}
+
+fun build_child_links(
+    defs: &Slice[DefInfo],
+    fid: usize,
+    head_s: &!Slice[usize],
+    tail_s: &!Slice[usize],
+    next_s: &!Slice[usize],
+) {
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id != fid {
+            continue;
+        }
+        p := d.parent or {
+            continue;
+        };
+        if p >= defs.len {
+            continue;
+        }
+        if head_s[p] == 0 {
+            head_s[p] = i + 1;
+        } else {
+            next_s[tail_s[p] - 1] = i + 1;
+        }
+        tail_s[p] = i + 1;
+    }
+}
+
+// Writes `textDocument/documentSymbol` result JSON (`DocumentSymbol[]`) into `out`.
+pub fun handle_document_symbols(
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    encoding: pos.PositionEncoding,
+    out: &!VecBuffer[u8],
+) {
+    fid := ide.find_file_by_path(idx, &doc.canonical_path) or 0;
+    defs: &Slice[DefInfo] = &idx.defs;
+    with arena sym_scratch(defs.len * 24 + 1024) {
+        child_head := vec.with_cap[usize](defs.len)<sym_scratch> or (_err) {
+            return;
+        };
+        child_tail := vec.with_cap[usize](defs.len)<sym_scratch> or (_err) {
+            return;
+        };
+        child_next := vec.with_cap[usize](defs.len)<sym_scratch> or (_err) {
+            return;
+        };
+        for _i in 0..defs.len {
+            vec.push[usize](&!child_head, 0) or (_err) {
+                return;
+            };
+            vec.push[usize](&!child_tail, 0) or (_err) {
+                return;
+            };
+            vec.push[usize](&!child_next, 0) or (_err) {
+                return;
+            };
+        }
+        build_child_links(defs, fid, &!child_head, &!child_tail, &!child_next);
+        w := json.writer(out);
+        json.begin_array(&!w) or (_err) {
+            return;
+        };
+        for i in 0..defs.len {
+            d := defs[i];
+            if d.file_id != fid || !is_top_level_symbol(d.kind) {
+                continue;
+            }
+            if _p := d.parent {
+                continue;
+            }
+            write_doc_symbol(&!w, doc, idx, i, &child_head, &child_next, encoding, true) or (_err) {
+                break;
+            };
+        }
+        json.end_array(&!w) or (_err) {
+            return;
+        };
+    }
+}

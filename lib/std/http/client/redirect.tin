@@ -1,0 +1,199 @@
+// Handles HTTP 3xx redirect resolution, header filtering, and request rewriting.
+import bytes "std/bytes"
+import host "std/crypto/host"
+import mem "std/mem"
+import message "std/http/client/message"
+import net "std/net/loop"
+import requests "std/http/client/requests"
+import state "std/http/client/state"
+import transport "std/http/client/transport"
+import url "std/url"
+import wire "std/http/proto"
+
+type Client = state.Client;
+
+type ClientErr = state.ClientErr;
+
+type Head = message.ResponseHead;
+
+type RedirectPlan struct {
+    method: wire.Method;
+    drop_body: bool;
+}
+
+fun plan_redirect(status: u16, cur: wire.Method, cross: bool, body_len: usize) -> RedirectPlan ! ClientErr {
+    // Spec §7.3: cross-origin redirects are restricted to originally bodyless GET/HEAD requests.
+    if cross && (!(cur is Get | Head) || body_len > 0) {
+        return ClientErr.Unsupported;
+    }
+    next_method := cur;
+    drop_body := false;
+    if status == 303 {
+        if next_method != wire.Method.Head {
+            next_method = wire.Method.Get;
+        }
+        drop_body = true;
+    } else if status is 301 | 302 {
+        if next_method == wire.Method.Post {
+            next_method = wire.Method.Get;
+            drop_body = true;
+        }
+    }
+    return RedirectPlan {
+        method = next_method,
+        drop_body,
+    };
+}
+
+fun normalize_next_host(next_url: &url.Url, out: &!Slice[u8]) -> usize ! ClientErr {
+    if next_url.scheme == url.Scheme.Http && host.is_ipv4_literal(next_url.host) {
+        bytes.copy[u8](&!out[..next_url.host.len], next_url.host);
+        return next_url.host.len;
+    }
+    return host.normalize_dns(next_url.host, out) or {
+        return ClientErr.Damaged;
+    };
+}
+
+fun lane_body_done(c: &Client, at: usize, head_size: usize, head: &message.ResponseHead) -> bool {
+    if !head.keep_alive {
+        return false;
+    }
+    match head.framing {
+        message.Framing.Empty -> {
+            return c.lanes[at].have == head_size;
+        }
+        message.Framing.Length(n) -> {
+            return c.lanes[at].have >= head_size && c.lanes[at].have - head_size == n;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun commit_redirect(
+    c: &!Client,
+    slot: usize,
+    method: wire.Method,
+    rewritten: message.WrittenRequest,
+    scheme: url.Scheme,
+    host: &Slice[u8],
+    port: usize,
+) -> void ! ClientErr {
+    // The old request and the scratch copy may both hold credentials. The old one goes before
+    // growing, which may move the buffer.
+    requests.wipe_request(c, slot, c.calls[slot].size);
+    if rewritten.size > c.request_stride {
+        grew := requests.grow_request(c, rewritten.size) or (_e) {
+            return ClientErr.OutOfMemory;
+        };
+        if !grew {
+            return ClientErr.TooLarge;
+        }
+    }
+    new_req_base := slot * c.request_stride;
+    for i in 0..rewritten.size {
+        c.requests[new_req_base + i] = c.redirect_scratch[i];
+    }
+    mem.wipe(&!c.redirect_scratch[..rewritten.size]);
+    c.calls[slot].method = method;
+    c.calls[slot].size = rewritten.size;
+    c.calls[slot].target_start = rewritten.target_start;
+    c.calls[slot].target_end = rewritten.target_end;
+    c.calls[slot].user_hdr_start = rewritten.user_hdr_start;
+    c.calls[slot].user_hdr_end = rewritten.user_hdr_end;
+    c.calls[slot].body_start = rewritten.body_start;
+    c.calls[slot].body_end = rewritten.body_end;
+    c.calls[slot].redirects = c.calls[slot].redirects + 1;
+    c.calls[slot].server = state.keep_server(c, slot, scheme, host, port);
+    c.calls[slot].retried = false;
+    c.calls[slot].streaming = false;
+    c.calls[slot].stream_chunked = false;
+    c.calls[slot].stream_has_body = false;
+    c.calls[slot].stream_rem = 0;
+    c.calls[slot].stream_done = true;
+    c.calls[slot].phase = state.CallPhase.Waiting;
+}
+
+// Follows a redirect, if the reply has one. The resolved address and the rewritten request may
+// hold credentials, so both are wiped whatever happens. A rewrite that doesn't fit wipes what it
+// wrote itself, and the lane wipes the redirect's head when it forgets the reply.
+pub fun try_redirect(c: &!Client, l: &!net.Loop, at: usize, hsize: usize, head: Head) -> bool ! ClientErr {
+    followed := follow(c, l, at, hsize, head) or (err) {
+        mem.wipe(&!c.redirect_url[..]);
+        return err;
+    };
+    mem.wipe(&!c.redirect_url[..]);
+    return followed;
+}
+
+fun plan_call_redirect(status: u16, call: &state.CallSlot, cross_origin: bool) -> RedirectPlan ! ClientErr {
+    body_len: usize = if call.streaming && call.stream_has_body { 1 } else { call.body_end - call.body_start };
+    plan := plan_redirect(status, call.method, cross_origin, body_len)?;
+    if call.streaming && !plan.drop_body {
+        return ClientErr.Unsupported;
+    }
+    return plan;
+}
+
+fun follow(c: &!Client, l: &!net.Loop, at: usize, hsize: usize, head: Head) -> bool ! ClientErr {
+    raw_head := state.lane_bytes(c, at, 0, hsize);
+    loc_opt := message.find_location(raw_head) or (_e) {
+        return ClientErr.Damaged;
+    };
+    loc := loc_opt or {
+        return false;
+    };
+    slot := @cast(usize, c.lanes[at].call);
+    call := c.calls[slot];
+    if @cast(usize, call.redirects) >= c.cfg.redirects {
+        return ClientErr.TooManyRedirects;
+    }
+    req_base := slot * c.request_stride;
+    cur_host := state.host(c, call.server);
+    base_url := url.Url {
+        scheme = call.server.scheme,
+        host = cur_host,
+        port = @cast(usize, call.server.port),
+        target = c.requests[req_base + call.target_start..req_base + call.target_end],
+    };
+    resolved_opt := url.resolve(&base_url, loc, &!c.redirect_url[..]) or (_e) {
+        return ClientErr.Damaged;
+    };
+    next_url := resolved_opt or {
+        return ClientErr.TooLarge;
+    };
+    if call.server.scheme == url.Scheme.Https && next_url.scheme == url.Scheme.Http {
+        return ClientErr.Unsupported;
+    }
+    if next_url.scheme == url.Scheme.Https && !c.has_tls {
+        return ClientErr.Unsupported;
+    }
+    next_host_buf := [u8; _] { 0; 253 };
+    next_host_len := normalize_next_host(&next_url, &!next_host_buf[..])?;
+    same_host := bytes.same[u8](next_host_buf[..next_host_len], cur_host);
+    same_port := next_url.port == @cast(usize, call.server.port);
+    cross_origin := next_url.scheme != call.server.scheme || !same_port || !same_host;
+    plan := plan_call_redirect(head.status, &call, cross_origin)?;
+    rewritten := message.rewrite_redirect(
+        &!c.redirect_scratch[..c.cfg.max_request],
+        plan.method,
+        &next_url,
+        c.requests[req_base + call.user_hdr_start..req_base + call.user_hdr_end],
+        c.requests[req_base + call.body_start..req_base + call.body_end],
+        cross_origin,
+        plan.drop_body
+    ) or {
+        return ClientErr.TooLarge;
+    };
+    // Evaluate lane reuse against the original request before `commit_redirect` overwrites `call.size`.
+    reuse_ok := lane_body_done(c, at, hsize, &head) && transport.can_reuse_lane(c, l, at);
+    next_host := next_host_buf[..next_host_len];
+    commit_redirect(c, slot, plan.method, rewritten, next_url.scheme, next_host, next_url.port) or (err) {
+        mem.wipe(&!c.redirect_scratch[..rewritten.size]);
+        return err;
+    };
+    transport.release_lane_keep_call(c, l, at, reuse_ok);
+    return true;
+}

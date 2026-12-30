@@ -1,0 +1,275 @@
+// Check which calls require an arena when they inherit the invocation scope.
+import chunked "std/chunked"
+import bytes "std/bytes"
+import map "std/map"
+import symbols "symbols"
+import tables "tables"
+import checkcache "check/cache"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import vec "std/vec"
+import _state "check/state"
+import ctype "check/properties"
+import indirect_caps "check/indirect_caps"
+
+pub type ArenaDest struct {
+    place: MirPlace;
+    indirect: bool;
+    is_heap: bool;
+}
+
+pub fun heap_dest() -> ArenaDest {
+    return ArenaDest {
+        place = MirPlace {
+            offset = 0,
+            width = 0,
+            is_ptr = false,
+        },
+        indirect = false,
+        is_heap = true,
+    };
+}
+
+pub fun find_local_binding(c: &!Checker, name: Span) -> ?usize {
+    resolved := splice_target(c, name);
+    key := symbols.key(SymKind.Local, c.fn_scope, c.source[resolved.start..resolved.end]);
+    idx := map.get[SymKey, usize](c.syms, key)?;
+    if idx >= c.local_count {
+        return none;
+    }
+    if !c.in_comptime {
+        stage := &c.stage;
+        if frame := stage.expansion {
+            mark_argument(c, frame, c.locals[idx].name);
+        }
+    }
+    return idx;
+}
+
+pub fun destination(c: &!Checker, start: usize, len: usize) -> ?Span {
+    if len == 0 {
+        return none;
+    }
+    match chunked.at[Expr](c.exprs, c.arg_ids[start + len - 1]) {
+        ArenaArg(dest) -> {
+            return dest;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+pub fun positional_len(len: usize, scope: ?Span) -> usize {
+    if _name := scope {
+        return len - 1;
+    }
+    return len;
+}
+
+pub fun named_destination(c: &!Checker, name: Span, allow_heap: bool) -> ArenaDest ! Fail {
+    text := c.source[name.start..name.end];
+    if bytes.same[u8](text, c.t.names.heap_word) {
+        if !allow_heap {
+            return diag.fail(c.pending, diag.at(DiagCode.HeapBorrowDest, name));
+        }
+        return heap_dest();
+    }
+    if storage := tables.find_return_storage(text) {
+        if storage == ReturnStorage.Out {
+            out := c.out_place or {
+                return diag.fail(c.pending, diag.at(DiagCode.OutUnavailable, name));
+            };
+            return ArenaDest {
+                place = out,
+                indirect = true,
+                is_heap = false,
+            };
+        }
+    }
+    idx := find_local_binding(c, name) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, name));
+    };
+    scope := c.locals[idx];
+    if !scope.is_arena {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, name));
+    }
+    return ArenaDest {
+        place = scope.place,
+        indirect = false,
+        is_heap = false,
+    };
+}
+
+type ArenaCallEdge struct {
+    caller: usize;
+    callee: usize;
+    is_indirect: bool;
+}
+
+fun matches_type(c: &!Checker, sig: FunSig, ty: FunTypeDef) -> bool {
+    if sig.params_len != ty.params_len || !mir.same_type(sig.ret_ty, ty.ret) {
+        return false;
+    }
+    for i in 0..sig.params_len {
+        if !mir.same_type(c.sig_params[sig.params_start + i], c.sig_params[ty.params_start + i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun indirect_needs_arena(c: &!Checker, ty_idx: usize, required: &Slice[bool]) -> bool {
+    ty := c.fun_types[ty_idx];
+    for i in 0..required.len {
+        if !required[i] {
+            continue;
+        }
+        sig := c.sigs[i];
+        if sig.addr_taken && matches_type(c, sig, ty) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun needs_arena(c: &!Checker, inst: MirInst, required: &Slice[bool]) -> bool {
+    if inst.op == MirOp.Call {
+        return required[inst.callee];
+    }
+    return indirect_needs_arena(c, inst.callee, required);
+}
+
+fun scan_fn_arena(c: &!Checker, fi: usize, req: &!VecBuffer[bool], edges: &!VecBuffer[ArenaCallEdge]) -> void ! Fail {
+    f := checkcache.at[MirFun](c.out_funs, fi);
+    if f.insts_len == 0 {
+        return;
+    }
+    entry_off := c.out_params[f.params_start + f.params_len - 1].offset;
+    for i in 0..f.insts_len {
+        cell := c.out_insts[f.insts_start + i];
+        if cell.op is ArenaCopy | ArenaBox {
+            if (@cast(usize, cell.callee) & 1) != 0 && @cast(usize, cell.lhs_off) == entry_off {
+                req[fi] = true;
+                return;
+            }
+        } else if cell.op is Call | CallIndirect {
+            scope := c.out_call_args[@cast(usize, cell.args_start) + @cast(usize, cell.args_len) - 1];
+            if scope.offset == entry_off {
+                vec.push[ArenaCallEdge](
+                    edges,
+                    ArenaCallEdge {
+                        caller = fi,
+                        callee = @cast(usize, cell.callee),
+                        is_indirect = cell.op == MirOp.CallIndirect,
+                    }
+                ) or (_err) {
+                    return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+                };
+            }
+        }
+    }
+}
+
+fun infer_requirements(c: &!Checker, required: &!VecBuffer[bool]) -> void ! Fail {
+    edges := vec.new[ArenaCallEdge]();
+    for i in 0..required.len {
+        sig := checkcache.at[FunSig](c.sigs, i);
+        if sig.storage == ReturnStorage.Out && !sig.out_allows_heap {
+            required[i] = true;
+        } else {
+            scan_fn_arena(c, i, required, &!edges)?;
+        }
+    }
+    changed := true;
+    for changed {
+        changed = false;
+        for i in 0..edges.len {
+            e := edges[i];
+            if required[e.caller] {
+                continue;
+            }
+            hits := false;
+            if e.is_indirect {
+                hits = indirect_needs_arena(c, e.callee, &required);
+            } else {
+                hits = required[e.callee];
+            }
+            if hits {
+                required[e.caller] = true;
+                changed = true;
+            }
+        }
+    }
+}
+
+pub fun check(c: &!Checker) -> void ! Fail {
+    with arena callscope_scratch(8192) {
+        required := vec.alloc[bool](c.out_funs.len) or {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+        infer_requirements(c, &!required)?;
+        for i in 0..c.out_insts.len {
+            cell := c.out_insts[i];
+            if !(cell.op is Call | CallIndirect) {
+                continue;
+            }
+            inst := mir.unpack(cell);
+            if mir.call_scope_is_heap(inst) && needs_arena(c, inst, &required) {
+                return diag.fail(c.pending, diag.at(DiagCode.HeapBorrowDest, c.out_spans[i]));
+            }
+        }
+    }
+}
+
+// Marks each `CallIndirect` argument slot that can write (see
+// `mir.indirect_param_writes`). Slot 0 is the closure environment; user
+// parameter `i` sits at slot `i + 1`.
+pub fun indirect_write_mask(c: &!Checker, ft: FunTypeDef) -> usize {
+    mask: usize = 0;
+    for i in 0..ft.params_len {
+        if i + 1 < mir.indirect_write_bits() && ctype.has_write_access(c, c.sig_params[ft.params_start + i]) {
+            mask = mask | (1 << (i + 1));
+        }
+    }
+    return mask;
+}
+
+// Packs 6-bit store/supply capabilities for up to 10 user parameters of an
+// indirect call (see `mir.indirect_param_can_store`).
+pub fun indirect_store_caps(c: &!Checker, ft: FunTypeDef) -> usize {
+    return indirect_caps.indirect_store_caps(c, ft);
+}
+
+pub fun splice_target(c: &Checker, name: Span) -> Span {
+    syntax := c.syntax_nodes or {
+        return name;
+    };
+    pool := syntax.nodes;
+    for i in 0..pool.len {
+        n := pool[i];
+        if n.tag == 6 && n.name.start == name.start && n.binding > 0 {
+            if target := pool[n.binding - 1].rebind {
+                return target;
+            }
+        }
+    }
+    return name;
+}
+
+fun mark_argument(c: &!Checker, frame: ExpansionFrame, name: Span) {
+    syntax := c.syntax_nodes or {
+        return;
+    };
+    pool := syntax.nodes;
+    funs := c.funs;
+    f := &funs[frame.decl];
+    for i in 0..f.params_len {
+        if c.params[f.params_start + i].name.start == name.start {
+            head := pool[i];
+            head.materialized = true;
+            pool[i] = head;
+            return;
+        }
+    }
+}

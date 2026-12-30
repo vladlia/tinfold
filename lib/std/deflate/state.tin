@@ -1,0 +1,397 @@
+// Internal state, bit reader, and window helpers for `std/deflate`.
+import bytes "std/bytes"
+import huff "std/deflate/huffman"
+import vec "std/vec"
+
+pub type FlateErr = huff.FlateErr;
+
+// Status returned by `step`.
+pub type Status enum[u8] {
+    NeedInput = 0;
+    NeedOutput = 1;
+    Done = 2;
+}
+
+// Progress reported by one call to `step`.
+pub type Step struct {
+    read: usize;
+    written: usize;
+    status: Status;
+}
+
+pub type Phase enum[u8] {
+    BlockHeader = 0;
+    StoredLen = 1;
+    StoredData = 2;
+    DynCounts = 3;
+    DynPrecodeLens = 4;
+    DynCodeLens = 5;
+    Decode = 6;
+    CopyMatch = 7;
+    Done = 8;
+    Failed = 9;
+}
+
+pub type DecodeSub enum[u8] {
+    LitLen = 0;
+    LenExtra = 1;
+    Dist = 2;
+    DistExtra = 3;
+}
+
+pub type StepAction enum[u8] {
+    Continue = 0;
+    NeedInput = 1;
+    NeedOutput = 2;
+}
+
+// 64 KiB ring buffer with 32 KiB max DEFLATE history (`MAX_DIST`) and 32 KiB max pending
+// output (`MAX_PENDING`). Keeping `WIN_SIZE - MAX_PENDING >= MAX_DIST` guarantees that
+// up to 15 wide-copy slop bytes past `win_pos + count` can never overwrite live history
+// or unflushed output.
+pub const WIN_SIZE: usize = 65536;
+
+pub const WIN_MASK: usize = 65535;
+
+pub const MAX_DIST: usize = 32768;
+
+pub const MAX_PENDING: usize = 32768;
+
+// Shared parsing, bit-reader, and Huffman state for streaming and direct decoders.
+pub type SharedState<s> struct {
+    tables: VecBuffer[u32]<s>;
+    code_lens: VecBuffer[u8]<s>;
+    phase: Phase;
+    sub: DecodeSub;
+    fail_err: FlateErr;
+    bfinal: bool;
+    use_fixed: bool;
+    bits: u64;
+    nbits: u8;
+    max_out: usize;
+    stored_rem: u16;
+    header_buf: [
+        u8;
+        4
+    ];
+    header_got: u8;
+    hlit: u16;
+    hdist: u8;
+    hclen: u8;
+    lens_idx: u16;
+    repeat_op: u8;
+    match_len: u16;
+    match_dist: u16;
+    extra_bits: u8;
+}
+
+// Move-only arena-backed streaming DEFLATE decoder. Create with `open`, reuse with `reset`.
+pub type Decoder<s> struct {
+    shared: SharedState<s>;
+    window: VecBuffer[u8]<s>;
+    win_pos: u32;
+    win_out: u32;
+    win_pending: u32;
+    win_filled: u32;
+    total_out: usize;
+}
+
+// Internal one-shot direct-output decoder (no 64 KiB ring window allocation).
+pub type DirectDecoder<s> struct {
+    shared: SharedState<s>;
+    member_start: usize;
+    wp: usize;
+    member_limit: usize;
+}
+
+pub fun open_shared(max_out: usize) -> SharedState<out> ! FlateErr {
+    tables := vec.alloc[u32](huff.TOTAL_TABLE_CAP)<out> or {
+        return FlateErr.OutOfMemory;
+    };
+    code_lens := vec.alloc[u8](320)<out> or {
+        return FlateErr.OutOfMemory;
+    };
+    return SharedState {
+        tables,
+        code_lens,
+        phase = Phase.BlockHeader,
+        sub = DecodeSub.LitLen,
+        fail_err = FlateErr.UnexpectedEof,
+        bfinal = false,
+        use_fixed = false,
+        bits = 0,
+        nbits = 0,
+        max_out,
+        stored_rem = 0,
+        header_buf = [0, 0, 0, 0],
+        header_got = 0,
+        hlit = 0,
+        hdist = 0,
+        hclen = 0,
+        lens_idx = 0,
+        repeat_op = 0,
+        match_len = 0,
+        match_dist = 0,
+        extra_bits = 0,
+    };
+}
+
+pub fun reset_shared<s>(s: &!SharedState<s>, max_out: usize) {
+    s.phase = Phase.BlockHeader;
+    s.sub = DecodeSub.LitLen;
+    s.bfinal = false;
+    s.use_fixed = false;
+    s.bits = 0;
+    s.nbits = 0;
+    s.max_out = max_out;
+    s.stored_rem = 0;
+    s.header_got = 0;
+    s.hlit = 0;
+    s.hdist = 0;
+    s.hclen = 0;
+    s.lens_idx = 0;
+    s.repeat_op = 0;
+    s.match_len = 0;
+    s.match_dist = 0;
+    s.extra_bits = 0;
+}
+
+pub fun set_fail_shared<s>(s: &!SharedState<s>, err: FlateErr) -> FlateErr {
+    s.phase = Phase.Failed;
+    s.fail_err = err;
+    return err;
+}
+
+pub fun open(max_out: usize) -> Decoder<out> ! FlateErr {
+    window := vec.raw_bytes(WIN_SIZE)<out> or {
+        return FlateErr.OutOfMemory;
+    };
+    shared := open_shared(max_out)<out>?;
+    return Decoder {
+        shared,
+        window,
+        win_pos = 0,
+        win_out = 0,
+        win_pending = 0,
+        win_filled = 0,
+        total_out = 0,
+    };
+}
+
+pub fun reset<s>(dec: &!Decoder<s>, max_out: usize) {
+    reset_shared(&!dec.shared, max_out);
+    dec.win_pos = 0;
+    dec.win_out = 0;
+    dec.win_pending = 0;
+    dec.win_filled = 0;
+    dec.total_out = 0;
+}
+
+pub fun set_fail<s>(dec: &!Decoder<s>, err: FlateErr) -> FlateErr {
+    return set_fail_shared(&!dec.shared, err);
+}
+
+@inline
+pub fun bit_mask(n: u8) -> u64 {
+    if n >= 64 {
+        return 0xffffffffffffffff;
+    }
+    one: u64 = 1;
+    return (one << @cast(u64, n)) - 1;
+}
+
+@inline
+pub fun drop_bits<s>(s: &!SharedState<s>, n: u8) {
+    if n >= 64 {
+        s.bits = 0;
+        s.nbits = 0;
+    } else {
+        s.bits = s.bits >> @cast(u64, n);
+        s.nbits = s.nbits - n;
+    }
+}
+
+@inline
+pub fun refill<s>(s: &!SharedState<s>, src: &Slice[u8], src_pos: &!usize) {
+    if s.nbits <= 56 && src.len - *src_pos >= 8 {
+        take := @cast(usize, (63 - s.nbits) >> 3);
+        if take > 0 {
+            word := @cast(u64, bytes.read_word_le(src, *src_pos));
+            mask := bit_mask(@cast(u8, take * 8));
+            s.bits = s.bits | ((word & mask) << @cast(u64, s.nbits));
+            s.nbits = s.nbits + @cast(u8, take * 8);
+            *src_pos = *src_pos + take;
+        }
+        return;
+    }
+    for *src_pos < src.len && s.nbits <= 56 {
+        s.bits = s.bits | (@cast(u64, src[*src_pos]) << @cast(u64, s.nbits));
+        s.nbits = s.nbits + 8;
+        *src_pos = *src_pos + 1;
+    }
+}
+
+pub fun rewind_whole_bytes<s>(s: &!SharedState<s>, src_pos: &!usize) {
+    whole := @cast(usize, s.nbits >> 3);
+    rewind := if whole < *src_pos {
+        whole
+    } else {
+        *src_pos
+    };
+    if rewind > 0 {
+        *src_pos = *src_pos - rewind;
+        s.nbits = s.nbits - @cast(u8, rewind * 8);
+        s.bits = s.bits & bit_mask(s.nbits);
+    }
+}
+
+pub fun align_to_byte<s>(s: &!SharedState<s>, src_pos: &!usize) {
+    pad := s.nbits & 7;
+    if pad > 0 {
+        drop_bits(s, pad);
+    }
+    rewind_whole_bytes(s, src_pos);
+}
+
+pub fun take_aligned_byte<s>(s: &!SharedState<s>, src: &Slice[u8], src_pos: &!usize) -> ?u8 {
+    if s.nbits >= 8 {
+        b := @cast(u8, s.bits & 0xff);
+        drop_bits(s, 8);
+        return b;
+    }
+    if *src_pos < src.len {
+        b := src[*src_pos];
+        *src_pos = *src_pos + 1;
+        return b;
+    }
+    return none;
+}
+
+pub fun flush_window_to_vec<s>(dec: &!Decoder<s>, dst: &!VecBuffer[u8]) -> void ! FlateErr {
+    take := @cast(usize, dec.win_pending);
+    if take == 0 {
+        return;
+    }
+    wout := @cast(usize, dec.win_out);
+    first := WIN_SIZE - wout;
+    if first >= take {
+        vec.extend[u8](dst, dec.window[wout..wout + take]) or {
+            return FlateErr.OutOfMemory;
+        };
+        dec.win_out = @cast(u32, (wout + take) & WIN_MASK);
+    } else {
+        vec.extend[u8](dst, dec.window[wout..WIN_SIZE]) or {
+            return FlateErr.OutOfMemory;
+        };
+        rem := take - first;
+        vec.extend[u8](dst, dec.window[0..rem]) or {
+            return FlateErr.OutOfMemory;
+        };
+        dec.win_out = @cast(u32, rem);
+    }
+    dec.win_pending = 0;
+}
+
+pub fun flush_window<s>(dec: &!Decoder<s>, dst: &!Slice[u8], dst_pos: &!usize) {
+    avail := dst.len - *dst_pos;
+    pending := @cast(usize, dec.win_pending);
+    if pending == 0 || avail == 0 {
+        return;
+    }
+    take := if pending < avail {
+        pending
+    } else {
+        avail
+    };
+    wout := @cast(usize, dec.win_out);
+    first := WIN_SIZE - wout;
+    if first >= take {
+        bytes.copy[u8](&!dst[*dst_pos..*dst_pos + take], dec.window[wout..wout + take]);
+        dec.win_out = @cast(u32, (wout + take) & WIN_MASK);
+    } else {
+        bytes.copy[u8](&!dst[*dst_pos..*dst_pos + first], dec.window[wout..WIN_SIZE]);
+        rem := take - first;
+        bytes.copy[u8](&!dst[*dst_pos + first..*dst_pos + take], dec.window[0..rem]);
+        dec.win_out = @cast(u32, rem);
+    }
+    dec.win_pending = @cast(u32, pending - take);
+    *dst_pos = *dst_pos + take;
+}
+
+pub fun copy_match_in_window<s>(dec: &!Decoder<s>, dist: usize, count: usize) {
+    wp := @cast(usize, dec.win_pos);
+    if wp >= dist && wp + count <= WIN_SIZE {
+        src_start := wp - dist;
+        if dist == 1 {
+            bytes.fill[u8](&!dec.window[wp..wp + count], dec.window[src_start]);
+        } else if dist >= 8 {
+            i: usize = 0;
+            for i + 8 <= count {
+                w := bytes.read_word_le(dec.window[..], src_start + i);
+                bytes.write_word_le(&!dec.window[..], wp + i, w);
+                i = i + 8;
+            }
+            for i < count {
+                dec.window[wp + i] = dec.window[src_start + i];
+                i = i + 1;
+            }
+        } else {
+            for i in 0..count {
+                dec.window[wp + i] = dec.window[src_start + i];
+            }
+        }
+        dec.win_pos = @cast(u32, (wp + count) & WIN_MASK);
+    } else {
+        src_idx := (wp + WIN_SIZE - dist) & WIN_MASK;
+        dst_idx := wp;
+        for _i in 0..count {
+            dec.window[dst_idx] = dec.window[src_idx];
+            dst_idx = (dst_idx + 1) & WIN_MASK;
+            src_idx = (src_idx + 1) & WIN_MASK;
+        }
+        dec.win_pos = @cast(u32, dst_idx);
+    }
+    dec.win_pending = @cast(u32, @cast(usize, dec.win_pending) + count);
+    dec.total_out = dec.total_out + count;
+    filled := @cast(usize, dec.win_filled);
+    if filled < MAX_DIST {
+        nf := filled + count;
+        dec.win_filled = @cast(
+            u32,
+            if nf > MAX_DIST {
+                MAX_DIST
+            } else {
+                nf
+            }
+        );
+    }
+}
+
+@inline
+pub fun decode_huffman<s>(s: &!SharedState<s>, tbl: &Slice[u32], root_bits: usize) -> ?u32 {
+    if s.nbits == 0 {
+        return none;
+    }
+    e := tbl[@cast(usize, s.bits & bit_mask(@cast(u8, root_bits)))];
+    if huff.entry_kind(e) == huff.KIND_SUBTABLE {
+        rb := @cast(u8, huff.entry_bits(e));
+        if s.nbits <= rb {
+            return none;
+        }
+        sub_bits := @cast(u8, huff.entry_extra(e));
+        sub_off := @cast(usize, huff.entry_val(e));
+        se := tbl[sub_off + @cast(usize, (s.bits >> @cast(u64, rb)) & bit_mask(sub_bits))];
+        total_b := rb + @cast(u8, huff.entry_bits(se));
+        if s.nbits < total_b {
+            return none;
+        }
+        drop_bits(s, total_b);
+        return se;
+    }
+    b := @cast(u8, huff.entry_bits(e));
+    if s.nbits < b {
+        return none;
+    }
+    drop_bits(s, b);
+    return e;
+}

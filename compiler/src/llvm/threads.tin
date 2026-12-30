@@ -1,0 +1,254 @@
+// Thread spawn/join LLVM lowering and ABI trampolines (docs/RUNTIME.md §5).
+import vec "std/vec"
+import mir "mir"
+import t "llvm/text"
+import gen "llvm/builder"
+import mem "llvm/memory"
+import alloc "llvm/allocation"
+
+pub type TrampKey struct {
+    arg_w: usize;
+    ret_w: usize;
+    flags: usize;
+}
+
+fun put_tramp_name(o: &!VecBuffer[u8], arg_w: usize, ret_w: usize, flags: usize) {
+    t.put_n(o, b"@tf_thr_tramp_", arg_w);
+    t.put_n(o, b"_", ret_w);
+    t.put_n(o, b"_", flags);
+}
+
+fun put_val_type(o: &!VecBuffer[u8], w: usize, is_ptr: bool) {
+    if is_ptr {
+        t.put(o, b"ptr");
+    } else {
+        t.int_type(o, w);
+    }
+}
+
+fun emit_tramp_call(o: &!VecBuffer[u8], rt: &RuntimeSyms, k: TrampKey) {
+    arg_ptr := (k.flags & 1) != 0;
+    ret_ptr := (k.flags & 2) != 0;
+    arg_scalar := t.is_scalar(k.arg_w);
+    ret_scalar := t.is_scalar(k.ret_w);
+    if arg_scalar {
+        t.put(o, b"  %a = load ");
+        put_val_type(o, k.arg_w, arg_ptr);
+        t.ln(o, b", ptr %arg");
+    }
+    t.put_n(o, b"  %arena = getelementptr i8, ptr %tls, i64 ", rt.tls_main_arena);
+    t.eol(o);
+    if ret_scalar {
+        t.put(o, b"  %r = invoke ");
+        put_val_type(o, k.ret_w, ret_ptr);
+        t.put(o, b" %fn(ptr %tls, ptr null");
+    } else {
+        t.put(o, b"  invoke void %fn(ptr %tls, ptr null");
+    }
+    if k.arg_w > 0 {
+        t.put(o, b", ");
+        if arg_scalar {
+            put_val_type(o, k.arg_w, arg_ptr);
+            t.put(o, b" %a");
+        } else {
+            t.put(o, b"ptr %arg");
+        }
+    }
+    t.put(o, b", ptr %arena");
+    if k.ret_w > 0 && !ret_scalar {
+        t.put(o, b", ptr %ret");
+    }
+    t.ln(o, b") to label %ok unwind label %lpad");
+    t.ln(o, b"ok:");
+    if ret_scalar {
+        t.put(o, b"  store ");
+        put_val_type(o, k.ret_w, ret_ptr);
+        t.ln(o, b" %r, ptr %ret");
+    }
+    t.ln(o, b"  ret void");
+    t.ln(o, b"lpad:");
+    t.ln(o, b"  %lp = landingpad { ptr, i32 } catch ptr null");
+    t.ln(o, b"  ret void");
+}
+
+fun emit_one_trampoline(o: &!VecBuffer[u8], rt: &RuntimeSyms, k: TrampKey) {
+    t.put(o, b"define hidden void ");
+    put_tramp_name(o, k.arg_w, k.ret_w, k.flags);
+    t.put(o, b"(ptr %tls, ptr %arg, ptr %ret, ptr %fn) #0 align 4 personality ptr @");
+    t.put(o, rt.fn_personality);
+    t.ln(o, b" {");
+    t.ln(o, b"entry:");
+    emit_tramp_call(o, rt, k);
+    t.ln(o, b"}");
+}
+
+fun seen_tramp(seen: &Slice[TrampKey], k: TrampKey) -> bool {
+    for i in 0..seen.len {
+        s := seen[i];
+        if s.arg_w == k.arg_w && s.ret_w == k.ret_w && s.flags == k.flags {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun collect_trampolines(insts: &Slice[MirCell], out: &!VecBuffer[TrampKey]) -> bool {
+    for i in 0..insts.len {
+        if !(insts[i].op is ThreadSpawn | ThreadSpawnIn) {
+            continue;
+        }
+        inst := mir.unpack(insts[i]);
+        k := TrampKey {
+            arg_w = inst.args_start,
+            ret_w = inst.args_len,
+            flags = mir.thread_flags(inst.callee),
+        };
+        if seen_tramp(out[0..out.len], k) {
+            continue;
+        }
+        vec.push[TrampKey](out, k) or (err) {
+            return false;
+        };
+    }
+    return true;
+}
+
+pub fun emit_trampolines_list(o: &!VecBuffer[u8], rt: &RuntimeSyms, tramps: &Slice[TrampKey]) {
+    for i in 0..tramps.len {
+        emit_one_trampoline(o, rt, tramps[i]);
+    }
+}
+
+pub fun emit_trampolines(o: &!VecBuffer[u8], rt: &RuntimeSyms, insts: &Slice[MirCell]) {
+    with arena scratch {
+        seen := vec.new[TrampKey]();
+        if collect_trampolines(insts, &!seen) {
+            emit_trampolines_list(o, rt, &seen);
+        }
+    }
+}
+
+fun finish_spawn(g: &!Gen, inst: MirInst, p: usize, payload_off: usize) {
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    fail := gen.new_inner(g);
+    ok := gen.new_inner(g);
+    done := gen.new_inner(g);
+    gen.br_if(g, mem.is_null(g, p), fail, ok, true);
+    gen.start(g, fail);
+    mem.stf(g, 1, gen.k(1), inst.dst_off);
+    gen.br(g, done);
+    gen.start(g, ok);
+    mem.stp(g, gen.tmp_ref(p), mem.addr(g, inst.dst_off + payload_off));
+    gen.br(g, done);
+    gen.start(g, done);
+}
+
+fun spawn_stack_val(g: &!Gen, inst: MirInst) -> Val {
+    if mir.thread_has_stack(inst.callee) {
+        return mem.ldf_val(g, 8, mir.thread_stack_off(inst.callee));
+    }
+    return gen.k(0);
+}
+
+pub fun emit_thread_spawn(g: &!Gen, inst: MirInst) {
+    code := mem.ldf_ptr(g, inst.rhs_off);
+    arg_ref := Ref {
+        kind = RefKind.Null,
+        n = 0,
+    };
+    if inst.args_start > 0 {
+        arg_ref = mem.addr(g, inst.lhs_off);
+    }
+    stack_val := spawn_stack_val(g, inst);
+    alloc.record_copy_site(g);
+    p := gen.call_rt(g, b"ptr", g.rt.fn_thread_spawn);
+    gen.put(g, b"ptr ");
+    put_tramp_name(g.out, inst.args_start, inst.args_len, mir.thread_flags(inst.callee));
+    gen.put(g, b", ");
+    gen.arg_ptr(g, gen.tmp_ref(code), true);
+    gen.arg_ptr(g, arg_ref, true);
+    gen.arg_i64(g, gen.k(inst.args_start), true);
+    gen.arg_i64(g, gen.k(inst.args_len), true);
+    gen.arg_i64(g, stack_val, false);
+    gen.end_call(g);
+    finish_spawn(g, inst, p, inst.imm);
+}
+
+pub fun emit_thread_spawn_in(g: &!Gen, inst: MirInst) {
+    scope_ptr := mem.ldf_ptr(g, inst.imm >> 8);
+    code := mem.ldf_ptr(g, inst.rhs_off);
+    arg_ref := Ref {
+        kind = RefKind.Null,
+        n = 0,
+    };
+    if inst.args_start > 0 {
+        arg_ref = mem.addr(g, inst.lhs_off);
+    }
+    stack_val := spawn_stack_val(g, inst);
+    alloc.record_copy_site(g);
+    p := gen.call_rt(g, b"ptr", g.rt.fn_scope_spawn);
+    gen.arg_ptr(g, gen.tmp_ref(scope_ptr), true);
+    gen.put(g, b"ptr ");
+    put_tramp_name(g.out, inst.args_start, inst.args_len, mir.thread_flags(inst.callee));
+    gen.put(g, b", ");
+    gen.arg_ptr(g, gen.tmp_ref(code), true);
+    gen.arg_ptr(g, arg_ref, true);
+    gen.arg_i64(g, gen.k(inst.args_start), true);
+    gen.arg_i64(g, gen.k(inst.args_len), true);
+    gen.arg_i64(g, stack_val, false);
+    gen.end_call(g);
+    finish_spawn(g, inst, p, inst.imm & 255);
+}
+
+fun emit_join_with(g: &!Gen, inst: MirInst, rt_fn: &Slice[u8]) {
+    handle := mem.ldf_ptr(g, inst.lhs_off);
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    ret_ref := Ref {
+        kind = RefKind.Null,
+        n = 0,
+    };
+    if inst.args_len > 0 {
+        ret_ref = mem.addr(g, inst.dst_off + inst.imm);
+    }
+    alloc.record_copy_site(g);
+    res := gen.call_rt(g, b"i64", rt_fn);
+    gen.arg_ptr(g, gen.tmp_ref(handle), true);
+    gen.arg_ptr(g, ret_ref, false);
+    gen.end_call(g);
+    err_lbl := gen.new_inner(g);
+    done := gen.new_inner(g);
+    gen.br_if(g, mem.icmp(g, b"ne", 8, gen.v(res), gen.k(0)), err_lbl, done, true);
+    gen.start(g, err_lbl);
+    mem.stf(g, 1, gen.k(1), inst.dst_off);
+    code64 := mem.arith(g, b"sub", 8, gen.v(res), gen.k(1));
+    code16 := mem.resize(g, code64, 8, 2);
+    mem.stf(g, 2, gen.v(code16), inst.dst_off + inst.imm);
+    gen.br(g, done);
+    gen.start(g, done);
+}
+
+pub fun emit_thread_join(g: &!Gen, inst: MirInst) {
+    emit_join_with(g, inst, g.rt.fn_thread_join);
+}
+
+pub fun emit_thread_join_scoped(g: &!Gen, inst: MirInst) {
+    emit_join_with(g, inst, g.rt.fn_scope_join);
+}
+
+pub fun emit_thread_scope(g: &!Gen, inst: MirInst) {
+    mem.stp(
+        g,
+        Ref {
+            kind = RefKind.Null,
+            n = 0,
+        },
+        mem.addr(g, inst.dst_off)
+    );
+}
+
+pub fun emit_thread_join_all(g: &!Gen, inst: MirInst) {
+    head := mem.ldf_ptr(g, inst.lhs_off);
+    _v := gen.call_rt(g, none, g.rt.fn_scope_join_all);
+    gen.arg_ptr(g, gen.tmp_ref(head), false);
+    gen.end_call(g);
+}

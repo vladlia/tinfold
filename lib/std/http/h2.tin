@@ -1,0 +1,498 @@
+// Minimal sans-I/O single-stream HTTP/2 client (RFC 9113) for h2-only endpoints such as APNs.
+// Pairs with `std/tls` (`alpn = b"h2"`, verifying `tls.alpn_negotiated(&session)`).
+import bytes "std/bytes"
+import hpack "std/http/h2/hpack"
+import vec "std/vec"
+import wire "std/http/proto"
+
+pub const CLIENT_PREFACE: &Slice[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+pub const FRAME_DATA: u8 = 0x0;
+pub const FRAME_HEADERS: u8 = 0x1;
+pub const FRAME_RST_STREAM: u8 = 0x3;
+pub const FRAME_SETTINGS: u8 = 0x4;
+pub const FRAME_PING: u8 = 0x6;
+pub const FRAME_GOAWAY: u8 = 0x7;
+pub const FRAME_WINDOW_UPDATE: u8 = 0x8;
+pub const FRAME_CONTINUATION: u8 = 0x9;
+pub const FLAG_END_STREAM: u8 = 0x1;
+pub const FLAG_ACK: u8 = 0x1;
+pub const FLAG_END_HEADERS: u8 = 0x4;
+pub const FLAG_PADDED: u8 = 0x8;
+pub const FLAG_PRIORITY: u8 = 0x20;
+const DEFAULT_MAX_FRAME: usize = 16384;
+const DEFAULT_WINDOW: i64 = 65535;
+const MAX_WINDOW: i64 = 2147483647;
+const MAX_STREAM_ID: u32 = 0x7ffffffd;
+
+pub type H2Err error {
+    ProtocolError;
+    FlowControlError;
+    WindowExhausted;
+    StreamExhausted;
+    StreamBusy;
+    StreamReset;
+    GoAway;
+    HeadersTooLarge;
+    BodyTooLarge;
+    UnsupportedDynamicTable;
+    OutOfMemory;
+}
+
+pub type Event enum {
+    NeedMore;
+    ResponseDone: usize;
+}
+
+// Single-stream HTTP/2 client connection state.
+pub type Conn struct {
+    next_stream_id: u32;
+    active_stream: u32;
+    goaway_last_stream: u32;
+    rst_error_code: u32;
+    peer_max_frame: usize;
+    peer_initial_window: i64;
+    conn_send_window: i64;
+    stream_send_window: i64;
+    max_head: usize;
+    max_reply: usize;
+    in_headers: bool;
+    headers_received: bool;
+    end_stream_pending: bool;
+    reply_status: usize;
+    header_block: VecBuffer[u8];
+}
+
+pub fun open(max_head: usize, max_reply: usize) -> Conn<out> {
+    return Conn {
+        next_stream_id = 1,
+        active_stream = 0,
+        goaway_last_stream = 0,
+        rst_error_code = 0,
+        peer_max_frame = DEFAULT_MAX_FRAME,
+        peer_initial_window = DEFAULT_WINDOW,
+        conn_send_window = DEFAULT_WINDOW,
+        stream_send_window = DEFAULT_WINDOW,
+        max_head,
+        max_reply,
+        in_headers = false,
+        headers_received = false,
+        end_stream_pending = false,
+        reply_status = 0,
+        header_block = vec.new[u8]()<out>,
+    };
+}
+
+// Available send-window bytes for the active stream (`min(conn_send_window, stream_send_window)`, clamped >= 0).
+pub fun send_window(c: &Conn) -> usize {
+    w := if c.conn_send_window < c.stream_send_window { c.conn_send_window } else { c.stream_send_window };
+    if w <= 0 {
+        return 0;
+    }
+    return @cast(usize, w);
+}
+
+// Writes the HTTP/2 connection preface + initial SETTINGS (`HEADER_TABLE_SIZE = 0`, `ENABLE_PUSH = 0`).
+pub fun write_preface(out: &!VecBuffer[u8]) -> void ! H2Err {
+    push_raw(out, CLIENT_PREFACE)?;
+    // 2 settings (12 bytes): HEADER_TABLE_SIZE(1)=0, ENABLE_PUSH(2)=0.
+    payload := [u8; 12] { 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0 };
+    write_frame(out, FRAME_SETTINGS, 0, 0, payload[..])?;
+}
+
+// Encodes one HTTP/2 request on the next odd stream ID. For bodies exceeding `send_window`,
+// use `write_request_head` followed by `write_data`.
+pub fun write_request(
+    c: &!Conn,
+    method: wire.Method,
+    authority: &Slice[u8],
+    path: &Slice[u8],
+    headers: &Slice[wire.Header],
+    body: &Slice[u8],
+    out: &!VecBuffer[u8]
+) -> u32 ! H2Err {
+    if body.len > 0 {
+        avail_w := if c.conn_send_window < c.peer_initial_window {
+            c.conn_send_window
+        } else {
+            c.peer_initial_window
+        };
+        if avail_w <= 0 || body.len > @cast(usize, avail_w) {
+            return H2Err.WindowExhausted;
+        }
+    }
+    sid := write_request_head(c, method, authority, path, headers, body.len == 0, out)?;
+    if body.len > 0 {
+        _sent := write_data(c, body, true, out)?;
+    }
+    return sid;
+}
+
+// Opens a stream and writes its HEADERS frame(s). Follow with `write_data` if `end_stream` is false.
+pub fun write_request_head(
+    c: &!Conn,
+    method: wire.Method,
+    authority: &Slice[u8],
+    path: &Slice[u8],
+    headers: &Slice[wire.Header],
+    end_stream: bool,
+    out: &!VecBuffer[u8]
+) -> u32 ! H2Err {
+    if c.active_stream != 0 {
+        return H2Err.StreamBusy;
+    }
+    if c.next_stream_id > MAX_STREAM_ID {
+        return H2Err.StreamExhausted;
+    }
+    sid := c.next_stream_id;
+    c.next_stream_id = sid + 2;
+    c.active_stream = sid;
+    c.stream_send_window = c.peer_initial_window;
+    c.reply_status = 0;
+    c.in_headers = false;
+    c.headers_received = false;
+    c.end_stream_pending = false;
+    vec.clear[u8](&!c.header_block);
+
+    with arena scratch {
+        hblock := vec.new[u8]();
+        hpack.encode_request(method, authority, path, headers, &!hblock) or (err) {
+            return map_hpack(err);
+        };
+        end_flag: u8 = if end_stream { FLAG_END_STREAM } else { 0 };
+        write_header_frames(out, sid, &hblock, end_flag, c.peer_max_frame)?;
+    }
+    return sid;
+}
+
+// Writes as much of `body` as the current connection & stream send windows allow, returning bytes sent.
+// Sets `END_STREAM` only when all of `body` is sent and `end_stream` is true.
+pub fun write_data(c: &!Conn, body: &Slice[u8], end_stream: bool, out: &!VecBuffer[u8]) -> usize ! H2Err {
+    if c.active_stream == 0 {
+        return H2Err.ProtocolError;
+    }
+    avail := send_window(c);
+    to_send := if body.len < avail { body.len } else { avail };
+    if to_send == 0 && !(body.len == 0 && end_stream) {
+        return 0;
+    }
+    finished := to_send == body.len && end_stream;
+    write_data_frames(out, c.active_stream, body[..to_send], finished, c.peer_max_frame)?;
+    delta := @cast(i64, to_send);
+    c.conn_send_window = c.conn_send_window - delta;
+    c.stream_send_window = c.stream_send_window - delta;
+    return to_send;
+}
+
+// Processes complete HTTP/2 frames from `incoming`, returning bytes consumed and the event.
+// Control responses (`SETTINGS ACK`, `PING ACK`, `WINDOW_UPDATE`) are appended to `out_control`.
+pub type FeedResult struct {
+    consumed: usize;
+    event: Event;
+}
+
+pub fun feed(
+    c: &!Conn,
+    incoming: &Slice[u8],
+    out_control: &!VecBuffer[u8],
+    reply_hdrs_out: &!VecBuffer[u8],
+    reply_body_out: &!VecBuffer[u8]
+) -> FeedResult ! H2Err {
+    pos: usize = 0;
+    for incoming.len - pos >= 9 {
+        flen := read_u24_be(incoming, pos);
+        ftype := incoming[pos + 3];
+        flags := incoming[pos + 4];
+        sid := bytes.read_u32_be(incoming, pos + 5) & 0x7fffffff;
+        // Enforce locally advertised receive frame limit (16,384 B), independent of peer_max_frame.
+        if flen > DEFAULT_MAX_FRAME {
+            return H2Err.ProtocolError;
+        }
+        if incoming.len - pos < 9 + flen {
+            break;
+        }
+        payload := incoming[pos + 9..pos + 9 + flen];
+        pos = pos + 9 + flen;
+        ev := handle_frame(c, ftype, flags, sid, payload, out_control, reply_hdrs_out, reply_body_out)?;
+        match ev {
+            Event.ResponseDone(code) -> {
+                return FeedResult { consumed = pos, event = Event.ResponseDone(code) };
+            }
+            Event.NeedMore -> {}
+        }
+    }
+    return FeedResult { consumed = pos, event = Event.NeedMore };
+}
+
+fun handle_frame(
+    c: &!Conn,
+    ftype: u8,
+    flags: u8,
+    sid: u32,
+    payload: &Slice[u8],
+    out_control: &!VecBuffer[u8],
+    reply_hdrs_out: &!VecBuffer[u8],
+    reply_body_out: &!VecBuffer[u8]
+) -> Event ! H2Err {
+    if c.in_headers && ftype != FRAME_CONTINUATION {
+        return H2Err.ProtocolError;
+    }
+    if ftype == FRAME_SETTINGS { return handle_settings(c, flags, payload, out_control); }
+    if ftype == FRAME_PING { return handle_ping(flags, payload, out_control); }
+    if ftype == FRAME_WINDOW_UPDATE { return handle_window_update(c, sid, payload); }
+    if ftype == FRAME_GOAWAY {
+        if payload.len < 8 { return H2Err.ProtocolError; }
+        c.goaway_last_stream = bytes.read_u32_be(payload, 0) & 0x7fffffff;
+        return H2Err.GoAway;
+    }
+    if ftype == FRAME_RST_STREAM {
+        if payload.len != 4 { return H2Err.ProtocolError; }
+        if sid == c.active_stream {
+            c.rst_error_code = bytes.read_u32_be(payload, 0);
+            c.active_stream = 0;
+            return H2Err.StreamReset;
+        }
+        return Event.NeedMore;
+    }
+    if ftype == FRAME_HEADERS || ftype == FRAME_CONTINUATION {
+        return handle_headers(c, ftype, flags, sid, payload, reply_hdrs_out);
+    }
+    if ftype == FRAME_DATA { return handle_data(c, flags, sid, payload, out_control, reply_body_out); }
+    return Event.NeedMore;
+}
+
+fun handle_settings(c: &!Conn, flags: u8, payload: &Slice[u8], out_control: &!VecBuffer[u8]) -> Event ! H2Err {
+    if (flags & FLAG_ACK) != 0 {
+        if payload.len != 0 { return H2Err.ProtocolError; }
+        return Event.NeedMore;
+    }
+    if payload.len % 6 != 0 { return H2Err.ProtocolError; }
+    i: usize = 0;
+    for i < payload.len {
+        id := (@cast(u16, payload[i]) << 8) | @cast(u16, payload[i + 1]);
+        val := bytes.read_u32_be(payload, i + 2);
+        if id == 4 {
+            if val > @cast(u32, MAX_WINDOW) { return H2Err.FlowControlError; }
+            new_init := @cast(i64, val);
+            delta := new_init - c.peer_initial_window;
+            c.peer_initial_window = new_init;
+            if c.active_stream != 0 {
+                updated := c.stream_send_window + delta;
+                if updated > MAX_WINDOW { return H2Err.FlowControlError; }
+                c.stream_send_window = updated;
+            }
+        } else if id == 5 {
+            usize_val := @cast(usize, val);
+            if usize_val < DEFAULT_MAX_FRAME || usize_val > 16777215 { return H2Err.ProtocolError; }
+            c.peer_max_frame = usize_val;
+        }
+        i = i + 6;
+    }
+    write_frame(out_control, FRAME_SETTINGS, FLAG_ACK, 0, b"")?;
+    return Event.NeedMore;
+}
+
+fun handle_window_update(c: &!Conn, sid: u32, payload: &Slice[u8]) -> Event ! H2Err {
+    if payload.len != 4 { return H2Err.ProtocolError; }
+    inc := @cast(i64, bytes.read_u32_be(payload, 0) & 0x7fffffff);
+    if inc == 0 { return H2Err.ProtocolError; }
+    if sid == 0 {
+        if c.conn_send_window + inc > MAX_WINDOW { return H2Err.FlowControlError; }
+        c.conn_send_window = c.conn_send_window + inc;
+    } else if sid == c.active_stream {
+        if c.stream_send_window + inc > MAX_WINDOW { return H2Err.FlowControlError; }
+        c.stream_send_window = c.stream_send_window + inc;
+    }
+    return Event.NeedMore;
+}
+
+fun handle_ping(flags: u8, payload: &Slice[u8], out_control: &!VecBuffer[u8]) -> Event ! H2Err {
+    if payload.len != 8 {
+        return H2Err.ProtocolError;
+    }
+    if (flags & FLAG_ACK) == 0 {
+        write_frame(out_control, FRAME_PING, FLAG_ACK, 0, payload)?;
+    }
+    return Event.NeedMore;
+}
+
+fun handle_headers(
+    c: &!Conn,
+    ftype: u8,
+    flags: u8,
+    sid: u32,
+    payload: &Slice[u8],
+    reply_hdrs_out: &!VecBuffer[u8]
+) -> Event ! H2Err {
+    if sid != c.active_stream {
+        return Event.NeedMore;
+    }
+    frag := strip_headers_frag(ftype, flags, payload)?;
+    if vec.len[u8](&c.header_block) + frag.len > c.max_head {
+        return H2Err.HeadersTooLarge;
+    }
+    push_raw(&!c.header_block, frag)?;
+    if ftype == FRAME_HEADERS && (flags & FLAG_END_STREAM) != 0 {
+        c.end_stream_pending = true;
+    }
+    if (flags & FLAG_END_HEADERS) == 0 {
+        c.in_headers = true;
+        return Event.NeedMore;
+    }
+    c.in_headers = false;
+    if !c.headers_received {
+        c.reply_status = hpack.decode_response(&c.header_block, c.max_head, reply_hdrs_out) or (err) {
+            return map_hpack(err);
+        };
+        c.headers_received = true;
+    } else {
+        hpack.decode_trailers(&c.header_block, c.max_head, reply_hdrs_out) or (err) {
+            return map_hpack(err);
+        };
+    }
+    vec.clear[u8](&!c.header_block);
+    if c.end_stream_pending {
+        c.active_stream = 0;
+        return Event.ResponseDone(c.reply_status);
+    }
+    return Event.NeedMore;
+}
+
+fun handle_data(
+    c: &!Conn,
+    flags: u8,
+    sid: u32,
+    payload: &Slice[u8],
+    out_control: &!VecBuffer[u8],
+    reply_body_out: &!VecBuffer[u8]
+) -> Event ! H2Err {
+    if sid != c.active_stream {
+        return Event.NeedMore;
+    }
+    data := strip_padding(flags, payload)?;
+    if vec.len[u8](reply_body_out) + data.len > c.max_reply {
+        return H2Err.BodyTooLarge;
+    }
+    push_raw(reply_body_out, data)?;
+    if payload.len > 0 {
+        inc := [u8; 4] { 0, 0, 0, 0 };
+        bytes.write_u32_be(&!inc[..], 0, @cast(u32, payload.len));
+        write_frame(out_control, FRAME_WINDOW_UPDATE, 0, 0, inc[..])?;
+        if (flags & FLAG_END_STREAM) == 0 {
+            write_frame(out_control, FRAME_WINDOW_UPDATE, 0, sid, inc[..])?;
+        }
+    }
+    if (flags & FLAG_END_STREAM) != 0 {
+        c.active_stream = 0;
+        return Event.ResponseDone(c.reply_status);
+    }
+    return Event.NeedMore;
+}
+
+fun strip_headers_frag(ftype: u8, flags: u8, payload: &Slice[u8]) -> &Slice[u8] ! H2Err {
+    if ftype != FRAME_HEADERS {
+        return payload;
+    }
+    s := strip_padding(flags, payload)?;
+    if (flags & FLAG_PRIORITY) != 0 {
+        if s.len < 5 {
+            return H2Err.ProtocolError;
+        }
+        s = s[5..];
+    }
+    return s;
+}
+
+fun strip_padding(flags: u8, payload: &Slice[u8]) -> &Slice[u8] ! H2Err {
+    if (flags & FLAG_PADDED) == 0 {
+        return payload;
+    }
+    if payload.len == 0 {
+        return H2Err.ProtocolError;
+    }
+    pad := @cast(usize, payload[0]);
+    if pad >= payload.len {
+        return H2Err.ProtocolError;
+    }
+    return payload[1..payload.len - pad];
+}
+
+fun write_header_frames(
+    out: &!VecBuffer[u8],
+    sid: u32,
+    hblock: &Slice[u8],
+    end_stream_flag: u8,
+    max_frame: usize
+) -> void ! H2Err {
+    pos: usize = 0;
+    first := true;
+    for pos < hblock.len || first {
+        rem := hblock.len - pos;
+        chunk := if rem > max_frame { max_frame } else { rem };
+        is_last := pos + chunk == hblock.len;
+        ftype := if first { FRAME_HEADERS } else { FRAME_CONTINUATION };
+        flags: u8 = if first { end_stream_flag } else { 0 };
+        if is_last {
+            flags = flags | FLAG_END_HEADERS;
+        }
+        write_frame(out, ftype, flags, sid, hblock[pos..pos + chunk])?;
+        pos = pos + chunk;
+        first = false;
+    }
+}
+
+fun write_data_frames(
+    out: &!VecBuffer[u8],
+    sid: u32,
+    body: &Slice[u8],
+    end_stream: bool,
+    max_frame: usize
+) -> void ! H2Err {
+    if body.len == 0 && end_stream {
+        write_frame(out, FRAME_DATA, FLAG_END_STREAM, sid, b"")?;
+        return;
+    }
+    pos: usize = 0;
+    for pos < body.len {
+        rem := body.len - pos;
+        chunk := if rem > max_frame { max_frame } else { rem };
+        flags: u8 = if end_stream && pos + chunk == body.len { FLAG_END_STREAM } else { 0 };
+        write_frame(out, FRAME_DATA, flags, sid, body[pos..pos + chunk])?;
+        pos = pos + chunk;
+    }
+}
+
+pub fun write_frame(out: &!VecBuffer[u8], ftype: u8, flags: u8, sid: u32, payload: &Slice[u8]) -> void ! H2Err {
+    hdr := [u8; 9] {
+        @cast(u8, (payload.len >> 16) & 0xff),
+        @cast(u8, (payload.len >> 8) & 0xff),
+        @cast(u8, payload.len & 0xff),
+        ftype,
+        flags,
+        @cast(u8, (sid >> 24) & 0x7f),
+        @cast(u8, (sid >> 16) & 0xff),
+        @cast(u8, (sid >> 8) & 0xff),
+        @cast(u8, sid & 0xff),
+    };
+    push_raw(out, hdr[..])?;
+    if payload.len > 0 {
+        push_raw(out, payload)?;
+    }
+}
+
+fun read_u24_be(s: &Slice[u8], at: usize) -> usize {
+    return (@cast(usize, s[at]) << 16) | (@cast(usize, s[at + 1]) << 8) | @cast(usize, s[at + 2]);
+}
+
+fun map_hpack(err: hpack.HpackErr) -> H2Err {
+    match err {
+        hpack.HpackErr.UnsupportedDynamicTable -> { return H2Err.UnsupportedDynamicTable; }
+        hpack.HpackErr.HeadersTooLarge -> { return H2Err.HeadersTooLarge; }
+        hpack.HpackErr.OutOfMemory -> { return H2Err.OutOfMemory; }
+        hpack.HpackErr.Malformed -> { return H2Err.ProtocolError; }
+    }
+}
+
+fun push_raw(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! H2Err {
+    vec.extend[u8](out, s) or (_e) { return H2Err.OutOfMemory; };
+}

@@ -1,0 +1,170 @@
+import generated "check/ast_generate"
+import _lowering "check/lowering"
+import expansion "check/expansion"
+import bytes "std/bytes"
+import chunked "std/chunked"
+import tables "tables"
+import diag "diagnostics/diagnostic"
+import lookup "check/lookup"
+import slots "check/slots"
+import ctype "check/properties"
+
+fun handle[L: Lowering](c: &!Checker, expr: usize, kind: usize, span: Span) -> usize ! Fail {
+    frame := c.stage.expansion or {
+        return diag.fail(c.pending, diag.at(DiagCode.AstOutside, span));
+    };
+    syntax := c.syntax_nodes or {
+        return diag.fail(c.pending, diag.at(DiagCode.AstOutside, span));
+    };
+    pool := syntax.nodes;
+    val := Lowering.constant[L](c, expr, none, span)?;
+    if val.ty.kind != TypeKind.Struct {
+        return diag.fail(c.pending, diag.at(DiagCode.AstEscape, span));
+    }
+    sd := c.struct_defs[val.ty.id];
+    name := tables.ast_expr_id();
+    if kind == 1 {
+        name = tables.ast_binding_id();
+    }
+    if sd.is_tuple || !bytes.same[u8](slots.span_text(c, sd.name), name) || !lookup.module_has_path(
+        c,
+        c.struct_decls[sd.decl].module_id,
+        tables.ast_module()
+    ) {
+        return diag.fail(c.pending, diag.at(DiagCode.AstEscape, span));
+    }
+    id := expansion.validate(frame, pool.len, val.scalar, kind) or {
+        return diag.fail(c.pending, diag.at(DiagCode.AstEscape, span));
+    };
+    return id - 1;
+}
+
+// A tree of generated literals has no caller provenance. Once it includes
+// source nodes, a rebind must belong to at least one of those arguments.
+fun accepts_owner(pool: &VecBuffer[SyntaxNode], id: usize, owner: usize) -> ?bool {
+    n := pool[id];
+    if !n.generated {
+        return n.owner == owner;
+    }
+    if n.left == 0 {
+        return none;
+    }
+    left := accepts_owner(pool, n.left - 1, owner);
+    if n.tag != 9 {
+        return left;
+    }
+    right := accepts_owner(pool, n.right - 1, owner);
+    if a := left {
+        if b := right {
+            return a || b;
+        }
+        return a;
+    }
+    return right;
+}
+
+fun bind[L: Lowering](c: &!Checker, at: usize, root: usize, span: Span) -> void ! Fail {
+    id := handle[L](c, c.arg_ids[at], 1, span)?;
+    syntax := c.syntax_nodes or {
+        return diag.fail(c.pending, diag.at(DiagCode.AstOutside, span));
+    };
+    pool := syntax.nodes;
+    source := pool[id];
+    if valid := accepts_owner(pool, root, source.owner) {
+        if !valid {
+            return diag.fail(c.pending, diag.at(DiagCode.AstRebind, span));
+        }
+    }
+    if source.tag != 11 || source.rebind is Some {
+        return diag.fail(c.pending, diag.at(DiagCode.AstRebind, span));
+    }
+    if chunked.at[Expr](c.exprs, c.arg_ids[at + 1]) is Var(target) {
+        idx := lookup.find_local(c, target) or {
+            return diag.fail(c.pending, diag.at(DiagCode.AstRebind, target));
+        };
+        if !ctype.types_match(c, c.meta_types[source.type_id - 1], c.locals[idx].ty) {
+            return diag.fail(c.pending, diag.at(DiagCode.AstRebind, target));
+        }
+        source.rebind = target;
+        pool[id] = source;
+    }
+}
+
+fun restore(c: &!Checker, module_id: usize, pool: &!VecBuffer[SyntaxNode]) {
+    c.current_mod = module_id;
+    for i in 0..pool.len {
+        n := pool[i];
+        if n.tag != 11 {
+            continue;
+        }
+        n.rebind = none;
+        pool[i] = n;
+    }
+}
+
+fun reference(c: &!Checker, pool: &!VecBuffer[SyntaxNode], n: SyntaxNode) -> void ! Fail {
+    if n.tag == 0 && n.left == 0 && chunked.at[Expr](c.exprs, n.expr) is Try {
+        return diag.fail(c.pending, diag.at(DiagCode.AstControl, n.span));
+    }
+    if n.tag == 6 && n.op != 0 {
+        local := pool[n.binding - 1];
+        if local.hidden is Some {
+            local.captured = true;
+            pool[n.binding - 1] = local;
+        }
+    }
+    if n.tag == 6 && pool[n.binding - 1].rebind is None {
+        return diag.fail(c.pending, diag.at(DiagCode.AstInvisible, n.name));
+    }
+}
+
+fun validate(c: &!Checker, pool: &!VecBuffer[SyntaxNode], id: usize) -> void ! Fail {
+    n := pool[id];
+    if !n.generated {
+        start := id + 1 - n.size;
+        for i in start..(id + 1) {
+            child := pool[i];
+            if child.tag == 6 && child.binding > start && pool[child.binding - 1].tag == 11 {
+                continue;
+            }
+            reference(c, pool, child)?;
+        }
+        return;
+    }
+    if n.left > 0 {
+        validate(c, pool, n.left - 1)?;
+    }
+    if n.tag == 9 {
+        validate(c, pool, n.right - 1)?;
+    }
+}
+
+pub fun lower[L: Lowering](c: &!Checker, call: CallExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    frame := c.stage.expansion or {
+        return diag.fail(c.pending, diag.at(DiagCode.AstOutside, call.span));
+    };
+    syntax := c.syntax_nodes or {
+        return diag.fail(c.pending, diag.at(DiagCode.AstOutside, call.span));
+    };
+    pool := syntax.nodes;
+    id := handle[L](c, c.arg_ids[call.args_start], 0, call.span)?;
+    n := pool[id];
+    module_id := c.current_mod;
+    defer restore(c, module_id, pool);
+    if n.size > 65536 - frame.occurrences {
+        return diag.fail(c.pending, diag.at(DiagCode.AstBudget, call.span));
+    }
+    frame.occurrences = frame.occurrences + n.size;
+    stage := c.stage;
+    stage.expansion = frame;
+    c.stage = stage;
+    i := call.args_start + 1;
+    for i < call.args_start + call.args_len {
+        bind[L](c, i, id, call.span)?;
+        i = i + 2;
+    }
+    validate(c, pool, id)?;
+    expr := generated.materialize(c, pool, id)?;
+    c.current_mod = frame.caller_mod;
+    return Lowering.expression[L](c, expr, expected);
+}

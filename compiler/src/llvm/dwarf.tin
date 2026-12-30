@@ -1,0 +1,273 @@
+// DWARF 4 debug metadata emission for LLVM IR (docs/COMPILER.md).
+//
+// Metadata ID layout:
+//   !0               branch_weights (emitted by llvm/data)
+//   !1               !DICompileUnit
+//   !2, !3           Dwarf Version (4), Debug Info Version (3)
+//   !4, !5           !DISubroutineType, empty node !{}
+//   !6 ..            one !DIFile per SourceFile (or one <unknown> file)
+//   !<sp_base> ..    one !DISubprogram per MirFun
+//   !<loc_base> ..   deduplicated !DILocation nodes
+import _cmp "std/cmp"
+import hash "std/hash"
+import map "std/map"
+import vec "std/vec"
+import t "llvm/text"
+import loc "diagnostics/sites"
+import _span "span"
+import _diag "diagnostics/diagnostic"
+import _mir "mir"
+
+// Packed 8-byte key: `(fun_idx << 32) | (line << 12) | col`.
+pub type LocKey struct {
+    bits: usize;
+}
+
+impl Hash for LocKey {
+    @inline
+    fun hash(v: Self) -> usize {
+        return hash.mix(v.bits);
+    }
+}
+
+impl Eq for LocKey {
+    @inline
+    fun eq(a: Self, b: Self) -> bool {
+        return a.bits == b.bits;
+    }
+}
+
+pub type DwarfState struct {
+    source: &Slice[u8];
+    ix: &!LineIndex;
+    file_count: usize;
+    fun_count: usize;
+    locs: &!VecBuffer[LocKey];
+    loc_index: &!Map[LocKey, u32];
+    last_fun: usize;
+    last_start: usize;
+    last_md: usize;
+    has_last: bool;
+    optimized: bool;
+    alloc_failed: bool;
+}
+
+fun file_slots(file_count: usize) -> usize {
+    if file_count == 0 {
+        return 1;
+    }
+    return file_count;
+}
+
+fun sp_base(file_count: usize) -> usize {
+    return file_slots(file_count) + 6;
+}
+
+fun loc_base(file_count: usize, fun_count: usize) -> usize {
+    return sp_base(file_count) + fun_count;
+}
+
+pub fun put_sp(o: &!VecBuffer[u8], dw: &DwarfState, fun_idx: usize) {
+    t.put_n(o, b" !dbg !", sp_base(dw.file_count) + fun_idx);
+}
+
+fun pack_span(source: &Slice[u8], ix: &!LineIndex, span: Span) -> usize {
+    if source.len == 0 {
+        return 0;
+    }
+    start := span.start;
+    if start >= source.len {
+        start = source.len - 1;
+    }
+    return loc.pack(source, ix, start);
+}
+
+pub fun put_dbg(o: &!VecBuffer[u8], dw: &!DwarfState, fun_idx: usize, span: Span) {
+    if dw.has_last && dw.last_fun == fun_idx && dw.last_start == span.start {
+        t.put_n(o, b", !dbg !", dw.last_md);
+        return;
+    }
+    packed := pack_span(dw.source, dw.ix, span);
+    k := LocKey {
+        bits = (fun_idx << 32) | (packed & 0xffffffff),
+    };
+    base := loc_base(dw.file_count, dw.fun_count);
+    if existing := map.get[LocKey, u32](dw.loc_index, k) {
+        md := base + @cast(usize, existing);
+        dw.has_last = true;
+        dw.last_fun = fun_idx;
+        dw.last_start = span.start;
+        dw.last_md = md;
+        t.put_n(o, b", !dbg !", md);
+        return;
+    }
+    idx := dw.locs.len;
+    if idx > 0xffffffff {
+        dw.alloc_failed = true;
+        return;
+    }
+    vec.push[LocKey](dw.locs, k) or (err) {
+        dw.alloc_failed = true;
+        return;
+    };
+    _prev := map.insert[LocKey, u32](dw.loc_index, k, @cast(u32, idx)) or (err) {
+        dw.alloc_failed = true;
+        return;
+    };
+    md := base + idx;
+    dw.has_last = true;
+    dw.last_fun = fun_idx;
+    dw.last_start = span.start;
+    dw.last_md = md;
+    t.put_n(o, b", !dbg !", md);
+}
+
+fun emit_header(o: &!VecBuffer[u8], optimized: bool) {
+    t.ln(o, b"!llvm.dbg.cu = !{!1}");
+    t.ln(o, b"!llvm.module.flags = !{!2, !3}");
+    t.put(o, b"!1 = distinct !DICompileUnit(language: DW_LANG_C99, file: !6, producer: ");
+    t.quoted(o, b"tinfold");
+    if optimized {
+        t.put(o, b", isOptimized: true");
+    } else {
+        t.put(o, b", isOptimized: false");
+    }
+    // Without the profiling flag, LLVM drops the entries of functions with no
+    // inlined calls everywhere but on Darwin, and traces lose their names.
+    t.ln(o, b", runtimeVersion: 0, emissionKind: LineTablesOnly, debugInfoForProfiling: true, nameTableKind: None)");
+    t.put(o, b"!2 = !{i32 7, !");
+    t.quoted(o, b"Dwarf Version");
+    t.ln(o, b", i32 4}");
+    t.put(o, b"!3 = !{i32 2, !");
+    t.quoted(o, b"Debug Info Version");
+    t.ln(o, b", i32 3}");
+    t.ln(o, b"!4 = !DISubroutineType(types: !5)");
+    t.ln(o, b"!5 = !{}");
+}
+
+fun emit_files(o: &!VecBuffer[u8], files: &Slice[SourceFile], paths: &Slice[u8]) {
+    if files.len == 0 {
+        t.put(o, b"!6 = !DIFile(filename: ");
+        t.md_string(o, b"<unknown>");
+        t.put(o, b", directory: ");
+        t.quoted(o, b".");
+        t.ln(o, b")");
+        return;
+    }
+    for i in 0..files.len {
+        p := files[i].path;
+        t.put_n(o, b"!", i + 6);
+        t.put(o, b" = !DIFile(filename: ");
+        t.md_string(o, paths[p.start..p.end]);
+        t.put(o, b", directory: ");
+        t.quoted(o, b".");
+        t.ln(o, b")");
+    }
+}
+
+fun emit_subprograms_filtered(
+    o: &!VecBuffer[u8],
+    dw: &!DwarfState,
+    funs: &Slice[MirFun],
+    fun_names: &Slice[Span],
+    live: &Slice[usize],
+    cgu_of: &Slice[usize],
+    inline_copy: &Slice[u8],
+    cgu_id: usize,
+    filter: bool
+) {
+    slots := file_slots(dw.file_count);
+    base := sp_base(dw.file_count);
+    for fi in 0..dw.fun_count {
+        if filter {
+            in_cgu := live[fi] != 0 && cgu_of[fi] == cgu_id;
+            in_inline := fi < inline_copy.len && inline_copy[fi] != 0;
+            if !in_cgu && !in_inline {
+                continue;
+            }
+        }
+        n := fun_names[fi];
+        packed := pack_span(dw.source, dw.ix, n);
+        file_idx := packed >> 32;
+        if file_idx >= slots {
+            file_idx = 0;
+        }
+        line := (packed >> 12) & 1048575;
+        if line == 0 {
+            line = 1;
+        }
+        file_md := file_idx + 6;
+        t.put_n(o, b"!", base + fi);
+        t.put(o, b" = distinct !DISubprogram(name: ");
+        encl := funs[fi].enclosing_name;
+        if encl.end > encl.start && encl.end <= dw.source.len {
+            t.md_string_suffixed(o, dw.source[encl.start..encl.end], b"/closure");
+        } else {
+            if n.end > n.start && n.end <= dw.source.len {
+                t.md_string(o, dw.source[n.start..n.end]);
+            } else {
+                t.md_string(o, b"<anon>");
+            }
+        }
+        t.put_n(o, b", scope: !", file_md);
+        t.put_n(o, b", file: !", file_md);
+        t.put_n(o, b", line: ", line);
+        t.put_n(o, b", type: !4, scopeLine: ", line);
+        if dw.optimized {
+            t.put(o, b", spFlags: DISPFlagLocalToUnit | DISPFlagDefinition | DISPFlagOptimized");
+        } else {
+            t.put(o, b", spFlags: DISPFlagLocalToUnit | DISPFlagDefinition");
+        }
+        t.ln(o, b", unit: !1, retainedNodes: !5)");
+    }
+}
+
+fun emit_locations(o: &!VecBuffer[u8], dw: &DwarfState) {
+    sbase := sp_base(dw.file_count);
+    lbase := loc_base(dw.file_count, dw.fun_count);
+    for i in 0..dw.locs.len {
+        bits := dw.locs[i].bits;
+        fun_idx := bits >> 32;
+        line := (bits >> 12) & 1048575;
+        col := bits & 4095;
+        t.put_n(o, b"!", lbase + i);
+        t.put_n(o, b" = !DILocation(line: ", line);
+        t.put_n(o, b", column: ", col);
+        t.put_n(o, b", scope: !", sbase + fun_idx);
+        t.ln(o, b")");
+    }
+}
+
+pub fun emit_metadata(
+    o: &!VecBuffer[u8],
+    dw: &!DwarfState,
+    files: &Slice[SourceFile],
+    paths: &Slice[u8],
+    funs: &Slice[MirFun],
+    fun_names: &Slice[Span]
+) {
+    emit_header(o, dw.optimized);
+    emit_files(o, files, paths);
+    empty := &Slice[usize] {};
+    empty_u8 := &Slice[u8] {};
+    emit_subprograms_filtered(o, dw, funs, fun_names, empty, empty, empty_u8, 0, false);
+    emit_locations(o, dw);
+}
+
+pub fun emit_metadata_cgu(
+    o: &!VecBuffer[u8],
+    dw: &!DwarfState,
+    files: &Slice[SourceFile],
+    paths: &Slice[u8],
+    funs: &Slice[MirFun],
+    fun_names: &Slice[Span],
+    live: &Slice[usize],
+    cgu_of: &Slice[usize],
+    inline_copy: &Slice[u8],
+    cgu_id: usize
+) {
+    emit_header(o, dw.optimized);
+    emit_files(o, files, paths);
+    emit_subprograms_filtered(o, dw, funs, fun_names, live, cgu_of, inline_copy, cgu_id, true);
+    emit_locations(o, dw);
+}

@@ -1,0 +1,554 @@
+// Writes to bytes a live `&str` borrows (E0484, docs/MEMORY.md §5). In-place
+// writes keep a slice valid, but they can break UTF-8, move a character
+// boundary, or change a stored map key under a text view.
+import bitset "std/bitset"
+import diag "diagnostics/diagnostic"
+import facts "borrow/facts"
+import flow "borrow/flow"
+import handles "borrow/handles"
+import mir "mir"
+import textfacts "borrow/summary/text"
+import borroweffects "borrow/effects"
+import borrowcontext "borrow/context"
+import closurecalls "borrow/closure_calls"
+import origins "borrow/regions"
+import lent "borrow/lent"
+import pointers "borrow/pointers"
+import scoped "borrow/scoped"
+import textdiag "borrow/textdiag"
+import textwalk "borrow/text_walk"
+
+// Working sets for one function.
+pub type TextWork struct {
+    // Check only this text, stored for the caller, and not what is live.
+    stored: ?StoredText;
+    views: &Slice[usize];
+    call_live: &!Slice[usize];
+    followed: &!Slice[usize];
+    search: TextSearch;
+}
+
+fun clear_set(set: &!Slice[usize]) {
+    for i in 0..set.len {
+        set[i] = 0;
+    }
+}
+
+// Adds `slot` to `set`; false when it was already there.
+fun visit(set: &!Slice[usize], slot: usize) -> bool {
+    if ((set[slot / 64] >> (slot % 64)) & 1) != 0 {
+        return false;
+    }
+    flow.bit_set(set, 0, slot);
+    return true;
+}
+
+// What a walk begins at: the live views, a holder of text, or an argument that a
+// callee reads as text.
+type TextStart enum {
+    Views;
+    Holder;
+    Argument;
+}
+
+// What a write is checked against: the views live at `base`, or the argument
+// a callee reads as text while it writes through another one.
+type Readers struct {
+    live: &!Slice[usize];
+    base: usize;
+    views: &Slice[usize];
+    stored: ?StoredText;
+    followed: &!Slice[usize];
+    search: TextSearch;
+    // A direct write may go through a borrow loaded from what holds it.
+    through: bool;
+    arg: ?usize;
+    // The written argument is `arg` itself. Its write goes through region `via`
+    // of slot `holder`, and any other borrow in `arg` may be the one it reads.
+    // A callable's captures are found from any slot, so it leaves `holder` out.
+    same: bool;
+    holder: ?usize;
+    via: usize;
+    // The write goes to another field than the one that `arg` points to.
+    apart: bool;
+}
+
+// Whether step `at` of the walk from the written argument is the borrow that the
+// write goes through.
+fun is_written_path(f: &!BorrowFn, readers: Readers, at: usize) -> bool {
+    if !readers.same {
+        return false;
+    }
+    step := step_at(readers, at, false);
+    r := facts.without_held(step.region);
+    if holder := readers.holder {
+        return step.slot == holder && facts.without_word(r) == facts.without_word(readers.via);
+    }
+    search := readers.search;
+    return origins.same_target(r, readers.via) && textwalk.is_single(f, search.walk, at);
+}
+
+// Whether step `at` of a walk from an argument names what `effect` writes, and
+// isn't the borrow that is written through.
+fun argument_hits(f: &!BorrowFn, effect: Invalidated, readers: Readers, at: usize) -> bool {
+    step := step_at(readers, at, false);
+    if !borroweffects.intersects(facts.without_held(step.region), &effect) || is_written_path(f, readers, at) {
+        return false;
+    }
+    if facts.reg_held(step.region) != 0 {
+        return !textwalk.is_copied_up(f, step.slot, step.region);
+    }
+    arg := readers.arg or {
+        return true;
+    };
+    return !readers.apart || !textwalk.is_whole(f, arg, step.slot);
+}
+
+// Whether `slot` is a `&!str` that this write goes through or was cut from.
+fun keeps_text(f: &!BorrowFn, readers: Readers, slot: usize) -> bool {
+    written := readers.holder or {
+        return false;
+    };
+    return handles.keeps_text(f.program, f.function, slot, written);
+}
+
+// Walks from the live views, unless the last walk did so for the same write.
+// Whether a slot borrows what is written doesn't depend on the view that leads to
+// it, so the views share one walk.
+fun follow_views(f: &!BorrowFn, readers: Readers, skip: usize) {
+    search := readers.search;
+    walk := search.view_walk;
+    if !textwalk.begin(walk, f.function.slots_len, readers.holder or facts.no_slot()) {
+        return;
+    }
+    for word in 0..readers.views.len {
+        bits := readers.live[readers.base + word] & readers.views[word];
+        for bits != 0 {
+            slot := word * 64 + bitset.ctz(bits);
+            bits = bits & (bits - 1);
+            if slot != skip && !keeps_text(f, readers, slot) && textwalk.visit(walk, slot) {
+                textwalk.follow_holder(f, walk, slot, slot);
+            }
+        }
+    }
+}
+
+// Walks from `start`, an argument or stored text, unless the last walk did.
+fun follow_start(f: &!BorrowFn, search: TextSearch, start: usize, from: TextStart) {
+    walk := search.walk;
+    if !textwalk.begin(walk, f.function.slots_len, start) {
+        return;
+    }
+    _new := textwalk.visit(walk, start);
+    if from is Argument {
+        textwalk.follow_argument(f, walk, start, start);
+    } else {
+        textwalk.follow_holder(f, walk, start, start);
+    }
+}
+
+// Fails at the first step of a walk that borrows what `effect` writes, as the
+// borrows were at `pc`. The walk began at the live views or at an argument.
+fun check_steps(f: &!BorrowFn, point: BorrowPoint, pc: usize, effect: Invalidated, readers: Readers, from: TextStart) -> void ! Fail {
+    then := point;
+    then.pc = pc;
+    from_views := from is Views;
+    next := first_step(f, readers, effect, from_views)?;
+    for next != 0 {
+        at := next - 1;
+        step := step_at(readers, at, from_views);
+        next = step.next;
+        hits := false;
+        if from is Argument {
+            hits = argument_hits(f, effect, readers, at);
+        } else {
+            hits = borroweffects.intersects(step.region, &effect);
+        }
+        if hits && borrowcontext.reaches_origin(f, effect.root, effect.param, step.slot, then)? {
+            return diag.fail(f.program.pending, textdiag.write_diag(f, point, effect.root, step.view, step.slot)?);
+        }
+    }
+}
+
+fun first_step(f: &!BorrowFn, readers: Readers, effect: Invalidated, from_views: bool) -> usize ! Fail {
+    search := readers.search;
+    if search.view_walk.failed || search.walk.failed {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    }
+    if from_views {
+        return textwalk.first_step(f, search.view_walk, effect);
+    }
+    return textwalk.first_step(f, search.walk, effect);
+}
+
+fun step_at(readers: Readers, at: usize, from_views: bool) -> TextStep {
+    search := readers.search;
+    walk := search.walk;
+    if from_views {
+        walk = search.view_walk;
+    }
+    steps := &walk.steps;
+    return steps[at];
+}
+
+// Checks one written place against its readers.
+fun check_place(f: &!BorrowFn, point: BorrowPoint, effect: Invalidated, readers: Readers) -> void ! Fail {
+    if arg := readers.arg {
+        follow_start(f, readers.search, arg, TextStart.Argument);
+        return check_steps(f, point, point.pc, effect, readers, TextStart.Argument);
+    }
+    if text := readers.stored {
+        // What stored text borrows is what it did then.
+        if !text.bytes && !textwalk.may_borrow(f, readers.search.borrowed, effect) {
+            return;
+        }
+        from := TextStart.Holder;
+        if text.bytes {
+            from = TextStart.Argument;
+        }
+        follow_start(f, readers.search, text.slot, from);
+        return check_steps(f, point, text.pc, effect, readers, from);
+    }
+    if !textwalk.may_borrow(f, readers.search.borrowed, effect) {
+        return;
+    }
+    follow_views(f, readers, effect.skip);
+    return check_steps(f, point, point.pc, effect, readers, TextStart.Views);
+}
+
+fun strings_in_use(readers: Readers, pc: usize) -> LiveText {
+    whole := readers.arg;
+    if text := readers.stored {
+        whole = text.slot;
+    }
+    return lent.live_text(readers.live, readers.base, pc, whole);
+}
+
+// Whether a write through slot `effect.root` can reach bytes behind its region
+// `r` that text may borrow.
+fun follows(f: &!BorrowFn, pc: usize, readers: Readers, effect: Invalidated, r: usize) -> bool {
+    if facts.reg_held(r) == 0 {
+        return !spares_target(f, effect.root, r, strings_in_use(readers, pc));
+    }
+    if facts.reg_excl(r) == 0 {
+        return false;
+    }
+    if effect.exact {
+        return readers.through;
+    }
+    return !textwalk.is_copied_up(f, effect.root, r);
+}
+
+// Whether region `r` of slot `pointer` is a local that a write only reaches
+// next to the text, through a pointer to another field.
+fun spares_target(f: &!BorrowFn, pointer: usize, r: usize, text: LiveText) -> bool {
+    target := textwalk.named_local(f, r) or {
+        return false;
+    };
+    if facts.reg_depth(r) != 0 {
+        return false;
+    }
+    return lent.pointer_spares(f.program, f.function, f.summaries, pointer, target, text);
+}
+
+// Whether capture `r` of the closure in `callable` leads to another field of
+// local `root` than the argument that is read.
+fun writes_apart(f: &!BorrowFn, readers: Readers, callable: usize, r: usize, root: usize) -> bool {
+    arg := readers.arg or {
+        return false;
+    };
+    return closurecalls.is_apart(f, arg, root, closurecalls.capture_source(f, callable, r));
+}
+
+// Whether a write through borrow `r`, if a closure captured it, was already
+// checked for this reader. The closures that an argument leads to often captured
+// the same ones.
+fun was_checked(f: &!BorrowFn, readers: Readers, captured: bool, r: usize) -> bool ! Fail {
+    if !captured || readers.apart {
+        return false;
+    }
+    row := readers.arg or f.function.slots_len;
+    if readers.same {
+        row = row + f.function.slots_len + 1;
+    }
+    search := readers.search;
+    checked := search.checked;
+    is_new := textwalk.add_checked(checked, row, r);
+    if checked.failed {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    }
+    return !is_new;
+}
+
+// What a write through region `r` of a pointer changes. None for an allocator.
+fun written_target(f: &!BorrowFn, effect: Invalidated, r: usize, captured: bool) -> ?Invalidated {
+    target := r;
+    if captured {
+        target = facts.with_local_field(r, 0);
+    }
+    mapped := borroweffects.map_pointer_effect(f, &effect, target)?;
+    if borrowcontext.is_allocator(f, r, mapped.root) {
+        return none;
+    }
+    return mapped;
+}
+
+// Checks a write through the pointer in slot `effect.root`. A callee can also
+// write through the `&!` borrows stored in what the pointer reaches, but not
+// through the shared borrows next to them.
+fun check_pointer(f: &!BorrowFn, point: BorrowPoint, effect: Invalidated, readers: Readers) -> void ! Fail {
+    exclusive := !effect.exact && borrowcontext.has_exclusive(f, effect.root);
+    captured := exclusive && mir.unpack_slot(f.program.slots[f.function.slots_start + effect.root]).has_closure;
+    readers.holder = effect.root;
+    if captured {
+        readers.holder = none;
+    }
+    cur := facts.row_head(f.regions.table, effect.root);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if exclusive && facts.reg_excl(r) == 0 {
+            continue;
+        }
+        if !captured && !follows(f, point.pc, readers, effect, r) {
+            continue;
+        }
+        r = facts.without_held(r);
+        mapped := written_target(f, effect, r, captured) or {
+            continue;
+        };
+        readers.via = r;
+        readers.apart = captured && writes_apart(f, readers, effect.root, r, mapped.root);
+        if was_checked(f, readers, captured, r)? {
+            continue;
+        }
+        check_place(f, point, mapped, readers)?;
+        if effect.exact || !facts.is_local(r) || !visit(readers.followed, mapped.root) {
+            continue;
+        }
+        if mir.unpack_slot(f.program.slots[f.function.slots_start + mapped.root]).is_mut_borrow {
+            inner := effect;
+            inner.root = mapped.root;
+            check_pointer(f, point, inner, readers)?;
+        }
+    }
+}
+
+fun written(f: &!BorrowFn, offset: usize) -> Invalidated {
+    return Invalidated {
+        relation = 0,
+        root = borrowcontext.point_slot(f, offset),
+        param = none,
+        field = 0,
+        depth = 0,
+        exact = true,
+        skip = facts.no_slot(),
+        kind = InvalOp.Call,
+        reason = 0,
+    };
+}
+
+// Whether slot `slot` holds a callable that captured a `&!`. Calling it writes
+// through that borrow, and any callee it is passed to may call it.
+fun captures_writer(f: &!BorrowFn, slot: usize) -> bool {
+    return mir.unpack_slot(f.program.slots[f.function.slots_start + slot]).has_closure && borrowcontext.has_exclusive(
+        f,
+        slot
+    );
+}
+
+fun callee_writes(f: &!BorrowFn, inst: MirInst, i: usize, slot: usize) -> bool {
+    if captures_writer(f, slot) {
+        return true;
+    }
+    if inst.op == MirOp.Call && inst.callee < f.program.funs.len && i < 64 {
+        return textfacts.reaches_bytes(f.summaries, inst.callee, i);
+    }
+    return mir.unpack_slot(f.program.slots[f.function.slots_start + slot]).is_mut_borrow || facts.indirect_arg_writes(
+        f.program.slots,
+        f.function,
+        inst,
+        i,
+        slot
+    );
+}
+
+// Whether the callee may use text from argument `viewed` while it changes what
+// argument `changed`, in slot `slot`, reaches. Which writes a captured `&!`
+// makes is not summarized.
+fun may_overlap(f: &!BorrowFn, inst: MirInst, viewed: usize, changed: usize, slot: usize) -> bool {
+    if !textfacts.is_viewed(f.summaries, inst, viewed) {
+        return false;
+    }
+    return captures_writer(f, slot) || textfacts.views_while_writing(f.summaries, inst, viewed, changed);
+}
+
+fun check_reading_args(f: &!BorrowFn, point: BorrowPoint, effect: Invalidated, readers: Readers, written_arg: usize) -> void ! Fail {
+    for i in 0..point.inst.args_len {
+        arg := borrowcontext.arg_slot(f, point.inst, i);
+        if arg >= f.function.slots_len || !may_overlap(f, point.inst, i, written_arg, effect.root) {
+            continue;
+        }
+        readers.arg = arg;
+        readers.same = i == written_arg;
+        clear_set(readers.followed);
+        flow.bit_set(readers.followed, 0, effect.root);
+        check_pointer(f, point, effect, readers)?;
+    }
+}
+
+// Marks an argument and the locals it points to. The temporary for `&!p` does
+// not record that `p` holds text, but the callee can read `p` through it.
+fun mark_readable(f: &!BorrowFn, live: &!Slice[usize], slot: usize) {
+    flow.bit_set(live, 0, slot);
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        cur = node.next;
+        if inner := textwalk.named_local(f, node.val) {
+            flow.bit_set(live, 0, inner);
+        }
+    }
+}
+
+// Collects in `readable` the slots that may be read after the callee writes
+// through argument `written`: those live after the call, and the arguments the
+// callee reads as text then. That can be `written` itself, which may hold text
+// next to a `&!` to its bytes.
+fun mark_readers(f: &!BorrowFn, point: BorrowPoint, written: usize, readable: &!Slice[usize], live: &!Slice[usize]) {
+    for word in 0..readable.len {
+        readable[word] = live[point.pc * readable.len + word];
+    }
+    for j in 0..point.inst.args_len {
+        arg := borrowcontext.arg_slot(f, point.inst, j);
+        if arg >= f.function.slots_len {
+            continue;
+        }
+        if textfacts.reads_while_writing(f.program, &!f.function, f.summaries, point.inst, j, written) {
+            mark_readable(f, readable, arg);
+        }
+    }
+}
+
+// Checks what a callee writes through slot `root`, reached from argument `i`.
+fun check_written(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    root: usize,
+    i: usize,
+    live: &!Slice[usize],
+    work: TextWork,
+    views: &Slice[usize]
+) -> void ! Fail {
+    effect := written(f, 0);
+    effect.root = root;
+    effect.exact = false;
+    if point.inst.dst_width > 0 {
+        effect.skip = borrowcontext.point_slot(f, point.inst.dst_off);
+    }
+    readers := Readers {
+        live = work.call_live,
+        base = 0,
+        views,
+        stored = work.stored,
+        followed = work.followed,
+        search = work.search,
+        through = false,
+        arg = none,
+        same = false,
+        holder = none,
+        via = 0,
+        apart = false,
+    };
+    mark_readers(f, point, i, work.call_live, live);
+    clear_set(work.followed);
+    flow.bit_set(work.followed, 0, root);
+    check_pointer(f, point, effect, readers)?;
+    if _text := work.stored {
+        return;
+    }
+    check_reading_args(f, point, effect, readers, i)?;
+}
+
+// Checks the callables in the locals that argument `i`, in slot `arg`, points to.
+fun check_captures(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    arg: usize,
+    i: usize,
+    live: &!Slice[usize],
+    work: TextWork,
+    views: &Slice[usize]
+) -> void ! Fail {
+    cur := facts.row_head(f.regions.table, arg);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        cur = node.next;
+        inner := textwalk.named_local(f, node.val) or {
+            continue;
+        };
+        if inner != arg && captures_writer(f, inner) {
+            check_written(f, point, inner, i, live, work, views)?;
+        }
+    }
+}
+
+fun check_call(f: &!BorrowFn, point: BorrowPoint, live: &!Slice[usize], work: TextWork, views: &Slice[usize]) -> void ! Fail {
+    inst := point.inst;
+    for i in 0..inst.args_len {
+        arg := borrowcontext.arg_slot(f, inst, i);
+        if arg >= f.function.slots_len {
+            continue;
+        }
+        // Which views may be read depends on the argument that is written.
+        textwalk.forget_views(work.search);
+        if callee_writes(f, inst, i, arg) {
+            check_written(f, point, arg, i, live, work, views)?;
+        }
+        check_captures(f, point, arg, i, live, work, views)?;
+    }
+}
+
+pub fun check_write(f: &!BorrowFn, point: BorrowPoint, live: &!Slice[usize], work: TextWork, views: &Slice[usize]) -> void ! Fail {
+    inst := point.inst;
+    textwalk.forget(work.search);
+    if inst.op is Call | CallIndirect {
+        check_call(f, point, live, work, views)?;
+        return;
+    }
+    readers := Readers {
+        live,
+        base = point.pc * views.len,
+        views,
+        stored = work.stored,
+        followed = work.followed,
+        search = work.search,
+        through = false,
+        arg = none,
+        same = false,
+        holder = none,
+        via = 0,
+        apart = false,
+    };
+    if pointer := pointers.written_pointer(inst) {
+        effect := written(f, pointer);
+        if effect.root < f.function.slots_len {
+            readers.through = pointers.stores_through(f.program, f.function, inst);
+            check_pointer(f, point, effect, readers)?;
+        }
+        return;
+    }
+    if scoped.is_direct_write_op(inst.op) && inst.dst_width > 0 {
+        effect := written(f, inst.dst_off);
+        if effect.root < f.function.slots_len && lent.writes_lent(
+            f.program,
+            f.function,
+            f.summaries,
+            inst,
+            strings_in_use(readers, point.pc)
+        ) {
+            check_place(f, point, effect, readers)?;
+        }
+    }
+}

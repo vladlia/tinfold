@@ -1,0 +1,829 @@
+import flow_sites "driver/flow_sites"
+// High-level IDE analysis entrypoints: Tier-1 syntax, Tier-2 semantic+borrow+lint, and formatting.
+import tables "tables"
+import arenas "arena_sizes"
+import ast "syntax/ast"
+import chunked "std/chunked"
+import borrow "borrow/check"
+import callscope "check/callscope"
+import check "check/lower"
+import checkcache "check/cache"
+import diag "diagnostics/diagnostic"
+import dropflags "mir/drop_flags"
+import driverreport "driver/report"
+import fmtsrc "format/source"
+import ide_index "ide/index"
+import ide_rec "ide/record"
+import ide_resolve "ide/resolve"
+import ide_scope "ide/scope"
+import ide_syntax "ide/syntax"
+import ide_variants "ide/variants"
+import lint "lint/analyze"
+import mir "mir"
+import ops "mir/ops"
+import miropt "mir/optimize"
+import _module_model "driver/module_model"
+import importrules "driver/import_rules"
+import moduleload "driver/modules"
+import _namespaces "check/namespaces"
+import _parsecursor "syntax/cursor"
+import rootpaths "driver/paths"
+import ide_project "ide/project"
+import _span "span"
+import symbols "symbols"
+import _token "syntax/token"
+import vec "std/vec"
+
+// How much an analysis checks once it knows what each name means.
+pub type AnalysisDepth enum {
+    Names;
+    Borrows;
+    Lint;
+}
+
+pub type AnalyzeOptions struct {
+    path: &Slice[u8];
+    source_root: &Slice[u8];
+    lib_root: &Slice[u8];
+    // `TINFOLD_HOME`, or empty for the directory that holds `lib_root`.
+    home: &Slice[u8];
+    extra_root_bytes: &Slice[u8];
+    extra_roots: &Slice[Span];
+    // Modules by the logical name of their file, as ranges of `extra_root_bytes`.
+    named: &Slice[NamedModule];
+    // What the modules of the program can import.
+    rules: ImportRules;
+    overlay: ?&SourceOverlay;
+    depth: AnalysisDepth;
+    allow_missing_main: bool;
+}
+
+pub fun format_buffer(source: &Slice[u8], t: Tables, pending: &!Pending) -> VecBuffer[u8] ! Fail {
+    return fmtsrc.format_source(source, t, pending);
+}
+
+pub fun analyze_syntax(path: &Slice[u8], source: &Slice[u8], t: Tables) -> IdeIndex<out> {
+    return ide_syntax.analyze_syntax_impl(path, source, t, true)<out>;
+}
+
+pub fun analyze_syntax_diags(path: &Slice[u8], source: &Slice[u8], t: Tables) -> IdeIndex<out> {
+    return ide_syntax.analyze_syntax_impl(path, source, t, false)<out>;
+}
+
+fun push_file_physical(
+    roots: SourceRoots,
+    rel: &Slice[u8],
+    origin: ModuleOrigin,
+    t: Tables,
+    overlay: ?&SourceOverlay,
+    out: &!VecBuffer[u8]
+) {
+    ext := t.names.source_ext;
+    stem := importrules.stem(rel, t);
+    library_only := origin != ModuleOrigin.Program;
+    if _r := rootpaths.resolve_with_overlay(roots, stem, library_only, t, overlay, out) {
+        return;
+    }
+    root := roots.program;
+    if origin != ModuleOrigin.Program {
+        root = roots.library;
+    }
+    suffix := ext;
+    if stem.len < rel.len {
+        suffix = b"";
+    }
+    rootpaths.join(root, rel, suffix, out) or (err) {
+        return;
+    };
+}
+
+fun register_ide_files(
+    idx: &!IdeIndex,
+    opts: AnalyzeOptions,
+    roots: SourceRoots,
+    files: &Slice[SourceFile],
+    loaded: &Slice[LoadedMod],
+    imports: &Slice[ImportDecl],
+    mod_paths: &Slice[u8],
+    mod_is_std: &Slice[bool],
+    t: Tables
+) {
+    phys := vec.with_cap[u8](rootpaths.capacity()) or (err) {
+        return;
+    };
+    entry: &Slice[u8] = b"";
+    for i in 0..files.len {
+        sf := files[i];
+        if i == 0 {
+            rel := opts.path;
+            if loaded.len > 0 {
+                lp := loaded[0].path;
+                rel = mod_paths[lp.start..lp.end];
+            }
+            is_std := mod_is_std.len > 0 && mod_is_std[0];
+            entry = importrules.stem(rel, t);
+            _id := ide_index.add_file(idx, opts.path, rel, sf.base, sf.len, is_std);
+        } else {
+            vec.clear[u8](&!phys);
+            rel: &Slice[u8] = b"";
+            origin := ModuleOrigin.Program;
+            if i < loaded.len {
+                lp := loaded[i].path;
+                rel = mod_paths[lp.start..lp.end];
+                origin = loaded[i].origin;
+            }
+            push_file_physical(roots, rel, origin, t, opts.overlay, &!phys);
+            is_std := i < mod_is_std.len && mod_is_std[i];
+            id := ide_index.add_file(idx, &phys, rel, sf.base, sf.len, is_std);
+            if !importrules.shows(opts.rules, entry, importrules.stem(rel, t), imports, i) {
+                ide_index.hide_file(idx, id);
+            }
+        }
+    }
+}
+
+fun push_unique_diag(out: &!VecBuffer[Diagnostic], d: Diagnostic) {
+    for i in 0..out.len {
+        e := out[i];
+        if e.code == d.code && e.span.start == d.span.start && e.span.end == d.span.end {
+            return;
+        }
+    }
+    vec.push[Diagnostic](out, d) or (err) {
+        return;
+    };
+}
+
+fun add_fun_names_ide(c: &!Checker, fun_names: &!VecBuffer[Span]) -> void ! AllocErr {
+    for i in 0..c.out_funs.len {
+        name := diag.none_span();
+        if i < c.sigs.len {
+            name = c.sigs[i].name;
+        }
+        vec.push[Span](fun_names, name)?;
+    }
+}
+
+fun run_check_phase(c: &!Checker) -> bool {
+    _prog := check.check(c) or (_err) {
+        if c.errors.len == 0 {
+            push_unique_diag(c.errors, c.pending.diag);
+        }
+        return false;
+    };
+    return true;
+}
+
+fun run_callscope_phase(c: &!Checker, fun_names: &!VecBuffer[Span]) -> bool {
+    add_fun_names_ide(c, fun_names) or (_err) {
+        return false;
+    };
+    callscope.check(c) or (_err) {
+        push_unique_diag(c.errors, c.pending.diag);
+        return false;
+    };
+    return true;
+}
+
+fun run_borrow_checks(
+    source: &Slice[u8],
+    names: &!VecBuffer[u8],
+    errors: &!VecBuffer[Diagnostic],
+    pending: &!Pending,
+    fun_names: &Slice[Span],
+    t: Tables,
+    mir_funs: &Slice[MirFun],
+    mir_slots: &Slice[SlotCell],
+    mir_params: &Slice[MirPlace],
+    mir_insts: &Slice[MirCell],
+    mir_call_args: &Slice[MirPlace],
+    mir_spans: &Slice[Span]
+) {
+    borrow_input := BorrowProgram {
+        funs = mir_funs,
+        slots = mir_slots,
+        params = mir_params,
+        insts = mir_insts,
+        call_args = mir_call_args,
+        spans = mir_spans,
+        source = source,
+        fun_names = fun_names,
+        builtins = t.builtins,
+        pending = pending,
+    };
+    borrow.check_program(borrow_input, names, errors) or (_err) {
+        push_unique_diag(errors, pending.diag);
+        return;
+    };
+}
+
+fun run_borrow_and_lint(
+    idx: &!IdeIndex,
+    all_sources: &Slice[u8],
+    names: &!VecBuffer[u8],
+    errors: &!VecBuffer[Diagnostic],
+    pending: &!Pending,
+    fun_names: &Slice[Span],
+    source: &Slice[u8],
+    opts: AnalyzeOptions,
+    t: Tables,
+    check_ok: bool,
+    has_syn_errs: bool,
+    mir_funs: &Slice[MirFun],
+    mir_slots: &Slice[SlotCell],
+    mir_params: &Slice[MirPlace],
+    mir_insts: &Slice[MirCell],
+    mir_call_args: &Slice[MirPlace],
+    mir_spans: &Slice[Span]
+) {
+    if check_ok && !has_syn_errs && opts.depth != AnalysisDepth.Names {
+        run_borrow_checks(
+            all_sources,
+            names,
+            errors,
+            pending,
+            fun_names,
+            t,
+            mir_funs,
+            mir_slots,
+            mir_params,
+            mir_insts,
+            mir_call_args,
+            mir_spans
+        );
+    }
+    if opts.depth == AnalysisDepth.Lint && !has_syn_errs {
+        lint_diags := vec.with_cap[Diagnostic](t.limits.diags) or (_err) {
+            return;
+        };
+        lint_pending := diag.new_pending();
+        cfg := lint.default_config();
+        _trunc := lint.lint_source(opts.path, source, cfg, t, &!lint_diags, &!lint_pending) or (_err) {
+            return;
+        };
+        entry_base: usize = 0;
+        if ide_index.files_len(idx) > 0 {
+            entry_base = ide_index.get_file(idx, 0).base;
+        }
+        if entry_base > 0 {
+            for i in 0..lint_diags.len {
+                lint_diags[i] = diag.shifted(lint_diags[i], entry_base);
+            }
+            ide_rec.record_diagnostics(idx, all_sources, b"", &lint_diags);
+        } else {
+            ide_rec.record_diagnostics(idx, source, b"", &lint_diags);
+        }
+    }
+}
+
+// Tier-2 full module load + type/ownership/borrow + optional lint + IdeIndex.
+// lint-allow: max-lines, max-cc
+pub fun analyze_semantic(source: &Slice[u8], opts: AnalyzeOptions, t: Tables) -> IdeIndex<out> {
+    idx := ide_index.new()<out>;
+    with arena mir_arena(arenas.scaled(source.len, 32, 512 * 1024)) {
+        all_sources := vec.with_cap[u8](source.len + 4096)<mir_arena> or (_err) {
+            return idx;
+        };
+        arena := vec.new[u8]()<mir_arena>;
+        warnings := vec.new[Diagnostic]();
+        diags := vec.new[Diagnostic]()<mir_arena>;
+        syn_errs := vec.new[Diagnostic]()<mir_arena>;
+        pending := diag.new_pending();
+        mir_funs := vec.new[MirFun]()<mir_arena>;
+        mir_slots := vec.new[SlotCell]()<mir_arena>;
+        mir_params := vec.new[MirPlace]()<mir_arena>;
+        mir_insts := vec.new[MirCell]()<mir_arena>;
+        flow_origins := vec.new[FlowOrigin]()<mir_arena>;
+        mir_spans := vec.new[Span]()<mir_arena>;
+        mir_call_args := vec.new[MirPlace]()<mir_arena>;
+        fun_names := vec.new[Span]()<mir_arena>;
+        vec.extend[u8](&!all_sources, source) or (_err) {
+            return idx;
+        };
+        check_ok := true;
+        with arena ast_arena(arenas.scaled(source.len, 32, 512 * 1024)) {
+            paths := vec.new[u8]()<ast_arena>;
+            files := vec.new[SourceFile]()<ast_arena>;
+            r := Report {
+                all = &!all_sources,
+                arena = &!arena,
+                paths = &!paths,
+                files = &!files,
+                diags = &!diags,
+                truncated = false,
+                color = false,
+                to = none,
+                capture_warnings = false,
+            };
+            if !driverreport.add_file(&!paths, &!files, 0, source.len, opts.path, false) {
+                return idx;
+            }
+            prog_root := opts.source_root;
+            if prog_root.len == 0 {
+                pe := rootpaths.parent_end(opts.path);
+                prog_root = opts.path[0..pe];
+            }
+            lib_buf := vec.with_cap[u8](rootpaths.capacity())<ast_arena> or (_err) {
+                return idx;
+            };
+            lib_root := opts.lib_root;
+            if lib_root.len == 0 {
+                if rootpaths.library(t, &!lib_buf) {
+                    lib_root = &lib_buf;
+                }
+            }
+            extra := opts.extra_root_bytes;
+            problem: ?Diagnostic = none;
+            project := ide_project.load(opts.path, prog_root, opts.home, lib_root, &!arena, &!problem);
+            if d := problem {
+                push_unique_diag(&!diags, d);
+            }
+            roots := rootpaths.view(prog_root, extra, opts.extra_roots, opts.named, opts.rules, lib_root);
+            roots.libs = &project.libs;
+            roots.lib_deps = &project.lib_deps;
+            roots.lib_text = &project.text;
+            entry_is_compiler := rootpaths.compiler_sources(prog_root, t);
+            exprs := chunked.init[Expr](11)<ast_arena> or (_err) {
+                return idx;
+            };
+            arg_ids := vec.new[usize]()<ast_arena>;
+            field_inits := vec.new[FieldInit]()<ast_arena>;
+            params := vec.new[ParamDecl]()<ast_arena>;
+            stmts := chunked.init[Stmt](11)<ast_arena> or (_err) {
+                return idx;
+            };
+            match_arms := vec.new[MatchArm]()<ast_arena>;
+            funs := vec.new[FunDecl]()<ast_arena>;
+            flows := vec.new[FlowDecl]()<ast_arena>;
+            flow_rels := vec.new[FlowRelDecl]()<ast_arena>;
+            flow_indexes := vec.new[FlowIndexDecl]()<ast_arena>;
+            flow_rules := vec.new[FlowRuleDecl]()<ast_arena>;
+            flow_body := vec.new[FlowBodyItem]()<ast_arena>;
+            flow_cols := vec.new[Span]()<ast_arena>;
+            flow_args := vec.new[FlowArg]()<ast_arena>;
+            enum_variants := vec.new[EnumVariantDecl]()<ast_arena>;
+            enums := vec.new[EnumDecl]()<ast_arena>;
+            struct_fields := vec.new[FieldDecl]()<ast_arena>;
+            structs := vec.new[StructDecl]()<ast_arena>;
+            error_variants := vec.new[Span]()<ast_arena>;
+            asm_pieces := vec.new[AsmPiece]()<ast_arena>;
+            errors := vec.new[ErrorDecl]()<ast_arena>;
+            imports := vec.new[ImportDecl]()<ast_arena>;
+            aliases := vec.new[AliasDecl]()<ast_arena>;
+            fun_type_decls := vec.new[FunTypeDecl]()<ast_arena>;
+            type_refs := vec.new[TypeRef]()<ast_arena>;
+            decl_param_names := vec.new[Span]()<ast_arena>;
+            decl_param_targets := vec.new[Span]()<ast_arena>;
+            decl_param_const := vec.new[bool]()<ast_arena>;
+            tparam_bounds := vec.new[TypeParamBound]()<ast_arena>;
+            trait_assocs := vec.new[TraitAssocDecl]()<ast_arena>;
+            trait_funs := vec.new[TraitFunDecl]()<ast_arena>;
+            trait_decls := vec.new[TraitDecl]()<ast_arena>;
+            impl_assocs := vec.new[ImplAssocDecl]()<ast_arena>;
+            impl_funs := vec.new[FunDecl]()<ast_arena>;
+            impl_decls := vec.new[ImplDecl]()<ast_arena>;
+            type_aliases := vec.new[TypeAliasDecl]()<ast_arena>;
+            const_decls := vec.new[ConstDecl]()<ast_arena>;
+            traits := TraitAst {
+                tparam_bounds = &!tparam_bounds,
+                trait_assocs = &!trait_assocs,
+                trait_funs = &!trait_funs,
+                trait_decls = &!trait_decls,
+                impl_assocs = &!impl_assocs,
+                impl_funs = &!impl_funs,
+                impl_decls = &!impl_decls,
+                type_aliases = &!type_aliases,
+                const_decls = &!const_decls,
+            };
+            mod_is_std := vec.new[bool]()<ast_arena>;
+            mod_internals := vec.new[Span]()<ast_arena>;
+            prog_ast := ast.empty_ast();
+            scratch_ast := ast.empty_ast();
+            expr_ranges := vec.new[Span]()<ast_arena>;
+            pending_fields := vec.new[FieldDecl]();
+            parser_template := Parser {
+                pending_fields = &!pending_fields,
+                flow_origins = &!flow_origins,
+                module_id = 0,
+                source = b"",
+                names = t.names,
+                tokens = [],
+                pos = 0,
+                format_roles = none,
+                allow_struct_lit = true,
+                exprs = &!exprs,
+                expr_ranges = &!expr_ranges,
+                arg_ids = &!arg_ids,
+                field_inits = &!field_inits,
+                params = &!params,
+                stmts = &!stmts,
+                match_arms = &!match_arms,
+                funs = &!funs,
+                flows = &!flows,
+                flow_rels = &!flow_rels,
+                flow_indexes = &!flow_indexes,
+                flow_rules = &!flow_rules,
+                flow_body = &!flow_body,
+                flow_cols = &!flow_cols,
+                flow_args = &!flow_args,
+                enum_variants = &!enum_variants,
+                enums = &!enums,
+                struct_fields = &!struct_fields,
+                structs = &!structs,
+                error_variants = &!error_variants,
+                asm_pieces = &!asm_pieces,
+                errors = &!errors,
+                imports = &!imports,
+                aliases = &!aliases,
+                fun_types = &!fun_type_decls,
+                type_refs = &!type_refs,
+                decl_param_names = &!decl_param_names,
+                decl_param_targets = &!decl_param_targets,
+                decl_param_const = &!decl_param_const,
+                traits = traits,
+                prog = &!scratch_ast,
+                pending = &!pending,
+                alloc_failed = false,
+                recover = true,
+                skip_bodies = false,
+                syntax_errors = &!syn_errs,
+                suppress_errors = false,
+            };
+            moduleload.parse_source(&!parser_template, source, &!all_sources, 0, 0, &!prog_ast, t) or (_err) {
+                if pending.diag.code == DiagCode.LexUnterminatedLiteral {
+                    Drop.drop(idx);
+                    return analyze_syntax(opts.path, source, t)<out>;
+                }
+                _f0 := ide_index.add_file(&!idx, opts.path, opts.path, 0, source.len, false);
+                push_unique_diag(&!syn_errs, pending.diag);
+                ide_rec.record_diagnostics(&!idx, &all_sources, &arena, &syn_errs);
+                return idx;
+            };
+            entry_is_std := lib_root.len > 0 && rootpaths.under(opts.path, lib_root);
+            vec.push[bool](&!mod_is_std, entry_is_std) or (_err) {
+                return idx;
+            };
+            vec.push[Span](&!mod_internals, prog_ast.internals_span) or (_err) {
+                return idx;
+            };
+            entry_rel := ide_scope.entry_relative(opts.path, prog_root, lib_root, entry_is_std);
+            if lib_root.len > 0 {
+                if prog_ast.has_lexeme_literal {
+                    moduleload.add_core_import(&!all_sources, &!imports, t.names.meta_module) or (_err) {
+                        return idx;
+                    };
+                }
+                core := tables.core_modules(t.names);
+                for i in 0..core.len {
+                    if entry_is_std && ide_scope.is_module_rel(entry_rel, core[i], t.names.source_ext) {
+                        continue;
+                    }
+                    moduleload.add_core_import(&!all_sources, &!imports, core[i]) or (_err) {
+                        return idx;
+                    };
+                }
+            }
+            loaded := vec.new[LoadedMod]()<ast_arena>;
+            module_paths := vec.new[u8]()<ast_arena>;
+            entry_origin := ModuleOrigin.Program;
+            if entry_is_std {
+                entry_origin = ModuleOrigin.Standard;
+            }
+            moduleload.remember(&!module_paths, &!loaded, entry_rel, entry_origin, 0, entry_is_compiler) or (_err) {
+                return idx;
+            };
+            graph := ModuleGraph {
+                paths = &!module_paths,
+                loaded = &!loaded,
+                is_std = &!mod_is_std,
+                internals = &!mod_internals,
+            };
+            load_ok := true;
+            moduleload.load_imports_with_overlay(&!parser_template, roots, graph, opts.overlay, &!r, t) or (_err) {
+                load_ok = false;
+                push_unique_diag(&!diags, pending.diag);
+                register_ide_files(&!idx, opts, roots, &files, &loaded, &imports, &module_paths, &mod_is_std, t);
+                ide_syntax.index_all_ast(&!idx, &all_sources, &!parser_template);
+                ide_rec.record_diagnostics(&!idx, &all_sources, &arena, &syn_errs);
+                ide_rec.record_diagnostics(&!idx, &all_sources, &arena, &diags);
+                return idx;
+            };
+            if !load_ok {
+                return idx;
+            }
+            register_ide_files(&!idx, opts, roots, &files, &loaded, &imports, &module_paths, &mod_is_std, t);
+            ide_syntax.index_all_ast(&!idx, &all_sources, &!parser_template);
+            moduleload.check_cycles(&imports, loaded.len, &!arena, &paths, &files, &!pending) or (_err) {
+                push_unique_diag(&!diags, pending.diag);
+                ide_rec.record_diagnostics(&!idx, &all_sources, &arena, &syn_errs);
+                ide_rec.record_diagnostics(&!idx, &all_sources, &arena, &diags);
+                return idx;
+            };
+            expr_count := chunked.len[Expr](&exprs);
+            inst_est := expr_count + expr_count / 3 + 64;
+            slot_est := expr_count / 2 + 64;
+            vec.reserve[MirCell](&!mir_insts, inst_est) or (_err) {
+                return idx;
+            };
+            vec.reserve[Span](&!mir_spans, inst_est) or (_err) {
+                return idx;
+            };
+            vec.reserve[SlotCell](&!mir_slots, slot_est) or (_err) {
+                return idx;
+            };
+            vec.reserve[MirPlace](&!mir_call_args, expr_count / 3 + 64) or (_err) {
+                return idx;
+            };
+            vec.reserve[MirFun](&!mir_funs, funs.len + impl_funs.len + 64) or (_err) {
+                return idx;
+            };
+            enum_vdefs := vec.new[EnumVariantDef]()<ast_arena>;
+            enum_defs := vec.new[EnumDef]()<ast_arena>;
+            struct_fdefs := vec.new[StructFieldDef]()<ast_arena>;
+            struct_defs := vec.new[StructDef]()<ast_arena>;
+            array_defs := vec.new[ArrayDef]()<ast_arena>;
+            error_defs := vec.new[ErrorDef]()<ast_arena>;
+            slices := vec.new[TypeId]()<ast_arena>;
+            buffer_scopes := vec.new[Backing]()<ast_arena>;
+            buffers := vec.new[TypeId]()<ast_arena>;
+            threads := vec.new[TypeId]()<ast_arena>;
+            scoped_threads := vec.new[TypeId]()<ast_arena>;
+            sync_elems := vec.new[TypeId]()<ast_arena>;
+            optional_layouts := vec.new[OptionalLayout]()<ast_arena>;
+            opt_layouts := vec.new[MirOptLayout]()<ast_arena>;
+            optionals := vec.new[TypeId]()<ast_arena>;
+            mut_refs := vec.new[TypeId]()<ast_arena>;
+            refs := vec.new[TypeId]()<ast_arena>;
+            result_defs := vec.new[ResultDef]()<ast_arena>;
+            sigs := vec.new[FunSig]()<ast_arena>;
+            ast_args := vec.new[usize]()<ast_arena>;
+            sig_params := vec.new[TypeId]()<ast_arena>;
+            mono_cache := vec.new[MonoEntry]()<ast_arena>;
+            impl_mono_cache := vec.new[ImplMonoEntry]()<ast_arena>;
+            syms := symbols.new_table(128) or (_err) {
+                return idx;
+            };
+            interned := symbols.new_type_table(64) or (_err) {
+                return idx;
+            };
+            inst_args := vec.new[TypeId]()<ast_arena>;
+            layout_state := vec.new[u8]()<ast_arena>;
+            literal_kind := vec.new[u8]()<ast_arena>;
+            locals := vec.new[LocalSlot]()<ast_arena>;
+            fn_insts := vec.new[MirCell]()<ast_arena>;
+            fn_spans := vec.new[Span]()<ast_arena>;
+            rodata := vec.new[u8]()<ast_arena>;
+            asm_text := vec.new[u8]()<ast_arena>;
+            identities := vec.new[BackingFact]()<ast_arena>;
+            fn_slots := vec.new[SlotCell]()<ast_arena>;
+            fun_types := vec.new[FunTypeDef]()<ast_arena>;
+            defers := vec.new[Deferred]()<ast_arena>;
+            unwind_blocks := vec.new[usize]()<ast_arena>;
+            defer_rungs := vec.new[usize]()<ast_arena>;
+            loops := vec.new[LoopCtx]()<ast_arena>;
+            loop_jumps := vec.new[LoopJump]()<ast_arena>;
+            loop_moves := vec.new[LocalSlot]()<ast_arena>;
+            move_stack := vec.new[LocalSlot]()<ast_arena>;
+            captures := vec.new[Capture]()<ast_arena>;
+            const_state := vec.new[u8]()<ast_arena>;
+            const_vals := vec.new[ConstVal]()<ast_arena>;
+            query_stack := vec.new[QueryEntry]()<ast_arena>;
+            sig_to_fdecl := vec.new[usize]()<ast_arena>;
+            fun_lowered := vec.new[u8]()<ast_arena>;
+            static_bytes := vec.new[u8]()<ast_arena>;
+            static_blobs := vec.new[StaticBlob]()<ast_arena>;
+            static_relocs := vec.new[StaticReloc]()<ast_arena>;
+            pub_spans := vec.new[PublishSpan]()<ast_arena>;
+            pub_plans := vec.new[PublishPlan]()<ast_arena>;
+            lexeme_spans := vec.new[Span]()<ast_arena>;
+            comptime_locals := vec.new[ComptimeLocal]()<ast_arena>;
+            meta_types := vec.new[TypeId]()<ast_arena>;
+            lexeme_blobs := vec.new[LexemeBlob]()<ast_arena>;
+            meta_info_blobs := vec.new[usize]()<ast_arena>;
+            field_bindings := vec.new[FieldBinding]()<ast_arena>;
+            variant_bindings := vec.new[VariantBinding]()<ast_arena>;
+            namespace := ast.namespace_name(prog_ast, &all_sources, t.names.user_root);
+            flow_predicates := vec.new[Span]()<mir_arena>;
+            namespace_files := NamespaceFiles {
+                paths = &module_paths,
+                modules = &loaded,
+                program = namespace,
+                aliases = &aliases,
+                flow_origins = &flow_origins,
+                flow_predicates = &!flow_predicates,
+                flow_generated_start = files[files.len - 1].base + files[files.len - 1].len,
+                flow_decls = &flows,
+                flow_rels = &flow_rels,
+                flow_rules = &flow_rules,
+                flow_args = &flow_args,
+            };
+            cache := checkcache.new(&t, &namespace_files, &mod_is_std)<ast_arena>;
+            c := Checker {
+                t = t,
+                source = &all_sources,
+                exprs = &!exprs,
+                arg_ids = &arg_ids,
+                field_inits = &field_inits,
+                params = &params,
+                stmts = &stmts,
+                match_arms = &match_arms,
+                funs = &funs,
+                enum_variants = &enum_variants,
+                enum_decls = &enums,
+                struct_fields = &struct_fields,
+                struct_decls = &structs,
+                error_variants = &error_variants,
+                asm_pieces = &asm_pieces,
+                error_decls = &errors,
+                imports = &imports,
+                namespace_files = &!namespace_files, cache = &!cache,
+                fun_type_decls = &fun_type_decls,
+                type_refs = &type_refs,
+                decl_param_names = &decl_param_names,
+                decl_param_targets = &decl_param_targets,
+                decl_param_const = &decl_param_const,
+                traits = TraitViews {
+                    tparam_bounds = &tparam_bounds,
+                    trait_assocs = &trait_assocs,
+                    trait_funs = &trait_funs,
+                    trait_decls = &trait_decls,
+                    impl_assocs = &!impl_assocs,
+                    impl_funs = &impl_funs,
+                    impl_decls = &!impl_decls,
+                    type_aliases = &type_aliases,
+                    const_decls = &const_decls,
+                },
+                self_ty = none,
+                active_impl = none,
+                mono_depth = 0,
+                impl_mono_cache = &!impl_mono_cache,
+                syms = &!syms,
+                interned = &!interned,
+                any_tags = 0,
+                alloc_failed = false,
+                inst_args = &!inst_args,
+                layout_state = &!layout_state,
+                literal_kind = &!literal_kind,
+                fun_types = &!fun_types,
+                defers = &!defers,
+                defer_count = 0,
+                fn_defer_base = 0,
+                unwind_blocks = &!unwind_blocks,
+                defer_rungs = &!defer_rungs,
+                unwind_top = 0,
+                in_cleanup = false,
+                no_emit = false,
+                has_ret_slot = false,
+                fn_ret_slot = ops.empty_place(),
+                loops = &!loops,
+                loop_count = 0,
+                fn_loop_base = 0,
+                loop_jumps = &!loop_jumps,
+                jump_count = 0,
+                loop_moves = &!loop_moves, move_stack = &!move_stack,
+                captures = &!captures,
+                loop_move_count = 0,
+                enum_vdefs = &!enum_vdefs,
+                enum_defs = &!enum_defs,
+                struct_fdefs = &!struct_fdefs,
+                struct_defs = &!struct_defs,
+                array_defs = &!array_defs,
+                error_defs = &!error_defs,
+                slices = &!slices,
+                buffer_scopes = &!buffer_scopes,
+                buffers = &!buffers,
+                threads = &!threads,
+                scoped_threads = &!scoped_threads,
+                sync_elems = &!sync_elems,
+                optional_layouts = &!optional_layouts,
+                opt_layouts = &!opt_layouts,
+                optionals = &!optionals,
+                mut_refs = &!mut_refs,
+                refs = &!refs,
+                result_defs = &!result_defs,
+                sigs = &!sigs,
+                ast_args = &!ast_args,
+                sig_params = &!sig_params,
+                mono_cache = &!mono_cache,
+                current_mod = 0,
+                tp = TpFrame {
+                    start = 0,
+                    count = 0,
+                    args = 0,
+                },
+                inferred_return = none,
+                fn_scope = 0,
+                scope_count = 0,
+                locals = &!locals,
+                local_count = 0,
+                rodata = &!rodata,
+                asm_text = &!asm_text,
+                fn_insts = &!fn_insts,
+                before_stmt = BlockRange { start = 0, len = 0 },
+                value_guard = none, index_fact = none,
+                fn_inst_count = 0,
+                fn_slots = &!fn_slots,
+                fn_slot_count = 0,
+                out_slots = &!mir_slots,
+                out_funs = &!mir_funs,
+                out_params = &!mir_params,
+                out_insts = &!mir_insts,
+                out_call_args = &!mir_call_args,
+                frame_size = 0,
+                returned = false,
+                ret_ty = mir.prim(TypeKind.Void),
+                out_place = none,
+                entry_arena = none,
+                local_arena = none,
+                deferred = none,
+                current_fun = CurrentFun.None,
+                closure = none,
+                in_heap_scope = false,
+                in_defer = false,
+                allow_scope_move = false,
+                names = &!arena,
+                errors = &!diags,
+                warnings = &!warnings,
+                pending = &!pending,
+                truncated = false,
+                root_len = source.len,
+                debugger = false,
+                cur_span = diag.none_span(),
+                frame = FrameLayout {
+                    spans = &!fn_spans,
+                    identities = &!identities,
+                    seen = 0,
+                },
+                out_spans = &!mir_spans,
+                mod_is_std = &mod_is_std,
+                mod_internals = &mod_internals,
+                allow_missing_main = opts.allow_missing_main,
+                ide = &!idx,
+                expr_ranges = &expr_ranges,
+                const_state = &!const_state,
+                const_vals = &!const_vals,
+                query_stack = &!query_stack,
+                sig_to_fdecl = &!sig_to_fdecl,
+                fun_lowered = &!fun_lowered,
+                in_comptime = false,
+                comptime_outer_locals = none,
+                comptime_outer_local_count = 0,
+                syntax_nodes = none,
+                static_bytes = &!static_bytes,
+                static_blobs = &!static_blobs,
+                static_relocs = &!static_relocs,
+                pub_spans = &!pub_spans,
+                pub_plans = &!pub_plans,
+                comptime_locals = &!comptime_locals,
+                stage = check.initial_stage(t.limits.comptime_fuel),
+                comptime_unroll_depth = 0,
+                lexeme_blobs = &!lexeme_blobs,
+                lexeme_spans = &!lexeme_spans,
+                meta_types = &!meta_types,
+                meta_info_blobs = &!meta_info_blobs,
+                field_bindings = &!field_bindings,
+                field_binding_base = 0,
+                variant_bindings = &!variant_bindings,
+                variant_binding_base = 0,
+            };
+            check_ok = run_check_phase(&!c);
+            flow_sites.errors(&flow_origins, &!diags, &!pending);
+            flow_sites.sites(&flow_origins, &!mir_spans);
+            ide_resolve.entry_file(&!c);
+            if check_ok {
+                ide_variants.index_payloads(&!c);
+            }
+            if check_ok && syn_errs.len == 0 {
+                miropt.resolve_calls(&mir_funs, &mir_slots, &mir_params, &!mir_insts);
+                check_ok = run_callscope_phase(&!c, &!fun_names);
+            }
+        }
+        if check_ok && syn_errs.len == 0 {
+            if !dropflags.elide(&mir_funs, &!mir_insts, &!mir_slots) {
+                check_ok = false;
+            }
+        }
+        run_borrow_and_lint(
+            &!idx,
+            &all_sources,
+            &!arena,
+            &!diags,
+            &!pending,
+            &fun_names,
+            source,
+            opts,
+            t,
+            check_ok,
+            syn_errs.len > 0,
+            &mir_funs,
+            &mir_slots,
+            &mir_params,
+            &mir_insts,
+            &mir_call_args,
+            &mir_spans
+        );
+        ide_rec.record_diagnostics(&!idx, &all_sources, &arena, &syn_errs);
+        ide_rec.record_diagnostics(&!idx, &all_sources, &arena, &diags);
+    }
+    return idx;
+}

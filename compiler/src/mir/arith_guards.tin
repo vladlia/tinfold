@@ -1,0 +1,615 @@
+// Branch-guarded unsigned arithmetic overflow/underflow proofs for `mir/optimize.tin`.
+import bf "borrow/facts"
+import cells "mir/cells"
+import jumps "mir/jumps"
+import mir "mir"
+
+pub type ArithGuardKind enum[u8] {
+    None = 0;
+    // a_off < b_off (unsigned, width bytes)
+    Lt = 1;
+    // a_off <= b_off (unsigned, width bytes)
+    Le = 2;
+    // a_off >= k (unsigned, width bytes)
+    GeConst = 3;
+    // a_off + k <= b_off (from non-wrapping `b_off - a_off >= k`, width bytes)
+    WindowGe = 4;
+    // a_off < k (unsigned constant, width bytes)
+    LtConst = 5;
+    // SliceLen(a_off) >= k (b_off == 0) or LoadPtr(a_off, 8) >= k (b_off == 1)
+    LenGeConst = 6;
+}
+
+pub type ArithGuard struct {
+    kind: ArithGuardKind;
+    a_off: usize;
+    b_off: usize;
+    k: usize;
+    width: usize;
+    start_pc: usize;
+    end_pc: usize;
+}
+
+pub type ArithGuardSet struct {
+    items: &!Slice[ArithGuard];
+    len: usize;
+}
+
+pub type OptCtx struct {
+    mf: MirFun;
+    slots: &Slice[SlotCell];
+    insts: &!Slice[MirCell];
+    escaped: &Slice[u8];
+    is_const: &Slice[u8];
+    val: &Slice[usize];
+    def_pc: &Slice[usize];
+    jumps: JumpIndex;
+}
+
+pub fun empty(buf: &!Slice[ArithGuard]) -> ArithGuardSet {
+    return ArithGuardSet {
+        items = buf,
+        len = 0,
+    };
+}
+
+fun width_max(w: usize) -> usize {
+    if w == 1 {
+        return 255;
+    }
+    if w == 2 {
+        return 65535;
+    }
+    if w == 4 {
+        return 4294967295;
+    }
+    return 0xffffffffffffffff;
+}
+
+fun const_val(c: &OptCtx, off: usize) -> ?usize {
+    s := bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, off);
+    if s >= c.mf.slots_len || c.is_const[s] == 0 {
+        return none;
+    }
+    if cells.slot_offset(c.slots[c.mf.slots_start + s]) != off {
+        return none;
+    }
+    return c.val[s];
+}
+
+fun is_mutating_cell(c: &OptCtx, cell: MirCell, s: usize) -> bool {
+    if cell.op == MirOp.AddrOf {
+        return bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, @cast(usize, cell.lhs_off)) == s;
+    }
+    if cell.dst_width == 0 || cell.op is Return | SliceStore | StorePtr | BorrowReturn {
+        return false;
+    }
+    return bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, @cast(usize, cell.dst_off)) == s;
+}
+
+pub fun region_limit(c: &OptCtx, start: usize, end: usize, s1: usize, s2: usize, entry_pc: usize) -> usize {
+    lim := end;
+    for pc in start..end {
+        cell := c.insts[c.mf.insts_start + pc];
+        mut1 := s1 < c.mf.slots_len && is_mutating_cell(c, cell, s1);
+        mut2 := s2 < c.mf.slots_len && is_mutating_cell(c, cell, s2);
+        if mut1 || mut2 {
+            lim = pc;
+            break;
+        }
+    }
+    if lim <= start || jumps.has_external_entry(c.jumps, start, lim, entry_pc) {
+        return 0;
+    }
+    return lim;
+}
+
+pub fun sole_branch_target(c: &OptCtx, br_pc: usize, target: usize) -> bool {
+    return jumps.sole_branch_target(c.insts[0..c.insts.len], c.mf.insts_start, c.mf.insts_len, c.jumps, br_pc, target);
+}
+
+pub fun push(gs: &!ArithGuardSet, g: ArithGuard) {
+    if gs.len < 16 {
+        gs.items[gs.len] = g;
+        gs.len = gs.len + 1;
+        return;
+    }
+    for i in 0..15 {
+        gs.items[i] = gs.items[i + 1];
+    }
+    gs.items[15] = g;
+}
+
+pub fun expire(gs: &!ArithGuardSet, pc: usize) {
+    out: usize = 0;
+    for i in 0..gs.len {
+        if pc < gs.items[i].end_pc {
+            if out != i {
+                gs.items[out] = gs.items[i];
+            }
+            out = out + 1;
+        }
+    }
+    gs.len = out;
+}
+
+pub fun invert_cmp(op: BinOp) -> ?BinOp {
+    match op {
+        Lt -> {
+            return BinOp.Ge;
+        }
+        Le -> {
+            return BinOp.Gt;
+        }
+        Gt -> {
+            return BinOp.Le;
+        }
+        Ge -> {
+            return BinOp.Lt;
+        }
+        Eq -> {
+            return BinOp.Ne;
+        }
+        Ne -> {
+            return BinOp.Eq;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+pub fun unmutated_between(c: &OptCtx, from_pc: usize, to_pc: usize, s1: usize, s2: usize) -> bool {
+    if from_pc >= to_pc || to_pc >= c.mf.insts_len {
+        return false;
+    }
+    for pc in (from_pc + 1)..to_pc {
+        cell := c.insts[c.mf.insts_start + pc];
+        if (s1 < c.mf.slots_len && is_mutating_cell(c, cell, s1)) || (
+            s2 < c.mf.slots_len && is_mutating_cell(c, cell, s2)
+        ) {
+            return false;
+        }
+    }
+    return !jumps.has_entry_between(c.jumps, from_pc, to_pc);
+}
+
+fun add_cmp(
+    c: &OptCtx,
+    br_pc: usize,
+    cmp: MirInst,
+    start: usize,
+    end: usize,
+    negated: bool,
+    entry_pc: usize,
+    gs: &!ArithGuardSet
+) {
+    if cmp.op != MirOp.Cmp || cmp.callee != 0 {
+        return;
+    }
+    op := cmp.bin_op;
+    if negated {
+        op = invert_cmp(op) or {
+            return;
+        };
+    }
+    w := cmp.dst_width;
+    lhs := cmp.lhs_off;
+    rhs := cmp.rhs_off;
+    if op == BinOp.Ne {
+        add_ne_zero(c, lhs, rhs, w, start, end, entry_pc, gs);
+        return;
+    }
+    if op is Gt | Ge {
+        if op == BinOp.Gt {
+            op = BinOp.Lt;
+        } else {
+            op = BinOp.Le;
+        }
+        tmp := lhs;
+        lhs = rhs;
+        rhs = tmp;
+    }
+    if op == BinOp.Lt {
+        add_lt(c, lhs, rhs, w, start, end, entry_pc, gs);
+        return;
+    }
+    if op == BinOp.Le {
+        add_le(c, br_pc, lhs, rhs, w, start, end, entry_pc, gs);
+    }
+}
+
+fun add_ne_zero(
+    c: &OptCtx,
+    lhs: usize,
+    rhs: usize,
+    w: usize,
+    start: usize,
+    end: usize,
+    entry_pc: usize,
+    gs: &!ArithGuardSet
+) {
+    target := lhs;
+    if cv := const_val(c, rhs) {
+        if cv != 0 {
+            return;
+        }
+    } else if cv := const_val(c, lhs) {
+        if cv != 0 {
+            return;
+        }
+        target = rhs;
+    } else {
+        return;
+    }
+    ts := bf.slot_of(c.slots, c.mf, target);
+    if ts >= c.mf.slots_len || c.escaped[ts] != 0 {
+        return;
+    }
+    lim := region_limit(c, start, end, ts, c.mf.slots_len, entry_pc);
+    if lim > start {
+        push(
+            gs,
+            ArithGuard {
+                kind = ArithGuardKind.GeConst,
+                a_off = target,
+                b_off = 0,
+                k = 1,
+                width = w,
+                start_pc = start,
+                end_pc = lim,
+            }
+        );
+    }
+}
+
+fun add_lt(c: &OptCtx, lhs: usize, rhs: usize, w: usize, start: usize, end: usize, entry_pc: usize, gs: &!ArithGuardSet) {
+    ls := bf.slot_of(c.slots, c.mf, lhs);
+    rs := bf.slot_of(c.slots, c.mf, rhs);
+    if ls < c.mf.slots_len && rs < c.mf.slots_len && c.escaped[ls] == 0 && c.escaped[rs] == 0 {
+        lim := region_limit(c, start, end, ls, rs, entry_pc);
+        if lim > start {
+            push(
+                gs,
+                ArithGuard {
+                    kind = ArithGuardKind.Lt,
+                    a_off = lhs,
+                    b_off = rhs,
+                    k = 0,
+                    width = w,
+                    start_pc = start,
+                    end_pc = lim,
+                }
+            );
+        }
+    }
+    if cv := const_val(c, rhs) {
+        if ls < c.mf.slots_len && c.escaped[ls] == 0 {
+            lim := region_limit(c, start, end, ls, c.mf.slots_len, entry_pc);
+            if lim > start {
+                push(
+                    gs,
+                    ArithGuard {
+                        kind = ArithGuardKind.LtConst,
+                        a_off = lhs,
+                        b_off = 0,
+                        k = cv,
+                        width = w,
+                        start_pc = start,
+                        end_pc = lim,
+                    }
+                );
+            }
+        }
+    }
+    if cv := const_val(c, lhs) {
+        if cv < width_max(w) && rs < c.mf.slots_len && c.escaped[rs] == 0 {
+            lim := region_limit(c, start, end, rs, c.mf.slots_len, entry_pc);
+            if lim > start {
+                push(
+                    gs,
+                    ArithGuard {
+                        kind = ArithGuardKind.GeConst,
+                        a_off = rhs,
+                        b_off = 0,
+                        k = cv + 1,
+                        width = w,
+                        start_pc = start,
+                        end_pc = lim,
+                    }
+                );
+            }
+        }
+    }
+}
+
+fun add_le(
+    c: &OptCtx,
+    br_pc: usize,
+    lhs: usize,
+    rhs: usize,
+    w: usize,
+    start: usize,
+    end: usize,
+    entry_pc: usize,
+    gs: &!ArithGuardSet
+) {
+    ls := bf.slot_of(c.slots, c.mf, lhs);
+    rs := bf.slot_of(c.slots, c.mf, rhs);
+    if ls < c.mf.slots_len && rs < c.mf.slots_len && c.escaped[ls] == 0 && c.escaped[rs] == 0 {
+        lim := region_limit(c, start, end, ls, rs, entry_pc);
+        if lim > start {
+            push(
+                gs,
+                ArithGuard {
+                    kind = ArithGuardKind.Le,
+                    a_off = lhs,
+                    b_off = rhs,
+                    k = 0,
+                    width = w,
+                    start_pc = start,
+                    end_pc = lim,
+                }
+            );
+        }
+    }
+    if cv := const_val(c, rhs) {
+        if cv < width_max(w) && ls < c.mf.slots_len && c.escaped[ls] == 0 {
+            lim := region_limit(c, start, end, ls, c.mf.slots_len, entry_pc);
+            if lim > start {
+                push(
+                    gs,
+                    ArithGuard {
+                        kind = ArithGuardKind.LtConst,
+                        a_off = lhs,
+                        b_off = 0,
+                        k = cv + 1,
+                        width = w,
+                        start_pc = start,
+                        end_pc = lim,
+                    }
+                );
+            }
+        }
+    }
+    if cv := const_val(c, lhs) {
+        if rs < c.mf.slots_len && c.escaped[rs] == 0 {
+            lim := region_limit(c, start, end, rs, c.mf.slots_len, entry_pc);
+            if lim > start {
+                push(
+                    gs,
+                    ArithGuard {
+                        kind = ArithGuardKind.GeConst,
+                        a_off = rhs,
+                        b_off = 0,
+                        k = cv,
+                        width = w,
+                        start_pc = start,
+                        end_pc = lim,
+                    }
+                );
+            }
+            add_window_ge(c, br_pc, rs, rhs, cv, w, start, end, entry_pc, gs);
+        }
+    }
+}
+
+fun add_window_ge(
+    c: &OptCtx,
+    br_pc: usize,
+    rs: usize,
+    rhs: usize,
+    k: usize,
+    w: usize,
+    start: usize,
+    end: usize,
+    entry_pc: usize,
+    gs: &!ArithGuardSet
+) {
+    d := c.def_pc[rs];
+    if d == 0 || d > c.mf.insts_len || c.escaped[rs] != 0 {
+        return;
+    }
+    sub := mir.unpack(c.insts[c.mf.insts_start + d - 1]);
+    if sub.op != MirOp.Binary || sub.bin_op != BinOp.Sub || sub.callee != 0 || sub.imm == 2 || sub.dst_off != rhs || sub.dst_width != w {
+        return;
+    }
+    l_s := bf.slot_of(c.slots, c.mf, sub.rhs_off);
+    r_s := bf.slot_of(c.slots, c.mf, sub.lhs_off);
+    if l_s >= c.mf.slots_len || r_s >= c.mf.slots_len {
+        return;
+    }
+    if c.escaped[l_s] != 0 || c.escaped[r_s] != 0 {
+        return;
+    }
+    if !unmutated_between(c, d - 1, br_pc, l_s, r_s) {
+        return;
+    }
+    lim := region_limit(c, start, end, l_s, r_s, entry_pc);
+    if lim > start {
+        push(
+            gs,
+            ArithGuard {
+                kind = ArithGuardKind.WindowGe,
+                a_off = sub.rhs_off,
+                b_off = sub.lhs_off,
+                k,
+                width = w,
+                start_pc = start,
+                end_pc = lim,
+            }
+        );
+    }
+}
+
+pub fun on_branch_false(c: &OptCtx, pc: usize, inst: MirInst, gs: &!ArithGuardSet) {
+    if pc == 0 || inst.imm <= pc + 1 || inst.imm > c.mf.insts_len {
+        return;
+    }
+    prev := mir.unpack(c.insts[c.mf.insts_start + pc - 1]);
+    if prev.op == MirOp.Cmp && prev.dst_off == inst.lhs_off {
+        add_cmp(c, pc, prev, pc + 1, inst.imm, false, c.mf.insts_len, gs);
+        if sole_branch_target(c, pc, inst.imm) {
+            add_cmp(c, pc, prev, inst.imm, c.mf.insts_len, true, pc, gs);
+        }
+        return;
+    }
+    if prev.op == MirOp.Copy && prev.dst_off == inst.lhs_off && pc >= 2 {
+        cinst := mir.unpack(c.insts[c.mf.insts_start + pc - 2]);
+        if cinst.op == MirOp.Cmp && cinst.dst_off == prev.lhs_off {
+            add_cmp(c, pc, cinst, pc + 1, inst.imm, false, c.mf.insts_len, gs);
+        }
+    }
+    if sole_branch_target(c, pc, inst.imm) {
+        try_or_early_exit(c, pc, inst, gs);
+    }
+}
+
+fun try_or_early_exit(c: &OptCtx, pc: usize, inst: MirInst, gs: &!ArithGuardSet) {
+    if pc < 4 {
+        return;
+    }
+    scan_start: usize = 0;
+    if pc > 32 {
+        scan_start = pc - 32;
+    }
+    for j in scan_start..pc {
+        br := mir.unpack(c.insts[c.mf.insts_start + j]);
+        if br.op != MirOp.BranchFalse || br.imm != pc || j < 3 {
+            continue;
+        }
+        not_i := mir.unpack(c.insts[c.mf.insts_start + j - 1]);
+        cp_i := mir.unpack(c.insts[c.mf.insts_start + j - 2]);
+        cmp_i := mir.unpack(c.insts[c.mf.insts_start + j - 3]);
+        if not_i.op == MirOp.Not && not_i.dst_off == br.lhs_off && not_i.lhs_off == inst.lhs_off && cp_i.op == MirOp.Copy && cp_i.dst_off == inst.lhs_off && cmp_i.op == MirOp.Cmp && cmp_i.dst_off == cp_i.lhs_off {
+            add_cmp(c, j, cmp_i, inst.imm, c.mf.insts_len, true, pc, gs);
+            return;
+        }
+    }
+}
+
+fun lt_const_bound(gs: &ArithGuardSet, pc: usize, off: usize, w: usize) -> ?usize {
+    for i in 0..gs.len {
+        g := gs.items[i];
+        if g.kind == ArithGuardKind.LtConst && pc >= g.start_pc && pc < g.end_pc && g.a_off == off && g.width == w {
+            return g.k;
+        }
+    }
+    return none;
+}
+
+fun resolve_slot(c: &OptCtx, off: usize) -> usize {
+    for _i in 0..4 {
+        s := bf.slot_of(c.slots, c.mf, off);
+        if s >= c.mf.slots_len || c.escaped[s] != 0 {
+            return off;
+        }
+        d := c.def_pc[s];
+        if d == 0 || d > c.mf.insts_len {
+            return off;
+        }
+        inst := mir.unpack(c.insts[c.mf.insts_start + d - 1]);
+        if inst.op == MirOp.Copy && inst.dst_off == off {
+            src_s := bf.slot_of(c.slots, c.mf, inst.lhs_off);
+            if src_s >= c.mf.slots_len || c.escaped[src_s] != 0 || c.def_pc[src_s] == 0 {
+                return off;
+            }
+            off = inst.lhs_off;
+            continue;
+        }
+        return off;
+    }
+    return off;
+}
+
+fun is_sub_add_safe(c: &OptCtx, pc: usize, lhs: usize, m: usize, w: usize) -> bool {
+    base := resolve_slot(c, lhs);
+    bs := bf.slot_of(c.slots, c.mf, base);
+    if bs >= c.mf.slots_len || c.escaped[bs] != 0 {
+        return false;
+    }
+    d := c.def_pc[bs];
+    if d == 0 || d > c.mf.insts_len || d - 1 >= pc {
+        return false;
+    }
+    sub := mir.unpack(c.insts[c.mf.insts_start + d - 1]);
+    if sub.op != MirOp.Binary || sub.bin_op != BinOp.Sub || sub.callee != 0 || sub.imm == 2 || sub.dst_off != base || sub.dst_width != w {
+        return false;
+    }
+    cv := const_val(c, sub.rhs_off) or {
+        return false;
+    };
+    return m <= cv;
+}
+
+fun guard_allows_add(g: ArithGuard, lhs: usize, rv: ?usize, rhs_lt: ?usize) -> bool {
+    if g.kind == ArithGuardKind.Lt && lhs == g.a_off {
+        if cv := rv {
+            if cv == 1 {
+                return true;
+            }
+        }
+    }
+    if g.kind == ArithGuardKind.WindowGe && lhs == g.a_off {
+        if cv := rv {
+            if cv <= g.k {
+                return true;
+            }
+        }
+        if m := rhs_lt {
+            if m <= g.k {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fun guard_allows_sub(g: ArithGuard, lhs: usize, rhs: usize, rv: ?usize) -> bool {
+    if (g.kind is Lt | Le | WindowGe) && lhs == g.b_off && rhs == g.a_off {
+        return true;
+    }
+    cv := rv or {
+        return false;
+    };
+    if g.kind == ArithGuardKind.Lt && lhs == g.b_off && cv == 1 {
+        return true;
+    }
+    if g.kind == ArithGuardKind.GeConst && lhs == g.a_off && cv <= g.k {
+        return true;
+    }
+    return g.kind == ArithGuardKind.WindowGe && lhs == g.b_off && cv <= g.k;
+}
+
+pub fun is_guarded_arith(c: &OptCtx, pc: usize, inst: MirInst, gs: &ArithGuardSet) -> bool {
+    if inst.callee != 0 {
+        return false;
+    }
+    if !(inst.bin_op is Add | Sub) {
+        return false;
+    }
+    w := inst.dst_width;
+    rv := const_val(c, inst.rhs_off);
+    rhs_lt: ?usize = none;
+    if inst.bin_op == BinOp.Add {
+        rhs_lt = lt_const_bound(gs, pc, inst.rhs_off, w);
+        if m := rhs_lt {
+            if is_sub_add_safe(c, pc, inst.lhs_off, m, w) {
+                return true;
+            }
+        }
+    }
+    for i in 0..gs.len {
+        g := gs.items[i];
+        if pc < g.start_pc || pc >= g.end_pc || g.width != w {
+            continue;
+        }
+        if inst.bin_op == BinOp.Add && guard_allows_add(g, inst.lhs_off, rv, rhs_lt) {
+            return true;
+        }
+        if inst.bin_op == BinOp.Sub && guard_allows_sub(g, inst.lhs_off, inst.rhs_off, rv) {
+            return true;
+        }
+    }
+    return false;
+}

@@ -1,0 +1,212 @@
+module compiler
+
+// Command-line entry point and name table initialization.
+import _rows "tables/rows"
+import env "std/env"
+import fmt "std/fmt"
+import fs "std/fs"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import tables "tables"
+import static_tables "tables/static_data"
+import _map "std/map"
+import driverargs "driver/args"
+import driverreport "driver/report"
+import homecmd "driver/home_cmd"
+import libcmd "driver/lib_cmd"
+import lintdriver "driver/lint"
+import workfiles "driver/cgu_cache"
+import batchcheck "driver/batch_check"
+import compile "driver/compile"
+import fmt_driver "driver/fmt"
+import toolchain "driver/toolchain"
+import namedmodules "driver/named_modules"
+
+comptime if @has_feature("static_maps") {
+    fun main() {
+        run(static_tables.keyword_index(), static_tables.builtin_index());
+    }
+} else {
+    // Only the seed needs to build the two indexes at startup.
+    fun main() {
+        keywords := static_tables.keywords();
+        builtins := static_tables.builtins();
+        keyword_index := tables.new_index(keywords.len) or (err) {
+            return;
+        };
+        tables.index_keywords(keywords, &!keyword_index) or (err) {
+            return;
+        };
+        builtin_index := tables.new_index(builtins.len) or (err) {
+            return;
+        };
+        tables.index_builtins(builtins, &!builtin_index) or (err) {
+            return;
+        };
+        run(&keyword_index, &builtin_index);
+    }
+}
+
+fun run(keyword_index: &Map[&Slice[u8], usize], builtin_index: &Map[&Slice[u8], usize]) {
+    arena := vec.new[u8]();
+    keywords := static_tables.keywords();
+    builtins := static_tables.builtins();
+    names := tables.names();
+    limits := tables.limits();
+    t := Tables {
+        keywords,
+        builtins,
+        keyword_index,
+        builtin_index,
+        prims = static_tables.prims(),
+        errors = static_tables.errors(),
+        panics = static_tables.panics(),
+        commands = static_tables.commands(),
+        flags = static_tables.flags(),
+        search = static_tables.search(),
+        names = &names,
+        limits = &limits,
+    };
+    lists := namedmodules.new_lists();
+    settings := vec.new[u8]();
+    inv := driverargs.parse_args(t, &!lists, &!settings);
+    toolchain.add_environment(&!inv.tools, &!settings) or (_err) {
+        reject(diag.bare(DiagCode.Internal), inv.color, &!settings);
+        return;
+    };
+    if dispatch_non_compile(&!inv, t, &!settings, &!arena, &lists) {
+        return;
+    }
+    problem := diag.new_pending();
+    tool := toolchain.resolve(inv.cmd, &inv.tools, inv.interpret, inv.sandbox, &settings, &!problem) or (_err) {
+        reject(problem.diag, inv.color, &!settings);
+        return;
+    };
+    path := env.arg(inv.path_index) or (err) {
+        env.exit(driverreport.exit_driver());
+        return;
+    };
+    source := fs.read_file(&path) or (err) {
+        report_path(DiagCode.ReadSource, &path, inv.color, &!arena);
+        return;
+    };
+    out_path := vec.with_cap[u8](t.limits.argv_bytes) or (err) {
+        return;
+    };
+    push_argument(&!out_path, inv.out_index);
+    work_dir := vec.new[u8]();
+    if inv.cmd is Run | Build && !inv.interpret {
+        make_work_dir(&!work_dir, &tool, inv.color, &!arena);
+        tool.temp_dir = &work_dir;
+    }
+    imports := namedmodules.options_with_libs(&lists.roots, &lists.modules, &lists.rules, &lists.libs, &settings);
+    status := compile.compile_and_run(
+        &path,
+        &source,
+        &inv,
+        imports,
+        &out_path,
+        driverargs.guest_arg_base(inv.path_index, t),
+        t,
+        &tool
+    );
+    if status != 0 {
+        env.exit(status);
+    }
+}
+
+// Appends the argument at `index`; 0 means that it was not given.
+fun push_argument(out: &!VecBuffer[u8], index: usize) {
+    if index != 0 {
+        text := env.arg(index) or (_err) {
+            return;
+        };
+        fmt.push_slice[u8](out, &text);
+    }
+}
+
+// Creates the directory for this build's files, or reports it and exits.
+fun make_work_dir(path: &!VecBuffer[u8], tool: &Toolchain, color: bool, arena: &!VecBuffer[u8]) {
+    if !workfiles.make_temp_dir(path, tool) {
+        report_path(DiagCode.WriteOutput, &path, color, arena);
+    }
+}
+
+// Reports a diagnostic about a setting, whose text is `settings`.
+fun reject(d: Diagnostic, color: bool, settings: &!VecBuffer[u8]) {
+    driverreport.driver_error(d, settings, color);
+    env.exit(driverreport.exit_driver());
+}
+
+fun check_format_target(inv: &Invocation, settings: &!VecBuffer[u8]) -> bool {
+    problem := diag.new_pending();
+    toolchain.check_target(&inv.tools, &settings, &!problem) or (_err) {
+        reject(problem.diag, inv.color, settings);
+        return false;
+    };
+    return true;
+}
+
+fun dispatch_non_compile(
+    inv: &!Invocation,
+    t: Tables,
+    settings: &!VecBuffer[u8],
+    arena: &!VecBuffer[u8],
+    lists: &ImportLists
+) -> bool {
+    if !inv.ok {
+        driverreport.driver_error(diag.bare(DiagCode.Usage), arena, false);
+        env.exit(driverreport.exit_driver());
+        return true;
+    }
+    status: u8 = 0;
+    match inv.cmd {
+        Run | Check | Build -> {
+            return false;
+        }
+        BatchCheck -> {
+            imports := namedmodules.options_with_libs(
+                &lists.roots,
+                &lists.modules,
+                &lists.rules,
+                &lists.libs,
+                &settings
+            );
+            status = batchcheck.run(inv, t, &settings, imports);
+        }
+        Fmt -> {
+            if !check_format_target(inv, settings) {
+                return true;
+            }
+            status = fmt_driver.run_fmt(inv, t);
+        }
+        Lint -> {
+            if !check_format_target(inv, settings) {
+                return true;
+            }
+            status = lintdriver.run_lint(inv, t);
+        }
+        Home -> {
+            status = homecmd.run_home(inv, t, &settings, arena);
+        }
+        Lib -> {
+            status = libcmd.run_lib(inv, t, &settings, arena);
+        }
+        Test | Eval -> {
+            status = libcmd.delegate_tool(inv, t, &settings, 0, arena);
+        }
+    }
+    if status != 0 {
+        env.exit(status);
+    }
+    return true;
+}
+
+fun report_path(code: DiagCode, path: &Slice[u8], color: bool, arena: &!VecBuffer[u8]) {
+    d := diag.bare(code);
+    start := arena.len;
+    fmt.push_slice[u8](arena, path);
+    d.t = diag.range(start, arena.len);
+    driverreport.driver_error(d, arena, color);
+    env.exit(driverreport.exit_driver());
+}

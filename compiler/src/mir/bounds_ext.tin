@@ -1,0 +1,658 @@
+// Extended MIR bounds proofs: power-of-two mask indexing (`idx = x & (s.len - 1)`)
+// and relational monotone-counter loops (`lt <= i < hi <= s.len`).
+import cells "mir/cells"
+import jumps "mir/jumps"
+import bnd "mir/bounds"
+import mir "mir"
+import pure "mir/pure_ops"
+
+fun is_param_slot(b: &BoundsCtx, s: usize) -> bool {
+    for i in 0..b.function.params_len {
+        p := b.params[b.function.params_start + i];
+        if p.width > 0 && bnd.slot_of(b, p.offset) == s {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun def_pc_of(b: &BoundsCtx, off: usize) -> ?usize {
+    s := bnd.slot_of(b, off);
+    if s >= b.function.slots_len {
+        return none;
+    }
+    index := b.defs[s];
+    if index == 0 || index > b.function.insts_len {
+        return none;
+    }
+    return index - 1;
+}
+
+fun resolve_val(b: &BoundsCtx, off: usize) -> usize {
+    for _i in 0..6 {
+        inst := bnd.definition(b, bnd.slot_of(b, off)) or {
+            return off;
+        };
+        if inst.op == MirOp.Copy && inst.dst_off == off && inst.dst_width == 8 {
+            if _src := bnd.definition(b, bnd.slot_of(b, inst.lhs_off)) {
+                off = inst.lhs_off;
+                continue;
+            }
+            return off;
+        }
+        return off;
+    }
+    return off;
+}
+
+fun resolve_slice(b: &BoundsCtx, off: usize) -> usize {
+    for _i in 0..6 {
+        inst := bnd.definition(b, bnd.slot_of(b, off)) or {
+            return off;
+        };
+        if inst.op == MirOp.Copy && inst.dst_off == off && inst.dst_width == mir.slice_width() {
+            if _src := bnd.definition(b, bnd.slot_of(b, inst.lhs_off)) {
+                off = inst.lhs_off;
+                continue;
+            }
+            return off;
+        }
+        return off;
+    }
+    return off;
+}
+
+fun ptr_root(b: &BoundsCtx, off: usize) -> usize {
+    for _i in 0..6 {
+        inst := bnd.definition(b, bnd.slot_of(b, off)) or {
+            return off;
+        };
+        if inst.dst_off != off || inst.dst_width != 8 {
+            return off;
+        }
+        if inst.op is Copy | PtrOffset {
+            off = inst.lhs_off;
+            continue;
+        }
+        return off;
+    }
+    return off;
+}
+
+// Returns `min_skip > to_pc` if every path from entry (0) to `to_pc` must
+// execute `from_pc`, and no control flow from `>= min_skip` re-enters `< min_skip`.
+pub fun dominates_end(b: &BoundsCtx, from_pc: usize, to_pc: usize) -> ?usize {
+    return jumps.dominates_end(b.jumps, b.function.insts_len, from_pc, to_pc);
+}
+
+fun in_terminal_exit_block(b: &BoundsCtx, pc: usize, access_pc: usize, limit: usize) -> bool {
+    end := limit;
+    if pc < access_pc {
+        end = access_pc;
+    }
+    for k in (pc + 1)..end {
+        cell := b.insts[b.function.insts_start + k];
+        if cell.op is Return | Panic {
+            return true;
+        }
+        if _t := cells.cell_explicit_target(cell) {
+            return false;
+        }
+    }
+    return false;
+}
+
+fun is_distinct_local_addrof(b: &BoundsCtx, root_off: usize, ar: usize) -> bool {
+    r1 := bnd.definition(b, bnd.slot_of(b, root_off)) or {
+        return false;
+    };
+    r2 := bnd.definition(b, bnd.slot_of(b, ar)) or {
+        return false;
+    };
+    return r1.op == MirOp.AddrOf && r2.op == MirOp.AddrOf && r1.dst_off == root_off && r2.dst_off == ar && r1.lhs_off != r2.lhs_off;
+}
+
+fun call_may_alias_buf(b: &BoundsCtx, inst: MirInst, ptr_off: usize, root_off: usize, root_loaded: bool) -> bool {
+    for i in 0..inst.args_len {
+        arg := b.args[inst.args_start + i];
+        arg_s := bnd.slot_of(b, arg.offset);
+        has_b := arg_s >= b.function.slots_len || cells.slot_has_borrow(b.slots[b.function.slots_start + arg_s]);
+        if arg.width > 8 && has_b {
+            return true;
+        }
+        if arg.width == 8 {
+            ar := ptr_root(b, arg.offset);
+            if ar == ptr_off || ar == root_off {
+                return true;
+            }
+            if has_b && (root_loaded || !is_distinct_local_addrof(b, root_off, ar)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fun may_mutate_buf_len(b: &BoundsCtx, inst: MirInst, ptr_off: usize, root_off: usize, root_loaded: bool) -> bool {
+    if pure.is_non_buf_mut_op(inst.op) {
+        return false;
+    }
+    if inst.op == MirOp.StorePtr {
+        if def := bnd.definition(b, bnd.slot_of(b, inst.dst_off)) {
+            if def.op == MirOp.SliceElemAddr && def.dst_off == inst.dst_off {
+                return false;
+            }
+        }
+        return true;
+    }
+    if inst.op == MirOp.Call {
+        return call_may_alias_buf(b, inst, ptr_off, root_off, root_loaded);
+    }
+    return true;
+}
+
+fun unwrap_bitand(b: &BoundsCtx, inst: MirInst, target_off: usize) -> ?MirInst {
+    if inst.dst_off != target_off || inst.dst_width != 8 {
+        return none;
+    }
+    if inst.op == MirOp.Binary && inst.bin_op == BinOp.BitAnd && inst.callee == 0 {
+        return inst;
+    }
+    if inst.op == MirOp.Copy {
+        src := bnd.definition(b, bnd.slot_of(b, inst.lhs_off))?;
+        if src.op == MirOp.Binary && src.bin_op == BinOp.BitAnd && src.callee == 0 && src.dst_off == inst.lhs_off && src.dst_width == 8 {
+            return src;
+        }
+    }
+    return none;
+}
+
+fun all_writes_masked_by(b: &BoundsCtx, idx_slot: usize, idx_off: usize, mask_off: usize) -> bool {
+    if idx_slot >= b.function.slots_len || is_param_slot(b, idx_slot) || bnd.has_addr_taken(b, idx_slot) {
+        return false;
+    }
+    count: usize = 0;
+    for pc in 0..b.function.insts_len {
+        inst := mir.unpack(b.insts[b.function.insts_start + pc]);
+        if !bnd.is_mutating_slot(b, inst, idx_slot) {
+            continue;
+        }
+        ba := unwrap_bitand(b, inst, idx_off) or {
+            return false;
+        };
+        if resolve_val(b, ba.lhs_off) != mask_off && resolve_val(b, ba.rhs_off) != mask_off {
+            return false;
+        }
+        count = count + 1;
+    }
+    return count > 0;
+}
+
+fun buf_ptr_of_slice(b: &BoundsCtx, sl_off: usize) -> ?usize {
+    sl := resolve_slice(b, sl_off);
+    as_sl := bnd.definition(b, bnd.slot_of(b, sl))?;
+    if as_sl.op != MirOp.BufferAsSlice || as_sl.imm != 0 || as_sl.dst_off != sl {
+        return none;
+    }
+    load_b := bnd.definition(b, bnd.slot_of(b, as_sl.lhs_off))?;
+    if load_b.op != MirOp.LoadPtr || load_b.imm != 0 || load_b.dst_width != 32 || load_b.dst_off != as_sl.lhs_off {
+        return none;
+    }
+    return resolve_val(b, load_b.lhs_off);
+}
+
+fun slice_len_unmutated(b: &BoundsCtx, len_inst: MirInst, len_pc: usize, region_end: usize, sl_off: usize) -> bool {
+    sl_src := resolve_slice(b, sl_off);
+    if resolve_slice(b, len_inst.lhs_off) != sl_src {
+        return false;
+    }
+    sl_s := bnd.slot_of(b, sl_src);
+    if bnd.has_addr_taken(b, sl_s) {
+        return false;
+    }
+    for pc in (len_pc + 1)..region_end {
+        if bnd.is_mutating_slot(b, mir.unpack(b.insts[b.function.insts_start + pc]), sl_s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun buf_ptr_len_unmutated(
+    b: &BoundsCtx,
+    len_inst: MirInst,
+    len_pc: usize,
+    access_pc: usize,
+    region_end: usize,
+    sl_off: usize
+) -> bool {
+    ptr_off := resolve_val(b, len_inst.lhs_off);
+    sl_ptr := buf_ptr_of_slice(b, sl_off) or {
+        return false;
+    };
+    if sl_ptr != ptr_off {
+        return false;
+    }
+    ptr_s := bnd.slot_of(b, ptr_off);
+    root_off := ptr_root(b, ptr_off);
+    root_s := bnd.slot_of(b, root_off);
+    if bnd.has_addr_taken(b, ptr_s) || bnd.has_addr_taken(b, root_s) {
+        return false;
+    }
+    root_loaded := false;
+    if rdef := bnd.definition(b, root_s) {
+        if rdef.op == MirOp.LoadPtr {
+            root_loaded = true;
+        }
+    }
+    for pc in (len_pc + 1)..region_end {
+        inst := mir.unpack(b.insts[b.function.insts_start + pc]);
+        if bnd.is_mutating_slot(b, inst, ptr_s) || bnd.is_mutating_slot(b, inst, root_s) {
+            return false;
+        }
+        if pc != access_pc && !in_terminal_exit_block(b, pc, access_pc, region_end) && may_mutate_buf_len(
+            b,
+            inst,
+            ptr_off,
+            root_off,
+            root_loaded
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun mask_matches_slice(b: &BoundsCtx, mask_off: usize, access_pc: usize, sl_off: usize) -> bool {
+    mask_pc := def_pc_of(b, mask_off) or {
+        return false;
+    };
+    sub := bnd.definition(b, bnd.slot_of(b, mask_off)) or {
+        return false;
+    };
+    if sub.op != MirOp.Binary || sub.bin_op != BinOp.Sub || sub.callee != 0 || sub.imm == 2 || sub.dst_off != mask_off || sub.dst_width != 8 {
+        return false;
+    }
+    c := bnd.constant_at(b, sub.rhs_off) or {
+        return false;
+    };
+    if c != 1 {
+        return false;
+    }
+    region_end := dominates_end(b, mask_pc, access_pc) or {
+        return false;
+    };
+    len_off := resolve_val(b, sub.lhs_off);
+    len_pc := def_pc_of(b, len_off) or {
+        return false;
+    };
+    _dom_len := dominates_end(b, len_pc, mask_pc) or {
+        return false;
+    };
+    len_inst := bnd.definition(b, bnd.slot_of(b, len_off)) or {
+        return false;
+    };
+    if len_inst.dst_off != len_off || len_inst.dst_width != 8 {
+        return false;
+    }
+    if len_inst.op == MirOp.SliceLen {
+        return slice_len_unmutated(b, len_inst, len_pc, region_end, sl_off);
+    }
+    if len_inst.op == MirOp.LoadPtr && len_inst.imm == 8 {
+        return buf_ptr_len_unmutated(b, len_inst, len_pc, access_pc, region_end, sl_off);
+    }
+    return false;
+}
+
+fun first_write_bitand(b: &BoundsCtx, idx_slot: usize, idx_off: usize) -> ?MirInst {
+    for pc in 0..b.function.insts_len {
+        inst := mir.unpack(b.insts[b.function.insts_start + pc]);
+        if bnd.is_mutating_slot(b, inst, idx_slot) {
+            return unwrap_bitand(b, inst, idx_off);
+        }
+    }
+    return none;
+}
+
+pub fun is_mask_guarded(b: &BoundsCtx, access_pc: usize, idx_off: usize, sl_off: usize) -> bool {
+    idx_s := bnd.slot_of(b, idx_off);
+    if idx_s >= b.function.slots_len || is_param_slot(b, idx_s) || bnd.has_addr_taken(b, idx_s) {
+        return false;
+    }
+    first := first_write_bitand(b, idx_s, idx_off) or {
+        return false;
+    };
+    m1 := resolve_val(b, first.rhs_off);
+    if mask_matches_slice(b, m1, access_pc, sl_off) && all_writes_masked_by(b, idx_s, idx_off, m1) {
+        return true;
+    }
+    m2 := resolve_val(b, first.lhs_off);
+    if m2 != m1 && mask_matches_slice(b, m2, access_pc, sl_off) && all_writes_masked_by(b, idx_s, idx_off, m2) {
+        return true;
+    }
+    return false;
+}
+
+// --- Relational monotone-counter bounds proof (`lt <= i < hi <= s.len`) ---
+fun is_add_one(b: &BoundsCtx, inst: MirInst, off: usize) -> bool {
+    if inst.op != MirOp.Binary || inst.bin_op != BinOp.Add || inst.callee != 0 || inst.dst_width != 8 || inst.lhs_off != off {
+        return false;
+    }
+    c := bnd.constant_at(b, inst.rhs_off) or {
+        return false;
+    };
+    return c == 1;
+}
+
+fun is_unit_inc_at(b: &BoundsCtx, pc: usize, s: usize, off: usize, after_pc: usize) -> bool {
+    inst := mir.unpack(b.insts[b.function.insts_start + pc]);
+    if inst.dst_off != off || inst.dst_width != 8 {
+        return false;
+    }
+    if is_add_one(b, inst, off) {
+        return true;
+    }
+    if inst.op != MirOp.Copy {
+        return false;
+    }
+    src_pc := def_pc_of(b, inst.lhs_off) or {
+        return false;
+    };
+    if src_pc <= after_pc || src_pc >= pc {
+        return false;
+    }
+    add := bnd.definition(b, bnd.slot_of(b, inst.lhs_off)) or {
+        return false;
+    };
+    if add.dst_off != inst.lhs_off || !is_add_one(b, add, off) {
+        return false;
+    }
+    for k in (src_pc + 1)..pc {
+        if bnd.is_mutating_slot(b, mir.unpack(b.insts[b.function.insts_start + k]), s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun init_expr_of(b: &BoundsCtx, write_pc: usize) -> ?MirInst {
+    inst := mir.unpack(b.insts[b.function.insts_start + write_pc]);
+    if inst.dst_width != 8 {
+        return none;
+    }
+    if inst.op == MirOp.Copy {
+        src := resolve_val(b, inst.lhs_off);
+        if def := bnd.definition(b, bnd.slot_of(b, src)) {
+            if def.dst_off == src && def.dst_width == 8 {
+                return def;
+            }
+        }
+    }
+    return inst;
+}
+
+fun slot_unmutated_in(b: &BoundsCtx, s: usize, lo_pc: usize, hi_pc: usize) -> bool {
+    if bnd.has_addr_taken(b, s) {
+        return false;
+    }
+    for pc in lo_pc..hi_pc {
+        if bnd.is_mutating_slot(b, mir.unpack(b.insts[b.function.insts_start + pc]), s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun resolve_read_pc(b: &BoundsCtx, off: usize, fallback_pc: usize) -> usize {
+    read_pc := fallback_pc;
+    for _i in 0..6 {
+        s := bnd.slot_of(b, off);
+        inst := bnd.definition(b, s) or {
+            return read_pc;
+        };
+        if inst.op == MirOp.Copy && inst.dst_off == off && inst.dst_width == 8 {
+            if dpc := def_pc_of(b, off) {
+                if dpc < read_pc {
+                    read_pc = dpc;
+                }
+            }
+            if _src := bnd.definition(b, bnd.slot_of(b, inst.lhs_off)) {
+                off = inst.lhs_off;
+                continue;
+            }
+            return read_pc;
+        }
+        return read_pc;
+    }
+    return read_pc;
+}
+
+fun same_add_init(b: &BoundsCtx, a: MirInst, c: MirInst, hdr_pc: usize) -> bool {
+    if a.op != MirOp.Binary || c.op != MirOp.Binary || a.bin_op != BinOp.Add || c.bin_op != BinOp.Add || a.callee != 0 || c.callee != 0 {
+        return false;
+    }
+    ba := resolve_val(b, a.lhs_off);
+    if ba != resolve_val(b, c.lhs_off) {
+        return false;
+    }
+    ka := bnd.constant_at(b, a.rhs_off) or {
+        return false;
+    };
+    kc := bnd.constant_at(b, c.rhs_off) or {
+        return false;
+    };
+    if ka != kc {
+        return false;
+    }
+    pa := def_pc_of(b, a.dst_off) or {
+        return false;
+    };
+    pc2 := def_pc_of(b, c.dst_off) or {
+        return false;
+    };
+    ra := resolve_read_pc(b, a.lhs_off, pa);
+    rc := resolve_read_pc(b, c.lhs_off, pc2);
+    lo_pc := ra;
+    if rc < lo_pc {
+        lo_pc = rc;
+    }
+    return slot_unmutated_in(b, bnd.slot_of(b, ba), lo_pc, hdr_pc);
+}
+
+fun same_init_value(b: &BoundsCtx, lt_pc: usize, i_pc: usize, hdr_pc: usize) -> bool {
+    lt_w := mir.unpack(b.insts[b.function.insts_start + lt_pc]);
+    i_w := mir.unpack(b.insts[b.function.insts_start + i_pc]);
+    if lt_w.op == MirOp.Copy && lt_pc > i_pc && lt_w.lhs_off == i_w.dst_off {
+        return true;
+    }
+    if i_w.op == MirOp.Copy && i_pc > lt_pc && i_w.lhs_off == lt_w.dst_off {
+        return true;
+    }
+    a := init_expr_of(b, lt_pc) or {
+        return false;
+    };
+    c := init_expr_of(b, i_pc) or {
+        return false;
+    };
+    if a.op == MirOp.StoreConst && c.op == MirOp.StoreConst {
+        return a.imm == c.imm;
+    }
+    if a.op == MirOp.Copy && c.op == MirOp.Copy {
+        sa := resolve_val(b, a.lhs_off);
+        if sa != resolve_val(b, c.lhs_off) {
+            return false;
+        }
+        pa := lt_pc;
+        if d := def_pc_of(b, a.dst_off) {
+            pa = d;
+        }
+        pc2 := i_pc;
+        if d := def_pc_of(b, c.dst_off) {
+            pc2 = d;
+        }
+        ra := resolve_read_pc(b, a.lhs_off, pa);
+        rc := resolve_read_pc(b, c.lhs_off, pc2);
+        lo_pc := ra;
+        if rc < lo_pc {
+            lo_pc = rc;
+        }
+        return slot_unmutated_in(b, bnd.slot_of(b, sa), lo_pc, hdr_pc);
+    }
+    return same_add_init(b, a, c, hdr_pc);
+}
+
+fun has_clean_loop_cfg(b: &BoundsCtx, hdr_pc: usize, br_pc: usize, exit_pc: usize) -> bool {
+    return jumps.has_clean_loop_cfg(b.jumps, hdr_pc, br_pc, exit_pc);
+}
+
+fun find_single_loop_write(b: &BoundsCtx, s: usize, start_pc: usize, end_pc: usize) -> ?usize {
+    found: usize = b.function.insts_len;
+    for pc in start_pc..end_pc {
+        if bnd.is_mutating_cell(b, b.insts[b.function.insts_start + pc], s) {
+            if found != b.function.insts_len {
+                return none;
+            }
+            found = pc;
+        }
+    }
+    if found == b.function.insts_len {
+        return none;
+    }
+    return found;
+}
+
+fun step_always_runs(b: &BoundsCtx, br_pc: usize, step_pc: usize, exit_pc: usize) -> bool {
+    for pc in (step_pc + 1)..(exit_pc - 1) {
+        if _t := cells.cell_explicit_target(b.insts[b.function.insts_start + pc]) {
+            return false;
+        }
+    }
+    for pc in (br_pc + 1)..step_pc {
+        if t := cells.cell_explicit_target(b.insts[b.function.insts_start + pc]) {
+            if t > step_pc && t < exit_pc {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fun check_follower_candidate(
+    b: &BoundsCtx,
+    lt_s: usize,
+    lt_off: usize,
+    lt_inc: usize,
+    i_init: usize,
+    hdr_pc: usize,
+    br_pc: usize,
+    exit_pc: usize,
+    hi_off: usize,
+    gs: &!GuardSet
+) {
+    only_inc := find_single_loop_write(b, lt_s, hdr_pc, exit_pc) or {
+        return;
+    };
+    if only_inc != lt_inc {
+        return;
+    }
+    lt_init := find_single_loop_write(b, lt_s, 0, hdr_pc) or {
+        return;
+    };
+    _dom_lt := dominates_end(b, lt_init, hdr_pc) or {
+        return;
+    };
+    if !same_init_value(b, lt_init, i_init, hdr_pc) {
+        return;
+    }
+    bnd.emit_guard(gs, GuardKind.IdxLtSlot, lt_off, hi_off, 0, br_pc + 1, lt_inc);
+}
+
+fun scan_follower_candidates(
+    b: &BoundsCtx,
+    i_s: usize,
+    hi_s: usize,
+    i_init: usize,
+    hdr_pc: usize,
+    br_pc: usize,
+    step_pc: usize,
+    exit_pc: usize,
+    hi_off: usize,
+    gs: &!GuardSet
+) {
+    for pc in (br_pc + 1)..step_pc {
+        cell := b.insts[b.function.insts_start + pc];
+        if !(cell.op is Binary | Copy) || cell.dst_width != 8 {
+            continue;
+        }
+        lt_off := @cast(usize, cell.dst_off);
+        lt_s := bnd.slot_of(b, lt_off);
+        if lt_s >= b.function.slots_len || lt_s == i_s || lt_s == hi_s || is_param_slot(b, lt_s) || bnd.has_addr_taken(
+            b,
+            lt_s
+        ) {
+            continue;
+        }
+        sl := b.slots[b.function.slots_start + lt_s];
+        if cells.slot_width(sl) != 8 || cells.slot_offset(sl) != lt_off {
+            continue;
+        }
+        if is_unit_inc_at(b, pc, lt_s, lt_off, br_pc) {
+            check_follower_candidate(b, lt_s, lt_off, pc, i_init, hdr_pc, br_pc, exit_pc, hi_off, gs);
+        }
+    }
+}
+
+fun is_monotone_loop_header(b: &BoundsCtx, br_pc: usize, inst: MirInst) -> bool {
+    if br_pc == 0 || inst.imm <= br_pc + 2 || inst.imm > b.function.insts_len {
+        return false;
+    }
+    hdr_pc := br_pc - 1;
+    cmp := mir.unpack(b.insts[b.function.insts_start + hdr_pc]);
+    if cmp.op != MirOp.Cmp || cmp.callee != 0 || cmp.bin_op != BinOp.Lt || cmp.dst_off != inst.lhs_off {
+        return false;
+    }
+    back := mir.unpack(b.insts[b.function.insts_start + inst.imm - 1]);
+    return back.op == MirOp.Jump && back.imm == hdr_pc;
+}
+
+pub fun on_loop_branch(b: &BoundsCtx, br_pc: usize, inst: MirInst, gs: &!GuardSet) {
+    if !is_monotone_loop_header(b, br_pc, inst) {
+        return;
+    }
+    hdr_pc := br_pc - 1;
+    exit_pc := inst.imm;
+    cmp := mir.unpack(b.insts[b.function.insts_start + hdr_pc]);
+    i_off := cmp.lhs_off;
+    hi_off := cmp.rhs_off;
+    i_s := bnd.slot_of(b, i_off);
+    hi_s := bnd.slot_of(b, hi_off);
+    if i_s >= b.function.slots_len || hi_s >= b.function.slots_len {
+        return;
+    }
+    if is_param_slot(b, i_s) || bnd.has_addr_taken(b, i_s) {
+        return;
+    }
+    slot := mir.unpack_slot(b.slots[b.function.slots_start + i_s]);
+    if slot.width != 8 || slot.offset != i_off {
+        return;
+    }
+    if !has_clean_loop_cfg(b, hdr_pc, br_pc, exit_pc) || !slot_unmutated_in(b, hi_s, hdr_pc, exit_pc) {
+        return;
+    }
+    i_init := find_single_loop_write(b, i_s, 0, hdr_pc) or {
+        return;
+    };
+    step_pc := find_single_loop_write(b, i_s, hdr_pc, exit_pc) or {
+        return;
+    };
+    if step_pc <= br_pc || !is_unit_inc_at(b, step_pc, i_s, i_off, br_pc) {
+        return;
+    }
+    if !step_always_runs(b, br_pc, step_pc, exit_pc) {
+        return;
+    }
+    _dom_i := dominates_end(b, i_init, hdr_pc) or {
+        return;
+    };
+    scan_follower_candidates(b, i_s, hi_s, i_init, hdr_pc, br_pc, step_pc, exit_pc, hi_off, gs);
+}

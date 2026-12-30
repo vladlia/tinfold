@@ -1,0 +1,497 @@
+import compatible "check/compatibility"
+// Literal lowering, integer parsing, and expected-type wrapping.
+import identity "check/identity"
+import bytes "std/bytes"
+import lexemes "syntax/lexemes"
+import vec "std/vec"
+import quoted "syntax/quoted"
+import map "std/map"
+import diag "diagnostics/diagnostic"
+import checkdiag "check/diagnostics"
+import checklookup "check/lookup"
+import checkslots "check/slots"
+import ctype "check/properties"
+import mir "mir"
+import placeemit "check/place_emit"
+import symbols "symbols"
+import typeintern "check/intern"
+
+fun int_range(c: &!Checker, span: Span, ty: TypeId, max: usize) -> Diagnostic {
+    d := checkdiag.member_of(c, DiagCode.IntRange, span, ty);
+    d.n = max;
+    return d;
+}
+
+pub fun type_max_uint(kind: TypeKind) -> ?usize {
+    match kind {
+        U8 -> {
+            return 255;
+        }
+        U16 -> {
+            return 65535;
+        }
+        U32 -> {
+            return 4294967295;
+        }
+        U64 | Usize -> {
+            return 18446744073709551615;
+        }
+        I8 -> {
+            return 127;
+        }
+        I16 -> {
+            return 32767;
+        }
+        I32 -> {
+            return 2147483647;
+        }
+        I64 | Isize -> {
+            return 9223372036854775807;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun parse_raw_uint(c: &!Checker, span: Span, ty: TypeId, max: usize) -> usize ! Fail {
+    text := checkslots.span_text(c, span);
+    radix: usize = 10;
+    digits := text;
+    hex_prefix := c.t.names.hex_prefix;
+    bin_prefix := c.t.names.bin_prefix;
+    if bytes.starts_with[u8](text, hex_prefix) {
+        radix = 16;
+        digits = text[hex_prefix.len..text.len];
+    } else if bytes.starts_with[u8](text, bin_prefix) {
+        radix = 2;
+        digits = text[bin_prefix.len..text.len];
+    }
+    v := lexemes.parse_int_literal(digits, radix) or {
+        return diag.fail(c.pending, int_range(c, span, ty, max));
+    };
+    if v > max {
+        return diag.fail(c.pending, int_range(c, span, ty, max));
+    }
+    return v;
+}
+
+pub fun parse_int_for_type(c: &!Checker, span: Span, ty: TypeId) -> usize ! Fail {
+    max := type_max_uint(ty.kind) or {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LiteralMismatch, span, ty));
+    };
+    return parse_raw_uint(c, span, ty, max);
+}
+
+pub fun parse_neg_int_for_type(c: &!Checker, span: Span, ty: TypeId) -> usize ! Fail {
+    if !mir.is_signed(ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LiteralMismatch, span, ty));
+    }
+    max_pos := type_max_uint(ty.kind) or {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LiteralMismatch, span, ty));
+    };
+    mag := parse_raw_uint(c, span, ty, max_pos + 1)?;
+    if mag == 0 {
+        return 0;
+    }
+    return (18446744073709551615 - mag) + 1;
+}
+
+pub fun lower_neg_int_lit(c: &!Checker, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    ty := value_expected(c, expected) or {
+        return diag.fail(c.pending, diag.at(DiagCode.InferLiteral, span));
+    };
+    neg := parse_neg_int_for_type(c, span, ty)?;
+    dst := placeemit.emit_const(c, ty, neg);
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        expected,
+        span
+    );
+}
+
+pub fun lower_neg_val(c: &!Checker, val: TypedPlace, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    if mir.is_float(val.ty) {
+        // Subtracting from -0.0 keeps the sign of a zero, which 0.0 - x loses.
+        zero := store_float_text(c, val.ty, b"0.0", true)?;
+        c.cur_span = span;
+        dst := placeemit.emit_binary(c, BinOp.Sub, val.ty, zero.offset, val.place.offset, 0);
+        return wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = val.ty,
+            },
+            expected,
+            span
+        );
+    }
+    if !mir.is_signed(val.ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ArithNonInteger, span, val.ty));
+    }
+    zero := placeemit.emit_const(c, val.ty, 0);
+    c.cur_span = span;
+    dst := placeemit.emit_binary(c, BinOp.Sub, val.ty, zero.offset, val.place.offset, 0);
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = val.ty,
+        },
+        expected,
+        span
+    );
+}
+
+fun store_float_text(c: &!Checker, ty: TypeId, text: &Slice[u8], neg: bool) -> MirPlace ! Fail {
+    start_off: usize = 0;
+    if !c.no_emit {
+        if existing := checklookup.find_sym(c, SymKind.Rodata, 0, text) {
+            start_off = existing;
+        } else {
+            start_off = c.rodata.len;
+            for i in 0..text.len {
+                checkslots.grow_push[u8](c, c.rodata, text[i]);
+            }
+            _p := map.insert[SymKey, usize](c.syms, symbols.key(SymKind.Rodata, 0, text), start_off) or (e) {
+                return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+            };
+        }
+    }
+    dst := checkslots.alloc_slot(c, ty);
+    inst := checkslots.dst_inst(MirOp.StoreFloat, dst.offset, dst.width, start_off);
+    inst.imm = text.len;
+    if neg {
+        inst.callee = 1;
+    }
+    _idx := checkslots.emit_inst(c, inst);
+    return dst;
+}
+
+pub fun lower_float_expr(c: &!Checker, span: Span, expected: ?TypeId, neg: bool) -> TypedPlace ! Fail {
+    ty := mir.prim(TypeKind.F64);
+    if exp := value_expected(c, expected) {
+        if !mir.is_float(exp) {
+            return diag.fail(c.pending, checkdiag.mismatch(c, span, exp, mir.prim(TypeKind.F64)));
+        }
+        ty = exp;
+    }
+    dst := store_float_text(c, ty, checkslots.span_text(c, span), neg)?;
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        expected,
+        span
+    );
+}
+
+pub fun lower_bitnot_val(c: &!Checker, val: TypedPlace, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    if !mir.is_int(val.ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ArithNonInteger, span, val.ty));
+    }
+    ones := placeemit.emit_const(c, val.ty, 18446744073709551615);
+    c.cur_span = span;
+    dst := placeemit.emit_binary(c, BinOp.BitXor, val.ty, val.place.offset, ones.offset, 0);
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = val.ty,
+        },
+        expected,
+        span
+    );
+}
+
+pub fun value_expected(c: &!Checker, expected: ?TypeId) -> ?TypeId {
+    exp := expected?;
+    if inner := typeintern.unwrap_optional(c, exp) {
+        return inner;
+    }
+    if exp.kind == TypeKind.Result {
+        return c.result_defs[exp.id].ok;
+    }
+    return exp;
+}
+
+// The tag `ty` has inside an `any`, given in first-use order.
+pub fun any_tag(c: &!Checker, ty: TypeId) -> usize {
+    k := symbols.type_key(TypeTable.AnyTag, ty, ty);
+    if tag := typeintern.find_interned(c, k) {
+        return tag;
+    }
+    tag := c.any_tags;
+    c.any_tags = tag + 1;
+    typeintern.remember_interned(c, k, tag);
+    return tag;
+}
+
+pub fun check_any_copy(c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    if ctype.is_move_only(c, ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LinearAny, span, ty));
+    }
+}
+
+// Copies the value into a fresh slot and wraps it as `{ tag, &copy }`.
+pub fun wrap_any(c: &!Checker, tp: TypedPlace, span: Span) -> TypedPlace ! Fail {
+    check_any_copy(c, tp.ty, span)?;
+    copy := checkslots.alloc_slot(c, tp.ty);
+    placeemit.emit_copy(c, copy.offset, tp.place);
+    any_ty := mir.prim(TypeKind.Any);
+    dst := checkslots.alloc_slot(c, any_ty);
+    placeemit.emit_word(c, dst.offset, any_tag(c, tp.ty));
+    placeemit.emit_addr_of(c, dst.offset + 8, copy.offset, false);
+    return TypedPlace {
+        place = dst,
+        ty = any_ty,
+    };
+}
+
+pub fun wrap_if_needed(c: &!Checker, tp: TypedPlace, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    exp := expected or {
+        return tp;
+    };
+    if compatible.same_shape(c, tp.ty, exp) {
+        return tp;
+    }
+    if typeintern.can_coerce_ref(c, tp.ty, exp) {
+        return TypedPlace {
+            place = tp.place,
+            ty = exp,
+        };
+    }
+    if tp.ty.kind == TypeKind.SliceU8 && exp.kind == TypeKind.Ref && mir.same_type(c.refs[exp.id], tp.ty) {
+        addr := placeemit.alloc_ptr_slot(c);
+        placeemit.emit_addr_of_flagged(
+            c,
+            addr.offset,
+            tp.place.offset,
+            false,
+            mir.addr_reads_value() | mir.addr_of_slice()
+        );
+        return TypedPlace {
+            place = addr,
+            ty = exp,
+        };
+    }
+    if exp.kind == TypeKind.Any {
+        return wrap_any(c, tp, span);
+    }
+    if inner := typeintern.unwrap_optional(c, exp) {
+        if typeintern.types_match(c, tp.ty, inner) {
+            exp = typeintern.refined_wrapper(c, exp, inner, tp.ty);
+            dst := checkslots.alloc_slot(c, exp);
+            _idx := checkslots.emit_inst(
+                c,
+                MirInst {
+                    op = MirOp.WrapSome,
+                    bin_op = BinOp.Add,
+                    dst_off = dst.offset,
+                    dst_width = tp.place.width,
+                    lhs_off = tp.place.offset,
+                    rhs_off = 0,
+                    imm = typeintern.opt_layout(c, exp).payload_offset,
+                    callee = 0,
+                    args_start = 0,
+                    args_len = c.optional_layouts[exp.id].index,
+                }
+            );
+            return TypedPlace {
+                place = dst,
+                ty = exp,
+            };
+        }
+    }
+    if exp.kind == TypeKind.Result {
+        rdef := c.result_defs[exp.id];
+        is_ok := typeintern.types_match(c, tp.ty, rdef.ok);
+        is_err := mir.same_type(tp.ty, rdef.err);
+        if is_ok || is_err {
+            exp = typeintern.refined_wrapper(c, exp, rdef.ok, tp.ty);
+            tag: usize = 0;
+            if is_err {
+                tag = 1;
+            }
+            dst := checkslots.alloc_slot(c, exp);
+            if is_err {
+                identity.record(c, dst.offset, identity.error_result_key(), 1, span);
+            }
+            zero := checkslots.dst_inst(MirOp.StoreNone, dst.offset, dst.width, 0);
+            zero.imm = tag;
+            zero.callee = mir.store_none_tag_only();
+            _z := checkslots.emit_inst(c, zero);
+            if tp.place.width > 0 {
+                placeemit.emit_copy(c, dst.offset + rdef.payload_offset, tp.place);
+            }
+            return TypedPlace {
+                place = dst,
+                ty = exp,
+            };
+        }
+        // `T` in a `?T ! E` position: wrap as Some, then as Ok.
+        if inner := typeintern.unwrap_optional(c, rdef.ok) {
+            if typeintern.types_match(c, tp.ty, inner) {
+                exp = typeintern.refined_wrapper(c, exp, inner, tp.ty);
+                some := wrap_if_needed(c, tp, rdef.ok, span)?;
+                return wrap_if_needed(c, some, exp, span);
+            }
+        }
+    }
+    return diag.fail(c.pending, checkdiag.mismatch(c, span, exp, tp.ty));
+}
+
+pub fun lower_int_expr(c: &!Checker, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    ty := value_expected(c, expected) or {
+        return diag.fail(c.pending, diag.at(DiagCode.InferLiteral, span));
+    };
+    imm := parse_int_for_type(c, span, ty)?;
+    dst := placeemit.emit_const(c, ty, imm);
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        expected,
+        span
+    );
+}
+
+fun lower_code(c: &!Checker, span: Span, kind: TypeKind, value: usize, expected: ?TypeId) -> TypedPlace ! Fail {
+    ty := mir.prim(kind);
+    dst := placeemit.emit_const(c, ty, value);
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        expected,
+        span
+    );
+}
+
+pub fun lower_byte_expr(c: &!Checker, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    b := quoted.decode_byte(checkslots.span_text(c, span));
+    return lower_code(c, span, TypeKind.U8, @cast(usize, b), expected);
+}
+
+pub fun lower_char_expr(c: &!Checker, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    return lower_code(c, span, TypeKind.Char, quoted.decode_char(checkslots.span_text(c, span)), expected);
+}
+
+pub fun lower_string_bytes(c: &!Checker, text: &Slice[u8]) -> MirPlace ! Fail {
+    start_off: usize = 0;
+    if !c.no_emit {
+        if existing := checklookup.find_sym(c, SymKind.Rodata, 0, text) {
+            start_off = existing;
+        } else {
+            start_off = c.rodata.len;
+            for i in 0..text.len {
+                checkslots.grow_push[u8](c, c.rodata, text[i]);
+            }
+            _p := map.insert[SymKey, usize](c.syms, symbols.key(SymKind.Rodata, 0, text), start_off) or (e) {
+                return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+            };
+        }
+    }
+    dst := checkslots.alloc_slot(c, mir.prim(TypeKind.SliceU8));
+    inst := checkslots.dst_inst(MirOp.StoreSlice, dst.offset, mir.slice_width(), start_off);
+    inst.imm = text.len;
+    _idx := checkslots.emit_inst(c, inst);
+    return dst;
+}
+
+fun has_escape(text: &Slice[u8]) -> bool {
+    for i in 0..text.len {
+        if text[i] == b'\\' {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The bytes of a literal, from the source text between the quotes.
+fun lower_literal_bytes(c: &!Checker, text: &Slice[u8], style: QuoteStyle) -> MirPlace ! Fail {
+    if !has_escape(text) {
+        return lower_string_bytes(c, text)?;
+    }
+    buf := vec.new[u8]();
+    quoted.decode_string(text, style, &!buf) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    return lower_string_bytes(c, &buf)?;
+}
+
+fun lower_quoted(
+    c: &!Checker,
+    at: Span,
+    text: &Slice[u8],
+    style: QuoteStyle,
+    ty: TypeId,
+    want: ?TypeId
+) -> TypedPlace ! Fail {
+    dst := lower_literal_bytes(c, text, style)?;
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        want,
+        at
+    );
+}
+
+pub fun lower_string_expr(c: &!Checker, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    ty := typeintern.text_type(c);
+    return lower_quoted(c, span, checkslots.span_text(c, span), quoted.text_style(b'"'), ty, expected);
+}
+
+pub fun lower_byte_string_expr(c: &!Checker, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    raw := checkslots.span_text(c, span);
+    return lower_quoted(c, span, raw[2..raw.len - 1], quoted.byte_style(b'"'), mir.prim(TypeKind.SliceU8), expected);
+}
+
+pub fun lower_raw_string_expr(c: &!Checker, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    text := quoted.raw_body(checkslots.span_text(c, span));
+    dst := lower_string_bytes(c, text)?;
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = typeintern.text_type(c),
+        },
+        expected,
+        span
+    );
+}
+
+pub fun generated_int(c: &!Checker, i: UnaryExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    ty := value_expected(c, expected) or {
+        return diag.fail(c.pending, diag.at(DiagCode.InferLiteral, i.span));
+    };
+    max := type_max_uint(ty.kind) or {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LiteralMismatch, i.span, ty));
+    };
+    if i.operand > max {
+        return diag.fail(c.pending, int_range(c, i.span, ty, max));
+    }
+    dst := placeemit.emit_const(c, ty, i.operand);
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        expected,
+        i.span
+    );
+}

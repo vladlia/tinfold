@@ -1,0 +1,806 @@
+import checkcache "check/cache"
+import compatible "check/compatibility"
+// Type layout and property queries shared by `check/lower.tin`.
+import layout "check/layout"
+import num "std/num"
+import mir "mir"
+import checktypes "check/state"
+
+pub fun atomic_elem_type(id: usize) -> TypeId {
+    if id == 1 { return mir.prim(TypeKind.U8); }
+    if id == 2 { return mir.prim(TypeKind.U16); }
+    if id == 3 { return mir.prim(TypeKind.Usize); }
+    return mir.prim(TypeKind.Bool);
+}
+
+// A reference can intern ?T before T has been laid out. Only a by-value
+// use needs the representation. Cache it at that point, after resolution.
+pub fun optional(c: &!Checker, ty: TypeId) -> OptionalLayout {
+    cached := c.optional_layouts[ty.id];
+    if cached.index != 0 {
+        return cached;
+    }
+    inner := c.optionals[ty.id];
+    result := layout.compute(c, inner, width(c, inner), align(c, inner));
+    c.optional_layouts[ty.id] = result;
+    return result;
+}
+
+pub fun align(c: &!Checker, ty: TypeId) -> usize {
+    if w := layout.scalar_width(ty.kind) {
+        return w;
+    }
+    match ty.kind {
+        Void -> {
+            return 1;
+        }
+        Optional -> {
+            return optional(c, ty).align;
+        }
+        Enum -> {
+            return align(c, c.enum_defs[ty.id].repr);
+        }
+        Struct -> {
+            return c.struct_defs[ty.id].align;
+        }
+        PayloadEnum -> {
+            return c.enum_defs[ty.id].align;
+        }
+        Array -> {
+            return c.array_defs[ty.id].align;
+        }
+        Result -> {
+            return c.result_defs[ty.id].align;
+        }
+        Atomic -> {
+            return align(c, atomic_elem_type(ty.id));
+        }
+        Mutex -> {
+            return num.max[usize](8, align(c, c.sync_elems[ty.id]));
+        }
+        _ -> {
+            return 8;
+        }
+    }
+}
+
+pub fun mutex_val_offset(c: &!Checker, inner: TypeId) -> usize {
+    return num.align_up[usize](8, align(c, inner));
+}
+
+pub fun width(c: &!Checker, ty: TypeId) -> usize {
+    if w := layout.scalar_width(ty.kind) {
+        return w;
+    }
+    match ty.kind {
+        Void -> {
+            return 0;
+        }
+        SliceU8 | MutSlice -> {
+            return mir.slice_width();
+        }
+        Buffer -> {
+            return 32;
+        }
+        Any -> {
+            return 16;
+        }
+        Optional -> {
+            return optional(c, ty).size;
+        }
+        Enum -> {
+            return width(c, c.enum_defs[ty.id].repr);
+        }
+        Struct -> {
+            return c.struct_defs[ty.id].size;
+        }
+        PayloadEnum -> {
+            return c.enum_defs[ty.id].size;
+        }
+        Array -> {
+            return c.array_defs[ty.id].size;
+        }
+        Result -> {
+            return c.result_defs[ty.id].size;
+        }
+        Atomic -> {
+            return width(c, atomic_elem_type(ty.id));
+        }
+        Mutex -> {
+            inner := c.sync_elems[ty.id];
+            al := num.max[usize](8, align(c, inner));
+            voff := num.align_up[usize](8, align(c, inner));
+            return num.align_up[usize](voff + width(c, inner), al);
+        }
+        _ -> {
+            return 8;
+        }
+    }
+}
+
+pub fun is_ptr(ty: TypeId) -> bool {
+    return ty.kind is Ref | MutRef | Thread | Scope | Scoped | Channel | Sender | Receiver | Guard | FunRef | FunHeap;
+}
+
+fun struct_laid_out(c: &Checker, id: usize) -> bool {
+    if c.struct_defs[id].is_tuple {
+        return true;
+    }
+    idx := id * 2;
+    return idx < c.layout_state.len && c.layout_state[idx] == 2;
+}
+
+fun enum_laid_out(c: &Checker, id: usize) -> bool {
+    idx := id * 2 + 1;
+    return idx < c.layout_state.len && c.layout_state[idx] == 2;
+}
+
+fun struct_prop(c: &!Checker, id: usize, bit: u16, compute: bool) -> ?bool {
+    if hit := checkcache.struct_prop_hit(c.cache, id, bit) {
+        return hit;
+    }
+    if !compute || !struct_laid_out(c, id) {
+        return none;
+    }
+    flags := compute_struct_props(c, id);
+    checkcache.set_struct_prop(c.cache, id, flags);
+    return (flags & bit) != 0;
+}
+
+fun enum_prop(c: &!Checker, id: usize, bit: u16, compute: bool) -> ?bool {
+    if hit := checkcache.enum_prop_hit(c.cache, id, bit) {
+        return hit;
+    }
+    if !compute || !enum_laid_out(c, id) {
+        return none;
+    }
+    flags := compute_enum_props(c, id);
+    checkcache.set_enum_prop(c.cache, id, flags);
+    return (flags & bit) != 0;
+}
+
+fun accum_common_props(c: &!Checker, ty: TypeId, flags: u16) -> u16 {
+    out := flags;
+    if (out & checkcache.PROP_HAS_BORROW) == 0 && finds_borrow(c, ty, true) { out = out | checkcache.PROP_HAS_BORROW; }
+    if (out & checkcache.PROP_BORROWS_IN_PLACE) == 0 && finds_borrow(c, ty, false) {
+        out = out | checkcache.PROP_BORROWS_IN_PLACE;
+    }
+    if (out & checkcache.PROP_HAS_WRITE_ACCESS) == 0 && has_write_access_d(c, ty, 1) {
+        out = out | checkcache.PROP_HAS_WRITE_ACCESS;
+    }
+    if (out & checkcache.PROP_HAS_MUT_BORROW) == 0 && has_mut_borrow_d(c, ty, 1) {
+        out = out | checkcache.PROP_HAS_MUT_BORROW;
+    }
+    if (out & checkcache.PROP_HAS_SCOPED_HANDLE) == 0 && has_scoped_handle_d(c, ty, 1) {
+        out = out | checkcache.PROP_HAS_SCOPED_HANDLE;
+    }
+    return out;
+}
+
+fun compute_struct_props(c: &!Checker, id: usize) -> u16 {
+    fstart := c.struct_defs[id].fields_start;
+    flen := c.struct_defs[id].fields_len;
+    f: u16 = 0;
+    for i in 0..flen {
+        fty := c.struct_fdefs[fstart + i].ty;
+        f = accum_common_props(c, fty, f);
+        if (f & checkcache.PROP_OWNS_BUFFER) == 0 && owns_buffer(c, fty) { f = f | checkcache.PROP_OWNS_BUFFER; }
+        if (f & checkcache.PROP_INLINE_PAYLOAD) == 0 && contains_inline_payload(c, fty) {
+            f = f | checkcache.PROP_INLINE_PAYLOAD;
+        }
+    }
+    return f;
+}
+
+fun compute_enum_props(c: &!Checker, id: usize) -> u16 {
+    vstart := c.enum_defs[id].variants_start;
+    vlen := c.enum_defs[id].variants_len;
+    flags: u16 = checkcache.PROP_INLINE_PAYLOAD;
+    for i in 0..vlen {
+        v := c.enum_vdefs[vstart + i];
+        if v.has_payload {
+            flags = accum_common_props(c, v.payload, flags);
+        }
+    }
+    return flags;
+}
+
+fun borrow_bit(in_buffers: bool) -> u16 {
+    if in_buffers {
+        return checkcache.PROP_HAS_BORROW;
+    }
+    return checkcache.PROP_BORROWS_IN_PLACE;
+}
+
+fun is_direct_borrow_kind(k: TypeKind) -> bool {
+    return k is SliceU8 | MutSlice | MutRef | Ref | Any | Buffer | Scoped | Guard | FunRef | FunHeap;
+}
+
+pub fun has_borrow(c: &!Checker, ty: TypeId) -> bool {
+    return finds_borrow(c, ty, true);
+}
+
+// Whether a `ty` has a borrow outside of its buffers.
+pub fun borrows_in_place(c: &!Checker, ty: TypeId) -> bool {
+    return finds_borrow(c, ty, false);
+}
+
+fun finds_borrow(c: &!Checker, ty: TypeId, in_buffers: bool) -> bool {
+    if is_direct_borrow_kind(ty.kind) {
+        return in_buffers || ty.kind != TypeKind.Buffer;
+    }
+    match ty.kind {
+        Mutex -> {
+            return finds_borrow(c, c.sync_elems[ty.id], in_buffers);
+        }
+        Array -> {
+            return c.array_defs[ty.id].len > 0 && finds_borrow(c, c.array_defs[ty.id].elem, in_buffers);
+        }
+        Optional -> {
+            return finds_borrow(c, c.optionals[ty.id], in_buffers);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            return finds_borrow(c, r.ok, in_buffers) || finds_borrow(c, r.err, in_buffers);
+        }
+        Struct -> {
+            if hit := struct_prop(c, ty.id, borrow_bit(in_buffers), true) {
+                return hit;
+            }
+            sd := checkcache.at[StructDef](c.struct_defs, ty.id);
+            for i in 0..sd.fields_len {
+                if finds_borrow(c, c.struct_fdefs[sd.fields_start + i].ty, in_buffers) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        PayloadEnum -> {
+            if hit := enum_prop(c, ty.id, borrow_bit(in_buffers), true) {
+                return hit;
+            }
+            ud := checkcache.at[EnumDef](c.enum_defs, ty.id);
+            for i in 0..ud.variants_len {
+                v := c.enum_vdefs[ud.variants_start + i];
+                if v.has_payload && finds_borrow(c, v.payload, in_buffers) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+pub fun is_move_only(c: &!Checker, ty: TypeId) -> bool {
+    match ty.kind {
+        Buffer | Atomic | Thread | Scope | Scoped | Channel | Sender | Receiver | Mutex | Guard | FunHeap -> {
+            return true;
+        }
+        MutSlice -> {
+            return is_mut_text(c, ty);
+        }
+        Optional -> {
+            return is_move_only(c, c.optionals[ty.id]);
+        }
+        Result -> {
+            rdef := c.result_defs[ty.id];
+            return is_move_only(c, rdef.ok) || is_move_only(c, rdef.err);
+        }
+        Struct -> {
+            return c.struct_defs[ty.id].is_move_only;
+        }
+        PayloadEnum -> {
+            return c.enum_defs[ty.id].is_move_only;
+        }
+        Array -> {
+            return c.array_defs[ty.id].is_move_only;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Replacing a tagged value ends the lifetime of its active payload,
+// including when nested inside an aggregate.
+fun contains_inline_payload(c: &!Checker, ty: TypeId) -> bool {
+    match ty.kind {
+        Optional | PayloadEnum -> {
+            return true;
+        }
+        Array -> {
+            return c.array_defs[ty.id].len > 0 && contains_inline_payload(c, c.array_defs[ty.id].elem);
+        }
+        Struct -> {
+            if hit := struct_prop(c, ty.id, checkcache.PROP_INLINE_PAYLOAD, true) {
+                return hit;
+            }
+            d := checkcache.at[StructDef](c.struct_defs, ty.id);
+            for i in 0..d.fields_len {
+                if contains_inline_payload(c, c.struct_fdefs[d.fields_start + i].ty) {
+                    return true;
+                }
+            }
+        }
+        Result -> {
+            d := c.result_defs[ty.id];
+            return contains_inline_payload(c, d.ok) || contains_inline_payload(c, d.err);
+        }
+        _ -> {}
+    }
+    return false;
+}
+
+pub fun payload_replacement(c: &!Checker, ty: TypeId) -> usize {
+    if ty.kind == TypeKind.PayloadEnum {
+        return mir.store_replaced_enum();
+    }
+    if contains_inline_payload(c, ty) {
+        return mir.store_replaced_optional();
+    }
+    return 0;
+}
+
+pub fun is_linear(c: &!Checker, ty: TypeId) -> bool {
+    match ty.kind {
+        Buffer -> {
+            return c.buffer_scopes[ty.id] != Backing.Arena || is_linear(c, c.buffers[ty.id]);
+        }
+        Thread | Scope | Scoped | Channel | Sender | Receiver | Guard | FunHeap -> {
+            return true;
+        }
+        Mutex -> {
+            return is_linear(c, c.sync_elems[ty.id]);
+        }
+        Optional -> {
+            return is_linear(c, c.optionals[ty.id]);
+        }
+        Result -> {
+            rdef := c.result_defs[ty.id];
+            return is_linear(c, rdef.ok) || is_linear(c, rdef.err);
+        }
+        Struct -> {
+            return c.struct_defs[ty.id].is_linear;
+        }
+        PayloadEnum -> {
+            return c.enum_defs[ty.id].is_linear;
+        }
+        Array -> {
+            return c.array_defs[ty.id].is_linear;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun wrapped_inner(c: &Checker, ty: TypeId) -> ?TypeId {
+    match ty.kind {
+        Ref -> { return c.refs[ty.id]; }
+        SliceU8 -> { return c.slices[ty.id]; }
+        Buffer -> { return c.buffers[ty.id]; }
+        Array -> {
+            if c.array_defs[ty.id].len > 0 { return c.array_defs[ty.id].elem; }
+        }
+        Optional -> { return c.optionals[ty.id]; }
+        Result -> { return c.result_defs[ty.id].ok; }
+        _ -> {}
+    }
+    return none;
+}
+
+pub fun has_write_access(c: &!Checker, ty: TypeId) -> bool {
+    return has_write_access_d(c, ty, 0);
+}
+
+fun has_write_access_d(c: &!Checker, ty: TypeId, depth: usize) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    next := depth + 1;
+    if inner := wrapped_inner(c, ty) {
+        return has_write_access_d(c, inner, next);
+    }
+    match ty.kind {
+        MutRef -> {
+            return true;
+        }
+        MutSlice -> {
+            elem := c.slices[ty.id];
+            return is_linear(c, elem) || has_write_access_d(c, elem, next);
+        }
+        Struct -> {
+            if hit := struct_prop(c, ty.id, checkcache.PROP_HAS_WRITE_ACCESS, depth == 0) {
+                return hit;
+            }
+            sd := checkcache.at[StructDef](c.struct_defs, ty.id);
+            for i in 0..sd.fields_len {
+                if has_write_access_d(c, c.struct_fdefs[sd.fields_start + i].ty, next) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        PayloadEnum -> {
+            if hit := enum_prop(c, ty.id, checkcache.PROP_HAS_WRITE_ACCESS, depth == 0) {
+                return hit;
+            }
+            ud := checkcache.at[EnumDef](c.enum_defs, ty.id);
+            for i in 0..ud.variants_len {
+                v := c.enum_vdefs[ud.variants_start + i];
+                if v.has_payload && has_write_access_d(c, v.payload, next) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+pub fun has_scoped_handle(c: &!Checker, ty: TypeId) -> bool {
+    return has_scoped_handle_d(c, ty, 0);
+}
+
+fun has_scoped_handle_d(c: &!Checker, ty: TypeId, depth: usize) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    next := depth + 1;
+    match ty.kind {
+        Scoped -> {
+            return true;
+        }
+        Buffer -> {
+            return has_scoped_handle_d(c, c.buffers[ty.id], next);
+        }
+        Array -> {
+            return c.array_defs[ty.id].len > 0 && has_scoped_handle_d(c, c.array_defs[ty.id].elem, next);
+        }
+        Optional -> {
+            return has_scoped_handle_d(c, c.optionals[ty.id], next);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            return has_scoped_handle_d(c, r.ok, next) || has_scoped_handle_d(c, r.err, next);
+        }
+        Struct -> {
+            if hit := struct_prop(c, ty.id, checkcache.PROP_HAS_SCOPED_HANDLE, depth == 0) {
+                return hit;
+            }
+            sd := checkcache.at[StructDef](c.struct_defs, ty.id);
+            for i in 0..sd.fields_len {
+                if has_scoped_handle_d(c, c.struct_fdefs[sd.fields_start + i].ty, next) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        PayloadEnum -> {
+            if hit := enum_prop(c, ty.id, checkcache.PROP_HAS_SCOPED_HANDLE, depth == 0) {
+                return hit;
+            }
+            ud := checkcache.at[EnumDef](c.enum_defs, ty.id);
+            for i in 0..ud.variants_len {
+                v := c.enum_vdefs[ud.variants_start + i];
+                if v.has_payload && has_scoped_handle_d(c, v.payload, next) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+pub fun has_mut_borrow(c: &!Checker, ty: TypeId) -> bool {
+    return has_mut_borrow_d(c, ty, 0);
+}
+
+fun has_mut_borrow_d(c: &!Checker, ty: TypeId, depth: usize) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    next := depth + 1;
+    if inner := wrapped_inner(c, ty) {
+        return has_mut_borrow_d(c, inner, next);
+    }
+    match ty.kind {
+        MutRef | MutSlice -> {
+            return true;
+        }
+        Struct -> {
+            if hit := struct_prop(c, ty.id, checkcache.PROP_HAS_MUT_BORROW, depth == 0) {
+                return hit;
+            }
+            sd := checkcache.at[StructDef](c.struct_defs, ty.id);
+            for i in 0..sd.fields_len {
+                if has_mut_borrow_d(c, c.struct_fdefs[sd.fields_start + i].ty, next) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        PayloadEnum -> {
+            if hit := enum_prop(c, ty.id, checkcache.PROP_HAS_MUT_BORROW, depth == 0) {
+                return hit;
+            }
+            ud := checkcache.at[EnumDef](c.enum_defs, ty.id);
+            for i in 0..ud.variants_len {
+                v := c.enum_vdefs[ud.variants_start + i];
+                if v.has_payload && has_mut_borrow_d(c, v.payload, next) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun is_nonsendable_kind(k: TypeKind) -> bool {
+    return k is Ref | MutRef | SliceU8 | MutSlice | Any | Scope | Scoped | Guard;
+}
+
+fun is_sync_elem_kind(k: TypeKind) -> bool {
+    return k is Channel | Sender | Receiver | Mutex;
+}
+
+pub fun contains_guard(c: &!Checker, ty: TypeId) -> bool {
+    if ty.kind == TypeKind.Guard {
+        return true;
+    }
+    if is_sync_elem_kind(ty.kind) {
+        return contains_guard(c, c.sync_elems[ty.id]);
+    }
+    match ty.kind {
+        Buffer -> {
+            return contains_guard(c, c.buffers[ty.id]);
+        }
+        Array -> {
+            return c.array_defs[ty.id].len > 0 && contains_guard(c, c.array_defs[ty.id].elem);
+        }
+        Thread -> {
+            return contains_guard(c, c.threads[ty.id]);
+        }
+        Scoped -> {
+            return contains_guard(c, c.scoped_threads[ty.id]);
+        }
+        Optional -> {
+            return contains_guard(c, c.optionals[ty.id]);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            return contains_guard(c, r.ok) || contains_guard(c, r.err);
+        }
+        Struct -> {
+            sd := c.struct_defs[ty.id];
+            for i in 0..sd.fields_len {
+                if contains_guard(c, c.struct_fdefs[sd.fields_start + i].ty) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        PayloadEnum -> {
+            ud := c.enum_defs[ty.id];
+            for i in 0..ud.variants_len {
+                v := c.enum_vdefs[ud.variants_start + i];
+                if v.has_payload && contains_guard(c, v.payload) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+pub fun is_sendable(c: &!Checker, ty: TypeId) -> bool {
+    if is_nonsendable_kind(ty.kind) {
+        return false;
+    }
+    if is_sync_elem_kind(ty.kind) {
+        return is_sendable(c, c.sync_elems[ty.id]);
+    }
+    match ty.kind {
+        Buffer -> {
+            return is_sendable(c, c.buffers[ty.id]);
+        }
+        Array -> {
+            return c.array_defs[ty.id].len == 0 || is_sendable(c, c.array_defs[ty.id].elem);
+        }
+        Thread -> {
+            return is_sendable(c, c.threads[ty.id]);
+        }
+        Optional -> {
+            return is_sendable(c, c.optionals[ty.id]);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            return is_sendable(c, r.ok) && is_sendable(c, r.err);
+        }
+        Struct -> {
+            sd := c.struct_defs[ty.id];
+            for i in 0..sd.fields_len {
+                if !is_sendable(c, c.struct_fdefs[sd.fields_start + i].ty) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        PayloadEnum -> {
+            ud := c.enum_defs[ty.id];
+            for i in 0..ud.variants_len {
+                v := c.enum_vdefs[ud.variants_start + i];
+                if v.has_payload && !is_sendable(c, v.payload) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        _ -> {
+            return true;
+        }
+    }
+}
+
+pub fun linear_field_mask(c: &!Checker, ty: TypeId) -> usize {
+    if ty.kind != TypeKind.Struct {
+        return 0;
+    }
+    sdef := c.struct_defs[ty.id];
+    mask: usize = 0;
+    one: usize = 1;
+    for i in 0..sdef.fields_len {
+        if i >= 64 {
+            return 0;
+        }
+        fdef := c.struct_fdefs[sdef.fields_start + i];
+        if is_linear(c, fdef.ty) {
+            mask = mask | (one << i);
+        }
+    }
+    return mask;
+}
+
+pub fun field_is_moved(slot: LocalSlot, fi: usize) -> bool {
+    if slot.avail != 2 {
+        return true;
+    }
+    if fi >= 64 {
+        return slot.moved_fields != 0;
+    }
+    one: usize = 1;
+    return (slot.moved_fields & (one << fi)) != 0;
+}
+
+pub fun atomic_elem_id(ty: TypeId) -> ?usize {
+    match ty.kind {
+        U8 -> { return 1; }
+        U16 -> { return 2; }
+        Usize -> { return 3; }
+        Bool -> { return 4; }
+        _ -> { return none; }
+    }
+}
+
+pub fun is_ref(ty: TypeId) -> bool {
+    return ty.kind is MutRef | Ref;
+}
+
+pub fun ref_inner(c: &!Checker, ty: TypeId) -> TypeId {
+    if ty.kind == TypeKind.Ref {
+        return c.refs[ty.id];
+    }
+    return c.mut_refs[ty.id];
+}
+
+pub fun can_coerce_ref(c: &!Checker, from: TypeId, to: TypeId) -> bool {
+    if from.kind == TypeKind.MutRef && to.kind == TypeKind.Ref {
+        return compatible.same_shape(c, c.mut_refs[from.id], c.refs[to.id]);
+    }
+    // Text is read with `text[..]` instead.
+    if from.kind == TypeKind.MutSlice && to.kind == TypeKind.SliceU8 && !is_mut_text(c, from) {
+        return compatible.same_shape(c, c.slices[from.id], c.slices[to.id]);
+    }
+    return false;
+}
+
+pub fun types_match(c: &!Checker, from: TypeId, to: TypeId) -> bool {
+    return compatible.same_shape(c, from, to) || can_coerce_ref(c, from, to);
+}
+
+pub fun owns_buffer(c: &!Checker, ty: TypeId) -> bool {
+    match ty.kind {
+        Buffer -> {
+            return true;
+        }
+        Struct -> {
+            if hit := struct_prop(c, ty.id, checkcache.PROP_OWNS_BUFFER, true) {
+                return hit;
+            }
+            sd := checkcache.at[StructDef](c.struct_defs, ty.id);
+            for i in 0..sd.fields_len {
+                if owns_buffer(c, c.struct_fdefs[sd.fields_start + i].ty) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+pub fun preserves_storage(c: &!Checker, ty: TypeId) -> bool {
+    if ty.kind == TypeKind.Buffer {
+        return !has_borrow(c, c.buffers[ty.id]);
+    }
+    if ty.kind != TypeKind.Struct {
+        return false;
+    }
+    sd := c.struct_defs[ty.id];
+    found_buf := false;
+    for i in 0..sd.fields_len {
+        fty := c.struct_fdefs[sd.fields_start + i].ty;
+        if preserves_storage(c, fty) {
+            found_buf = true;
+        } else {
+            if has_borrow(c, fty) {
+                return false;
+            }
+        }
+    }
+    return found_buf;
+}
+
+// Whether a call hands its caller an owner of storage, alone or in a `Result`.
+pub fun returns_owner(c: &!Checker, ty: TypeId) -> bool {
+    if ty.kind == TypeKind.Result {
+        return owns_buffer(c, c.result_defs[ty.id].ok);
+    }
+    return owns_buffer(c, ty);
+}
+
+// Whether `ty` is `&str`: a slice whose element is the opaque text byte.
+pub fun is_text(c: &!Checker, ty: TypeId) -> bool {
+    return ty.kind == TypeKind.SliceU8 && c.slices[ty.id].kind == TypeKind.Str;
+}
+
+// Whether `ty` is `&!str`. It is move-only, so one handle writes the text.
+pub fun is_mut_text(c: &!Checker, ty: TypeId) -> bool {
+    return ty.kind == TypeKind.MutSlice && c.slices[ty.id].kind == TypeKind.Str;
+}
+
+pub fun is_any_text(c: &!Checker, ty: TypeId) -> bool {
+    return is_text(c, ty) || is_mut_text(c, ty);
+}
+
+// `ty` without the optionals around it.
+pub fun unwrapped(c: &!Checker, ty: TypeId) -> TypeId {
+    for ty.kind == TypeKind.Optional {
+        ty = c.optionals[ty.id];
+    }
+    return ty;
+}
+
+// Whether a `&!str` of type `ty` is lent, not moved, where `expected` is wanted.
+pub fun lends_text(c: &!Checker, ty: TypeId, expected: ?TypeId) -> bool {
+    want := expected or {
+        return false;
+    };
+    return is_mut_text(c, ty) && is_mut_text(c, unwrapped(c, want));
+}

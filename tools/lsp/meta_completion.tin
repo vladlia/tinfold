@@ -1,0 +1,496 @@
+// Comptime, const-generic, and reflection descriptor completion helpers for tinfold-lsp.
+// Handles lexical `comptime for` bindings (`@fields`/`@variants`/ranges),
+// opaque descriptor dot completion (`f.name`/`f.Type`, `v.name`/`v.Payload`),
+// and enclosing `[const N: usize]` generic parameter suggestions.
+import _drop "std/drop"
+import bytes "std/bytes"
+import json "std/json"
+import vec "std/vec"
+import dot "dot_completion"
+import enums "enum_completion"
+import ide "ide/index"
+import scan "context_scan"
+
+pub type DescKind enum[u8] {
+    None = 0;
+    Field = 1;
+    Variant = 2;
+}
+
+type BindingEntry struct {
+    brace_depth: usize;
+    start: usize;
+    end: usize;
+    desc: DescKind;
+    is_const_param: bool;
+}
+
+fun skip_ws(text: &Slice[u8], pos: usize, limit: usize) -> usize {
+    p := pos;
+    for p < limit && scan.is_space(text[p]) {
+        p = p + 1;
+    }
+    return p;
+}
+
+fun read_ident_end(text: &Slice[u8], pos: usize, limit: usize) -> usize {
+    p := pos;
+    for p < limit && dot.is_ident_byte(text[p]) {
+        p = p + 1;
+    }
+    return p;
+}
+
+fun push_binding(
+    out: &!VecBuffer[BindingEntry],
+    depth: usize,
+    s: usize,
+    e: usize,
+    desc: DescKind,
+    is_const_param: bool,
+) {
+    if s >= e {
+        return;
+    }
+    vec.push[BindingEntry](
+        out,
+        BindingEntry {
+            brace_depth = depth,
+            start = s,
+            end = e,
+            desc,
+            is_const_param,
+        }
+    ) or (_err) {
+        return;
+    };
+}
+
+fun pop_bindings_above(out: &!VecBuffer[BindingEntry], depth: usize) {
+    for vec.len[BindingEntry](out) > 0 {
+        last := out[vec.len[BindingEntry](out) - 1];
+        if last.brace_depth <= depth {
+            break;
+        }
+        _p := vec.pop[BindingEntry](out);
+    }
+}
+
+fun scan_comptime_for_header(
+    text: &Slice[u8],
+    after_for: usize,
+    limit: usize,
+    target_depth: usize,
+    out: &!VecBuffer[BindingEntry],
+) -> usize {
+    p := skip_ws(text, after_for, limit);
+    id1_s := p;
+    id1_e := read_ident_end(text, id1_s, limit);
+    if id1_e <= id1_s {
+        return after_for;
+    }
+    p = skip_ws(text, id1_e, limit);
+    has_idx := false;
+    id2_s: usize = 0;
+    id2_e: usize = 0;
+    if p < limit && text[p] == b',' {
+        has_idx = true;
+        p = skip_ws(text, p + 1, limit);
+        id2_s = p;
+        id2_e = read_ident_end(text, id2_s, limit);
+        if id2_e <= id2_s {
+            return after_for;
+        }
+        p = skip_ws(text, id2_e, limit);
+    }
+    in_e := read_ident_end(text, p, limit);
+    if !bytes.same[u8](text[p..in_e], b"in") {
+        return after_for;
+    }
+    p = skip_ws(text, in_e, limit);
+    desc := DescKind.None;
+    if p < limit && text[p] == b'@' {
+        at_e := read_ident_end(text, p + 1, limit);
+        at_name := text[p..at_e];
+        if bytes.same[u8](at_name, b"@fields") {
+            desc = DescKind.Field;
+        } else if bytes.same[u8](at_name, b"@variants") {
+            desc = DescKind.Variant;
+        }
+    }
+    if has_idx {
+        push_binding(out, target_depth, id1_s, id1_e, DescKind.None, false);
+        push_binding(out, target_depth, id2_s, id2_e, desc, false);
+    } else {
+        push_binding(out, target_depth, id1_s, id1_e, desc, false);
+    }
+    return p;
+}
+
+fun scan_const_generic_params(
+    text: &Slice[u8],
+    lb_pos: usize,
+    limit: usize,
+    target_depth: usize,
+    out: &!VecBuffer[BindingEntry],
+) -> usize {
+    p := lb_pos + 1;
+    bdepth: usize = 1;
+    for p < limit && bdepth > 0 {
+        b := text[p];
+        if b == b'[' {
+            bdepth = bdepth + 1;
+            p = p + 1;
+            continue;
+        }
+        if b == b']' {
+            bdepth = bdepth - 1;
+            p = p + 1;
+            continue;
+        }
+        if bdepth == 1 && dot.is_ident_byte(b) {
+            ws := p;
+            we := read_ident_end(text, ws, limit);
+            if bytes.same[u8](text[ws..we], b"const") {
+                ns := skip_ws(text, we, limit);
+                ne := read_ident_end(text, ns, limit);
+                if ne > ns {
+                    push_binding(out, target_depth, ns, ne, DescKind.None, true);
+                    p = ne;
+                    continue;
+                }
+            }
+            p = we;
+            continue;
+        }
+        p = p + 1;
+    }
+    return p;
+}
+
+fun collect_active_bindings(text: &Slice[u8], limit: usize, out: &!VecBuffer[BindingEntry]) -> usize {
+    st := scan.init_scan(limit);
+    depth: usize = 0;
+    in_decl_head := false;
+    after_comptime := false;
+    i: usize = 0;
+    for i < limit {
+        if next := scan.step_comment_or_lit(text, i, limit, &!st) {
+            i = next;
+            continue;
+        }
+        if next := scan.start_comment_or_lit(text, i, limit, &!st) {
+            i = next;
+            continue;
+        }
+        b := text[i];
+        if b == b'{' {
+            depth = depth + 1;
+            in_decl_head = false;
+            after_comptime = false;
+            i = i + 1;
+            continue;
+        }
+        if b == b'}' {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+            pop_bindings_above(out, depth);
+            in_decl_head = false;
+            after_comptime = false;
+            i = i + 1;
+            continue;
+        }
+        if b == b';' {
+            pop_bindings_above(out, depth);
+            in_decl_head = false;
+            after_comptime = false;
+            i = i + 1;
+            continue;
+        }
+        if b == b'[' && in_decl_head {
+            i = scan_const_generic_params(text, i, limit, depth + 1, out);
+            in_decl_head = false;
+            continue;
+        }
+        if scan.is_space(b) {
+            i = i + 1;
+            continue;
+        }
+        if dot.is_ident_byte(b) {
+            ws := i;
+            we := read_ident_end(text, ws, limit);
+            word := text[ws..we];
+            if after_comptime && bytes.same[u8](word, b"for") {
+                after_comptime = false;
+                i = scan_comptime_for_header(text, we, limit, depth + 1, out);
+                continue;
+            }
+            after_comptime = bytes.same[u8](word, b"comptime");
+            if bytes.same[u8](word, b"fun") || bytes.same[u8](word, b"type") || bytes.same[u8](word, b"impl") {
+                if depth == 0 || bytes.same[u8](word, b"fun") {
+                    in_decl_head = true;
+                }
+            }
+            i = we;
+            continue;
+        }
+        after_comptime = false;
+        i = i + 1;
+    }
+    return depth;
+}
+
+pub fun lookup_descriptor_kind(text: &Slice[u8], dot_pos: usize, name: &Slice[u8]) -> DescKind {
+    with arena scan_arena(4096) {
+        bindings := vec.new[BindingEntry]()<scan_arena>;
+        cur_depth := collect_active_bindings(text, dot_pos, &!bindings);
+        i := vec.len[BindingEntry](&bindings);
+        for i > 0 {
+            i = i - 1;
+            b := bindings[i];
+            if b.brace_depth > cur_depth {
+                continue;
+            }
+            if b.desc != DescKind.None && bytes.same[u8](text[b.start..b.end], name) {
+                return b.desc;
+            }
+        }
+    }
+    return DescKind.None;
+}
+
+fun emit_field_desc_members(ty_pos: bool, prefix: &Slice[u8], dedup: &!dot.Dedup, w: &!JsonWriter) -> void ! JsonErr {
+    dot.write_item(w, dedup, b"Type", 25, b"comptime field type", b"", prefix)?;
+    if ty_pos {
+        return;
+    }
+    dot.write_item(w, dedup, b"name", 5, b"&<static>Slice[u8]", b"field name", prefix)?;
+    dot.write_item(w, dedup, b"offset", 5, b"usize", b"byte offset in struct", prefix)?;
+    dot.write_item(w, dedup, b"index", 5, b"usize", b"zero-based field index", prefix)?;
+    dot.write_item(w, dedup, b"is_priv", 5, b"bool", b"whether field is private", prefix)?;
+}
+
+// The descriptor can name a payload only when every reachable variant has one.
+fun descriptor_owner(ix: &IdeIndex, fid: usize, text: &Slice[u8], start: usize, name: &Slice[u8]) -> ?usize {
+    with arena scratch(1024) {
+        bindings := vec.new[BindingEntry]()<scratch>;
+        depth := collect_active_bindings(text, start, &!bindings);
+        i := bindings.len;
+        for i > 0 {
+            i = i - 1;
+            b := bindings[i];
+            if b.desc != DescKind.Variant || b.brace_depth > depth || !bytes.same[u8](text[b.start..b.end], name) {
+                continue;
+            }
+            at := b.end;
+            for at < start && text[at] != b'[' {
+                at = at + 1;
+            }
+            if at == start {
+                return none;
+            }
+            end := at + 1;
+            nested: usize = 1;
+            for end < start {
+                if text[end] == b'[' {
+                    nested = nested + 1;
+                }
+                if text[end] == b']' {
+                    nested = nested - 1;
+                }
+                if nested == 0 {
+                    return enums.resolve_enum(ix, fid, text, end);
+                }
+                end = end + 1;
+            }
+        }
+    }
+    return none;
+}
+
+fun payload_guard(text: &Slice[u8], start: usize, name: &Slice[u8]) -> bool {
+    depth: usize = 0;
+    reverse := start;
+    for reverse > 0 {
+        reverse = reverse - 1;
+        if text[reverse] == b'}' {
+            depth = depth + 1;
+        }
+        if text[reverse] != b'{' {
+            continue;
+        }
+        if depth > 0 {
+            depth = depth - 1;
+            continue;
+        }
+        end := scan.skip_spaces_back(text, reverse);
+        dot_pos := end;
+        for dot_pos > 0 && dot.is_ident_byte(text[dot_pos - 1]) {
+            dot_pos = dot_pos - 1;
+        }
+        if dot_pos <= name.len || text[dot_pos - 1] != b'.' {
+            continue;
+        }
+        s := dot_pos - 1 - name.len;
+        if !bytes.same[u8](text[s..dot_pos - 1], name) || !scan.prev_word_is(text, s, b"if") {
+            continue;
+        }
+        guard := text[dot_pos..end];
+        if bytes.same[u8](guard, b"has_payload") || bytes.same[u8](guard, b"is_struct") {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun payload_visible(idx: ?&IdeIndex, fid: usize, text: &Slice[u8], dot_pos: usize, name: &Slice[u8]) -> bool {
+    if payload_guard(text, dot_pos, name) {
+        return true;
+    }
+    ix := idx or {
+        return false;
+    };
+    eid := descriptor_owner(ix, fid, text, dot_pos, name) or {
+        return false;
+    };
+    return !enums.has_variant_kind(ix, eid, true);
+}
+
+pub fun emit_payload_fields(
+    ix: &IdeIndex,
+    fid: usize,
+    text: &Slice[u8],
+    info: scan.CtxInfo,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> bool ! JsonErr {
+    if info.qual_start == info.qual_end || !bytes.same[u8](text[info.target_start..info.target_end], b"Payload") {
+        return false;
+    }
+    name := text[info.qual_start..info.qual_end];
+    eid := descriptor_owner(ix, fid, text, info.qual_start, name) or {
+        return false;
+    };
+    if enums.has_variant_kind(ix, eid, true) && !payload_guard(text, info.qual_start, name) {
+        return true;
+    }
+    defs: &Slice[DefInfo] = &ix.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        p := d.parent or {
+            continue;
+        };
+        if p == eid && d.kind == DefKind.EnumVariant && enums.payload_mark(ide.str_of(ix, d.signature)) == b'{' {
+            dot.emit_type_members(ix, i, fid, false, prefix, dedup, w)?;
+        }
+    }
+    return true;
+}
+
+fun emit_variant_desc_members(ty_pos: bool, payload: bool, prefix: &Slice[u8], dedup: &!dot.Dedup, w: &!JsonWriter) -> void ! JsonErr {
+    if payload {
+        dot.write_item(w, dedup, b"Payload", 25, b"comptime variant payload type", b"", prefix)?;
+    }
+    if ty_pos {
+        return;
+    }
+    dot.write_item(w, dedup, b"is_struct", 5, b"bool", b"inline struct variant", prefix)?;
+    dot.write_item(w, dedup, b"name", 5, b"&<static>Slice[u8]", b"variant name", prefix)?;
+    dot.write_item(w, dedup, b"index", 5, b"usize", b"zero-based variant index", prefix)?;
+    dot.write_item(w, dedup, b"tag", 5, b"usize", b"discriminant value", prefix)?;
+    dot.write_item(w, dedup, b"has_payload", 5, b"bool", b"whether variant carries a payload", prefix)?;
+}
+
+pub fun emit_descriptor_dot(
+    idx: ?&IdeIndex,
+    fid: usize,
+    text: &Slice[u8],
+    dot_pos: usize,
+    is_type_pos: bool,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) -> bool ! JsonErr {
+    if dot_pos == 0 {
+        return false;
+    }
+    recv_end := dot_pos;
+    for recv_end > 0 && text[recv_end - 1] is b' ' | b'\t' {
+        recv_end = recv_end - 1;
+    }
+    if recv_end == 0 || !dot.is_ident_byte(text[recv_end - 1]) {
+        return false;
+    }
+    s := recv_end;
+    for s > 0 && dot.is_ident_byte(text[s - 1]) {
+        s = s - 1;
+    }
+    if s >= recv_end || (s > 0 && text[s - 1] == b'.') {
+        return false;
+    }
+    dk := lookup_descriptor_kind(text, dot_pos, text[s..recv_end]);
+    if dk == DescKind.Field {
+        emit_field_desc_members(is_type_pos, prefix, dedup, w)?;
+        return true;
+    }
+    if dk == DescKind.Variant {
+        visible := payload_visible(idx, fid, text, dot_pos, text[s..recv_end]);
+        emit_variant_desc_members(is_type_pos, visible, prefix, dedup, w)?;
+        return true;
+    }
+    return false;
+}
+
+pub fun emit_const_generic_params(
+    text: &Slice[u8],
+    offset: usize,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) -> void ! JsonErr {
+    with arena scan_arena(4096) {
+        bindings := vec.new[BindingEntry]()<scan_arena>;
+        _cur_depth := collect_active_bindings(text, offset, &!bindings);
+        i := vec.len[BindingEntry](&bindings);
+        for i > 0 {
+            i = i - 1;
+            b := bindings[i];
+            if b.is_const_param {
+                dot.write_item(w, dedup, text[b.start..b.end], 21, b"const usize", b"const generic parameter", prefix)?;
+            }
+        }
+    }
+}
+
+pub fun emit_comptime_bindings(
+    text: &Slice[u8],
+    offset: usize,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) -> void ! JsonErr {
+    with arena scan_arena(4096) {
+        bindings := vec.new[BindingEntry]()<scan_arena>;
+        cur_depth := collect_active_bindings(text, offset, &!bindings);
+        i := vec.len[BindingEntry](&bindings);
+        for i > 0 {
+            i = i - 1;
+            b := bindings[i];
+            if !b.is_const_param && b.brace_depth > cur_depth {
+                continue;
+            }
+            name := text[b.start..b.end];
+            if b.is_const_param {
+                dot.write_item(w, dedup, name, 21, b"const usize", b"const generic parameter", prefix)?;
+            } else if b.desc == DescKind.Field {
+                dot.write_item(w, dedup, name, 6, b"field descriptor", b"comptime @fields binding", prefix)?;
+            } else if b.desc == DescKind.Variant {
+                dot.write_item(w, dedup, name, 6, b"variant descriptor", b"comptime @variants binding", prefix)?;
+            } else {
+                dot.write_item(w, dedup, name, 6, b"comptime value", b"comptime for binding", prefix)?;
+            }
+        }
+    }
+}

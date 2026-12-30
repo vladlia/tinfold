@@ -1,0 +1,314 @@
+import _shape_model "ide/shape_model"
+import bytes "std/bytes"
+// Compiler-owned canonical shape pool, per-file Bloom summaries, and argument compatibility matcher.
+import _drop "std/drop"
+import hash "std/hash"
+import vec "std/vec"
+import ide_index "ide/index"
+import _mir "mir"
+import _span "span"
+
+pub type ShapePool<s> struct {
+    nodes: VecBuffer[ShapeNode]<s>;
+    args: VecBuffer[u32]<s>;
+    strings: VecBuffer[u8]<s>;
+}
+
+impl Drop for ShapePool {
+    fun drop(self: Self) {
+        let ShapePool{nodes, args, strings} = self;
+        Drop.drop(strings);
+        Drop.drop(args);
+        Drop.drop(nodes);
+    }
+}
+
+pub fun new_pool() -> ShapePool<out> {
+    return ShapePool {
+        nodes = vec.new[ShapeNode]()<out>,
+        args = vec.new[u32]()<out>,
+        strings = vec.new[u8]()<out>,
+    };
+}
+
+pub fun clear_pool<s>(p: &!ShapePool<s>) {
+    vec.clear[ShapeNode](&!p.nodes);
+    vec.clear[u32](&!p.args);
+    vec.clear[u8](&!p.strings);
+}
+
+pub fun pool_str<owner>(p: &<owner>ShapePool, sp: Span) -> &<owner>Slice[u8] {
+    s: &Slice[u8] = &p.strings;
+    if sp.end <= sp.start || sp.end > s.len {
+        return s[0..0];
+    }
+    return s[sp.start..sp.end];
+}
+
+pub fun pool_push_str<s>(p: &!ShapePool<s>, text: &Slice[u8]) -> Span {
+    start := vec.len[u8](&p.strings);
+    if text.len == 0 {
+        return Span {
+            start = 0,
+            end = 0,
+        };
+    }
+    vec.extend[u8](&!p.strings, text) or (_err) {
+        return Span {
+            start = 0,
+            end = 0,
+        };
+    };
+    return Span {
+        start,
+        end = vec.len[u8](&p.strings),
+    };
+}
+
+pub fun pool_add_node<s>(p: &!ShapePool<s>, node: ShapeNode) -> u32 {
+    id := vec.len[ShapeNode](&p.nodes);
+    vec.push[ShapeNode](&!p.nodes, node) or (_err) {
+        return NO_SHAPE;
+    };
+    return @cast(u32, id);
+}
+
+pub fun pool_push_arg<s>(p: &!ShapePool<s>, arg: u32) -> u32 {
+    pos := vec.len[u32](&p.args);
+    vec.push[u32](&!p.args, arg) or (_err) {
+        return @cast(u32, pos);
+    };
+    return @cast(u32, pos);
+}
+
+// Copies a `ShapeNode` graph from an `IdeIndex` into a standalone `ShapePool`.
+pub fun copy_from_ide<s>(dst: &!ShapePool<s>, idx: &IdeIndex, shape_id: u32, depth: usize) -> u32 {
+    if depth >= 24 || shape_id == NO_SHAPE || @cast(usize, shape_id) >= vec.len[ShapeNode](&idx.type_shapes) {
+        return NO_SHAPE;
+    }
+    nodes: &Slice[ShapeNode] = &idx.type_shapes;
+    args: &Slice[u32] = &idx.shape_args;
+    n := nodes[@cast(usize, shape_id)];
+    empty := Span {
+        start = 0,
+        end = 0,
+    };
+    match n.kind {
+        Prim | ConstUsize | Unknown -> {
+            return pool_add_node(dst, n);
+        }
+        Ref | MutRef | Slice | MutSlice | Buffer | Optional | Builtin1 | Array | Result -> {
+            n.a = copy_from_ide(dst, idx, n.a, depth + 1);
+            if n.kind == IdeShapeKind.Result {
+                n.b = copy_from_ide(dst, idx, n.b, depth + 1);
+            }
+            return pool_add_node(dst, n);
+        }
+        Tuple | Callable | Nominal -> {
+            with arena tmp(256) {
+                copied := vec.new[u32]()<tmp>;
+                base := @cast(usize, n.a);
+                cnt := @cast(usize, n.b);
+                for i in 0..cnt {
+                    if base + i < args.len {
+                        cid := copy_from_ide(dst, idx, args[base + i], depth + 1);
+                        vec.push[u32](&!copied, cid) or (_err) {
+                            return NO_SHAPE;
+                        };
+                    }
+                }
+                new_start := @cast(u32, vec.len[u32](&dst.args));
+                for i in 0..copied.len {
+                    _p := pool_push_arg(dst, copied[i]);
+                }
+                mp := empty;
+                dn := empty;
+                if n.kind == IdeShapeKind.Nominal {
+                    mp = pool_push_str(dst, ide_index.str_of(idx, n.mod_path));
+                    dn = pool_push_str(dst, ide_index.str_of(idx, n.decl_name));
+                }
+                return pool_add_node(
+                    dst,
+                    ShapeNode {
+                        copyable = n.copyable,
+                        kind = n.kind,
+                        tag = n.tag,
+                        a = new_start,
+                        b = @cast(u32, copied.len),
+                        mod_path = mp,
+                        decl_name = dn,
+                    }
+                );
+            }
+        }
+        _ -> {
+            return NO_SHAPE;
+        }
+    }
+}
+
+// --- 128-bit Per-File Bloom Summaries (Invariant I: OR across alternatives, AND within each key) ---
+pub const SUMMARY_HAS_GENERIC_FALLBACK: u8 = 1;
+pub const SUMMARY_HAS_IMPLS: u8 = 2;
+
+pub type Bloom struct {
+    lo: u64;
+    hi: u64;
+}
+
+pub type FileSummary struct {
+    lo: u64;
+    hi: u64;
+    flags: u8;
+}
+
+pub fun empty_summary() -> FileSummary {
+    return FileSummary {
+        lo = 0,
+        hi = 0,
+        flags = 0,
+    };
+}
+
+// Turns a 64-bit canonical key into a 2-bit probe mask in 128 bits.
+pub fun bloom_for_key(key: u64) -> Bloom {
+    h1 := @cast(u64, hash.mix(@cast(usize, key)));
+    h2 := @cast(u64, hash.mix(@cast(usize, h1 ^ 0x9e3779b97f4a7c15)));
+    b1 := h1 & 127;
+    b2 := h2 & 127;
+    lo: u64 = 0;
+    hi: u64 = 0;
+    one: u64 = 1;
+    if b1 < 64 {
+        lo = lo | (one << b1);
+    } else {
+        hi = hi | (one << (b1 - 64));
+    }
+    if b2 < 64 {
+        lo = lo | (one << b2);
+    } else {
+        hi = hi | (one << (b2 - 64));
+    }
+    return Bloom {
+        lo,
+        hi,
+    };
+}
+
+pub fun summary_add(s: &!FileSummary, key: u64) {
+    m := bloom_for_key(key);
+    s.lo = s.lo | m.lo;
+    s.hi = s.hi | m.hi;
+}
+
+// OR across alternative masks, AND across the bits of each individual key.
+pub fun may_match(s: FileSummary, alternatives: &Slice[Bloom], check_fallback: bool) -> bool {
+    if check_fallback && (s.flags & SUMMARY_HAS_GENERIC_FALLBACK) != 0 {
+        return true;
+    }
+    for i in 0..alternatives.len {
+        m := alternatives[i];
+        if (s.lo & m.lo) == m.lo && (s.hi & m.hi) == m.hi {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun key_nominal(mod_path: &Slice[u8], decl_name: &Slice[u8]) -> u64 {
+    return @cast(u64, hash.mix(hash.fnv1a(mod_path) ^ hash.mix(hash.fnv1a(decl_name))));
+}
+
+pub fun key_prim(tag: u8) -> u64 {
+    return 0x1000000000000001 ^ @cast(u64, tag);
+}
+
+pub fun key_kind(k: IdeShapeKind) -> u64 {
+    return 0x2000000000000001 ^ @cast(u64, k);
+}
+
+pub fun key_copy_trait() -> u64 {
+    return 0x3000000000000001;
+}
+
+// Computes the discovery key for a parameter shape (or `none` if it requires fallback).
+pub fun shape_discovery_key(pool: &ShapePool, shape_id: u32, depth: usize) -> ?u64 {
+    if depth >= 8 || shape_id == NO_SHAPE || @cast(usize, shape_id) >= vec.len[ShapeNode](&pool.nodes) {
+        return none;
+    }
+    nodes: &Slice[ShapeNode] = &pool.nodes;
+    n := nodes[@cast(usize, shape_id)];
+    match n.kind {
+        Ref | MutRef -> {
+            return shape_discovery_key(pool, n.a, depth + 1);
+        }
+        Prim -> {
+            return key_prim(n.tag);
+        }
+        Slice | MutSlice -> {
+            if n.a != NO_SHAPE && @cast(usize, n.a) < nodes.len {
+                elem := nodes[@cast(usize, n.a)];
+                if elem.kind == IdeShapeKind.Prim && elem.tag == @cast(u8, TypeKind.Str) {
+                    return key_prim(@cast(u8, TypeKind.Str));
+                }
+            }
+            return key_kind(IdeShapeKind.Slice);
+        }
+        Buffer -> {
+            return key_kind(IdeShapeKind.Buffer);
+        }
+        Array -> {
+            return key_kind(IdeShapeKind.Array);
+        }
+        Optional -> {
+            return key_kind(IdeShapeKind.Optional);
+        }
+        Result -> {
+            return key_kind(IdeShapeKind.Result);
+        }
+        Tuple -> {
+            return key_kind(IdeShapeKind.Tuple);
+        }
+        Builtin1 -> {
+            return key_prim(n.tag) ^ 0x4000000000000000;
+        }
+        Callable -> {
+            return key_kind(IdeShapeKind.Callable);
+        }
+        Nominal -> {
+            return key_nominal(pool_str(pool, n.mod_path), pool_str(pool, n.decl_name));
+        }
+        TypeParam | AssocType | CallerTypeParam | Unknown | ConstUsize | IntegerLiteral -> {
+            return none;
+        }
+    }
+}
+
+// Adds a parameter shape's discovery key (or fallback flag) into a file's Bloom summary.
+pub fun add_param_to_summary(sum: &!FileSummary, pool: &ShapePool, param_shape: u32, copy_name: &Slice[u8]) {
+    if param_shape == NO_SHAPE || @cast(usize, param_shape) >= vec.len[ShapeNode](&pool.nodes) {
+        return;
+    }
+    if key := shape_discovery_key(pool, param_shape, 0) {
+        summary_add(sum, key);
+        return;
+    }
+    // Check if it is a bounded TypeParam (`U: Copy` / `U: Trait`) vs unconstrained `U`.
+    nodes: &Slice[ShapeNode] = &pool.nodes;
+    n := nodes[@cast(usize, param_shape)];
+    inner := n;
+    if n.kind is Ref | MutRef && n.a != NO_SHAPE && @cast(usize, n.a) < nodes.len {
+        inner = nodes[@cast(usize, n.a)];
+    }
+    if inner.kind == IdeShapeKind.TypeParam {
+        req := pool_str(pool, inner.mod_path);
+        if req.len == 0 {
+            return;
+        }
+        if bytes.same[u8](req, copy_name) {
+            summary_add(sum, key_copy_trait());
+            return;
+        }
+        sum.flags = sum.flags | SUMMARY_HAS_GENERIC_FALLBACK;
+    }
+}

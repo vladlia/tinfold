@@ -1,0 +1,498 @@
+// Pure-Tinfold Baseline (SOF0/SOF1) and Progressive (SOF2) JPEG decoder.
+// Supports Grayscale, 4:4:4, 4:2:2, and 4:2:0, enforcing `Limits` before pixel allocation.
+import _drop "std/drop"
+import it "image/types"
+import jf "image/jpeg_frame"
+import jh "image/jpeg_huff"
+import jr "image/jpeg_render"
+import jt "image/jpeg_tables"
+import vec "std/vec"
+
+pub type ImageErr = it.ImageErr;
+
+pub type Image = it.Image;
+
+pub type Limits = it.Limits;
+
+type Frame = jf.Frame;
+
+type ScanSpec = jf.ScanSpec;
+
+type DecodeState struct {
+    has_sof: bool;
+    has_scan: bool;
+}
+
+fun handle_app14(fr: &!Frame, seg: &Slice[u8]) {
+    if seg.len >= 12 && seg[0] == b'A' && seg[1] == b'd' && seg[2] == b'o'
+        && seg[3] == b'b' && seg[4] == b'e'
+    {
+        fr.adobe_rgb = seg[11] == 0;
+    }
+}
+
+fun handle_marker(
+    fr: &!Frame, st: &!DecodeState, marker: u8, seg: &Slice[u8], data: &Slice[u8],
+    pos: usize, lim: &Limits, coeffs: &!VecBuffer[i16]
+) -> usize ! ImageErr {
+    if marker == 0xdb { jf.parse_dqt(fr, seg)?; return pos; }
+    if marker == 0xc4 { jf.parse_dht(fr, seg)?; return pos; }
+    if marker == 0xee { handle_app14(fr, seg); return pos; }
+    if marker == 0xdd {
+        if seg.len != 2 { return ImageErr.Corrupt; }
+        fr.restart_interval = it.read_be16(seg, 0);
+        return pos;
+    }
+    if marker is 0xc0 | 0xc1 | 0xc2 {
+        if st.has_sof { return ImageErr.Unsupported; }
+        jf.parse_sof(fr, seg, marker == 0xc2, marker == 0xc1, lim)?;
+        st.has_sof = true;
+        return pos;
+    }
+    if marker == 0xda {
+        if !st.has_sof { return ImageErr.Corrupt; }
+        if coeffs.len == 0 {
+            vec.fill[i16](coeffs, 0, fr.total_coeffs) or (_e) { return ImageErr.OutOfMemory; };
+        }
+        next_pos := decode_scan(fr, seg, data, pos, &!coeffs[..])?;
+        st.has_scan = true;
+        return next_pos;
+    }
+    return pos;
+}
+
+fun can_stream_420(fr: &Frame, spec: &ScanSpec, has_scan: bool) -> bool {
+    if fr.progressive || fr.is_sof1 || has_scan || fr.ncomp != 3 || spec.ns != 3 {
+        return false;
+    }
+    if spec.comp_idx[0] != 0 || spec.comp_idx[1] != 1 || spec.comp_idx[2] != 2 {
+        return false;
+    }
+    is_rgb := fr.adobe_rgb
+        || (fr.comps[0].id == 82 && fr.comps[1].id == 71 && fr.comps[2].id == 66);
+    if !is_ycbcr_420(fr, is_rgb) { return false; }
+    return fr.qt_valid[fr.comps[0].qt_id]
+        && fr.qt_valid[fr.comps[1].qt_id]
+        && fr.qt_valid[fr.comps[2].qt_id];
+}
+
+fun decode_block_to_mcu(
+    br: &!jh.BitReader,
+    data: &Slice[u8],
+    dc_h: &jh.HuffTable,
+    ac_h: &jh.HuffTable,
+    prev_dc: &!i32,
+    qt: &[u16; 64],
+    dst: &!Slice[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize
+) -> void ! ImageErr {
+    blk := [i16; _] { 0; 64 };
+    has_ac := jh.decode_baseline_block(br, data, dc_h, ac_h, prev_dc, &!blk[..], 0)?;
+    if !has_ac {
+        jt.fill_dc_block(dst, stride, y0 * stride + x0, jt.idct_dc_u8(blk[0], qt[0]));
+        return;
+    }
+    jt.idct8x8_into(blk[..], 0, qt, dst, stride, x0, y0);
+}
+
+fun stream_scan_420(
+    fr: &Frame,
+    data: &Slice[u8],
+    start: usize,
+    pixels: &!Slice[u8]
+) -> usize ! ImageErr {
+    br := jh.new_reader(start);
+    prev_dc := [i32; _] { 0; 3 };
+    eob_run: usize = 0;
+    mcu_done: usize = 0;
+    c0 := fr.comps[0]; c1 := fr.comps[1]; c2 := fr.comps[2];
+    dc0 := &fr.dc_huff[c0.dc_id]; ac0 := &fr.ac_huff[c0.ac_id]; qt0 := &fr.qt[c0.qt_id];
+    dc1 := &fr.dc_huff[c1.dc_id]; ac1 := &fr.ac_huff[c1.ac_id]; qt1 := &fr.qt[c1.qt_id];
+    dc2 := &fr.dc_huff[c2.dc_id]; ac2 := &fr.ac_huff[c2.ac_id]; qt2 := &fr.qt[c2.qt_id];
+    y_mcu := [u8; _] { 0; 256 };
+    cb_mcu := [u8; _] { 0; 64 };
+    cr_mcu := [u8; _] { 0; 64 };
+    dst_stride := fr.width << 2;
+    for my in 0..fr.mcu_rows {
+        y0 := my << 4;
+        ch: usize = if y0 + 16 <= fr.height { 16 } else { fr.height - y0 };
+        for mx in 0..fr.mcu_cols {
+            decode_block_to_mcu(&!br, data, dc0, ac0, &!prev_dc[0], qt0, &!y_mcu[..], 16, 0, 0)?;
+            decode_block_to_mcu(&!br, data, dc0, ac0, &!prev_dc[0], qt0, &!y_mcu[..], 16, 8, 0)?;
+            decode_block_to_mcu(&!br, data, dc0, ac0, &!prev_dc[0], qt0, &!y_mcu[..], 16, 0, 8)?;
+            decode_block_to_mcu(&!br, data, dc0, ac0, &!prev_dc[0], qt0, &!y_mcu[..], 16, 8, 8)?;
+            decode_block_to_mcu(&!br, data, dc1, ac1, &!prev_dc[1], qt1, &!cb_mcu[..], 8, 0, 0)?;
+            decode_block_to_mcu(&!br, data, dc2, ac2, &!prev_dc[2], qt2, &!cr_mcu[..], 8, 0, 0)?;
+            x0 := mx << 4;
+            cw: usize = if x0 + 16 <= fr.width { 16 } else { fr.width - x0 };
+            jr.render_420_mcu(&y_mcu, &cb_mcu, &cr_mcu, pixels, dst_stride, x0, y0, cw, ch);
+            jf.check_restart(&!br, data, fr.restart_interval, &!mcu_done, &!prev_dc, &!eob_run);
+        }
+    }
+    if br.truncated || br.eof_pad > br.nbits / 8 { return ImageErr.Corrupt; }
+    if br.eof_marker != 0 && br.pos >= 2 { return br.pos - 2; }
+    return br.pos;
+}
+
+fun check_trailing_markers(data: &Slice[u8], start_pos: usize) -> u8 ! ImageErr {
+    pos := start_pos;
+    for pos + 2 <= data.len {
+        if data[pos] != 0xff { return ImageErr.Corrupt; }
+        for pos < data.len && data[pos] == 0xff { pos = pos + 1; }
+        if pos >= data.len { break; }
+        marker := data[pos];
+        pos = pos + 1;
+        if marker == 0xd9 { return 0; }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) { continue; }
+        if pos + 2 > data.len { return ImageErr.Corrupt; }
+        seg_len := it.read_be16(data, pos);
+        if seg_len < 2 || pos + seg_len > data.len { return ImageErr.Corrupt; }
+        if marker is 0xc0 | 0xc1 | 0xc2 { return ImageErr.Unsupported; }
+        if marker is 0xda | 0xdb | 0xc4 | 0xdd | 0xee { return 1; }
+        pos = pos + seg_len;
+    }
+    return ImageErr.Corrupt;
+}
+
+fun stream_image_420(
+    fr: &Frame, data: &Slice[u8], start: usize, need_fallback: &!bool
+) -> Image<out> ! ImageErr {
+    pixels := vec.raw_bytes(fr.width * fr.height * 4)<out> or (_e) { return ImageErr.OutOfMemory; };
+    next_pos := stream_scan_420(fr, data, start, &!pixels[..]) or (err) {
+        Drop.drop(pixels);
+        return err;
+    };
+    trail := check_trailing_markers(data, next_pos) or (err) {
+        Drop.drop(pixels);
+        return err;
+    };
+    if trail == 0 {
+        return Image { width = fr.width, height = fr.height, pixels };
+    }
+    Drop.drop(pixels);
+    *need_fallback = true;
+    return ImageErr.Corrupt;
+}
+
+fun read_marker(data: &Slice[u8], pos: &!usize) -> u8 ! ImageErr {
+    if data[*pos] != 0xff { return ImageErr.Corrupt; }
+    for *pos < data.len && data[*pos] == 0xff { *pos = *pos + 1; }
+    if *pos >= data.len { return 0; }
+    m := data[*pos];
+    *pos = *pos + 1;
+    return m;
+}
+
+fun read_segment(data: &Slice[u8], pos: &!usize) -> &Slice[u8] ! ImageErr {
+    if *pos + 2 > data.len { return ImageErr.Corrupt; }
+    seg_len := it.read_be16(data, *pos);
+    if seg_len < 2 || *pos + seg_len > data.len { return ImageErr.Corrupt; }
+    seg := data[*pos + 2..*pos + seg_len];
+    *pos = *pos + seg_len;
+    return seg;
+}
+
+fun should_skip_marker(marker: u8) -> bool {
+    return marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8);
+}
+
+fun decode_buffered(data: &Slice[u8], lim: &Limits) -> Image<out> ! ImageErr {
+    with arena scratch {
+        fr := jf.empty_frame();
+        coeffs := vec.new[i16]();
+        st := DecodeState { has_sof = false, has_scan = false };
+        seen_eoi := false;
+        pos: usize = 2;
+        for pos + 2 <= data.len {
+            marker := read_marker(data, &!pos)?;
+            if marker == 0 { break; }
+            if marker == 0xd9 { seen_eoi = true; break; }
+            if should_skip_marker(marker) { continue; }
+            seg := read_segment(data, &!pos)?;
+            pos = handle_marker(&!fr, &!st, marker, seg, data, pos, lim, &!coeffs)?;
+        }
+        if !st.has_sof || !st.has_scan || !seen_eoi { return ImageErr.Corrupt; }
+        return render_rgba(&fr, &coeffs)<out>;
+    }
+}
+
+fun is_streamable_sos(fr: &!Frame, seg: &Slice[u8], st: &DecodeState) -> bool ! ImageErr {
+    if !st.has_sof || st.has_scan { return false; }
+    spec := jf.parse_sos_spec(fr, seg)?;
+    return can_stream_420(fr, &spec, st.has_scan);
+}
+
+fun decode_impl(data: &Slice[u8], lim: &Limits) -> Image<out> ! ImageErr {
+    if data.len < 4 || data[0] != 0xff || data[1] != 0xd8 {
+        return ImageErr.InvalidHeader;
+    }
+    need_fallback := false;
+    with arena scratch {
+        fr := jf.empty_frame();
+        coeffs := vec.new[i16]();
+        st := DecodeState { has_sof = false, has_scan = false };
+        seen_eoi := false;
+        pos: usize = 2;
+        for pos + 2 <= data.len {
+            marker := read_marker(data, &!pos)?;
+            if marker == 0 { break; }
+            if marker == 0xd9 { seen_eoi = true; break; }
+            if should_skip_marker(marker) { continue; }
+            seg := read_segment(data, &!pos)?;
+            if marker == 0xda && is_streamable_sos(&!fr, seg, &st)? {
+                return stream_image_420(&fr, data, pos, &!need_fallback)<out> or (err) {
+                    if need_fallback { break; }
+                    return err;
+                };
+            }
+            pos = handle_marker(&!fr, &!st, marker, seg, data, pos, lim, &!coeffs)?;
+        }
+        if !need_fallback {
+            if !st.has_sof || !st.has_scan || !seen_eoi { return ImageErr.Corrupt; }
+            return render_rgba(&fr, &coeffs)<out>;
+        }
+    }
+    return decode_buffered(data, lim)<out>;
+}
+
+// Decodes a Baseline or Progressive JPEG into RGBA8, enforcing `lim` from SOF before allocation.
+pub fun decode(data: &Slice[u8], lim: &Limits) -> Image<out> ! ImageErr {
+    return decode_impl(data, lim)<out>;
+}
+
+fun decode_scan(
+    fr: &!Frame, seg: &Slice[u8], data: &Slice[u8], start: usize, coeffs: &!Slice[i16]
+) -> usize ! ImageErr {
+    spec := jf.parse_sos_spec(fr, seg)?;
+    br := jh.new_reader(start);
+    prev_dc := [i32; _] { 0; 3 };
+    eob_run: usize = 0;
+    mcu_done: usize = 0;
+    if spec.ns == 1 && fr.progressive && spec.ss > 0 {
+        decode_noninterleaved_ac(fr, &spec, &!br, data, coeffs, &!eob_run, &!mcu_done)?;
+    } else if spec.ns == 1 && fr.ncomp > 1 {
+        decode_noninterleaved_dc(fr, &spec, &!br, data, coeffs, &!prev_dc, &!mcu_done)?;
+    } else {
+        decode_interleaved_scan(fr, &spec, &!br, data, coeffs, &!prev_dc, &!eob_run, &!mcu_done)?;
+    }
+    if br.truncated || br.eof_pad > br.nbits / 8 { return ImageErr.Corrupt; }
+    if br.eof_marker != 0 && br.pos >= 2 { return br.pos - 2; }
+    return br.pos;
+}
+
+fun decode_mcu_comp(
+    fr: &Frame, spec: &ScanSpec, ci: usize, mx: usize, my: usize,
+    br: &!jh.BitReader, data: &Slice[u8], coeffs: &!Slice[i16], prev_dc: &![i32; 3]
+) -> void ! ImageErr {
+    c := fr.comps[ci];
+    dc_h := &fr.dc_huff[c.dc_id];
+    ac_h := &fr.ac_huff[c.ac_id];
+    for vy in 0..c.vsamp {
+        for hx in 0..c.hsamp {
+            bx := mx * c.hsamp + hx;
+            by := my * c.vsamp + vy;
+            off := c.coeff_off + (by * c.blocks_x + bx) * 64;
+            if !fr.progressive {
+                _has_ac := jh.decode_baseline_block(br, data, dc_h, ac_h, &!prev_dc[ci], coeffs, off)?;
+            } else if spec.ah == 0 {
+                jh.decode_dc_first(br, data, dc_h, spec.al, &!prev_dc[ci], coeffs, off)?;
+            } else {
+                jh.decode_dc_refine(br, data, spec.al, coeffs, off);
+            }
+        }
+    }
+}
+
+fun decode_interleaved_scan(
+    fr: &Frame,
+    spec: &ScanSpec,
+    br: &!jh.BitReader,
+    data: &Slice[u8],
+    coeffs: &!Slice[i16],
+    prev_dc: &![i32; 3],
+    eob_run: &!usize,
+    mcu_done: &!usize
+) -> void ! ImageErr {
+    for my in 0..fr.mcu_rows {
+        for mx in 0..fr.mcu_cols {
+            for s in 0..spec.ns {
+                decode_mcu_comp(fr, spec, spec.comp_idx[s], mx, my, br, data, coeffs, prev_dc)?;
+            }
+            jf.check_restart(br, data, fr.restart_interval, mcu_done, prev_dc, eob_run);
+        }
+    }
+}
+
+fun decode_noninterleaved_dc(
+    fr: &Frame,
+    spec: &ScanSpec,
+    br: &!jh.BitReader,
+    data: &Slice[u8],
+    coeffs: &!Slice[i16],
+    prev_dc: &![i32; 3],
+    mcu_done: &!usize
+) -> void ! ImageErr {
+    ci := spec.comp_idx[0];
+    c := fr.comps[ci];
+    dc_h := &fr.dc_huff[c.dc_id];
+    ac_h := &fr.ac_huff[c.ac_id];
+    eob: usize = 0;
+    bx_lim := (fr.width * c.hsamp + fr.max_h * 8 - 1) / (fr.max_h * 8);
+    by_lim := (fr.height * c.vsamp + fr.max_v * 8 - 1) / (fr.max_v * 8);
+    if !fr.progressive {
+        for by in 0..by_lim {
+            for bx in 0..bx_lim {
+                off := c.coeff_off + (by * c.blocks_x + bx) * 64;
+                _has_ac := jh.decode_baseline_block(br, data, dc_h, ac_h, &!prev_dc[ci], coeffs, off)?;
+                jf.check_restart(br, data, fr.restart_interval, mcu_done, prev_dc, &!eob);
+            }
+        }
+    } else if spec.ah == 0 {
+        for by in 0..by_lim {
+            for bx in 0..bx_lim {
+                off := c.coeff_off + (by * c.blocks_x + bx) * 64;
+                jh.decode_dc_first(br, data, dc_h, spec.al, &!prev_dc[ci], coeffs, off)?;
+                jf.check_restart(br, data, fr.restart_interval, mcu_done, prev_dc, &!eob);
+            }
+        }
+    } else {
+        for by in 0..by_lim {
+            for bx in 0..bx_lim {
+                off := c.coeff_off + (by * c.blocks_x + bx) * 64;
+                jh.decode_dc_refine(br, data, spec.al, coeffs, off);
+                jf.check_restart(br, data, fr.restart_interval, mcu_done, prev_dc, &!eob);
+            }
+        }
+    }
+}
+
+fun decode_noninterleaved_ac(
+    fr: &Frame,
+    spec: &ScanSpec,
+    br: &!jh.BitReader,
+    data: &Slice[u8],
+    coeffs: &!Slice[i16],
+    eob_run: &!usize,
+    mcu_done: &!usize
+) -> void ! ImageErr {
+    ci := spec.comp_idx[0];
+    c := fr.comps[ci];
+    ac_h := &fr.ac_huff[c.ac_id];
+    dummy_dc := [i32; _] { 0; 3 };
+    bx_lim := (fr.width * c.hsamp + fr.max_h * 8 - 1) / (fr.max_h * 8);
+    by_lim := (fr.height * c.vsamp + fr.max_v * 8 - 1) / (fr.max_v * 8);
+    if spec.ah == 0 {
+        for by in 0..by_lim {
+            row_base := c.coeff_off + by * c.blocks_x * 64;
+            for bx in 0..bx_lim {
+                jh.decode_ac_first(br, data, ac_h, spec.ss, spec.se, spec.al, eob_run, coeffs, row_base + bx * 64)?;
+                if fr.restart_interval != 0 {
+                    jf.check_restart(br, data, fr.restart_interval, mcu_done, &!dummy_dc, eob_run);
+                }
+            }
+        }
+    } else {
+        for by in 0..by_lim {
+            row_base := c.coeff_off + by * c.blocks_x * 64;
+            for bx in 0..bx_lim {
+                jh.decode_ac_refine(br, data, ac_h, spec.ss, spec.se, spec.al, eob_run, coeffs, row_base + bx * 64)?;
+                if fr.restart_interval != 0 {
+                    jf.check_restart(br, data, fr.restart_interval, mcu_done, &!dummy_dc, eob_run);
+                }
+            }
+        }
+    }
+}
+
+fun dezigzag_idct_block(src: &Slice[i16], qt: &[u16; 64], dst: &!Slice[u8], pw: usize, bx: usize, by: usize) {
+    nat := [i16; _] { 0; 64 };
+    nat[0] = src[0];
+    any_ac := false;
+    k: usize = 1;
+    for k + 4 <= 64 {
+        v0 := src[k]; v1 := src[k + 1]; v2 := src[k + 2]; v3 := src[k + 3];
+        if (v0 | v1 | v2 | v3) != 0 {
+            any_ac = true;
+            if v0 != 0 { nat[@cast(usize, jt.ZIGZAG[k])] = v0; }
+            if v1 != 0 { nat[@cast(usize, jt.ZIGZAG[k + 1])] = v1; }
+            if v2 != 0 { nat[@cast(usize, jt.ZIGZAG[k + 2])] = v2; }
+            if v3 != 0 { nat[@cast(usize, jt.ZIGZAG[k + 3])] = v3; }
+        }
+        k = k + 4;
+    }
+    for k < 64 {
+        v := src[k];
+        if v != 0 { any_ac = true; nat[@cast(usize, jt.ZIGZAG[k])] = v; }
+        k = k + 1;
+    }
+    if !any_ac {
+        jt.fill_dc_block(dst, pw, by * 8 * pw + bx * 8, jt.idct_dc_u8(nat[0], qt[0]));
+        return;
+    }
+    jt.idct8x8_into(nat[..], 0, qt, dst, pw, bx * 8, by * 8);
+}
+
+fun idct_component_plane(fr: &Frame, ci: usize, coeffs: &Slice[i16], dst: &!Slice[u8]) -> usize ! ImageErr {
+    c := fr.comps[ci];
+    if !fr.qt_valid[c.qt_id] { return ImageErr.Corrupt; }
+    pw := c.blocks_x * 8;
+    qt := &fr.qt[c.qt_id];
+    for by in 0..c.blocks_y {
+        row_off := c.coeff_off + by * c.blocks_x * 64;
+        for bx in 0..c.blocks_x {
+            off := row_off + bx * 64;
+            if fr.progressive { dezigzag_idct_block(coeffs[off..][..64], qt, dst, pw, bx, by); }
+            else { jt.idct8x8_into(coeffs, off, qt, dst, pw, bx * 8, by * 8); }
+        }
+    }
+    return pw;
+}
+
+fun is_ycbcr_420(fr: &Frame, is_rgb: bool) -> bool {
+    return !is_rgb && fr.max_h == 2 && fr.max_v == 2
+        && fr.comps[0].hsamp == 2 && fr.comps[0].vsamp == 2
+        && fr.comps[1].hsamp == 1 && fr.comps[1].vsamp == 1
+        && fr.comps[2].hsamp == 1 && fr.comps[2].vsamp == 1;
+}
+
+fun render_rgba(fr: &Frame, coeffs: &Slice[i16]) -> Image<out> ! ImageErr {
+    with arena scratch {
+        c0 := fr.comps[0];
+        p0 := vec.raw_bytes(c0.blocks_x * c0.blocks_y * 64) or (_e) { return ImageErr.OutOfMemory; };
+        s0 := idct_component_plane(fr, 0, coeffs, &!p0[..])?;
+        p1 := vec.new[u8]();
+        p2 := vec.new[u8]();
+        s1: usize = 0;
+        s2: usize = 0;
+        if fr.ncomp == 3 {
+            c1 := fr.comps[1];
+            c2 := fr.comps[2];
+            p1 = vec.raw_bytes(c1.blocks_x * c1.blocks_y * 64) or (_e) { return ImageErr.OutOfMemory; };
+            p2 = vec.raw_bytes(c2.blocks_x * c2.blocks_y * 64) or (_e) { return ImageErr.OutOfMemory; };
+            s1 = idct_component_plane(fr, 1, coeffs, &!p1[..])?;
+            s2 = idct_component_plane(fr, 2, coeffs, &!p2[..])?;
+        }
+        total := fr.width * fr.height * 4;
+        pixels := vec.raw_bytes(total)<out> or (_e) { return ImageErr.OutOfMemory; };
+        dst := &!pixels[..];
+        if fr.ncomp == 1 {
+            jr.render_gray(fr.width, fr.height, &p0, s0, dst);
+            return Image { width = fr.width, height = fr.height, pixels };
+        }
+        is_rgb := fr.adobe_rgb
+            || (fr.comps[0].id == 82 && fr.comps[1].id == 71 && fr.comps[2].id == 66);
+        if is_ycbcr_420(fr, is_rgb) {
+            jr.render_420(fr.width, fr.height, &p0, &p1, &p2, s0, s1, s2, dst);
+        } else if fr.max_h == 1 && fr.max_v == 1 {
+            jr.render_444(fr.width, fr.height, &p0, &p1, &p2, s0, s1, s2, is_rgb, dst);
+        } else {
+            hs := [usize; 3] { fr.comps[0].hsamp, fr.comps[1].hsamp, fr.comps[2].hsamp };
+            vs := [usize; 3] { fr.comps[0].vsamp, fr.comps[1].vsamp, fr.comps[2].vsamp };
+            jr.render_sampled(fr.width, fr.height, fr.max_h, fr.max_v,
+                &hs, &vs, &p0, &p1, &p2, s0, s1, s2, is_rgb, dst);
+        }
+        return Image { width = fr.width, height = fr.height, pixels };
+    }
+}

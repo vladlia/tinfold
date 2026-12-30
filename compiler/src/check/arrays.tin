@@ -1,0 +1,440 @@
+import constraints "check/constraints"
+import checkprobe "check/probe"
+// Array literals and proven output storage.
+import literalops "check/literal_operands"
+import operators "check/operators"
+import operand_order "check/operand_order"
+import scopes "check/scopes"
+import _lowering "check/lowering"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import tables "tables"
+import vec "std/vec"
+import astdecl "syntax/astdecl"
+import storage "check/storage"
+import ctype "check/properties"
+import checkvariant "check/variants"
+import checkslots "check/slots"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import ownership "check/ownership"
+import placeemit "check/place_emit"
+import coerce "check/coerce"
+import arraytypes "check/array_types"
+import addresses "check/addresses"
+
+// The element type of an array literal: from an expected `&Slice[T]`, else
+// none (the first element decides).
+fun array_elem_expected(c: &!Checker, expected: ?TypeId) -> ?TypeId {
+    exp := coerce.value_expected(c, expected)?;
+    if !(exp.kind is SliceU8 | MutSlice) || c.slices[exp.id].kind == TypeKind.Str {
+        return none;
+    }
+    return c.slices[exp.id];
+}
+
+fun is_out_storage(c: &!Checker, span: Span) -> bool {
+    storage := tables.find_return_storage(checkslots.span_text(c, span)) or {
+        return false;
+    };
+    return storage == ReturnStorage.Out;
+}
+
+pub fun lower_proven_expr(c: &!Checker, pe: ProvenExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    if q := pe.fields {
+        value: usize = 0;
+        if constraints.query(c, pe.lhs, q)? {
+            value = 1;
+        }
+        ty := mir.prim(TypeKind.Bool);
+        answer := TypedPlace {
+            place = placeemit.emit_const(c, ty, value),
+            ty,
+        };
+        return coerce.wrap_if_needed(c, answer, expected, pe.span);
+    }
+    return storage_query(c, pe, expected);
+}
+
+fun storage_query(c: &!Checker, pe: ProvenExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    lhs_out := is_out_storage(c, pe.lhs);
+    rhs_out := is_out_storage(c, pe.rhs);
+    if pe.kind == ProvenKind.Outlives {
+        if lhs_out || !rhs_out {
+            return diag.fail(c.pending, diag.at(DiagCode.ProvenRelation, pe.span));
+        }
+    } else {
+        if lhs_out == rhs_out {
+            return diag.fail(c.pending, diag.at(DiagCode.ProvenRelation, pe.span));
+        }
+    }
+    out_span := pe.rhs;
+    tag_span := pe.lhs;
+    if lhs_out {
+        out_span = pe.lhs;
+        tag_span = pe.rhs;
+    }
+    _out := c.out_place or {
+        return diag.fail(c.pending, diag.at(DiagCode.OutUnavailable, out_span));
+    };
+    if _reserved := tables.find_return_storage(checkslots.span_text(c, tag_span)) {
+        return diag.fail(c.pending, diag.at(DiagCode.ProvenRelation, pe.span));
+    }
+    fdecl := astdecl.current_fun_at(c.funs, c.traits.impl_funs, c.current_fun) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    param_idx := storage.storage_param_index(c, fdecl, checkslots.span_text(c, tag_span)) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, tag_span));
+    };
+    if storage.component_only(c, fdecl, param_idx, tag_span) {
+        ty := mir.prim(TypeKind.Bool);
+        no := TypedPlace {
+            place = placeemit.emit_const(c, ty, 0),
+            ty,
+        };
+        return coerce.wrap_if_needed(c, no, expected, pe.span);
+    }
+    op := MirOp.ProvenEq;
+    if pe.kind == ProvenKind.Outlives {
+        op = MirOp.ProvenOutlives;
+    }
+    dst := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+    c.cur_span = pe.span;
+    _inst := checkslots.emit_inst(
+        c,
+        MirInst {
+            op,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = 0,
+            rhs_off = 0,
+            imm = param_idx,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = mir.prim(TypeKind.Bool),
+        },
+        expected,
+        pe.span
+    );
+}
+
+pub fun fill(c: &!Checker, sl: MirPlace, lim: MirPlace, value: MirPlace) {
+    idx := placeemit.emit_const(c, mir.prim(TypeKind.Usize), 0);
+    one := placeemit.emit_const(c, mir.prim(TypeKind.Usize), 1);
+    loop_pc := c.fn_inst_count;
+    more := placeemit.emit_cmp(c, BinOp.Lt, 8, idx.offset, lim.offset);
+    br_done := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, more.offset));
+    _ss := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.SliceStore,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = value.width,
+            lhs_off = sl.offset,
+            rhs_off = idx.offset,
+            imm = 0,
+            callee = value.offset,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    _inc := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Binary,
+            bin_op = BinOp.Add,
+            dst_off = idx.offset,
+            dst_width = 8,
+            lhs_off = idx.offset,
+            rhs_off = one.offset,
+            imm = 1,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    _jmp := checkslots.emit_inst(c, checkslots.bare_inst(MirOp.Jump, loop_pc, 0));
+    checkvariant.patch_branch_false(c, br_done, c.fn_inst_count);
+}
+
+// Only a literal can supply the missing length in [T; _].
+pub fun annotated[L: Lowering](c: &!Checker, idx: usize, count: usize) -> TypeId ! Fail {
+    ty := c.type_refs[idx];
+    if ty is TypeRef.Array(a) && a.inferred {
+        return arraytypes.resolve[L](c, a.inner, count, a.name);
+    }
+    return Lowering.value_type[L](c, ty);
+}
+
+pub fun lower_array_repeat[L: Lowering](c: &!Checker, ar: ArrayRepeatExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    cnt := arraytypes.repeat_count[L](c, ar, expected)?;
+    context := expected;
+    if idx := ar.annotation {
+        context = annotated[L](c, idx, cnt)?;
+    }
+    hint: ?TypeId = none;
+    if exp := coerce.value_expected(c, context) {
+        if exp.kind == TypeKind.Array {
+            hint = c.array_defs[exp.id].elem;
+        }
+    }
+    if hint is None && coerce.is_int_literal(c, ar.value) {
+        hint = mir.prim(TypeKind.Usize);
+    }
+    val := Lowering.expression[L](c, ar.value, hint)?;
+    check_repeat(c, ar, cnt, val)?;
+    arr_ty := arraytypes.intern_array_checked(c, val.ty, cnt, ar.span)?;
+    if ar.annotation is Some(_) && context is Some(want) && !mir.same_type(want, arr_ty) {
+        return diag.fail(c.pending, checkdiag.mismatch(c, ar.span, want, arr_ty));
+    }
+    adef := c.array_defs[arr_ty.id];
+    dst := checkslots.alloc_slot(c, arr_ty);
+    if cnt > 0 && val.place.width > 0 {
+        if cnt <= 16 {
+            for i in 0..cnt {
+                placeemit.emit_copy(c, dst.offset + i * adef.elem_stride, val.place);
+            }
+        } else {
+            sl := addresses.emit_array_slice(c, dst.offset, adef, true);
+            lim := placeemit.emit_const(c, mir.prim(TypeKind.Usize), cnt);
+            fill(c, sl, lim, val.place);
+        }
+    }
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = arr_ty,
+        },
+        expected,
+        ar.span
+    );
+}
+
+fun lower_fixed_array_lit[L: Lowering](c: &!Checker, al: ArrayLitExpr, arr_ty: TypeId, expected: ?TypeId) -> TypedPlace ! Fail {
+    adef := c.array_defs[arr_ty.id];
+    if al.elems_len != adef.len {
+        actual_ty := typeintern.intern_array(c, adef.elem, al.elems_len);
+        return diag.fail(c.pending, checkdiag.mismatch(c, al.span, arr_ty, actual_ty));
+    }
+    places := vec.with_cap[MirPlace](al.elems_len + 1) or (alloc_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    elem := adef.elem;
+    operands := operand_order.of_args(c, al.elems_start, al.elems_len);
+    for i in 0..al.elems_len {
+        val := Lowering.expression[L](c, c.arg_ids[al.elems_start + i], adef.elem)?;
+        val = operand_order.keep_at(c, operands, i, val);
+        if i == 0 {
+            elem = val.ty;
+        } else {
+            elem = scopes.join(c, elem, val.ty);
+        }
+        vec.push[MirPlace](&!places, val.place) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    arr_ty = typeintern.intern_array(c, elem, adef.len);
+    dst := checkslots.alloc_slot(c, arr_ty);
+    for i in 0..places.len {
+        placeemit.emit_copy(c, dst.offset + i * adef.elem_stride, places[i]);
+    }
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = arr_ty,
+        },
+        expected,
+        al.span
+    );
+}
+
+// `[a, b, c]` (docs/LANGUAGE.md#array-literals): the elements are copied into one frame
+// slot, and the literal is the slice `(0, &slot, n)`.
+pub fun lower_array_lit[L: Lowering](c: &!Checker, al: ArrayLitExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    context := expected;
+    if idx := al.annotation {
+        context = annotated[L](c, idx, al.elems_len)?;
+    }
+    if exp := coerce.value_expected(c, context) {
+        if exp.kind == TypeKind.Array {
+            return lower_fixed_array_lit[L](c, al, exp, expected);
+        }
+    }
+    return lower_slice[L](c, al, context, expected);
+}
+
+fun lower_slice[L: Lowering](c: &!Checker, al: ArrayLitExpr, context: ?TypeId, expected: ?TypeId) -> TypedPlace ! Fail {
+    mutable := false;
+    if exp := coerce.value_expected(c, context) {
+        mutable = exp.kind == TypeKind.MutSlice;
+    }
+    ety := mir.prim(TypeKind.Void);
+    known := false;
+    if hint := array_elem_expected(c, context) {
+        ety = hint;
+        known = true;
+    }
+    places := vec.with_cap[MirPlace](al.elems_len + 1) or (alloc_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    operands := operand_order.of_args(c, al.elems_start, al.elems_len);
+    for i in 0..al.elems_len {
+        e := c.arg_ids[al.elems_start + i];
+        if !known && coerce.is_int_literal(c, e) {
+            ety = mir.prim(TypeKind.Usize);
+            known = true;
+        }
+        hint: ?TypeId = none;
+        if known {
+            hint = ety;
+        }
+        val := Lowering.expression[L](c, e, hint)?;
+        if !known {
+            ety = val.ty;
+            known = true;
+        }
+        val = operand_order.keep_at(c, operands, i, val);
+        vec.push[MirPlace](&!places, val.place) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    if !known {
+        return diag.fail(c.pending, diag.at(DiagCode.EmptyArray, al.span));
+    }
+    if ctype.is_move_only(c, ety) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LinearElement, al.span, ety));
+    }
+    if al.elems_len == 0 {
+        dst := coerce.lower_string_bytes(c, b"")?;
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = typeintern.slice_type(c, ety, mutable),
+            },
+            expected,
+            al.span
+        );
+    }
+    base := checkslots.alloc_array(c, ety, al.elems_len);
+    ownership.emit_borrow_move(c, base, al.span);
+    c.cur_span = al.span;
+    w := typeintern.type_width(c, ety);
+    for i in 0..places.len {
+        placeemit.emit_copy(c, base + i * w, places[i]);
+    }
+    slice_ty := typeintern.slice_type(c, ety, mutable);
+    dst := checkslots.alloc_slot(c, slice_ty);
+    placeemit.emit_addr_of_flagged(c, dst.offset + coerce.slice_addr_offset(), base, mutable, mir.addr_defines_slot());
+    placeemit.emit_word(c, dst.offset + coerce.slice_len_offset(), al.elems_len);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = slice_ty,
+        },
+        expected,
+        al.span
+    );
+}
+
+fun check_repeat(c: &!Checker, ar: ArrayRepeatExpr, cnt: usize, val: TypedPlace) -> void ! Fail {
+    is_none_lit := false;
+    match chunked.at[Expr](c.exprs, ar.value) {
+        Expr.NoneVal(_s) -> {
+            is_none_lit = val.ty.kind == TypeKind.Optional;
+        }
+        _ -> {}
+    }
+    if cnt > 1 && ctype.is_move_only(c, val.ty) && !is_none_lit {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.CopyBound, ar.span, val.ty));
+    }
+}
+
+pub fun probe_element[L: Lowering](c: &!Checker, id: usize) -> ?TypeId {
+    if coerce.is_int_literal(c, id) {
+        return mir.prim(TypeKind.Usize);
+    }
+    if chunked.at[Expr](c.exprs, id) is Expr.Comptime(u) {
+        if chunked.at[Expr](c.exprs, u.operand) is Expr.ArrayLit(al) && al.is_map {
+            return Lowering.probe[L](c, id);
+        }
+        return probe_element[L](c, u.operand);
+    }
+    if chunked.at[Expr](c.exprs, id) is Expr.Binary(bin) {
+        if operators.is_cmp_op(bin.op) || bin.op is And | Or {
+            return mir.prim(TypeKind.Bool);
+        }
+        if literalops.right_decides(c, bin, none) {
+            return probe_element[L](c, bin.right);
+        }
+        return probe_element[L](c, bin.left);
+    }
+    return Lowering.probe[L](c, id);
+}
+
+// A comptime branch can select an untyped integer. Defer its probe rather
+// than evaluating the condition just to decide the argument order.
+fun may_default(c: &!Checker, id: usize) -> bool {
+    return chunked.at[Expr](c.exprs, id) is Int | GeneratedInt | Float | Comptime | ComptimeIf;
+}
+
+// Directly annotated literals already have a type. Otherwise a later argument
+// or the expected result may supply a narrower type for the first integer.
+pub fun needs_default(c: &!Checker, id: usize) -> bool {
+    match chunked.at[Expr](c.exprs, id) {
+        ArrayLit(al) -> {
+            if al.annotation is Some || al.elems_len == 0 {
+                return false;
+            }
+            return may_default(c, c.arg_ids[al.elems_start]) || (
+                al.is_map && may_default(c, c.arg_ids[al.elems_start + 1])
+            );
+        }
+        ArrayRepeat(ar) -> {
+            return ar.annotation is None && may_default(c, ar.value);
+        }
+        Must(u) -> {
+            return needs_default(c, u.operand);
+        }
+        Try(u) -> {
+            return needs_default(c, u.operand);
+        }
+        OrValue(v) -> {
+            return needs_default(c, v.expr) || needs_default(c, v.fallback);
+        }
+        OrBlock(b) -> {
+            return needs_default(c, b.expr);
+        }
+        _ -> {
+            return checkprobe.needs_default(c, id);
+        }
+    }
+}
+
+pub fun probe_repeat[L: Lowering](c: &!Checker, ar: ArrayRepeatExpr) -> ?TypeId {
+    count := arraytypes.eval_usize_const[L](c, ar.count, ar.count_span) or {
+        return none;
+    };
+    if idx := ar.annotation {
+        return annotated[L](c, idx, count) or {
+            return none;
+        };
+    }
+    elem := probe_element[L](c, ar.value)?;
+    return arraytypes.intern_array_checked(c, elem, count, ar.span) or {
+        return none;
+    };
+}

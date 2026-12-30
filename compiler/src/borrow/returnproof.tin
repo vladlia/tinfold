@@ -1,0 +1,237 @@
+// A conservative proof for the byte-slice result contract. Borrow summaries
+// track possible roots, but opaque producers and writes through aliases
+// cannot establish an exact storage identity.
+import facts "borrow/facts"
+import mir "mir"
+
+pub type ReturnProof struct {
+    program: &!BorrowProgram;
+    function: &MirFun;
+    unproven: &!Slice[bool];
+    known_error: &!Slice[bool];
+    reachable: &Slice[bool];
+    proven_out_mask: usize;
+    any_exact: bool;
+    replacements: ?ReplacementFacts;
+}
+
+fun slot(p: ReturnProof, off: usize) -> usize {
+    return facts.slot_at(p.program.slots, p.function.slots_start, p.function.slots_len, off);
+}
+
+fun mark(p: ReturnProof, off: usize) -> bool {
+    dst := slot(p, off);
+    if dst >= p.function.slots_len || p.unproven[dst] {
+        return false;
+    }
+    if !mir.unpack_slot(p.program.slots[p.function.slots_start + dst]).has_borrow {
+        return false;
+    }
+    p.unproven[dst] = true;
+    return true;
+}
+
+fun proven_slot(p: ReturnProof, off: usize) -> bool {
+    src := slot(p, off);
+    return src < p.function.slots_len && !p.unproven[src];
+}
+
+fun preserves_call(p: ReturnProof, inst: MirInst, out: ?MirPlace) -> bool {
+    callee := p.program.funs[inst.callee];
+    if callee.storage == ReturnStorage.Named {
+        arg := p.program.call_args[inst.args_start + callee.return_source];
+        return proven_slot(p, arg.offset);
+    }
+    if p.any_exact {
+        return callee.storage is Out | Static;
+    }
+    if dest := out {
+        if callee.storage != ReturnStorage.Out {
+            return false;
+        }
+        if p.function.allow_heap_fields {
+            return true;
+        }
+        return p.program.call_args[inst.args_start + inst.args_len - 1].offset == dest.offset;
+    }
+    return p.function.storage == ReturnStorage.Static && callee.storage == ReturnStorage.Static;
+}
+
+fun preserves_arena_copy(p: ReturnProof, inst: MirInst, out: ?MirPlace) -> bool {
+    if p.any_exact {
+        return true;
+    }
+    if dest := out {
+        return (inst.callee & 1) != 0 && inst.lhs_off == dest.offset;
+    }
+    return false;
+}
+
+fun copies_origin(p: ReturnProof, inst: MirInst) -> bool {
+    if inst.op == MirOp.Copy {
+        return inst.imm != mir.copy_without_borrows();
+    }
+    // Copying a descriptor into another arena never moves its spelling.
+    if inst.op == MirOp.SliceIndex {
+        return inst.imm == mir.static_slice_element() && !p.any_exact && p.function.storage == ReturnStorage.Static;
+    }
+    return inst.op is SubSlice | SliceElemAddr | WrapSome | UnwrapSome;
+}
+
+fun opaque_result(inst: MirInst) -> bool {
+    if inst.op is CallIndirect | Sys {
+        return inst.dst_width > 0;
+    }
+    if inst.op == MirOp.LoadPtr {
+        return inst.callee != mir.copy_without_borrows();
+    }
+    return inst.op is SliceIndex | BufferAsSlice | HeapPop;
+}
+
+fun preserves_buf_reserve(p: ReturnProof, inst: MirInst, out: ?MirPlace) -> bool {
+    if (inst.callee & mir.reserve_like_flag()) != 0 {
+        return false;
+    }
+    if (inst.callee & 4) != 0 {
+        return p.function.allow_heap_fields;
+    }
+    if p.any_exact {
+        return true;
+    }
+    if dest := out {
+        return (inst.callee & 1) != 0 && inst.args_start == dest.offset;
+    }
+    return false;
+}
+
+fun owner_projection(op: MirOp) -> bool {
+    return op is LoadPtr | SliceIndex | SliceElemAddr | BufferAsSlice | PtrOffset;
+}
+
+fun unproven_result(p: ReturnProof, inst: MirInst, out: ?MirPlace) -> bool {
+    if copies_origin(p, inst) || (p.any_exact && inst.op == MirOp.BufferAsSlice) {
+        return !proven_slot(p, inst.lhs_off);
+    }
+    if p.function.owner_return != OwnerReturn.No && owner_projection(inst.op) {
+        return !proven_slot(p, inst.lhs_off);
+    }
+    match inst.op {
+        ArenaCopy | ArenaBox -> {
+            return !preserves_arena_copy(p, inst, out);
+        }
+        BufReserve | BufEmpty -> {
+            return !preserves_buf_reserve(p, inst, out);
+        }
+        Call -> {
+            return inst.dst_width > 0 && !preserves_call(p, inst, out);
+        }
+        StoreSlice | StoreStaticSlice | StoreStaticPtr | MetaPublish -> {
+            return !p.any_exact && p.function.storage != ReturnStorage.Static;
+        }
+        _ -> {
+            return opaque_result(inst);
+        }
+    }
+}
+
+fun transfer(p: ReturnProof, inst: MirInst, out: ?MirPlace) -> bool {
+    if inst.op == MirOp.AddrOf {
+        if inst.imm == 0 {
+            return false;
+        }
+        src := slot(p, inst.lhs_off);
+        if p.replacements is Some(effects) && src < p.function.slots_len {
+            index := p.function.slots_start + src;
+            owner := mir.unpack_slot(p.program.slots[index]);
+            handed_over := p.function.returns_buffer || p.function.storage == ReturnStorage.Named;
+            if (handed_over && owner.is_buffer_owner) || owner.backing == BackingPolicy.Owner {
+                return effects.slots[index] != 0 && mark(p, inst.lhs_off);
+            }
+        }
+        return (inst.callee & 1) == 0 && mark(p, inst.lhs_off);
+    }
+    return unproven_result(p, inst, out) && mark(p, inst.dst_off);
+}
+
+// Error results and `none` carry no bytes. Track their construction and
+// whole-value copies, so a regionless return has to be backed by one of them.
+fun records_error(p: ReturnProof, inst: MirInst) -> bool {
+    if inst.op == MirOp.StoreNone {
+        // A struct is zeroed by the same operation, without an optional layout.
+        return inst.imm != 0 || inst.args_len != 0 || p.function.owner_return == OwnerReturn.Optional;
+    }
+    if inst.op != MirOp.Copy || inst.imm == mir.copy_without_borrows() {
+        return false;
+    }
+    src := slot(p, inst.lhs_off);
+    if src >= p.function.slots_len || !p.known_error[src] {
+        return false;
+    }
+    source := mir.unpack_slot(p.program.slots[p.function.slots_start + src]);
+    return source.offset == inst.lhs_off && source.width == inst.dst_width;
+}
+
+fun mark_error(p: ReturnProof, inst: MirInst) -> bool {
+    if !records_error(p, inst) {
+        return false;
+    }
+    dst := slot(p, inst.dst_off);
+    if dst >= p.function.slots_len || p.known_error[dst] {
+        return false;
+    }
+    target := mir.unpack_slot(p.program.slots[p.function.slots_start + dst]);
+    if target.offset != inst.dst_off || target.width != inst.dst_width {
+        return false;
+    }
+    p.known_error[dst] = true;
+    return true;
+}
+
+pub fun prove(p: ReturnProof) {
+    params := p.function.params_start;
+    explicit_len := p.function.params_len;
+    out: ?MirPlace = none;
+    if p.function.storage == ReturnStorage.Out {
+        explicit_len = explicit_len - 1;
+        out = p.program.params[params + explicit_len];
+    }
+    for i in 0..explicit_len {
+        if p.function.storage == ReturnStorage.Named && i == p.function.return_source {
+            continue;
+        }
+        if p.function.storage == ReturnStorage.Out && i < 32 && ((p.proven_out_mask >> i) & 1) != 0 {
+            continue;
+        }
+        param := p.program.params[params + i];
+        if param.width > 0 {
+            _marked := mark(p, param.offset);
+        }
+    }
+    settle(p, out);
+}
+
+// Contract checks compare parameter origins separately, so keep their symbolic origins here.
+pub fun prove_known_origins(p: ReturnProof) {
+    settle(p, none);
+}
+
+fun settle(p: ReturnProof, out: ?MirPlace) {
+    for true {
+        changed := false;
+        for i in 0..p.function.insts_len {
+            if p.reachable.len > 0 && !p.reachable[i] {
+                continue;
+            }
+            inst := mir.unpack(p.program.insts[p.function.insts_start + i]);
+            if !p.any_exact && mark_error(p, inst) {
+                changed = true;
+            }
+            if transfer(p, inst, out) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}

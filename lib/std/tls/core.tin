@@ -1,0 +1,201 @@
+// Sans-I/O TLS 1.3 client core state machine (docs/TLS13-SPEC.md §5.4–§5.6).
+// Shared by standalone linear `std/tls.Session` and pooled `std/http/client.TlsPool`.
+import bytes "std/bytes"
+import host_mod "std/crypto/host"
+import hs "std/tls/handshake"
+import random "std/random"
+import record "std/tls/record"
+import roots_mod "std/crypto/roots"
+import rx "std/tls/rx"
+import sha256 "std/sha256"
+import state "std/tls/state"
+import tables "std/tls/tables"
+import x25519 "std/crypto/x25519"
+
+pub type TlsErr = state.TlsErr;
+
+pub type State = state.State;
+
+pub type Bufs = state.Bufs;
+
+pub type TlsCore = state.TlsCore;
+
+pub fun empty_core() -> TlsCore {
+    return state.empty_core();
+}
+
+// Wipes all secret key material held by `c`.
+pub fun wipe(c: &!TlsCore) {
+    state.wipe(c);
+}
+
+// Initializes `c` for a new TLS 1.3 handshake and queues ClientHello into `bufs.out`.
+pub fun init(c: &!TlsCore, bufs: &!Bufs, host: &Slice[u8], alpn: &Slice[u8]) -> void ! TlsErr {
+    *c = empty_core();
+    norm_len := host_mod.normalize_dns(host, &!c.host[..]) or {
+        return TlsErr.InvalidHost;
+    };
+    if alpn.len > 255 {
+        return TlsErr.InvalidConfig;
+    }
+    c.host_len = @cast(u8, norm_len);
+    c.alpn_len = @cast(u8, alpn.len);
+    if alpn.len > 0 {
+        bytes.copy[u8](&!c.alpn[..alpn.len], alpn);
+    }
+    random.fill(&!c.client_random[..]) or (_e) {
+        return state.fail(c, TlsErr.RandomFailed);
+    };
+    random.fill(&!c.session_id[..]) or (_e) {
+        return state.fail(c, TlsErr.RandomFailed);
+    };
+    random.fill(&!c.eph_priv[..]) or (_e) {
+        return state.fail(c, TlsErr.RandomFailed);
+    };
+    c.eph_pub = x25519.public_key(&c.eph_priv);
+    c.transcript = sha256.new();
+    c.state = State.WaitServerHello;
+    c.hs_scratch_done = false;
+    ch_len := hs.write_client_hello(
+        bufs.hs,
+        &c.client_random,
+        &c.session_id,
+        &c.eph_pub,
+        c.host[..norm_len],
+        c.alpn[..alpn.len],
+        b"",
+    ) or {
+        return state.fail(c, TlsErr.Damaged);
+    };
+    sha256.update(&!c.transcript, bufs.hs[..ch_len]);
+    if !state.write_plain_out(c, tables.REC_HANDSHAKE, 0x01, bufs.hs[..ch_len], bufs.out) {
+        return state.fail(c, TlsErr.Damaged);
+    }
+}
+
+pub fun outgoing<a>(c: &TlsCore, out_buf: &<a>Slice[u8]) -> &<a>Slice[u8] {
+    return out_buf[@cast(usize, c.out_start)..@cast(usize, c.out_len)];
+}
+
+// Whether the server positively negotiated the offered ALPN protocol in EncryptedExtensions.
+pub fun alpn_negotiated(c: &TlsCore) -> bool {
+    return c.alpn_negotiated;
+}
+
+pub fun advance_outgoing(c: &!TlsCore, out_buf: &!Slice[u8], n: usize) {
+    take := n;
+    out_start := @cast(usize, c.out_start);
+    out_len := @cast(usize, c.out_len);
+    avail := out_len - out_start;
+    if take > avail {
+        take = avail;
+    }
+    out_start = out_start + take;
+    if out_start == out_len {
+        c.out_start = 0;
+        c.out_len = 0;
+    } else if out_start > 0 {
+        rem := out_len - out_start;
+        state.copy_down(out_buf, 0, out_start, rem);
+        c.out_start = 0;
+        c.out_len = @cast(u32, rem);
+    }
+    // Flush any coalesced KeyUpdate response once output room is free.
+    if c.state == State.Open && c.key_update_pending {
+        _flushed := state.try_flush_key_update(c, out_buf);
+    }
+}
+
+pub fun received<a>(c: &TlsCore, recv_buf: &<a>Slice[u8]) -> &<a>Slice[u8] {
+    start := @cast(usize, c.plain_start);
+    return recv_buf[start..start + @cast(usize, c.plain_len)];
+}
+
+pub fun consume_received(c: &!TlsCore, n: usize) {
+    take := n;
+    plen := @cast(usize, c.plain_len);
+    if take > plen {
+        take = plen;
+    }
+    c.plain_start = c.plain_start + @cast(u32, take);
+    c.plain_len = c.plain_len - @cast(u32, take);
+    if c.plain_len == 0 {
+        c.plain_start = 0;
+    }
+}
+
+pub fun is_open(c: &TlsCore) -> bool {
+    return c.state == State.Open;
+}
+
+pub fun is_peer_closed(c: &TlsCore) -> bool {
+    return c.peer_closed;
+}
+
+pub fun has_pending_control(c: &TlsCore) -> bool {
+    return c.key_update_pending;
+}
+
+// Encrypts up to `data.len` plaintext bytes into `out_buf` in <= 4 KiB records.
+// Returns `NotOpen` before server authentication completes.
+pub fun send(c: &!TlsCore, out_buf: &!Slice[u8], data: &Slice[u8]) -> usize ! TlsErr {
+    if c.state == State.Failed {
+        return TlsErr.Damaged;
+    }
+    if c.state != State.Open {
+        return TlsErr.NotOpen;
+    }
+    if c.local_closed {
+        return TlsErr.CutOff;
+    }
+    if c.key_update_pending {
+        if !state.try_flush_key_update(c, out_buf) {
+            return 0;
+        }
+    }
+    sent: usize = 0;
+    for sent < data.len {
+        chunk := data.len - sent;
+        if chunk > record.APP_RECORD_MAX {
+            chunk = record.APP_RECORD_MAX;
+        }
+        if !state.write_encrypted_out(c, tables.REC_APP_DATA, data[sent..sent + chunk], out_buf, false) {
+            break;
+        }
+        sent = sent + chunk;
+    }
+    return sent;
+}
+
+// Queues an encrypted TLS `close_notify` alert (24 bytes) using the control reserve.
+pub fun close_notify(c: &!TlsCore, out_buf: &!Slice[u8]) -> void ! TlsErr {
+    if c.state == State.Failed {
+        return TlsErr.Damaged;
+    }
+    if c.state != State.Open {
+        return TlsErr.NotOpen;
+    }
+    if c.local_closed {
+        return;
+    }
+    alert := &Slice[u8] { 1, tables.ALERT_CLOSE_NOTIFY };
+    if !state.write_encrypted_out(c, tables.REC_ALERT, alert, out_buf, true) {
+        return TlsErr.Damaged;
+    }
+    c.local_closed = true;
+}
+
+// Called on transport EOF: succeeds only if peer sent `close_notify`.
+pub fun eof(c: &!TlsCore) -> void ! TlsErr {
+    if c.peer_closed {
+        return;
+    }
+    return TlsErr.CutOff;
+}
+
+// Feeds network ciphertext into `c`. Returns bytes consumed from `input`.
+// Progress invariant: on non-empty `input`, either consumes >= 1 byte, or leaves >= 1 byte
+// in `received` (when caller hasn't consumed prior plaintext), or returns a `TlsErr`.
+pub fun receive(c: &!TlsCore, bufs: &!Bufs, roots: &roots_mod.Roots, input: &Slice[u8]) -> usize ! TlsErr {
+    return rx.receive(c, bufs, roots, input);
+}

@@ -1,0 +1,264 @@
+// Whitelists: what a module that isn't fully trusted can import. A rule names
+// the module and lists the modules it can use. Other modules have no limit.
+import bytes "std/bytes"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import rootpaths "driver/paths"
+import _module_model "driver/module_model"
+
+pub fun no_rules() -> ImportRules {
+    return ImportRules {
+        items = [],
+        text = b"",
+    };
+}
+
+// Whether `name` is an import path that needs no normalizing. `lib:` says where
+// to look, so it isn't part of a name.
+pub fun is_name(name: &Slice[u8], t: Tables) -> bool {
+    if bytes.starts_with[u8](name, t.names.lib_prefix) {
+        return false;
+    }
+    normal := vec.new[u8]();
+    return rootpaths.normalize(name, t.names.source_ext, &!normal) && bytes.same[u8](&normal, name);
+}
+
+// A logical file name without its extension, as an import names it.
+pub fun stem(file: &Slice[u8], t: Tables) -> &Slice[u8] {
+    ext := t.names.source_ext;
+    if file.len >= ext.len && bytes.same[u8](file[file.len - ext.len..file.len], ext) {
+        return file[0..file.len - ext.len];
+    }
+    return file;
+}
+
+// Records `module=name,name`. `validate` checks it, as it checks a library
+// caller's. Text without `=` becomes the list of a module without a name, which
+// is never valid.
+pub fun add(given: &Slice[u8], rules: &!VecBuffer[ImportRule], text: &!VecBuffer[u8]) -> void ! AllocErr {
+    split := bytes_until(given, 0, b'=');
+    start := text.len;
+    names := start + split + 1;
+    if split == given.len {
+        split = 0;
+        names = start;
+    }
+    vec.extend[u8](text, given)?;
+    vec.push[ImportRule](
+        rules,
+        ImportRule {
+            module = diag.range(start, start + split),
+            allowed = diag.range(names, text.len),
+        }
+    )?;
+}
+
+fun bytes_until(text: &Slice[u8], start: usize, stop: u8) -> usize {
+    end := start;
+    for end < text.len && text[end] != stop {
+        end = end + 1;
+    }
+    return end;
+}
+
+// Whether `name` is in the list `names`, which separates names with commas.
+fun has_name(names: &Slice[u8], name: &Slice[u8]) -> bool {
+    start: usize = 0;
+    for start < names.len {
+        end := bytes_until(names, start, b',');
+        if bytes.same[u8](names[start..end], name) {
+            return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+// Whether every name in `rule` is an import path that needs no normalizing.
+// A name in another form would never match.
+fun is_valid(rule: ImportRule, text: &Slice[u8], t: Tables) -> bool {
+    if !is_name(text[rule.module.start..rule.module.end], t) {
+        return false;
+    }
+    names := text[rule.allowed.start..rule.allowed.end];
+    if names.len > 0 && names[names.len - 1] == b',' {
+        return false;
+    }
+    start: usize = 0;
+    for start < names.len {
+        end := bytes_until(names, start, b',');
+        if !is_name(names[start..end], t) {
+            return false;
+        }
+        start = end + 1;
+    }
+    return true;
+}
+
+// The names that `module` can import, or none when it can import anything.
+fun list_of(rules: ImportRules, module: &Slice[u8]) -> ?&Slice[u8] {
+    for i in 0..rules.items.len {
+        rule := rules.items[i];
+        if bytes.same[u8](rules.text[rule.module.start..rule.module.end], module) {
+            return rules.text[rule.allowed.start..rule.allowed.end];
+        }
+    }
+    return none;
+}
+
+// Whether `module` can import `name`. Both are normalized import paths.
+pub fun allows(rules: ImportRules, module: &Slice[u8], name: &Slice[u8]) -> bool {
+    names := list_of(rules, module) or {
+        return true;
+    };
+    return has_name(names, name);
+}
+
+// Whether an editor can show module `id`, named `name`, to the entry module
+// `entry`. A link's own name can be listed, so a module that the entry file
+// imports itself counts too: that import has passed `check`.
+pub fun shows(
+    rules: ImportRules,
+    entry: &Slice[u8],
+    name: &Slice[u8],
+    imports: &Slice[ImportDecl],
+    id: usize
+) -> bool {
+    if allows(rules, entry, name) {
+        return true;
+    }
+    for i in 0..imports.len {
+        imp := imports[i];
+        if imp.module_id == 0 && !imp.added && imp.target_mod == id {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether `module` has a list.
+pub fun is_limited(rules: ImportRules, module: &Slice[u8]) -> bool {
+    if _names := list_of(rules, module) {
+        return true;
+    }
+    return false;
+}
+
+fun reject(code: DiagCode, about: &Slice[u8], arena: &!VecBuffer[u8], pending: &!Pending) -> Fail {
+    d := diag.bare(code);
+    start := arena.len;
+    vec.extend[u8](arena, about) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    d.t = diag.range(start, arena.len);
+    return diag.fail(pending, d);
+}
+
+fun is_known(module: &Slice[u8], entry: &Slice[u8], named: &Slice[NamedModule], text: &Slice[u8], t: Tables) -> bool {
+    if bytes.same[u8](stem(entry, t), module) {
+        return true;
+    }
+    for i in 0..named.len {
+        file := text[named[i].name.start..named[i].name.end];
+        if bytes.same[u8](stem(file, t), module) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Checks the rules before any module loads. A rule for a module that isn't
+// `entry` or in `named` would silently leave the intended one without a limit.
+pub fun validate(
+    rules: ImportRules,
+    entry: &Slice[u8],
+    named: &Slice[NamedModule],
+    named_text: &Slice[u8],
+    t: Tables,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    for i in 0..rules.items.len {
+        rule := rules.items[i];
+        module := rules.text[rule.module.start..rule.module.end];
+        if !is_valid(rule, rules.text, t) {
+            return reject(DiagCode.InvalidImportList, rules.text[rule.module.start..rule.allowed.end], arena, pending);
+        }
+        if !is_known(module, entry, named, named_text, t) {
+            return reject(DiagCode.ImportListTarget, module, arena, pending);
+        }
+        earlier := ImportRules {
+            items = rules.items[0..i],
+            text = rules.text,
+        };
+        if _names := list_of(earlier, module) {
+            return reject(DiagCode.ImportListRepeated, module, arena, pending);
+        }
+    }
+}
+
+// What a module with the list `names` can import, for a diagnostic.
+fun describe(names: &Slice[u8], arena: &!VecBuffer[u8]) -> void ! AllocErr {
+    if names.len == 0 {
+        vec.extend[u8](arena, b"it can't import any module")?;
+        return;
+    }
+    vec.extend[u8](arena, b"it can import only ")?;
+    start: usize = 0;
+    for start < names.len {
+        if start > 0 {
+            vec.extend[u8](arena, b", ")?;
+        }
+        end := bytes_until(names, start, b',');
+        vec.push[u8](arena, b'`')?;
+        vec.extend[u8](arena, names[start..end])?;
+        vec.push[u8](arena, b'`')?;
+        start = end + 1;
+    }
+}
+
+fun refused(module: &Slice[u8], names: &Slice[u8], path: Span, arena: &!VecBuffer[u8], pending: &!Pending) -> Fail {
+    d := diag.named(DiagCode.ImportNotListed, path);
+    start := arena.len;
+    vec.extend[u8](arena, module) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    d.u = diag.range(start, arena.len);
+    note := arena.len;
+    describe(names, arena) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    d.t = diag.range(note, arena.len);
+    return diag.fail(pending, d);
+}
+
+// Rejects the import of `path` when the list of the module in `file` doesn't
+// name it. This runs before the import is looked up, so the error doesn't tell
+// whether an unlisted module exists. An import that the compiler adds itself
+// is always allowed.
+pub fun check(
+    rules: ImportRules,
+    file: &Slice[u8],
+    source: &Slice[u8],
+    imp: ImportDecl,
+    t: Tables,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if imp.added {
+        return;
+    }
+    module := stem(file, t);
+    names := list_of(rules, module) or {
+        return;
+    };
+    request := source[imp.path.start..imp.path.end];
+    if bytes.starts_with[u8](request, t.names.lib_prefix) {
+        request = request[t.names.lib_prefix.len..request.len];
+    }
+    normalized := vec.new[u8]();
+    // The resolver reports a malformed path.
+    if rootpaths.normalize(request, t.names.source_ext, &!normalized) && !has_name(names, &normalized) {
+        return refused(module, names, imp.path, arena, pending);
+    }
+}

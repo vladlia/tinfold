@@ -1,0 +1,290 @@
+// Covers non-power-of-two ready-queue wraparound, listener deadline coexistence with
+// EMFILE-style rest timers, and multi-thread wakeup/shutdown stress (eventfd / EVFILT_USER).
+import alloc "std/net/loop/alloc"
+import atomic "std/atomic"
+import io "std/io"
+import loop "std/net/loop"
+import net_io "std/net/loop/io"
+import process "std/process"
+import queues "std/net/loop/queues"
+import ring "std/ring"
+import step "std/net/loop/step"
+import timers "std/net/loop/timers"
+import ty "std/net/loop/types"
+import thread "std/thread"
+import time "std/time"
+
+fun test_ready_queue_nonpow2() -> bool {
+    sleeping := atomic.new[bool](false);
+    cfg := loop.Config {
+        connections = 5,
+        receive = 256,
+        send = 256,
+    };
+    s := alloc.open_raw(cfg, &sleeping, false) or (_e) {
+        return false;
+    };
+    defer alloc.close_state(&!s);
+    for i in 0..5 {
+        _c := net_io.init_slot(&!s, i, 900 + i, ty.kind_free(), 0, 0);
+    }
+    // Push 3, pop 2 (advances rr_head across wrap), push 4 to wrap around cap=5.
+    queues.push_rr(&!s, 0);
+    queues.push_rr(&!s, 1);
+    queues.push_rr(&!s, 2);
+    if (queues.pop_rr(&!s) or 99) != 0 || (queues.pop_rr(&!s) or 99) != 1 {
+        return false;
+    }
+    queues.push_rr(&!s, 3);
+    queues.push_rr(&!s, 4);
+    queues.push_rr_front(&!s, 0);
+    queues.push_rr(&!s, 1);
+    if s.rr_len != 5 {
+        return false;
+    }
+    // Full push must be ignored; remove across wrap and verify exact FIFO order.
+    queues.push_rr(&!s, 0);
+    queues.remove_rr(&!s, 4);
+    expected := [0, 2, 3, 1];
+    for i in 0..expected.len {
+        got := queues.pop_rr(&!s) or {
+            return false;
+        };
+        if got != expected[i] {
+            return false;
+        }
+    }
+    return queues.pop_rr(&!s) is None && s.rr_len == 0;
+}
+
+fun test_listener_deadline_and_rest() -> bool {
+    sleeping := atomic.new[bool](false);
+    cfg := loop.Config {
+        connections = 4,
+        receive = 256,
+        send = 256,
+    };
+    s := alloc.open_raw(cfg, &sleeping, false) or (_e) {
+        return false;
+    };
+    defer alloc.close_state(&!s);
+    lconn := net_io.listen(&!s, b"127.0.0.1", 0) or (_e) {
+        return false;
+    };
+    now := time.now().ms;
+    // Install application deadline, simulate EMFILE rest, then clear rest early.
+    timers.set_conn_deadline(&!s, lconn.slot, now + 50);
+    s.slots[lconn.slot].extra = s.slots[lconn.slot].extra | ty.extra_resting();
+    s.slots[lconn.slot].rest_until_ms = @cast(u64, now + 5000);
+    s.has_resting = true;
+    // Closing another slot wakes resting listeners and clears rest_until_ms; deadline must survive.
+    sp := loop.socketpair() or (_e) {
+        return false;
+    };
+    c := net_io.adopt(&!s, sp.a_fd, loop.AdoptMode.ReadWrite) or (_e) {
+        return false;
+    };
+    _b := net_io.adopt(&!s, sp.b_fd, loop.AdoptMode.ReadWrite) or (_e) {
+        return false;
+    };
+    net_io.close_slot(&!s, c.slot, loop.CloseReason.Finished, false);
+    if s.slots[lconn.slot].rest_until_ms != 0 {
+        return false;
+    }
+    return timers.earliest_ms(&s) == (now + 50) && s.slots[lconn.slot].deadline_ms == @cast(u64, now + 50);
+}
+
+type WakeArgs struct {
+    tx: ring.RingSender;
+    count: usize;
+}
+
+fun wake_producer(args: WakeArgs) -> bool {
+    let WakeArgs{tx, count} = args;
+    sender := tx;
+    for i in 0..count {
+        for true {
+            opt := ring.reserve(&!sender, 8) or (_e) {
+                ring.close_sender(&!sender);
+                return false;
+            };
+            if slot := opt {
+                slot[0] = @cast(u8, i & 255);
+                ring.commit(&!sender);
+                break;
+            }
+        }
+    }
+    ring.close_sender(&!sender);
+    return true;
+}
+
+fun drain_chan_msgs(l: &!loop.Loop, ch: loop.Chan, got: &!usize) -> bool {
+    for true {
+        closed := loop.chan_is_sender_closed(l, ch);
+        for true {
+            msg := loop.chan_receive(l, ch) or {
+                break;
+            };
+            if msg.len == 8 && msg[0] == @cast(u8, (*got) & 255) {
+                *got = *got + 1;
+            }
+            loop.chan_release(l, ch);
+        }
+        if closed {
+            return true;
+        }
+        if !loop.chan_is_sender_closed(l, ch) {
+            return false;
+        }
+    }
+    return false;
+}
+
+fun test_wake_stress() -> bool {
+    cfg := loop.Config {
+        connections = 4,
+        receive = 256,
+        send = 256,
+    };
+    total: usize = 200;
+    with arena a(4096) {
+        l := loop.open(cfg)!;
+        defer loop.close(l);
+        ends := ring.open(256)<a>!;
+        tx := ring.take_sender(&!ends)!;
+        r := ring.take_receiver(&!ends)!;
+        ring.set_sender_wakeup(&!tx, loop.loop_wakeup(&l));
+        ch := loop.add_receiver(&!l, r)!;
+        deadline := process.clock_ms() + 5000;
+        timer := loop.start_timer(&!l, deadline)!;
+        s := thread.scope();
+        defer thread.join_all(s);
+        sh := thread.spawn_in(
+            &!s,
+            WakeArgs {
+                tx,
+                count = total,
+            },
+            wake_producer
+        )!;
+        got: usize = 0;
+        closed := false;
+        timed_out := false;
+        for !closed && !timed_out {
+            if process.clock_ms() >= deadline {
+                timed_out = true;
+                break;
+            }
+            loop.wait(&!l) or (_e) {
+                break;
+            };
+            for true {
+                ev := loop.next(&!l) or {
+                    break;
+                };
+                if ev is Message(m) && m.slot == ch.slot {
+                    if drain_chan_msgs(&!l, ch, &!got) {
+                        closed = true;
+                    }
+                } else if ev is Expired(e) && !e.is_conn && e.timer.slot == timer.slot {
+                    timed_out = true;
+                }
+            }
+        }
+        if !closed {
+            loop.close_chan(&!l, ch);
+        } else {
+            loop.stop_timer(&!l, timer);
+        }
+        prod_ok := thread.join_scoped(sh) or (_p) {
+            return false;
+        };
+        return !timed_out && prod_ok && got == total && closed;
+    }
+}
+
+fun test_up_release_gate_recovery() -> bool {
+    sleeping := atomic.new[bool](true);
+    wakes := atomic.new[usize](0);
+    rel_wake := atomic.new[bool](false);
+    cfg := loop.Config {
+        connections = 4,
+        receive = 256,
+        send = 256,
+    };
+    with arena a(4096) {
+        up := ring.open(64)<a>!;
+        tx := ring.take_sender(&!up)!;
+        rx := ring.take_receiver(&!up)!;
+        ring.set_receiver_wakeup(
+            &!rx,
+            ring.Wakeup {
+                sleeping = &sleeping,
+                wakes = &wakes,
+                wake = none,
+                token = 0,
+            }
+        );
+        ring.set_release_wake_needed(&tx, false);
+        // Fill the 64-byte ring completely so the next release commit hits full.
+        for ring.can_reserve(&tx, 8) {
+            slot := ring.reserve(&!tx, 8)!!;
+            slot[0] = 1;
+            ring.commit(&!tx);
+        }
+        s := alloc.open_raw(cfg, &sleeping, false) or (_e) {
+            ring.close_sender(&!tx);
+            ring.close_receiver(&!rx);
+            return false;
+        };
+        defer alloc.close_state(&!s);
+        s.handover.up_tx = tx;
+        s.handover.rel_wake = &rel_wake;
+        s.handover.is_worker = true;
+        // Batch threshold triggers full-ring failure and arms blocked retry obligation.
+        s.handover.pending_releases = 16;
+        step.flush_worker_releases(&!s);
+        if !s.handover.up_release_blocked {
+            ring.close_receiver(&!rx);
+            return false;
+        }
+        // Even below RELEASE_BATCH, blocked state remains a durable flush obligation.
+        s.handover.pending_releases = 2;
+        // Main drains one record -> armed release gate wakes worker.
+        _m1 := ring.receive(&!rx)!;
+        ring.release(&!rx);
+        if atomic.load[bool](&sleeping) || atomic.load[usize](&wakes) != 1 {
+            ring.close_receiver(&!rx);
+            return false;
+        }
+        if !step.worker_has_news(&s) {
+            ring.close_receiver(&!rx);
+            return false;
+        }
+        step.flush_worker_releases(&!s);
+        if s.handover.up_release_blocked || s.handover.pending_releases != 0 {
+            ring.close_receiver(&!rx);
+            return false;
+        }
+        // After disarm, subsequent ordinary releases must leave sleeping intact.
+        atomic.store[bool](&sleeping, true);
+        _m2 := ring.receive(&!rx)!;
+        ring.release(&!rx);
+        if !atomic.load[bool](&sleeping) || atomic.load[usize](&wakes) != 1 {
+            ring.close_receiver(&!rx);
+            return false;
+        }
+        ring.close_receiver(&!rx);
+        return true;
+    }
+}
+
+fun main() {
+    ok := test_ready_queue_nonpow2() && test_listener_deadline_and_rest();
+    ok = ok && test_up_release_gate_recovery() && test_wake_stress();
+    if !ok {
+        return;
+    }
+    _w := io.write_stdout(b"ok\n");
+}

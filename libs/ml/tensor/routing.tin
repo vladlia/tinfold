@@ -1,0 +1,159 @@
+// Stable top-two softmax routing. Gather rows and combine outputs in expert
+// index order. Empty experts have no work. Reuse storage between layers.
+import decoder "ml/tensor/decoder"
+import vec "std/vec"
+import num "std/num"
+import g "ml/tensor/grouped"
+import t "ml/tensor"
+import choose "ml/tensor/select"
+import batch "ml/tensor/batch"
+
+pub type Routes<s> struct {
+    jobs: VecBuffer[g.Job]<s>;
+    ids: VecBuffer[usize]<s>;
+    weights: VecBuffer[f32]<s>;
+    priv probabilities: VecBuffer[f32]<s>;
+    priv selected: VecBuffer[usize]<s>;
+    priv pair: VecBuffer[usize]<s>;
+}
+
+pub fun workspace(rows: usize, experts: usize) -> Routes<out> ! TensorErr {
+    if experts < 2 { return TensorErr.InvalidLayout; }
+    count := num.checked_mul[usize](rows, experts) or { return TensorErr.Overflow; };
+    jobs := vec.alloc[g.Job](experts)<out> or (err) { return TensorErr.OutOfMemory; };
+    ids := vec.alloc[usize](rows * 2)<out> or (err) { return TensorErr.OutOfMemory; };
+    weights := vec.alloc[f32](rows * 2)<out> or (err) { return TensorErr.OutOfMemory; };
+    probabilities := vec.alloc[f32](count)<out> or (err) { return TensorErr.OutOfMemory; };
+    selected := vec.alloc[usize](rows * 2)<out> or (err) { return TensorErr.OutOfMemory; };
+    pair := vec.alloc[usize](2)<out> or (err) { return TensorErr.OutOfMemory; };
+    return Routes { jobs, ids, weights, probabilities, selected, pair };
+}
+
+pub fun top_two(logits: View2[f32], r: &!Routes) -> void ! TensorErr {
+    rows := t.rows(&logits);
+    n := vec.len[g.Job](&r.jobs);
+    if n < 2 || t.cols(&logits) != n || rows > vec.len[usize](&r.ids) / 2 ||
+        rows > vec.len[f32](&r.weights) / 2 || rows > vec.len[usize](&r.selected) / 2 {
+        return TensorErr.ShapeMismatch;
+    }
+    batch.softmax_into(logits, t.row_major_mut[f32](&!r.probabilities, rows, n)?)?;
+    probs: &Slice[f32] = &r.probabilities;
+    jobs: &!Slice[g.Job] = &!r.jobs;
+    ids: &!Slice[usize] = &!r.ids;
+    weights: &!Slice[f32] = &!r.weights;
+    selected: &!Slice[usize] = &!r.selected;
+    pair: &!Slice[usize] = &!r.pair;
+    for e in 0..n { jobs[e] = g.Job { weight = e, input = 0, output = 0, rows = 0 }; }
+    for i in 0..rows {
+        choose.top_k_into(probs[i * n..i * n + n], pair)?;
+        for j in 0..2 {
+            e := pair[j];
+            selected[i * 2 + j] = e;
+            jobs[e].rows = jobs[e].rows + 1;
+        }
+    }
+    index_jobs(jobs);
+    for i in 0..rows {
+        sum := probs[i * n + selected[i * 2]] + probs[i * n + selected[i * 2 + 1]];
+        for j in 0..2 {
+            e := selected[i * 2 + j];
+            put(jobs, ids, weights, e, i, probs[i * n + e] / sum);
+        }
+    }
+}
+
+fun index_jobs(jobs: &!Slice[g.Job]) {
+    n := jobs.len;
+    offset: usize = 0;
+    for e in 0..n {
+        jobs[e].input = offset;
+        jobs[e].output = offset;
+        offset = offset + jobs[e].rows;
+        jobs[e].rows = 0;
+    }
+}
+
+fun put(
+    jobs: &!Slice[g.Job], ids: &!Slice[usize], weights: &!Slice[f32],
+    e: usize, i: usize, weight: f32
+) {
+    at := jobs[e].input + jobs[e].rows;
+    jobs[e].rows = jobs[e].rows + 1;
+    ids[at] = i;
+    weights[at] = weight;
+}
+
+// Group selected positions by expert. Reuse the probability workspace
+// for two normalized scores per row. Preserve order within each job.
+pub fun sqrtsoftplus_rows(
+    rows: usize, logits: &Slice[f32], bias: &Slice[f32], scale: f32, r: &!Routes
+) -> void ! TensorErr {
+    n := bias.len;
+    jobs: &!Slice[g.Job] = &!r.jobs;
+    ids: &!Slice[usize] = &!r.ids;
+    weights: &!Slice[f32] = &!r.weights;
+    selected: &!Slice[usize] = &!r.selected;
+    probs: &!Slice[f32] = &!r.probabilities;
+    if n < 2 || jobs.len != n || rows > logits.len / n || rows > ids.len / 2 ||
+        rows > weights.len / 2 || rows > selected.len / 2 || rows > probs.len / 2 {
+        return TensorErr.ShapeMismatch;
+    }
+    t.disjoint(t.readonly(weights), logits, false)?;
+    t.disjoint(t.readonly(weights), bias, false)?;
+    for e in 0..n { jobs[e] = g.Job { weight = e, input = 0, output = 0, rows = 0 }; }
+    for i in 0..rows {
+        select_pair(logits[i * n..i * n + n], bias, scale, selected, probs, i * 2);
+        for j in 0..2 {
+            e := selected[i * 2 + j];
+            jobs[e].rows = jobs[e].rows + 1;
+        }
+    }
+    index_jobs(jobs);
+    for i in 0..rows * 2 {
+        put(jobs, ids, weights, selected[i], i / 2, probs[i]);
+    }
+}
+
+// Rank by biased sqrt(softplus(logit)), but normalize the original
+// scores. Ascending IDs give a stable accumulation order and lower IDs
+// win ties. Require finite inputs.
+pub fun sqrtsoftplus_pair(
+    logits: &Slice[f32], bias: &Slice[f32], scale: f32,
+    ids: &!Slice[usize], weights: &!Slice[f32]
+) -> void ! TensorErr {
+    if logits.len < 2 || logits.len != bias.len || ids.len != 2 || weights.len != 2 {
+        return TensorErr.ShapeMismatch;
+    }
+    t.disjoint(t.readonly(weights), logits, false)?;
+    t.disjoint(t.readonly(weights), bias, false)?;
+    select_pair(logits, bias, scale, ids, weights, 0);
+}
+
+fun select_pair(
+    logits: &Slice[f32], bias: &Slice[f32], scale: f32,
+    ids: &!Slice[usize], weights: &!Slice[f32], offset: usize
+) {
+    first: usize = 0;
+    second: usize = 0;
+    a: f32 = 0.0;
+    b: f32 = 0.0;
+    for i in 0..logits.len {
+        v := t.root(decoder.softplus(logits[i]));
+        if i == 0 || v + bias[i] > a + bias[first] {
+            second = first;
+            b = a;
+            first = i;
+            a = v;
+        } else if i == 1 || v + bias[i] > b + bias[second] {
+            second = i;
+            b = v;
+        }
+    }
+    sum := a + b + 0.00000000000000000001;
+    slot: usize = 0;
+    if first > second { slot = 1; }
+    ids[offset + slot] = first;
+    ids[offset + (slot ^ 1)] = second;
+    weights[offset + slot] = a / sum * scale;
+    weights[offset + (slot ^ 1)] = b / sum * scale;
+}

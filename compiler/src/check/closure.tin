@@ -1,0 +1,480 @@
+// Closure lowering helpers that need no expression lowering: function type
+// flavors, callable object layout, captures, and their read-only copies.
+// See docs/COMPILER.md#4-calls-and-functions.
+import avail "check/availability"
+import text_types "check/text_types"
+import asttype "syntax/asttype"
+import vec "std/vec"
+import num "std/num"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import callscope "check/callscope"
+import checkemit "check/emit"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import ctype "check/properties"
+import placeemit "check/place_emit"
+import ref_tags "check/ref_tags"
+import astdecl "syntax/astdecl"
+import storage "check/storage"
+import typeintern "check/intern"
+
+// The code address in a callable object's header, without its tag bits.
+pub fun closure_code(c: &!Checker, object: MirPlace) -> MirPlace {
+    usize_ty := mir.prim(TypeKind.Usize);
+    header := checkslots.alloc_slot(c, usize_ty);
+    placeemit.emit_load_ptr(c, header, object.offset, 0);
+    mask := placeemit.emit_const(c, usize_ty, mir.closure_code_mask());
+    return placeemit.emit_binary(c, BinOp.BitAnd, usize_ty, header.offset, mask.offset, 0);
+}
+
+// A closure object's header and size word precede its captures.
+pub fun closure_header_size() -> usize {
+    return 16;
+}
+
+// Stores function `fidx`'s code address, with header tags `tags`, at `dst`.
+pub fun emit_fun_addr(c: &!Checker, dst: usize, fidx: usize, tags: usize) {
+    _a := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.FunAddr,
+            bin_op = BinOp.Add,
+            dst_off = dst,
+            dst_width = 8,
+            lhs_off = 0,
+            rhs_off = 0,
+            imm = tags,
+            callee = fidx,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+}
+
+// A named function where `fun<heap>` is expected: an owner of the function's
+// static callable object, which is never freed.
+pub fun static_closure(c: &!Checker, fidx: usize, ty: TypeId, expected: ?TypeId) -> ?TypedPlace ! Fail {
+    exp := expected or {
+        return none;
+    };
+    if inner := typeintern.unwrap_optional(c, exp) {
+        exp = inner;
+    }
+    if exp.kind != TypeKind.FunHeap {
+        return none;
+    }
+    heap_ty := flavored(c, ty, FunFlavor.Heap)?;
+    if !mir.same_type(heap_ty, exp) {
+        return none;
+    }
+    dst := checkslots.alloc_slot(c, heap_ty);
+    emit_fun_addr(c, dst.offset, fidx, mir.fun_static_object());
+    return TypedPlace {
+        place = dst,
+        ty = heap_ty,
+    };
+}
+
+// The function type a closure literal is checked against, if any. A literal
+// where `fun<heap>(...) ! AllocErr` is expected targets the `fun<heap>`.
+pub fun closure_target(c: &!Checker, expected: ?TypeId) -> ?TypeId {
+    exp := expected?;
+    if inner := typeintern.unwrap_optional(c, exp) {
+        exp = inner;
+    }
+    if exp.kind == TypeKind.Result {
+        ok := c.result_defs[exp.id].ok;
+        if ok.kind == TypeKind.FunHeap {
+            return ok;
+        }
+    }
+    if mir.is_fun_type(exp) {
+        return exp;
+    }
+    return none;
+}
+
+pub fun alloc_err_type() -> TypeId {
+    return TypeId {
+        kind = TypeKind.Error,
+        id = 0,
+    };
+}
+
+// What `?` expects of its operand when a closure type is expected of it.
+pub fun try_operand_hint(c: &!Checker, expected: ?TypeId) -> ?TypeId {
+    exp := expected?;
+    if inner := typeintern.unwrap_optional(c, exp) {
+        exp = inner;
+    }
+    if exp.kind != TypeKind.FunHeap {
+        return none;
+    }
+    return typeintern.intern_result(c, exp, alloc_err_type());
+}
+
+pub fun flavored(c: &!Checker, ty: TypeId, flavor: FunFlavor) -> TypeId ! Fail {
+    ft := c.fun_types[ty.id];
+    return fun_type_of(c, ft.params_start, ft.params_len, ft.ret, flavor);
+}
+
+// A plain function value as a closure: its 8-byte slot, holding the untagged
+// code address, is itself a callable object.
+pub fun plain_as_closure(c: &!Checker, value: TypedPlace) -> TypedPlace ! Fail {
+    ref_ty := flavored(c, value.ty, FunFlavor.Ref)?;
+    obj := closure_object_slot(c, 8, false);
+    scope_temp_object(c, obj, 8);
+    placeemit.emit_copy(c, obj, value.place);
+    ptr := placeemit.alloc_provenance_slot(c, ref_ty);
+    placeemit.emit_addr_of(c, ptr.offset, obj, false);
+    return TypedPlace {
+        place = ptr,
+        ty = ref_ty,
+    };
+}
+
+// The expected function type that supplies a literal's omitted types.
+pub fun closure_shape(c: &!Checker, ce: ClosureExpr, target: ?TypeId) -> FunTypeDef ! Fail {
+    if ty := target {
+        ft := c.fun_types[ty.id];
+        if ft.params_len == ce.params_len {
+            return ft;
+        }
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.ClosureTypesNeeded, ce.span));
+}
+
+// The declaration a closure body is lowered as.
+pub fun closure_decl(c: &!Checker, ce: ClosureExpr) -> FunDecl {
+    ret_ty := asttype.empty_type_ref();
+    if ce.has_ret {
+        ret_ty = c.type_refs[ce.ret_ty];
+    }
+    return FunDecl {
+        module_id = c.current_mod,
+        is_pub = false,
+        is_internal = false,
+        is_inline = false,
+        is_ast = false,
+        is_cold = false,
+        internal_span = ce.span,
+        name = ce.span,
+        tparams_start = 0,
+        tparams_len = 0,
+        bounds_start = 0,
+        bounds_len = 0,
+        params_start = ce.params_start,
+        params_len = ce.params_len,
+        storage_names_start = 0,
+        storage_names_len = 0,
+        scope_bound = none,
+        argument_bound = 0,
+        result_bound = 0,
+        has_ret = ce.has_ret,
+        return_tag = none,
+        ret_ty,
+        exprs_base = ce.exprs_base,
+        exprs_end = ce.exprs_end,
+        stmts_base = ce.stmts_base,
+        stmts_start = ce.stmts_start,
+        stmts_len = ce.stmts_len,
+        blocks = Span { start = 0, end = 0 },
+    };
+}
+
+pub fun closure_sig(c: &!Checker, decl: &FunDecl, pstart: usize, ret_ty: TypeId) -> FunSig ! Fail {
+    storage.check_storage_param_bindings(c, decl)?;
+    ref_tags.check_closure_result_tag(c, decl)?;
+    result := decl.name;
+    if decl.has_ret {
+        result = ref_tags.result_span(c, decl.ret_ty);
+    }
+    ref_tags.check_shared_result(c, ret_ty, result)?;
+    st := ReturnStorage.Unspecified;
+    source := storage.named_return_source(c, decl)?;
+    enclosing := diag.none_span();
+    if cf := astdecl.current_fun_at(c.funs, c.traits.impl_funs, c.current_fun) {
+        enclosing = cf.name;
+    }
+    if env := c.closure {
+        enclosing = env.owner_name;
+    }
+    return FunSig {
+        ast_args = none,
+        module_id = decl.module_id,
+        is_pub = false,
+        name = decl.name,
+        params_start = pstart,
+        params_len = decl.params_len,
+        ret_ty,
+        storage = st,
+        out_allows_heap = false,
+        element_outlives = 0,
+        named_scope = none,
+        elements = mir.empty_element_scopes(),
+        return_source = source,
+        owner_return = storage.owner_return(c, st, pstart, source, ret_ty),
+        addr_taken = true,
+        enclosing_name = enclosing,
+    };
+}
+
+pub fun fun_type_of(c: &!Checker, pstart: usize, plen: usize, ret_ty: TypeId, flavor: FunFlavor) -> TypeId ! Fail {
+    params := vec.with_cap[TypeId](plen) or (alloc_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    for i in 0..plen {
+        vec.push[TypeId](&!params, c.sig_params[pstart + i]) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    return typeintern.intern_fun_flavor(c, &params, ret_ty, flavor);
+}
+
+// What lowering a closure body found: whether its function takes `%env`, and
+// the size of its callable object.
+pub type ClosureBody struct {
+    has_env: bool;
+    size: usize;
+    captures_start: usize;
+}
+
+// A body that failed on a name naming a move-only local here: E0473.
+pub fun move_only_capture(c: &!Checker) -> ?Diagnostic {
+    if c.pending.diag.code != DiagCode.UnknownName {
+        return none;
+    }
+    name := c.pending.diag.span;
+    idx := callscope.find_local_binding(c, name)?;
+    slot := c.locals[idx];
+    if !ctype.is_move_only(c, slot.ty) {
+        return none;
+    }
+    return diag.with_sec(diag.named(DiagCode.ClosureMoveOnlyCapture, name), slot.name);
+}
+
+pub fun forward_capture(c: &!Checker) -> bool {
+    if c.pending.diag.code != DiagCode.UnknownName {
+        return false;
+    }
+    _env := c.closure or {
+        return false;
+    };
+    before := c.captures.len;
+    _local := checklookup.find_local(c, c.pending.diag.span) or {
+        return false;
+    };
+    return c.captures.len > before;
+}
+
+pub fun drop_captures(c: &!Checker, start: usize) {
+    for c.captures.len > start {
+        _cap := vec.pop[Capture](c.captures);
+    }
+}
+
+pub fun captures_of(c: &!Checker) -> usize {
+    env := c.closure or {
+        return 0;
+    };
+    return c.captures.len - env.captures_start;
+}
+
+// Captures sit after the header in the order their locals were declared,
+// each at its natural alignment. Returns the object's size.
+pub fun layout_captures(c: &!Checker, start: usize) -> usize {
+    for i in (start + 1)..c.captures.len {
+        j := i;
+        for j > start && c.captures[j - 1].outer > c.captures[j].outer {
+            prev := c.captures[j - 1];
+            c.captures[j - 1] = c.captures[j];
+            c.captures[j] = prev;
+            j = j - 1;
+        }
+    }
+    off := closure_header_size();
+    for i in start..c.captures.len {
+        cap := c.captures[i];
+        off = num.align_up[usize](off, ctype.align(c, cap.ty));
+        cap.offset = off;
+        c.captures[i] = cap;
+        off = off + ctype.width(c, cap.ty);
+    }
+    return num.align_up[usize](off, 8);
+}
+
+// The body ran first, so the loads of the captured copies go after it: the
+// entry jump reaches them, and they jump back to the body's first instruction.
+pub fun emit_capture_prologue(c: &!Checker, entry: usize, env: MirPlace) -> usize {
+    cenv := c.closure or {
+        return closure_header_size();
+    };
+    size := layout_captures(c, cenv.captures_start);
+    if c.captures.len == cenv.captures_start {
+        return size;
+    }
+    skip: ?usize = none;
+    if !c.returned {
+        skip = checkslots.push_inst(c, checkslots.jump_inst(0));
+    }
+    checkemit.patch_target(c, entry, checkslots.jump_inst(0));
+    for i in cenv.captures_start..c.captures.len {
+        cap := c.captures[i];
+        if cap.place.width > 0 {
+            placeemit.emit_load_ptr(c, cap.place, env.offset, cap.offset);
+        }
+    }
+    _back := checkslots.push_inst(c, checkslots.jump_inst(entry + 1));
+    if at := skip {
+        checkemit.patch_target(c, at, checkslots.jump_inst(0));
+    }
+    return size;
+}
+
+// The object belongs to the block that evaluates the literal: a hidden local
+// named by the literal ends there, so a `&fun` kept past it, such as into the
+// next loop iteration, is E0474.
+pub fun scope_closure_object(c: &!Checker, obj: usize, size: usize) {
+    if c.no_emit {
+        return;
+    }
+    checklookup.push_local(
+        c,
+        avail.live_slot(
+            c.cur_span,
+            mir.prim(TypeKind.U8),
+            MirPlace {
+                offset = obj,
+                width = size,
+                is_ptr = false,
+            }
+        )
+    );
+}
+
+// Like `scope_closure_object`, but uses an empty span so a plain-function
+// conversion never shadows a user local with the same source text.
+fun scope_temp_object(c: &!Checker, obj: usize, size: usize) {
+    if c.no_emit {
+        return;
+    }
+    checklookup.push_local(
+        c,
+        avail.live_slot(
+            diag.none_span(),
+            mir.prim(TypeKind.U8),
+            MirPlace {
+                offset = obj,
+                width = size,
+                is_ptr = false,
+            }
+        )
+    );
+}
+
+pub fun closure_object_slot(c: &!Checker, size: usize, has_borrow: bool) -> usize {
+    if c.no_emit {
+        return 0;
+    }
+    off := num.align_up[usize](c.frame_size, 8);
+    c.frame_size = off + size;
+    checkslots.record_slot(c, off, size, 8, has_borrow, false, false);
+    if c.fn_slot_count > 0 {
+        i := c.fn_slot_count - 1;
+        slot := mir.unpack_slot(c.fn_slots[i]);
+        slot.has_closure = true;
+        checkemit.set_slot(c, i, slot);
+    }
+    return off;
+}
+
+// Records how the captures reach `&str` on the object's slot, the latest one.
+fun hold_captures(c: &!Checker, start: usize) {
+    if c.no_emit || c.fn_slot_count == 0 {
+        return;
+    }
+    held := mir.no_text();
+    for i in start..c.captures.len {
+        hold := text_types.hold(c, c.captures[i].ty);
+        held.direct = held.direct || hold.direct;
+        held.owned = held.owned || hold.owned;
+        held.borrowed = held.borrowed || hold.borrowed;
+    }
+    slot := mir.unpack_slot(c.fn_slots[c.fn_slot_count - 1]);
+    slot.text = held;
+    checkemit.set_slot(c, c.fn_slot_count - 1, slot);
+}
+
+// Builds the callable object, the header, its size and the captured copies,
+// and returns a `&fun` to it.
+pub fun build_closure_object(c: &!Checker, sig_idx: usize, start: usize, size: usize, ty: TypeId) -> MirPlace {
+    has_borrow := false;
+    for i in start..c.captures.len {
+        if ctype.has_borrow(c, c.captures[i].ty) {
+            has_borrow = true;
+        }
+    }
+    obj := closure_object_slot(c, size, has_borrow);
+    hold_captures(c, start);
+    scope_closure_object(c, obj, size);
+    emit_fun_addr(c, obj, sig_idx, mir.closure_sized_tag());
+    placeemit.emit_word(c, obj + 8, size);
+    for i in start..c.captures.len {
+        cap := c.captures[i];
+        placeemit.emit_copy(c, obj + cap.offset, c.locals[cap.outer].place);
+    }
+    ptr := placeemit.alloc_provenance_slot(c, ty);
+    placeemit.emit_addr_of(c, ptr.offset, obj, false);
+    return ptr;
+}
+
+// `&h` of a `fun<heap>` as a `&fun` to the object `h` owns.
+pub fun owner_object(c: &!Checker, tp: TypedPlace) -> ?TypedPlace ! Fail {
+    if tp.ty.kind != TypeKind.Ref {
+        return none;
+    }
+    owner := c.refs[tp.ty.id];
+    if owner.kind != TypeKind.FunHeap {
+        return none;
+    }
+    ref_ty := flavored(c, owner, FunFlavor.Ref)?;
+    object := placeemit.alloc_provenance_slot(c, ref_ty);
+    placeemit.emit_load_ptr(c, object, tp.place.offset, 0);
+    return TypedPlace {
+        place = object,
+        ty = ref_ty,
+    };
+}
+
+// The capture that closure-body local `idx` is a copy of, if any.
+pub fun captured_copy(c: &!Checker, idx: usize) -> ?Capture {
+    env := c.closure?;
+    place := c.locals[idx].place;
+    if place.width == 0 {
+        return none;
+    }
+    for i in env.captures_start..c.captures.len {
+        if c.captures[i].place.offset == place.offset {
+            return c.captures[i];
+        }
+    }
+    return none;
+}
+
+// A local that code may write or borrow `&!`: captured copies are read-only.
+pub fun find_writable_local(c: &!Checker, name: Span) -> ?usize ! Fail {
+    idx := checklookup.find_local(c, name) or {
+        return none;
+    };
+    check_writable(c, idx, name)?;
+    return idx;
+}
+
+// Fails when local `idx` is a captured copy, which code can't write. A write
+// through a captured `&!` is not a write to the copy.
+pub fun check_writable(c: &!Checker, idx: usize, name: Span) -> void ! Fail {
+    if cap := captured_copy(c, idx) {
+        return diag.fail(c.pending, diag.with_sec(diag.named(DiagCode.CapturedAssign, name), cap.name));
+    }
+}

@@ -1,0 +1,138 @@
+// Flow rule retries and query re-evaluation must not repeat visible effects.
+// Seed the worklist from user expressions, before call devirtualization and
+// source-site remapping, so compiler-generated staging code is never a root.
+import _cursor "syntax/cursor"
+import _state "check/state"
+import diag "diagnostics/diagnostic"
+import vec "std/vec"
+import mir "mir"
+
+type Edge struct {
+    callee: usize;
+    site: Span;
+}
+
+fun operation_allowed(inst: MirInst) -> bool {
+    match inst.op {
+        AddrOf -> {
+            return inst.imm == 0;
+        }
+        StoreConst | StoreFloat | StoreSlice | StoreRodata | StoreStaticSlice | StoreStaticPtr -> {
+            return true;
+        }
+        Copy | Binary | Cmp | Not | Cast | CheckedBinary | Jump | BranchFalse | Return | Call -> {
+            return true;
+        }
+        StoreNone | WrapSome | IsSome | UnwrapSome | LoadPtr | PtrOffset | SliceLen | SubSlice -> {
+            return true;
+        }
+        SliceIndex | SliceElemAddr | BufferAsSlice | BorrowMove | BorrowEnd | BorrowReturn -> {
+            return true;
+        }
+        UnwindCheck | UnwindEnter | UnwindLeave | ProvenEq | ProvenOutlives -> {
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun copied(origins: &Slice[FlowOrigin], site: Span) -> bool {
+    lo: usize = 0;
+    hi := origins.len;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        if origins[mid].offset <= site.start {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return false;
+    }
+    entry := origins[lo - 1];
+    return entry.expression && site.end - entry.offset <= entry.source.end - entry.source.start;
+}
+
+fun in_expression(c: &!Checker, site: Span) -> bool {
+    if site.end <= site.start {
+        return false;
+    }
+    files := c.namespace_files;
+    if site.start >= files.flow_generated_start {
+        return copied(files.flow_origins, site);
+    }
+    for i in 0..files.flow_predicates.len {
+        pred := files.flow_predicates[i];
+        if site.start == pred.start && site.end == pred.end {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun disallowed(c: &!Checker, site: Span) -> Fail {
+    return diag.fail(c.pending, diag.named(DiagCode.FlowImpure, site));
+}
+
+fun inspect(c: &!Checker, inst: MirInst, site: Span, work: &!VecBuffer[Edge], seen: &!Slice[u8]) -> void ! Fail {
+    if !operation_allowed(inst) {
+        return disallowed(c, site);
+    }
+    if inst.op != MirOp.Call || seen[inst.callee] != 0 {
+        return;
+    }
+    sig := c.sigs[inst.callee];
+    if sig.ret_ty.kind == TypeKind.Result {
+        return disallowed(c, site);
+    }
+    for i in sig.params_start..sig.params_start + sig.params_len {
+        if c.sig_params[i].kind is MutRef | MutSlice {
+            return disallowed(c, site);
+        }
+    }
+    seen[inst.callee] = 1;
+    vec.push[Edge](
+        work,
+        Edge {
+            callee = inst.callee,
+            site,
+        }
+    ) or (_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+pub fun check(c: &!Checker) -> void ! Fail {
+    if c.namespace_files.flow_decls.len == 0 {
+        return;
+    }
+    seen := vec.new[u8]();
+    vec.fill[u8](&!seen, 0, c.out_funs.len) or (_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    work := vec.new[Edge]();
+    for pc in 0..c.out_insts.len {
+        inst := mir.unpack(c.out_insts[pc]);
+        // Only call instructions carry a precise callee site. Temporary
+        // stores and borrows can inherit the last expression's position.
+        if !(inst.op is Call | CallIndirect | Panic | Sys) {
+            continue;
+        }
+        site := c.out_spans[pc];
+        if in_expression(c, site) {
+            inspect(c, inst, site, &!work, &!seen)?;
+        }
+    }
+    i: usize = 0;
+    for i < work.len {
+        edge := work[i];
+        f := c.out_funs[edge.callee];
+        for pc in f.insts_start..f.insts_start + f.insts_len {
+            inspect(c, mir.unpack(c.out_insts[pc]), edge.site, &!work, &!seen)?;
+        }
+        i = i + 1;
+    }
+}

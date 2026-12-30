@@ -1,0 +1,310 @@
+import fragments "tables/tensor_text"
+// A single-use chain maps to one output loop and at most one ordered
+// reduction loop. Logical values become named f32 locals in their loop.
+import accel "syntax/tensor_accel"
+import parse "syntax/tensor_parse"
+import loops "syntax/tensor_loops"
+import names "tables/tensor"
+import gen "syntax/flow_text"
+import cur "syntax/cursor"
+import diag "diagnostics/diagnostic"
+import vec "std/vec"
+
+type Node struct {
+    name: Span;
+    head: TensorHeader;
+    start: usize;
+    end: usize;
+}
+
+pub fun starts(p: &!Parser) -> bool {
+    i := p.pos;
+    if !parse.word(p, i, names.keyword()) || !parse.word(p, i + 1, names.fusion()) {
+        return false;
+    }
+    if parse.kind(p, i + 2) == TokenKind.LBrace {
+        return true;
+    }
+    if parse.kind(p, i + 2) != TokenKind.Less || parse.kind(p, i + 3) != TokenKind.Ident {
+        return false;
+    }
+    return parse.kind(p, i + 4) == TokenKind.Greater && parse.kind(p, i + 5) == TokenKind.LBrace;
+}
+
+fun invalid(p: &!Parser, site: Span) -> Fail {
+    return diag.fail(p.pending, diag.at(DiagCode.TensorFusion, site));
+}
+
+fun header(p: &!Parser) -> Span {
+    p.pos = p.pos + 2;
+    scope := diag.range(0, 0);
+    if cur.peek(p).kind == TokenKind.Less {
+        _lt := cur.advance_as(p, FormatRole.AngleOpen);
+        scope = cur.advance(p).span;
+        _gt := cur.advance_as(p, FormatRole.AngleClose);
+    }
+    _open := cur.advance(p);
+    return scope;
+}
+
+// Ignore declarations in sibling blocks that have already closed.
+fun shadows(p: &Parser, name: Span) -> bool {
+    i := p.pos - 1;
+    depth: usize = 0;
+    for i > 0 {
+        i = i - 1;
+        kind := p.tokens[i].kind;
+        if kind == TokenKind.RBrace {
+            depth = depth + 1;
+        }
+        if kind == TokenKind.LBrace && depth != 0 {
+            depth = depth - 1;
+        }
+        if depth != 0 {
+            continue;
+        }
+        if kind == TokenKind.KwFun {
+            break;
+        }
+        if kind == TokenKind.Ident && (p.tokens[i + 1].kind is ColonEqual | Colon) && parse.same(
+            p,
+            p.tokens[i].span,
+            name
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun node(p: &!Parser, nodes: &!VecBuffer[Node], args: &!VecBuffer[TensorAccess]) -> bool ! Fail {
+    last := parse.word(p, p.pos, names.yield_word()) && parse.kind(p, p.pos + 1) != TokenKind.ColonEqual;
+    tok := cur.peek(p);
+    if tok.kind != TokenKind.Ident {
+        return invalid(p, tok.span);
+    }
+    _name := cur.advance(p);
+    name := diag.range(0, 0);
+    if !last {
+        name = tok.span;
+        if shadows(p, name) {
+            return invalid(p, name);
+        }
+        if cur.peek(p).kind != TokenKind.ColonEqual {
+            return invalid(p, tok.span);
+        }
+        _bind := cur.advance(p);
+    }
+    if !parse.starts(p) || parse.kind(p, p.pos + 1) != TokenKind.LBracket {
+        return invalid(p, cur.peek(p).span);
+    }
+    local := vec.new[TensorAccess]();
+    h := parse.parse(p, &!local)?;
+    if h.scope.end != 0 || h.pack_a.end != 0 || (!last && p.pos != h.end + 1) {
+        return invalid(p, tok.span);
+    }
+    if cur.peek(p).kind != TokenKind.Semi {
+        return invalid(p, cur.peek(p).span);
+    }
+    _semi := cur.advance(p);
+    start := args.len;
+    vec.extend[TensorAccess](args, &local) or (err) {
+        return Fail.Failed;
+    };
+    cur.push_item[Node](
+        p,
+        nodes,
+        Node {
+            name,
+            head = h,
+            start,
+            end = args.len,
+        }
+    );
+    return last;
+}
+
+fun reference(p: &!Parser, nodes: &Slice[Node], i: usize, a: TensorAccess) -> bool ! Fail {
+    for j in 0..nodes.len - 1 {
+        if parse.same(p, a.name, nodes[j].name) {
+            if j + 1 != i || a.first == 3 || ((a.second == 3) != (nodes[j].head.rank == 1)) {
+                return invalid(p, a.name);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+fun link(p: &!Parser, nodes: &Slice[Node], i: usize, args: &!VecBuffer[TensorAccess]) -> void ! Fail {
+    n := nodes[i];
+    found := false;
+    for j in n.start..n.end {
+        a := args[j];
+        if !reference(p, nodes, i, a)? {
+            continue;
+        }
+        inside := n.head.red != 0 && a.position > n.head.red && a.position < n.head.close;
+        if inside {
+            if n.head.rank != 1 || a.first != 0 || a.second != 2 {
+                return invalid(p, a.name);
+            }
+        } else if n.head.red != 0 || a.first != 0 || (n.head.rank == 1 && a.second != 3) || (
+            n.head.rank == 2 && a.second != 1
+        ) {
+            return invalid(p, a.name);
+        }
+        found = true;
+        a.local = i;
+        args[j] = a;
+    }
+    if i != 0 && !found {
+        return invalid(p, nodes[i - 1].name);
+    }
+}
+
+fun validate(p: &!Parser, nodes: &Slice[Node], args: &!VecBuffer[TensorAccess]) -> usize ! Fail {
+    red := nodes.len;
+    for i in 0..nodes.len {
+        n := nodes[i];
+        if n.head.red != 0 {
+            if red != nodes.len {
+                return invalid(p, p.tokens[n.head.red].span);
+            }
+            red = i;
+        }
+        for j in 0..i {
+            if parse.same(p, n.name, nodes[j].name) {
+                return invalid(p, n.name);
+            }
+        }
+        link(p, nodes, i, args)?;
+    }
+    // A row reduction maps the producer's second output axis to depth.
+    if red < nodes.len {
+        for i in 0..nodes[red].start {
+            a := args[i];
+            if a.first == 1 {
+                a.first = 2;
+            }
+            if a.second == 1 {
+                a.second = 2;
+            }
+            args[i] = a;
+        }
+    }
+    return red;
+}
+
+fun preflight(
+    p: &!Parser,
+    out: &!VecBuffer[u8],
+    nodes: &Slice[Node],
+    args: &Slice[TensorAccess],
+    red: usize
+) -> void ! Fail {
+    bound := [bool; _] { false; 3 };
+    for i in 0..nodes.len {
+        n := nodes[i];
+        bound = loops.shape_range(out, args, n.start, n.end, bound)?;
+        loops.check_empty(p, out, n.head)?;
+        if i + 1 < nodes.len {
+            if i < red && red < nodes.len {
+                gen.put(out, fragments.check_reduction_count())?;
+            } else if n.head.rank == 2 {
+                gen.put(out, fragments.check_matrix_count())?;
+            } else {
+                gen.put(out, fragments.check_slice_count())?;
+            }
+        }
+    }
+}
+
+fun values(
+    p: &!Parser,
+    out: &!VecBuffer[u8],
+    nodes: &Slice[Node],
+    args: &Slice[TensorAccess],
+    start: usize,
+    end: usize
+) -> void ! Fail {
+    for i in start..end {
+        h := nodes[i].head;
+        gen.put(out, b"temp")?;
+        gen.number(out, i + 1)?;
+        gen.put(out, b": f32=")?;
+        loops.expr(p, out, h, args, h.body, h.end)?;
+        gen.put(out, b";")?;
+    }
+}
+
+fun definition(
+    p: &!Parser,
+    out: &!VecBuffer[u8],
+    nodes: &Slice[Node],
+    args: &Slice[TensorAccess],
+    red: usize
+) -> void ! Fail {
+    h := nodes[nodes.len - 1].head;
+    gen.put(out, b" @inline fun __tensor_eval_")?;
+    gen.number(out, h.body)?;
+    gen.put(out, b"(")?;
+    loops.parameters(out, h, args)?;
+    preflight(p, out, nodes, args, red)?;
+    loops.allocate(out, h, args)?;
+    if nodes.len==3 {
+        if accel.chain(p,nodes[0].head,nodes[1].head,h,args) {
+            return gen.put(out,fragments.finish_chain());
+        }
+        if accel.product(p,nodes[0].head,nodes[1].head,h,args) {
+            return gen.put(out,fragments.finish_product());
+        }
+    }
+    loops.begin_output(out, h)?;
+    start: usize = 0;
+    if red < nodes.len {
+        r := nodes[red].head;
+        loops.begin_reduction(out, r)?;
+        values(p, out, nodes, args, 0, red)?;
+        loops.end_reduction(p, out, r, args)?;
+        start = red;
+    }
+    values(p, out, nodes, args, start, nodes.len - 1)?;
+    loops.store(p, out, h, args)?;
+    loops.finish(out, h)?;
+}
+
+pub fun emit(p: &!Parser, out: &!VecBuffer[u8], defs: &!VecBuffer[u8]) -> void ! Fail {
+    scope := header(p);
+    nodes := vec.new[Node]();
+    args := vec.new[TensorAccess]();
+    region(p, &!nodes, &!args)?;
+    red := validate(p, &nodes, &!args)?;
+    h := nodes[nodes.len - 1].head;
+    loops.call(p, out, h, &args, h.body)?;
+    if scope.end != 0 {
+        gen.put(out, b"<")?;
+        gen.name(p, out, scope)?;
+        gen.put(out, b">")?;
+    }
+    definition(p, defs, &nodes, &args, red)?;
+}
+
+fun region(p: &!Parser, nodes: &!VecBuffer[Node], args: &!VecBuffer[TensorAccess]) -> void ! Fail {
+    for true {
+        if node(p, nodes, args)? {
+            break;
+        }
+    }
+    if cur.peek(p).kind != TokenKind.RBrace || nodes.len < 2 {
+        return invalid(p, cur.peek(p).span);
+    }
+    _end := cur.advance(p);
+}
+
+pub fun format_region(p: &!Parser) -> void ! Fail {
+    _scope := header(p);
+    nodes := vec.new[Node]();
+    args := vec.new[TensorAccess]();
+    region(p, &!nodes, &!args)?;
+}

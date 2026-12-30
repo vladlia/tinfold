@@ -1,0 +1,450 @@
+// Route pattern parsing, segment matching, and Allow-header helpers for std/http.
+import bytes "std/bytes"
+import vec "std/vec"
+import wire "std/http/proto"
+
+// The most parameters that a route's pattern can have, with the wildcard.
+pub const MAX_PARAMS: usize = 16;
+
+// A part of the path that a route's pattern named.
+pub type Param struct {
+    name: &Slice[u8];
+    value: &Slice[u8];
+}
+
+// A request, as a handler sees it. All of it is borrowed and lasts only for the call.
+pub type Request struct {
+    method: wire.Method;
+    version: wire.Version;
+    target: &Slice[u8];
+    path: &Slice[u8];
+    query: &Slice[u8];
+    headers: &Slice[wire.Header];
+    body: &Slice[u8];
+    params: &Slice[Param];
+    keep_alive: bool;
+}
+
+// Puts a request together from its parsed parts.
+pub fun make_req(
+    head: &wire.RequestHead,
+    headers: &Slice[wire.Header],
+    body: &Slice[u8],
+    params: &Slice[Param],
+    ka: bool,
+) -> Request {
+    return Request {
+        method = head.method,
+        version = head.version,
+        target = head.target,
+        path = head.path,
+        query = head.query,
+        headers,
+        body,
+        params,
+        keep_alive = ka,
+    };
+}
+
+// Room for the parameters of one request.
+@inline
+pub fun empty_params() -> [
+    Param;
+    16
+] {
+    return [
+        Param {
+            name = b"",
+            value = b"",
+        };
+        16
+    ];
+}
+
+// Room for the headers of one request.
+pub fun empty_headers() -> [
+    wire.Header;
+    64
+] {
+    empty := wire.Header {
+        name = b"",
+        value = b"",
+    };
+    return [
+        empty;
+        64
+    ];
+}
+
+// The value of the parameter `name`.
+pub fun find_param(params: &Slice[Param], name: &Slice[u8]) -> ?&Slice[u8] {
+    for i in 0..params.len {
+        if bytes.same[u8](params[i].name, name) {
+            return params[i].value;
+        }
+    }
+    return none;
+}
+
+// Writes the parameters of `path` to `params_out` and returns their number. The path must
+// match `pat`.
+pub fun extract_pattern_params(
+    pat: &ParsedPattern,
+    path: &Slice[u8],
+    params_out: &![
+        Param;
+        16
+    ]
+) -> usize {
+    if pat.tier == RouteTier.Exact {
+        return 0;
+    }
+    return extract_segment_params(&pat.segments, path, params_out);
+}
+
+// Like `extract_pattern_params`, for the segments of a pattern.
+pub fun extract_segment_params(
+    segs: &Slice[Segment],
+    path: &Slice[u8],
+    params_out: &![
+        Param;
+        16
+    ],
+) -> usize {
+    if segs.len == 0 {
+        return 0;
+    }
+    pos: usize = 1;
+    pcount: usize = 0;
+    for i in 0..segs.len {
+        seg := &segs[i];
+        if seg.kind == SegKind.Wildcard {
+            params_out[pcount] = Param {
+                name = b"*",
+                value = path[pos..path.len],
+            };
+            return pcount + 1;
+        }
+        end := pos;
+        for end < path.len && path[end] != b'/' {
+            end = end + 1;
+        }
+        if seg.kind == SegKind.Param {
+            params_out[pcount] = Param {
+                name = &seg.text,
+                value = path[pos..end],
+            };
+            pcount = pcount + 1;
+        }
+        if end < path.len {
+            pos = end + 1;
+        } else {
+            pos = path.len;
+        }
+    }
+    return pcount;
+}
+
+// Why a pattern can't be parsed.
+pub type PatternErr error {
+    InvalidPattern;
+    OutOfMemory;
+}
+
+// Whether a segment is fixed text, a parameter or the wildcard.
+pub type SegKind enum[u8] {
+    Literal = 0;
+    Param = 1;
+    Wildcard = 2;
+}
+
+// One part of a pattern between slashes. `text` is the literal text or the parameter's name.
+pub type Segment struct {
+    kind: SegKind;
+    text: VecBuffer[u8];
+}
+
+// How specific a pattern is, the most specific first.
+pub type RouteTier enum[u8] {
+    Exact = 0;
+    Parameterized = 1;
+    Wildcard = 2;
+}
+
+// A route's pattern, split into segments. It owns its text.
+pub type ParsedPattern struct {
+    pattern: VecBuffer[u8];
+    tier: RouteTier;
+    literal_prefix_len: usize;
+    segments: VecBuffer[Segment];
+}
+
+type ParseState struct {
+    tier: RouteTier;
+    param_count: usize;
+    literal_prefix: usize;
+    in_literal_prefix: bool;
+}
+
+// Copies `src` to the heap.
+//
+// - **Errors:** `OutOfMemory`.
+pub fun copy_bytes_heap(src: &Slice[u8]) -> VecBuffer[u8] ! PatternErr {
+    buf := vec.with_cap[u8](src.len)<heap> or (_e) {
+        return PatternErr.OutOfMemory;
+    };
+    vec.extend[u8](&!buf, src) or (_e) {
+        return PatternErr.OutOfMemory;
+    };
+    return buf;
+}
+
+fun has_byte(s: &Slice[u8], target: u8) -> bool {
+    for i in 0..s.len {
+        if s[i] == target {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun parse_segment(piece: &Slice[u8], is_last: bool, st: &!ParseState,) -> Segment ! PatternErr {
+    if bytes.same[u8](piece, b"*") {
+        if !is_last || st.param_count >= MAX_PARAMS {
+            return PatternErr.InvalidPattern;
+        }
+        st.param_count = st.param_count + 1;
+        st.tier = RouteTier.Wildcard;
+        st.in_literal_prefix = false;
+        text := copy_bytes_heap(b"*")?;
+        return Segment {
+            kind = SegKind.Wildcard,
+            text,
+        };
+    }
+    if piece[0] == b':' {
+        name := piece[1..piece.len];
+        if name.len == 0 || has_byte(name, b'*') || st.param_count >= MAX_PARAMS {
+            return PatternErr.InvalidPattern;
+        }
+        st.param_count = st.param_count + 1;
+        if st.tier == RouteTier.Exact {
+            st.tier = RouteTier.Parameterized;
+        }
+        st.in_literal_prefix = false;
+        text := copy_bytes_heap(name)?;
+        return Segment {
+            kind = SegKind.Param,
+            text,
+        };
+    }
+    if st.in_literal_prefix {
+        st.literal_prefix = st.literal_prefix + 1;
+    }
+    text := copy_bytes_heap(piece)?;
+    return Segment {
+        kind = SegKind.Literal,
+        text,
+    };
+}
+
+// Parses a pattern such as `/users/:id` or `/files/*`.
+//
+// - **Errors:** `InvalidPattern` if it doesn't start with `/`, has an empty segment or name, a
+//   `*` before the end, or too many parameters. `OutOfMemory` if allocation fails.
+pub fun parse_pattern(pattern: &Slice[u8]) -> ParsedPattern ! PatternErr {
+    if pattern.len == 0 || pattern[0] != b'/' {
+        return PatternErr.InvalidPattern;
+    }
+    owned_pat := copy_bytes_heap(pattern)?;
+    segs := vec.new[Segment<_>]()<heap>;
+    if pattern.len == 1 {
+        return ParsedPattern {
+            pattern = owned_pat,
+            tier = RouteTier.Exact,
+            literal_prefix_len = 0,
+            segments = segs,
+        };
+    }
+    st := ParseState {
+        tier = RouteTier.Exact,
+        param_count = 0,
+        literal_prefix = 0,
+        in_literal_prefix = true,
+    };
+    pos: usize = 1;
+    for pos <= pattern.len {
+        if pos == pattern.len {
+            return PatternErr.InvalidPattern;
+        }
+        end := pos;
+        for end < pattern.len && pattern[end] != b'/' {
+            end = end + 1;
+        }
+        piece := pattern[pos..end];
+        if piece.len == 0 {
+            return PatternErr.InvalidPattern;
+        }
+        is_last := end == pattern.len;
+        seg := parse_segment(piece, is_last, &!st)?;
+        vec.push[Segment](&!segs, seg) or (_e) {
+            return PatternErr.OutOfMemory;
+        };
+        if is_last {
+            break;
+        }
+        pos = end + 1;
+    }
+    return ParsedPattern {
+        pattern = owned_pat,
+        tier = st.tier,
+        literal_prefix_len = st.literal_prefix,
+        segments = segs,
+    };
+}
+
+// Whether `path` matches the segments. A wildcard also matches an empty rest.
+pub fun match_segments_check(segs: &Slice[Segment], path: &Slice[u8]) -> bool {
+    if path.len == 0 || path[0] != b'/' {
+        return false;
+    }
+    if segs.len == 0 {
+        return path.len == 1;
+    }
+    pos: usize = 1;
+    for i in 0..segs.len {
+        seg := &segs[i];
+        if seg.kind == SegKind.Wildcard {
+            return true;
+        }
+        if pos >= path.len {
+            return false;
+        }
+        end := pos;
+        for end < path.len && path[end] != b'/' {
+            end = end + 1;
+        }
+        piece := path[pos..end];
+        if piece.len == 0 {
+            return false;
+        }
+        if seg.kind == SegKind.Literal && !bytes.same[u8](piece, &seg.text) {
+            return false;
+        }
+        if i + 1 == segs.len {
+            return end == path.len;
+        }
+        if end == path.len {
+            next_seg := &segs[i + 1];
+            if next_seg.kind != SegKind.Wildcard {
+                return false;
+            }
+            pos = path.len;
+        } else {
+            pos = end + 1;
+        }
+    }
+    return true;
+}
+
+// The rank of a tier. A lower one wins.
+pub fun tier_rank(tier: RouteTier) -> u8 {
+    if tier == RouteTier.Exact {
+        return 0;
+    }
+    if tier == RouteTier.Parameterized {
+        return 1;
+    }
+    return 2;
+}
+
+// Whether a route goes before the best one so far: a more specific tier wins, and among
+// wildcards the longer fixed start.
+pub fun route_beats(tier: RouteTier, literal_prefix_len: usize, best_tier: u8, best_prefix: usize,) -> bool {
+    rank := tier_rank(tier);
+    if rank < best_tier {
+        return true;
+    }
+    if rank == best_tier && tier == RouteTier.Wildcard {
+        return literal_prefix_len > best_prefix;
+    }
+    return false;
+}
+
+// The bit for a method in the mask that `append_allow_header` takes.
+pub fun method_bit(m: wire.Method) -> u8 {
+    if m == wire.Method.Get {
+        return 1;
+    }
+    if m == wire.Method.Head {
+        return 2;
+    }
+    if m == wire.Method.Post {
+        return 4;
+    }
+    if m == wire.Method.Put {
+        return 8;
+    }
+    if m == wire.Method.Patch {
+        return 16;
+    }
+    if m == wire.Method.Delete {
+        return 32;
+    }
+    return 64;
+}
+
+// The first value for `key` in a query string, as it was sent: `%` and `+` aren't decoded. A
+// key without `=` has an empty value.
+pub fun find_query_param(query: &Slice[u8], key: &Slice[u8]) -> ?&Slice[u8] {
+    pos: usize = 0;
+    for pos < query.len {
+        amp := pos;
+        for amp < query.len && query[amp] != b'&' {
+            amp = amp + 1;
+        }
+        eq := pos;
+        for eq < amp && query[eq] != b'=' {
+            eq = eq + 1;
+        }
+        if bytes.same[u8](query[pos..eq], key) {
+            if eq < amp {
+                return query[eq + 1..amp];
+            }
+            return query[amp..amp];
+        }
+        if amp >= query.len {
+            break;
+        }
+        pos = amp + 1;
+    }
+    return none;
+}
+
+// Appends an `Allow` line with the methods in `mask`.
+//
+// - **Errors:** `AllocErr` if `out` can't grow.
+pub fun append_allow_header(out: &!VecBuffer[u8], mask: u8) -> void ! AllocErr {
+    vec.extend[u8](out, b"Allow: ")?;
+    methods := [wire.Method; 7] {
+        wire.Method.Get,
+        wire.Method.Head,
+        wire.Method.Post,
+        wire.Method.Put,
+        wire.Method.Patch,
+        wire.Method.Delete,
+        wire.Method.Options,
+    };
+    first := true;
+    for i in 0..7 {
+        m := methods[i];
+        if (mask & method_bit(m)) != 0 {
+            if !first {
+                vec.extend[u8](out, b", ")?;
+            }
+            vec.extend[u8](out, wire.method_name(m))?;
+            first = false;
+        }
+    }
+    vec.extend[u8](out, b"\r\n")?;
+}

@@ -1,0 +1,499 @@
+// Row-segmented affine 4-bit and 8-bit quantized matrix handles (CPU + Metal).
+// Each segment packs [weight (u32) | scales | biases] in a single shared
+// allocation (StorageModeShared on Metal, 64-byte aligned host fallback).
+
+import tensor_rt "std/tensor_rt"
+import runtime "ml/tensor/quant_io"
+
+import _drop "std/drop"
+import t "ml/tensor"
+import vec "std/vec"
+
+pub type ScaleDtype enum[u8] {
+    BF16 = 0;
+    F16 = 1;
+    F32 = 2;
+}
+
+pub type DeviceLimits struct {
+    max_buffer_bytes: usize;
+    recommended_working_set_bytes: usize;
+    unified_memory: bool;
+}
+
+pub type QuantMatrix struct {
+    handle: usize;
+    out_rows: usize;
+    in_cols: usize;
+    bits: usize;
+    group_size: usize;
+    scale_dtype: ScaleDtype;
+}
+
+fun dtype_code(dt: ScaleDtype) -> usize {
+    match dt {
+        ScaleDtype.BF16 -> { return 0; }
+        ScaleDtype.F16 -> { return 1; }
+        ScaleDtype.F32 -> { return 2; }
+    }
+}
+
+fun invoke3(x0: &Slice[f32], x1: &Slice[f32], x2: &Slice[f32], out: &!Slice[f32], plan: &[usize; 10]) -> usize {
+    inputs := [&Slice[f32]; 3] { x0, x1, x2 };
+    return tensor_rt.product(inputs, out, *plan);
+}
+
+fun invoke(x: &Slice[f32], out: &!Slice[f32], plan: &[usize; 10]) -> usize {
+    dummy := &Slice[f32] { 0.0 };
+    return invoke3(x, dummy, dummy, out, plan);
+}
+
+fun command(plan: &[usize; 10]) -> usize {
+    dummy := &Slice[f32] { 0.0 };
+    out := vec.new[f32]();
+    return invoke(dummy, &!out, plan);
+}
+
+pub fun device_limits() -> DeviceLimits {
+    dummy := &Slice[f32] { 0.0 };
+    out := vec.alloc[f32](6) or (_e) {
+        return DeviceLimits { max_buffer_bytes = 0, recommended_working_set_bytes = 0, unified_memory = false };
+    };
+    plan := [usize; 10] { 0, 0, 0, 0, 0, 0, 355, 0, 0, 0 };
+    _rc := invoke(dummy, &!out, &plan);
+    return DeviceLimits {
+        max_buffer_bytes = runtime.unpack_u64_from_f32(&out, 0),
+        recommended_working_set_bytes = runtime.unpack_u64_from_f32(&out, 1),
+        unified_memory = runtime.unpack_u64_from_f32(&out, 2) != 0,
+    };
+}
+
+pub fun create(
+    out_rows: usize, in_cols: usize, bits: usize, group_size: usize, scale_dtype: ScaleDtype
+) -> QuantMatrix ! t.TensorErr {
+    return create_capped(out_rows, in_cols, bits, group_size, scale_dtype, 0);
+}
+
+pub fun create_capped(
+    out_rows: usize, in_cols: usize, bits: usize, group_size: usize,
+    scale_dtype: ScaleDtype, max_seg_bytes: usize
+) -> QuantMatrix ! t.TensorErr {
+    plan := [usize; 10] { out_rows, in_cols, bits, group_size, dtype_code(scale_dtype), max_seg_bytes, 350, 0, 0, 0 };
+    h := command(&plan);
+    if h == 0 { return t.TensorErr.OutOfMemory; }
+    return QuantMatrix { handle = h, out_rows, in_cols, bits, group_size, scale_dtype };
+}
+
+fun write_part(
+    m: &!QuantMatrix, kind: usize, row_start: usize, row_count: usize, raw: &Slice[u8]
+) -> void ! t.TensorErr {
+    packed := runtime.pack_bytes_as_f32(raw)?;
+    out := vec.new[f32]();
+    plan := [usize; 10] { m.handle, kind, row_start, row_count, 0, 0, 351, 0, 0, 0 };
+    rc := invoke(&packed, &!out, &plan);
+    if rc != 0 { return runtime.err_from_code(rc); }
+}
+
+pub fun write_weights(m: &!QuantMatrix, row_start: usize, row_count: usize, raw: &Slice[u8]) -> void ! t.TensorErr {
+    write_part(m, 0, row_start, row_count, raw)?;
+}
+
+pub fun write_scales(m: &!QuantMatrix, row_start: usize, row_count: usize, raw: &Slice[u8]) -> void ! t.TensorErr {
+    write_part(m, 1, row_start, row_count, raw)?;
+}
+
+pub fun write_biases(m: &!QuantMatrix, row_start: usize, row_count: usize, raw: &Slice[u8]) -> void ! t.TensorErr {
+    write_part(m, 2, row_start, row_count, raw)?;
+}
+
+pub fun share(m: &QuantMatrix) -> QuantMatrix ! t.TensorErr {
+    plan := [usize; 10] { m.handle, 0, 0, 0, 0, 0, 352, 0, 0, 0 };
+    h := command(&plan);
+    if h == 0 { return t.TensorErr.ShapeMismatch; }
+    return QuantMatrix {
+        handle = h, out_rows = m.out_rows, in_cols = m.in_cols,
+        bits = m.bits, group_size = m.group_size, scale_dtype = m.scale_dtype,
+    };
+}
+
+impl Drop for QuantMatrix {
+    fun drop(self: Self) {
+        let QuantMatrix { handle, out_rows, in_cols, bits, group_size, scale_dtype } = self;
+        _r := out_rows; _c := in_cols; _b := bits; _g := group_size; _d := scale_dtype;
+        if handle == 0 { return; }
+        plan := [usize; 10] { handle, 1, 0, 0, 0, 0, 352, 0, 0, 0 };
+        _rc := command(&plan);
+    }
+}
+
+pub fun embed(m: &QuantMatrix, ids: &Slice[usize], out: &!Slice[f32]) -> void ! t.TensorErr {
+    if ids.len == 0 { return; }
+    packed_ids := runtime.pack_u64_as_f32(ids)?;
+    plan := [usize; 10] { m.handle, ids.len, 0, 0, 0, 0, 353, 0, 0, 0 };
+    rc := invoke(&packed_ids, out, &plan);
+    if rc != 0 { return runtime.err_from_code(rc); }
+}
+
+fun project_mode(m: &QuantMatrix, rows: usize, x: &Slice[f32], y: &!Slice[f32], mode: usize) -> void ! t.TensorErr {
+    if rows == 0 { return; }
+    plan := [usize; 10] { m.handle, rows, mode, 0, 0, 0, 354, 0, 0, 0 };
+    rc := invoke(x, y, &plan);
+    if rc != 0 { return runtime.err_from_code(rc); }
+}
+
+pub fun project(m: &QuantMatrix, rows: usize, x: &Slice[f32], y: &!Slice[f32]) -> void ! t.TensorErr {
+    project_mode(m, rows, x, y, 0)?;
+}
+
+pub fun project_cpu(m: &QuantMatrix, rows: usize, x: &Slice[f32], y: &!Slice[f32]) -> void ! t.TensorErr {
+    project_mode(m, rows, x, y, 1)?;
+}
+
+pub fun project_metal(m: &QuantMatrix, rows: usize, x: &Slice[f32], y: &!Slice[f32]) -> void ! t.TensorErr {
+    project_mode(m, rows, x, y, 2)?;
+}
+
+pub fun project_multi3(
+    m0: &QuantMatrix, m1: &QuantMatrix, m2: &QuantMatrix,
+    rows: usize, x: &Slice[f32], y: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 { return; }
+    plan := [usize; 10] { m0.handle, m1.handle, m2.handle, 0, rows, 3, 356, 0, 0, 0 };
+    rc := invoke(x, y, &plan);
+    if rc != 0 { return runtime.err_from_code(rc); }
+}
+
+pub fun project_multi4(
+    m0: &QuantMatrix, m1: &QuantMatrix, m2: &QuantMatrix, m3: &QuantMatrix,
+    rows: usize, x: &Slice[f32], y: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 { return; }
+    plan := [usize; 10] { m0.handle, m1.handle, m2.handle, m3.handle, rows, 4, 356, 0, 0, 0 };
+    rc := invoke(x, y, &plan);
+    if rc != 0 { return runtime.err_from_code(rc); }
+}
+
+pub fun ffn_swiglu(
+    gate: &QuantMatrix, up: &QuantMatrix, down: &QuantMatrix,
+    rows: usize, x: &Slice[f32], y: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 { return; }
+    plan := [usize; 10] { gate.handle, up.handle, down.handle, rows, 0, 0, 357, 0, 0, 0 };
+    rc := invoke(x, y, &plan);
+    if rc != 0 { return runtime.err_from_code(rc); }
+}
+
+pub fun delta_step(
+    hk: usize, hv: usize, dk: usize, dv: usize, s_base: usize, out_base: usize,
+    qkv_row: &Slice[f32], z_row: &Slice[f32], head_params: &Slice[f32], rec_mem: &!Slice[f32]
+) -> void ! t.TensorErr {
+    return delta_step_layout(false,false,hk,hv,dk,dv,s_base,out_base,qkv_row,z_row,head_params,rec_mem);
+}
+
+pub fun delta_step_layout(
+    tiled: bool, sigmoid_gate: bool,
+    hk: usize, hv: usize, dk: usize, dv: usize, s_base: usize, out_base: usize,
+    qkv_row: &Slice[f32], z_row: &Slice[f32], head_params: &Slice[f32], rec_mem: &!Slice[f32]
+) -> void ! t.TensorErr {
+    plan := [usize; 10] {
+        hk, hv, dk, dv, s_base, out_base, 358, if tiled { 1 } else { 0 }, if sigmoid_gate { 1 } else { 0 }, 0
+    };
+    rc := invoke3(qkv_row, z_row, head_params, rec_mem, &plan);
+    if rc != 0 { return runtime.err_from_code(rc); }
+}
+
+pub fun out_ffn(
+    out_proj: &QuantMatrix, gate: &QuantMatrix, up: &QuantMatrix, down: &QuantMatrix,
+    rows: usize, mixer_out: &Slice[f32], post_gain: &Slice[f32], x: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 { return; }
+    dummy := &Slice[f32] { 0.0 };
+    plan := [usize; 10] { out_proj.handle, gate.handle, up.handle, down.handle, rows, 0, 359, 0, 0, 0 };
+    rc := invoke3(mixer_out, post_gain, dummy, x, &plan);
+    if rc != 0 { return runtime.err_from_code(rc); }
+}
+
+pub type GpuModel struct { handle: usize; }
+
+impl Drop for GpuModel {
+    fun drop(self: Self) {
+        let GpuModel { handle } = self;
+        if handle == 0 { return; }
+        plan := [usize; 10] { handle, 0, 0, 0, 0, 0, 364, 0, 0, 0 };
+        _rc := command(&plan);
+    }
+}
+
+pub type GpuSession struct { handle: usize; }
+
+impl Drop for GpuSession {
+    fun drop(self: Self) {
+        let GpuSession { handle } = self;
+        if handle == 0 { return; }
+        plan := [usize; 10] { handle, 1, 0, 0, 0, 0, 364, 0, 0, 0 };
+        _rc := command(&plan);
+    }
+}
+
+pub fun gpu_model_create(
+    layers: usize, width: usize, ffn: usize, vocab: usize, heads: usize, kv_heads: usize,
+    head_dim: usize, rotary_pairs: usize, hk: usize, hv: usize, dk: usize, dv: usize,
+    rope_ratio: f64, eps: f32, embed: &QuantMatrix, head: &QuantMatrix, final_gain: &Slice[f32]
+) -> GpuModel {
+    return gpu_model_create_capped(layers, width, ffn, vocab, heads, kv_heads, head_dim,
+        rotary_pairs, hk, hv, dk, dv, rope_ratio, eps, embed, head, final_gain, 0);
+}
+
+pub fun gpu_model_create_capped(
+    layers: usize, width: usize, ffn: usize, vocab: usize, heads: usize, kv_heads: usize,
+    head_dim: usize, rotary_pairs: usize, hk: usize, hv: usize, dk: usize, dv: usize,
+    rope_ratio: f64, eps: f32, embed: &QuantMatrix, head: &QuantMatrix, final_gain: &Slice[f32], process_cap: usize
+) -> GpuModel {
+    dims := [f32; 6] {
+        runtime.u32_as_f32(@cast(u32, head_dim)), runtime.u32_as_f32(@cast(u32, rotary_pairs)),
+        runtime.u32_as_f32(@cast(u32, hk)), runtime.u32_as_f32(@cast(u32, hv)),
+        runtime.u32_as_f32(@cast(u32, dk)), runtime.u32_as_f32(@cast(u32, dv)),
+    };
+    rr_f32 := @cast(f32, rope_ratio);
+    rparams := [f32; 3] { rr_f32, 0.0, eps };
+    out := vec.new[f32]();
+    plan := [usize; 10] { layers, width, ffn, vocab, heads, kv_heads, 360, embed.handle, head.handle, process_cap };
+    h := invoke3(dims[..], final_gain, rparams[..], &!out, &plan);
+    return GpuModel { handle = h };
+}
+
+pub fun gpu_model_add_layer(
+    gm: &GpuModel, li: usize, is_full: bool,
+    gate: &QuantMatrix, up: &QuantMatrix, down: &QuantMatrix,
+    mixer_handles: &Slice[usize], gains_ab: &Slice[f32], mixer_vecs: &Slice[f32]
+) -> bool {
+    if gm.handle == 0 { return false; }
+    packed_h := runtime.pack_u64_as_f32(mixer_handles) or (_e) { return false; };
+    out := vec.new[f32]();
+    full_flag: usize = if is_full { 1 } else { 0 };
+    plan := [usize; 10] { gm.handle, li, full_flag, gate.handle, up.handle, down.handle, 361, 0, 0, 0 };
+    return invoke3(&packed_h, gains_ab, mixer_vecs, &!out, &plan) == 0;
+}
+
+pub type KvFormat enum[u32] { F32 = 0; BF16 = 1; Q8 = 2; }
+
+pub type KvPoolStats struct {
+    allocated_slabs: usize;
+    allocated_slab_bytes: usize;
+    used_blocks: usize;
+    occupancy_pct: usize;
+    prefill_scratch_bytes: usize;
+    cache_used_bytes: usize;
+    checkpoint_state_bytes: usize;
+}
+
+pub fun gpu_pool_stats(gm: &GpuModel) -> ?KvPoolStats {
+    if gm.handle == 0 { return none; }
+    dummy := &Slice[f32] { 0.0 };
+    out := vec.alloc[f32](14) or (_e) { return none; };
+    plan := [usize; 10] { gm.handle, 0, 0, 0, 0, 0, 371, 0, 0, 0 };
+    if invoke(dummy, &!out, &plan) != 0 { return none; }
+    return KvPoolStats {
+        allocated_slabs = runtime.unpack_u64_from_f32(&out, 0),
+        allocated_slab_bytes = runtime.unpack_u64_from_f32(&out, 1),
+        used_blocks = runtime.unpack_u64_from_f32(&out, 2),
+        occupancy_pct = runtime.unpack_u64_from_f32(&out, 3),
+        prefill_scratch_bytes = runtime.unpack_u64_from_f32(&out, 4),
+        cache_used_bytes = runtime.unpack_u64_from_f32(&out, 5),
+        checkpoint_state_bytes = runtime.unpack_u64_from_f32(&out, 6),
+    };
+}
+
+pub fun gpu_pool_free(gm: &GpuModel, format: KvFormat) -> usize {
+    plan := [usize; 10] { gm.handle, @cast(usize, format), 0, 0, 0, 0, 370, 0, 0, 0 };
+    return command(&plan);
+}
+
+pub type CacheSetting enum[u8] { Format = 0; Budget = 1; Ttl = 2; }
+
+pub fun cache_environment(setting: CacheSetting) -> ?VecBuffer[u8] {
+    return runtime.cache_environment(@cast(usize, setting));
+}
+
+pub fun gpu_session_create(gm: &GpuModel, capacity: usize, format: KvFormat) -> GpuSession {
+    return gpu_session_create_planned(gm, capacity, format, 0);
+}
+
+pub fun gpu_session_create_planned(
+    gm: &GpuModel, capacity: usize, format: KvFormat, projected: usize
+) -> GpuSession {
+    if gm.handle == 0 { return GpuSession { handle = 0 }; }
+    plan := [usize; 10] { gm.handle, capacity, @cast(usize, format), projected, 0, 0, 362, 0, 0, 0 };
+    h := command(&plan);
+    return GpuSession { handle = h };
+}
+
+fun status(rc: usize) -> PrefillStatus {
+    if rc == 0 { return PrefillStatus.Ok; }
+    if rc == 6 { return PrefillStatus.IoError; }
+    return PrefillStatus.Invalid;
+}
+
+pub fun embed_status(m: &QuantMatrix, ids: &Slice[usize], out: &!Slice[f32]) -> PrefillStatus {
+    packed := runtime.pack_u64_as_f32(ids) or (_e) { return PrefillStatus.Invalid; };
+    plan := [usize; 10] { m.handle, ids.len, 0, 0, 0, 0, 353, 0, 0, 0 };
+    return status(invoke(&packed, out, &plan));
+}
+
+pub fun gpu_decode_token(
+    gm: &GpuModel, gs: &GpuSession, tok_id: usize, pos: usize, write_logits: bool, logits: &!Slice[f32]
+) -> PrefillStatus {
+    if gm.handle == 0 || gs.handle == 0 { return PrefillStatus.Failed; }
+    dummy := &Slice[f32] { 0.0 };
+    wl: usize = if write_logits { 1 } else { 0 };
+    plan := [usize; 10] { gm.handle, gs.handle, tok_id, pos, wl, 0, 363, 0, 0, 0 };
+    rc := invoke(dummy, logits, &plan);
+    if rc == 0 { return PrefillStatus.Ok; }
+    if rc == 6 { return PrefillStatus.OutOfMemory; }
+    if rc == 7 { return PrefillStatus.IoError; }
+    return PrefillStatus.Failed;
+}
+
+pub type PrefillStatus enum {
+    Ok;
+    RetrySmaller;
+    OutOfMemory;
+    Failed;
+    Invalid;
+    IoError;
+}
+
+pub fun gpu_prefill_chunk(
+    gm: &GpuModel, gs: &GpuSession, tokens: &Slice[usize], pos: usize, write_logits: bool, logits: &!Slice[f32]
+) -> PrefillStatus {
+    if gm.handle == 0 || gs.handle == 0 || tokens.len == 0 { return PrefillStatus.Invalid; }
+    packed_ids := runtime.pack_u64_as_f32(tokens) or (_e) { return PrefillStatus.RetrySmaller; };
+    wl: usize = if write_logits { 1 } else { 0 };
+    plan := [usize; 10] { gm.handle, gs.handle, tokens.len, pos, wl, 0, 365, 0, 0, 0 };
+    rc := invoke(&packed_ids, logits, &plan);
+    if rc == 0 { return PrefillStatus.Ok; }
+    if rc == 6 { return PrefillStatus.OutOfMemory; }
+    if rc == 4 { return PrefillStatus.RetrySmaller; }
+    if rc == 7 { return PrefillStatus.IoError; }
+    if rc == 5 { return PrefillStatus.Failed; }
+    return PrefillStatus.Invalid;
+}
+
+pub fun gpu_cache_restore(
+    gm: &GpuModel, gs: &GpuSession, draft: usize, parent: usize,
+    prompt: &Slice[usize], now_ms: usize, ttl_ms: usize
+) -> usize {
+    if gm.handle == 0 || gs.handle == 0 || prompt.len <= 1 { return 0; }
+    packed_ids := runtime.pack_u64_as_f32(prompt) or (_e) { return 0; };
+    out := vec.new[f32]();
+    plan := [usize; 10] { gm.handle, gs.handle, prompt.len, now_ms, ttl_ms, 0, 366, draft, parent, 0 };
+    return invoke(&packed_ids, &!out, &plan);
+}
+
+pub fun gpu_cache_save(
+    gm: &GpuModel, gs: &GpuSession, draft: usize, parent: usize,
+    tokens: &Slice[usize],
+    max_bytes: usize, max_entry_bytes: usize, now_ms: usize
+) -> bool {
+    if gm.handle == 0 || gs.handle == 0 || tokens.len == 0 { return false; }
+    packed_ids := runtime.pack_u64_as_f32(tokens) or (_e) { return false; };
+    out := vec.new[f32]();
+    plan := [usize; 10] { gm.handle, gs.handle, tokens.len, max_bytes, max_entry_bytes, now_ms, 367, draft, parent, 0 };
+    return invoke(&packed_ids, &!out, &plan) != 0;
+}
+
+pub fun gpu_cache_configure(gm: &GpuModel, max_bytes: usize) {
+    if gm.handle == 0 { return; }
+    plan := [usize; 10] { gm.handle, max_bytes, 0, 0, 0, 0, 369, 0, 0, 0 };
+    _rc := command(&plan);
+}
+
+pub fun matrix_bytes(rows: usize, cols: usize, bits: usize, gs: usize, dt: ScaleDtype) -> usize {
+    plan := [usize; 10] { rows, cols, bits, gs, dtype_code(dt), 0, 374, 0, 0, 0 };
+    return command(&plan);
+}
+
+// Three (fd, header_end, start, end) tuples, in weights/scales/biases order.
+pub fun disk_matrix(rows: usize, cols: usize, bits: usize, gs: usize, dt: ScaleDtype,
+                    parts: &Slice[usize]) -> QuantMatrix ! IoErr {
+    packed := runtime.pack_u64_as_f32(parts) or (_e) { return IoErr.IoFailure; };
+    out := vec.new[f32]();
+    plan := [usize; 10] { rows, cols, bits, gs, dtype_code(dt), 0, 373, 0, 0, 0 };
+    h := invoke(&packed, &!out, &plan);
+    if h == 0 { return IoErr.IoFailure; }
+    return QuantMatrix { handle = h, out_rows = rows, in_cols = cols, bits, group_size = gs, scale_dtype = dt };
+}
+
+pub type LiveBytes struct {
+    process: usize;
+    metal: usize;
+}
+
+pub fun live_bytes() -> LiveBytes ! AllocErr {
+    dummy := &Slice[f32] { 0.0 };
+    out := vec.alloc[f32](4)?;
+    plan := [usize; 10] { 0, 0, 0, 0, 0, 0, 376, 0, 0, 0 };
+    if invoke(dummy, &!out, &plan) != 0 { return AllocErr.OutOfMemory; }
+    return LiveBytes { process = runtime.unpack_u64_from_f32(&out, 0), metal = runtime.unpack_u64_from_f32(&out, 1) };
+}
+
+// A GGML handle has no external scale or bias planes.
+pub fun load_ggml(rows: usize, cols: usize, kind: usize, fd: usize, offset: usize, size: usize) -> QuantMatrix ! IoErr {
+    plan := [usize; 10] { rows, cols, kind, fd, offset, size, 386, 0, 0, 0 };
+    h := command(&plan);
+    if h == 0 { return IoErr.IoFailure; }
+    return QuantMatrix {
+        handle = h, out_rows = rows, in_cols = cols, bits = 0, group_size = 0, scale_dtype = ScaleDtype.F32
+    };
+}
+
+// Dense GGUF verifies up to 16 physical rows. A set bit at depth d marks
+// a sibling of primary row d, stored after the path. Prefill returns
+// last-row logits for up to eight inputs. Verification returns a count
+// and target IDs. Both modes append five features per committed row.
+pub fun draft_block(
+    gm: &GpuModel, gs: &GpuSession, ids: &Slice[usize], pos: usize, branch: usize,
+    verify: bool, interior: bool, dst: &!Slice[f32]
+) -> PrefillStatus {
+    packed := runtime.pack_u64_as_f32(ids) or { return PrefillStatus.OutOfMemory; };
+    mode: usize = if verify { 2 } else { 1 };
+    logits: usize = if interior || verify { 0 } else { 1 };
+    plan := [usize; 10] { gm.handle, gs.handle, ids.len, pos, logits, mode, 365, branch, 0, 0 };
+    rc := invoke(&packed,dst,&plan);
+    if rc == 0 { return PrefillStatus.Ok; }
+    if rc == 4 || rc == 6 { return PrefillStatus.OutOfMemory; }
+    return PrefillStatus.Failed;
+}
+
+// Set before model load. Empty restores TINFOLD_EXPERT_SOA_CACHE.
+pub fun set_soa_cache(path: &Slice[u8]) -> void ! IoErr { runtime.set_soa_cache(path)?; }
+
+pub fun gpu_set_progress(enabled: bool) { runtime.gpu_set_progress(enabled); }
+
+pub fun gpu_reset_progress() { runtime.gpu_reset_progress(); }
+
+pub fun open_shard(dir: &Slice[u8], name: &Slice[u8]) -> usize ! IoErr { return runtime.open_shard(dir, name); }
+
+pub fun seek_forward(fd: usize, count: usize) -> void ! IoErr { return runtime.seek_forward(fd, count); }
+
+pub fun storage_env(field: usize, value: &!VecBuffer[u8]) -> bool ! IoErr {
+    return runtime.storage_env(field, value);
+}
+
+pub fun allocation_bytes(handle: usize, vectors: bool) -> usize { return runtime.allocation_bytes(handle, vectors); }
+
+pub fun load_ggml_vector(fd: usize, offset: usize, mode: usize, data: &!Slice[f32]) -> void ! IoErr {
+    return runtime.load_ggml_vector(fd, offset, mode, data);
+}
+
+pub fun expert_project(
+    fd: usize, offset: usize, kind: usize, down: bool, x: &Slice[f32], ids: &Slice[f32], out: &!Slice[f32]
+) -> void ! t.TensorErr {
+    return runtime.expert_project(fd, offset, kind, down, x, ids, out);
+}
+
+pub fun gather_iq4(
+    fd: usize, offset: usize, count: usize, ids: &Slice[usize], out: &!Slice[f32]
+) -> void ! t.TensorErr {
+    return runtime.gather_iq4(fd, offset, count, ids, out);
+}

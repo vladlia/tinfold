@@ -1,0 +1,192 @@
+// A server program that answers later can wipe a request's body, such as a password, once it has
+// used it, and nothing of the request stays in the server's memory once it has been answered.
+import bytes "std/bytes"
+import http "std/http"
+import io "std/io"
+import loop "std/net/loop"
+import net "std/net"
+import thread "std/thread"
+import vec "std/vec"
+
+const LOGIN: usize = 1;
+
+const KEEP: usize = 2;
+
+const CHECK: usize = 3;
+
+const PASSWORD: &Slice[u8] = b"pw-7f3a9c21-secret";
+
+fun contains(text: &Slice[u8], part: &Slice[u8]) -> bool {
+    for i in 0..text.len {
+        if bytes.starts_with[u8](text[i..], part) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun yes(b: bool) -> &Slice[u8] {
+    if b {
+        return b"yes";
+    }
+    return b"no";
+}
+
+fun answer_with(h: &!http.Http, t: http.Ticket, parts: &Slice[&Slice[u8]]) {
+    body := http.later_reply(h, t) or {
+        return;
+    };
+    for part in parts {
+        vec.extend[u8](body, part)!;
+    }
+    _sent := http.answer(h, t, http.Status.Ok, b"text/plain");
+}
+
+// Whether the server's memory for what clients sent still holds the password. The loop wipes
+// what it read once the server has taken it (net/loop_wipes_received_bytes.tin).
+fun holds(h: &http.Http) -> bool {
+    return contains(h.input.bytes[..], PASSWORD);
+}
+
+// Whether the body is all zeros.
+fun is_wiped(h: &http.Http, t: http.Ticket) -> bool {
+    body := http.later_body(h, t) or {
+        return false;
+    };
+    for x in body {
+        if x != 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun begin(h: &!http.Http, later: http.LaterRequest) {
+    t := later.ticket;
+    if later.tag == LOGIN {
+        before := holds(h);
+        wiped := http.wipe_body(h, t);
+        after := holds(h);
+        answer_with(
+            h,
+            t,
+            [b"held ", yes(before), b", wiped ", yes(wiped && is_wiped(h, t)), b", still held ", yes(after)]
+        );
+    } else if later.tag == KEEP {
+        answer_with(h, t, [b"answered without wiping"]);
+    } else {
+        answer_with(h, t, [b"held after answering ", yes(holds(h))]);
+    }
+}
+
+fun program(seat: loop.Seat[http.Site[bool]]) -> usize {
+    site := http.site[bool](&seat);
+    h := http.join[bool](seat)!;
+    defer http.close_thread(h);
+    for !http.is_done(&h) {
+        http.wait(&!h) or (_e) {
+            return 1;
+        };
+        for true {
+            ev := http.next(&!h, site.router) or {
+                break;
+            };
+            if ev is Later(later) {
+                begin(&!h, later);
+            }
+        }
+    }
+    return 0;
+}
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+    app: &bool;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv, router, app} = args;
+    http.serve_with[bool](srv, router, app, program) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+// Reads until the server has sent the answer to the first request.
+fun read_first(c: &net.TcpStream, out: &!VecBuffer[u8]) {
+    for !contains(out[..], b"still held y") && !contains(out[..], b"still held n") {
+        if net.read(c, out)! == 0 {
+            @panic("the server closed before its first answer");
+        }
+    }
+}
+
+// Prints the bodies that the server sends until it closes, without the heads.
+fun print_bodies(c: &net.TcpStream, out: &!VecBuffer[u8]) {
+    for true {
+        got := net.read(c, out) or (_e) {
+            break;
+        };
+        if got == 0 {
+            break;
+        }
+    }
+    text: &Slice[u8] = out[..];
+    for i in 0..text.len {
+        if bytes.starts_with[u8](text[i..], b"\r\n\r\n") {
+            end := i + 4;
+            for end < text.len && text[end] != b'H' {
+                end = end + 1;
+            }
+            io.write_stdout(text[(i + 4)..end])!;
+            io.write_stdout(b"\n")!;
+        }
+    }
+}
+
+fun main() {
+    r := http.router_new();
+    http.post(&!r, b"/login") |_req, res| {
+        http.res_later(res, LOGIN);
+    }!;
+    http.post(&!r, b"/keep") |_req, res| {
+        http.res_later(res, KEEP);
+    }!;
+    http.get(&!r, b"/check") |_req, res| {
+        http.res_later(res, CHECK);
+    }!;
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    // One client, which sends all three requests.
+    cfg.max_requests = 1;
+    // Small limits, so that searching all of the server's memory for requests is quick.
+    cfg.connections = 4;
+    cfg.requests = 2;
+    cfg.max_body_bytes = 1024;
+    app := true;
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    running := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv,
+            router = &r,
+            app = &app,
+        },
+        run_server
+    )!;
+    c := net.connect(b"127.0.0.1", port)!;
+    net.write_all(&c, b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 18\r\n\r\npw-7f3a9c21-secret")!;
+    // The next requests go once the first has its answer, so its check sees only its own body.
+    out := vec.with_cap[u8](4096)<heap>!;
+    read_first(&c, &!out);
+    net.write_all(&c, b"POST /keep HTTP/1.1\r\nHost: x\r\nContent-Length: 18\r\n\r\npw-7f3a9c21-secret")!;
+    net.write_all(&c, b"GET /check HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")!;
+    print_bodies(&c, &!out);
+    net.close_stream(c);
+    _ended := thread.join_scoped(running)!;
+}

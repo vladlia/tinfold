@@ -1,0 +1,199 @@
+// Panics: the report, cleanup in every frame, and recovery at a worker
+// (docs/RUNTIME.md). The cleanup blocks are ordinary code in MIR.
+import mir "mir"
+import _native "driver/native"
+import _code "interp/code"
+import _diag "diagnostics/codes"
+import _loop "interp/loop"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _problem "interp/problem"
+import machine "interp/machine"
+import mem "interp/memory"
+import problem "interp/problem"
+import report "interp/report"
+import system "interp/system"
+import tables "tables"
+import vec "std/vec"
+
+fun failed() -> Problem {
+    return problem.exits(3);
+}
+
+// The cleanup for a panic at the MIR instruction `at`. The next one names it.
+fun cleanup_of(x: &Machine, at: usize) -> ?usize {
+    if at + 1 >= x.p.code.insts.len {
+        return none;
+    }
+    next := mir.unpack(x.p.code.insts[at + 1]);
+    if next.op != MirOp.UnwindCheck || next.callee != 1 {
+        return none;
+    }
+    f := machine.function_of(&x.p, at);
+    return x.p.functions.items[f].insts_start + next.imm;
+}
+
+// Leaves the current frame, and others until one has cleanup or caught the
+// panic. If none does, the thread is over.
+fun leave_frames(x: &!Machine) -> ?Problem {
+    // A worker without room for its own frame never left the boundary.
+    for machine.depth(x) != x.panic.boundary {
+        f := machine.pop_frame(x) or {
+            return problem.uncaught();
+        };
+        r := x.r;
+        r.pc = f.pc;
+        r.base = f.base;
+        r.size = f.size;
+        if machine.depth(x) == 0 {
+            return problem.uncaught();
+        }
+        if machine.depth(x) != x.panic.boundary {
+            if pc := cleanup_of(x, machine.current(x)) {
+                r.phase = Phase.Step;
+                r.pc = pc;
+                return none;
+            }
+        }
+    }
+    return none;
+}
+
+// Starts a panic at the current instruction, whose report is ready.
+pub fun start(x: &!Machine) -> ?Problem {
+    state := x.panic;
+    state.panicking = true;
+    if pc := cleanup_of(x, x.panic.site) {
+        r := x.r;
+        r.phase = Phase.Step;
+        r.pc = pc;
+        return none;
+    }
+    return leave_frames(x);
+}
+
+// The function that the instruction `call` calls.
+pub fun callee(x: &Machine, call: MirInst) -> usize {
+    if call.op == MirOp.CallIndirect {
+        return mem.function_at(mem.load(x.m, machine.frame_address(x) + call.lhs_off, 8));
+    }
+    return call.callee;
+}
+
+// Renders the report. A panic during another one's cleanup or report ends the
+// program, and then this returns how. After a stack overflow, `overflowed` is
+// one more than the function that had no room.
+pub fun prepare(x: &!Machine, code: DiagCode, overflowed: usize) -> ?Problem {
+    if x.panic.in_report {
+        text := x.reports.text;
+        _ok := system.write(x.m, 2, &text);
+    }
+    state := x.panic;
+    state.site = machine.current(x);
+    state.overflowed = overflowed;
+    if overflowed != 0 {
+        _more := mem.open_reserve(x.m);
+    }
+    state.code = tables.panic_value(x.t.panics, code);
+    report.build(x, code);
+    if x.panic.in_cleanup || x.panic.in_report {
+        report.push_double(x);
+        text := x.reports.text;
+        _ok := system.write(x.m, 2, &text);
+        return failed();
+    }
+    return none;
+}
+
+// The buffer number of the path of source file `file`, which stays valid.
+fun path_buffer(x: &!Machine, file: usize) -> ?usize {
+    for x.reports.paths.len < x.src.files.len {
+        vec.push[usize](x.reports.paths, 0) or (_e) {
+            return none;
+        };
+    }
+    known := x.reports.paths;
+    if known[file] == 0 {
+        path := x.src.files[file].path;
+        id := mem.add_buffer(x.m, (path.end - path.start) / 8 + 1)?;
+        mem.put_bytes(x.m, mem.make(id, 0), x.src.paths[path.start..path.end]);
+        known[file] = id;
+    }
+    return known[file];
+}
+
+// Stores the file, line and column of a source position: a `PanicSite`, or the
+// end of a `Frame`.
+pub fun put_site(x: &!Machine, p: usize, position: usize) -> bool {
+    place := report.locate(x, position);
+    path := x.src.files[place.file].path;
+    id := path_buffer(x, place.file) or {
+        return false;
+    };
+    mem.put_slice(x.m, p, mem.make(id, 0), path.end - path.start);
+    mem.store(x.m, p + 16, 8, place.line + 1);
+    mem.store(x.m, p + 24, 8, place.column);
+    return true;
+}
+
+// `@panic_leave`: gives back the outer boundary. After a panic, the result is
+// its variant.
+fun recover(x: &!Machine, i: MirInst) -> ?Problem {
+    f := machine.frame_address(x);
+    state := x.panic;
+    state.boundary = mem.load(x.m, f + i.lhs_off, 8);
+    mem.zero(x.m, f + i.dst_off, i.dst_width);
+    if !x.panic.panicking {
+        l := x.p.opt_layouts[i.args_len - 1];
+        mem.store(x.m, f + i.dst_off + l.tag_offset, l.tag_width, l.none_value);
+        return none;
+    }
+    state.panicking = false;
+    mem.close_reserve(x.m);
+    if i.imm != 0 {
+        mem.store(x.m, f + i.dst_off, 1, 1);
+    }
+    mem.store(x.m, f + i.dst_off + i.imm, 2, x.panic.code);
+    if !put_site(x, mem.load(x.m, f + i.rhs_off, 8), report.place(x, 0).position) {
+        return problem.missing(b"out of memory");
+    }
+    return none;
+}
+
+pub fun is_panic_op(op: MirOp) -> bool {
+    return op is UnwindEnter | UnwindLeave | PanicEnter | PanicLeave | PanicSetReporter | PanicClearReporter;
+}
+
+// Carries out an operation that `is_panic_op` accepts.
+pub fun step(x: &!Machine, i: MirInst) -> ?Problem {
+    match i.op {
+        UnwindEnter -> {
+            state := x.panic;
+            state.panicking = false;
+            state.in_cleanup = true;
+        }
+        UnwindLeave -> {
+            state := x.panic;
+            state.in_cleanup = false;
+            state.panicking = true;
+            return leave_frames(x);
+        }
+        PanicEnter -> {
+            mem.store(x.m, machine.frame_address(x) + i.dst_off, 8, x.panic.boundary);
+            state := x.panic;
+            state.boundary = machine.depth(x);
+        }
+        PanicLeave -> {
+            return recover(x, i);
+        }
+        PanicSetReporter -> {
+            state := x.reports;
+            state.reporter = mem.load(x.m, machine.frame_address(x) + i.lhs_off, 8);
+        }
+        _ -> {
+            state := x.reports;
+            state.reporter = 0;
+        }
+    }
+    return none;
+}

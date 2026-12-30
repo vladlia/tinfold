@@ -1,0 +1,638 @@
+import registry "check/meta_registry"
+// Stage 3A `std/meta` type registry and static `TypeInfo` blob emission.
+import descriptors "check/descriptors"
+import diag "diagnostics/diagnostic"
+import namespaces "check/namespaces"
+import bytes "std/bytes"
+import vec "std/vec"
+import mir "mir"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import ctype "check/properties"
+import typeintern "check/intern"
+import typename "check/names"
+import vmem "comptime/mem"
+
+// Match the resolved declaration, independent of import aliases or local names.
+pub fun diverges(c: &!Checker, sig: FunSig) -> bool {
+    if sig.ret_ty.kind != TypeKind.Void {
+        return false;
+    }
+    name := checkslots.span_text(c, sig.name);
+    if !bytes.same[u8](name, c.t.names.meta_error) && !bytes.same[u8](name, c.t.names.meta_error_at) {
+        return false;
+    }
+    return checklookup.module_has_path(c, sig.module_id, c.t.names.meta_module);
+}
+
+pub fun push_rodata_text(c: &!Checker, text: &Slice[u8]) -> Span {
+    roff := c.rodata.len;
+    for i in 0..text.len {
+        checkslots.grow_push[u8](c, c.rodata, text[i]);
+    }
+    return Span {
+        start = roff,
+        end = roff + text.len,
+    };
+}
+
+pub fun push_type_name_rodata(c: &!Checker, ty: TypeId) -> Span {
+    sp := typename.type_span(c, ty);
+    roff := c.rodata.len;
+    for i in sp.start..sp.end {
+        checkslots.grow_push[u8](c, c.rodata, c.names[i]);
+    }
+    return Span {
+        start = roff,
+        end = roff + (sp.end - sp.start),
+    };
+}
+
+pub fun push_zeros_static(c: &!Checker, count: usize) -> usize {
+    start := c.static_bytes.len;
+    for _i in 0..count {
+        checkslots.grow_push[u8](c, c.static_bytes, 0);
+    }
+    return start;
+}
+
+pub fun write_u64_static(c: &!Checker, abs_off: usize, width: usize, val: usize) {
+    sb := c.static_bytes;
+    v := val;
+    for i in 0..width {
+        sb[abs_off + i] = @cast(u8, v & 255);
+        v = v >> 8;
+    }
+}
+
+pub fun write_rodata_slice(c: &!Checker, blob_start: usize, rel_off: usize, sp: Span) {
+    len := sp.end - sp.start;
+    if len > 0 {
+        ptr := vmem.make_ptr(vmem.tag_rodata(), 0, sp.start);
+        write_u64_static(c, blob_start + rel_off + mir.slice_addr_offset(), 8, ptr);
+        checkslots.grow_push[StaticReloc](
+            c,
+            c.static_relocs,
+            StaticReloc {
+                blob_off = rel_off + mir.slice_addr_offset(),
+                target_kind = 0,
+                target_id = 0,
+                target_off = sp.start,
+            }
+        );
+    } else {
+        write_u64_static(c, blob_start + rel_off + mir.slice_addr_offset(), 8, 0);
+    }
+    write_u64_static(c, blob_start + rel_off + mir.slice_len_offset(), 8, len);
+}
+
+// A pointer to `off` in the blob `target_blob`.
+pub fun write_static_ptr(c: &!Checker, blob_start: usize, rel_off: usize, target_blob: usize, off: usize) {
+    write_u64_static(c, blob_start + rel_off, 8, vmem.make_ptr(vmem.tag_static(), target_blob, off));
+    checkslots.grow_push[StaticReloc](
+        c,
+        c.static_relocs,
+        StaticReloc {
+            blob_off = rel_off,
+            target_kind = 1,
+            target_id = target_blob,
+            target_off = off,
+        }
+    );
+}
+
+pub fun write_static_range(c: &!Checker, blob_start: usize, rel_off: usize, target_blob: usize, off: usize, len: usize) {
+    if len > 0 {
+        write_static_ptr(c, blob_start, rel_off + mir.slice_addr_offset(), target_blob, off);
+    } else {
+        write_u64_static(c, blob_start + rel_off + mir.slice_addr_offset(), 8, 0);
+    }
+    write_u64_static(c, blob_start + rel_off + mir.slice_len_offset(), 8, len);
+}
+
+pub fun finish_blob(c: &!Checker, bytes_start: usize, bytes_len: usize, align: usize, relocs_start: usize) -> usize {
+    blob_id := c.static_blobs.len;
+    checkslots.grow_push[StaticBlob](
+        c,
+        c.static_blobs,
+        StaticBlob {
+            bytes_start,
+            bytes_len,
+            align,
+            relocs_start,
+            relocs_len = c.static_relocs.len - relocs_start,
+        }
+    );
+    return blob_id;
+}
+
+fun find_meta_mod(c: &Checker) -> ?usize {
+    return c.cache.mod_meta;
+}
+
+pub fun find_meta_type(c: &!Checker, name: &Slice[u8]) -> ?TypeId {
+    mod_id := find_meta_mod(c) or {
+        return none;
+    };
+    if id := checklookup.find_sym(c, SymKind.Struct, mod_id, name) {
+        return TypeId {
+            kind = TypeKind.Struct,
+            id,
+        };
+    }
+    if id := checklookup.find_sym(c, SymKind.PayloadEnum, mod_id, name) {
+        return TypeId {
+            kind = TypeKind.PayloadEnum,
+            id,
+        };
+    }
+    if id := checklookup.find_sym(c, SymKind.Enum, mod_id, name) {
+        return TypeId {
+            kind = TypeKind.Enum,
+            id,
+        };
+    }
+    return none;
+}
+
+fun meta_struct_id(c: &!Checker, name: &Slice[u8]) -> usize {
+    if ty := find_meta_type(c, name) {
+        if ty.kind == TypeKind.Struct {
+            return ty.id;
+        }
+    }
+    return 0;
+}
+
+fun meta_payload_enum_id(c: &!Checker, name: &Slice[u8]) -> usize {
+    if ty := find_meta_type(c, name) {
+        if ty.kind == TypeKind.PayloadEnum {
+            return ty.id;
+        }
+    }
+    return 0;
+}
+
+pub fun sfield_off(c: &Checker, sid: usize, name: &Slice[u8]) -> usize {
+    sd := c.struct_defs[sid];
+    for i in 0..sd.fields_len {
+        fd := c.struct_fdefs[sd.fields_start + i];
+        if bytes.same[u8](c.source[fd.name.start..fd.name.end], name) {
+            return fd.offset;
+        }
+    }
+    return 0;
+}
+
+// The tag of a slice type: `text` when its bytes are text.
+fun slice_tag(c: &Checker, ty: TypeId, bytes: u8, text: u8) -> u8 {
+    if c.slices[ty.id].kind == TypeKind.Str {
+        return text;
+    }
+    return bytes;
+}
+
+fun meta_compound_tag(c: &Checker, ty: TypeId) -> u8 {
+    match ty.kind {
+        Struct -> {
+            if c.struct_defs[ty.id].bit_word is Some {
+                return 25;
+            }
+            if c.struct_defs[ty.id].is_tuple {
+                return 8;
+            }
+            return 4;
+        }
+        Enum | PayloadEnum -> {
+            return 5;
+        }
+        Error -> {
+            return 7;
+        }
+        Array -> {
+            return 9;
+        }
+        SliceU8 -> {
+            return slice_tag(c, ty, 10, 23);
+        }
+        MutSlice -> {
+            return slice_tag(c, ty, 11, 24);
+        }
+        Ref -> {
+            return 12;
+        }
+        MutRef -> {
+            return 13;
+        }
+        Optional -> {
+            return 14;
+        }
+        Result -> {
+            return 15;
+        }
+        Buffer -> {
+            return 16;
+        }
+        Fun -> {
+            return 17;
+        }
+        FunRef -> {
+            return 18;
+        }
+        FunHeap -> {
+            return 19;
+        }
+        Any -> {
+            return 20;
+        }
+        Char -> {
+            return 22;
+        }
+        _ -> {
+            return 21;
+        }
+    }
+}
+
+pub fun meta_kind_tag(c: &Checker, ty: TypeId) -> u8 {
+    if ty.kind == TypeKind.Void {
+        return 0;
+    }
+    if ty.kind == TypeKind.Bool {
+        return 1;
+    }
+    if mir.is_int(ty) {
+        return 2;
+    }
+    if mir.is_float(ty) {
+        return 3;
+    }
+    return meta_compound_tag(c, ty);
+}
+
+fun build_struct_fields_blob(c: &!Checker, sdef: StructDef) -> usize {
+    bits := sdef.bit_word is Some;
+    field_name := c.t.names.bit_info.meta_field_info;
+    offset_name := c.t.names.bit_info.meta_offset;
+    flag_name := c.t.names.bit_info.meta_is_priv;
+    if bits {
+        field_name = c.t.names.bit_info.meta_bit_field_info;
+        offset_name = c.t.names.bit_info.meta_bit_offset;
+        flag_name = c.t.names.bit_info.meta_width;
+    }
+    fi_id := meta_struct_id(c, field_name);
+    fi_sd := c.struct_defs[fi_id];
+    off_name := sfield_off(c, fi_id, b"name");
+    off_tid := sfield_off(c, fi_id, b"type_id");
+    off_off := sfield_off(c, fi_id, offset_name);
+    off_idx := sfield_off(c, fi_id, b"index");
+    attribute_offset := sfield_off(c, fi_id, flag_name);
+    bstart := push_zeros_static(c, sdef.fields_len * fi_sd.size);
+    rstart := c.static_relocs.len;
+    for i in 0..sdef.fields_len {
+        fd := c.struct_fdefs[sdef.fields_start + i];
+        base := i * fi_sd.size;
+        sp := push_rodata_text(c, c.source[fd.name.start..fd.name.end]);
+        write_rodata_slice(c, bstart, base + off_name, sp);
+        write_u64_static(c, bstart + base + off_tid, 8, registry.meta_id(c, fd.ty));
+        write_u64_static(c, bstart + base + off_idx, 8, i);
+        if bits {
+            write_u64_static(c, bstart + base + off_off, 1, @cast(usize, fd.bit_shift));
+            write_u64_static(c, bstart + base + attribute_offset, 1, @cast(usize, fd.bit_width));
+            continue;
+        }
+        write_u64_static(c, bstart + base + off_off, 8, fd.offset);
+        pv: usize = 0;
+        if fd.is_priv {
+            pv = 1;
+        }
+        write_u64_static(c, bstart + base + attribute_offset, 1, pv);
+    }
+    return finish_blob(c, bstart, sdef.fields_len * fi_sd.size, fi_sd.align, rstart);
+}
+
+fun build_tuple_elems_blob(c: &!Checker, sdef: StructDef) -> usize {
+    bstart := push_zeros_static(c, sdef.fields_len * 8);
+    rstart := c.static_relocs.len;
+    for i in 0..sdef.fields_len {
+        fd := c.struct_fdefs[sdef.fields_start + i];
+        write_u64_static(c, bstart + i * 8, 8, registry.meta_id(c, fd.ty));
+    }
+    return finish_blob(c, bstart, sdef.fields_len * 8, 8, rstart);
+}
+
+fun build_enum_variants_blob(c: &!Checker, ty: TypeId) -> usize {
+    ev_id := meta_struct_id(c, b"EnumVariantInfo");
+    ev_sd := c.struct_defs[ev_id];
+    off_name := sfield_off(c, ev_id, b"name");
+    off_disc := sfield_off(c, ev_id, b"discriminant");
+    off_idx := sfield_off(c, ev_id, b"index");
+    off_pay := sfield_off(c, ev_id, b"payload");
+    off_struct := sfield_off(c, ev_id, c.t.names.meta_is_struct);
+    count := descriptors.sum_variants_len(c, ty);
+    bstart := push_zeros_static(c, count * ev_sd.size);
+    rstart := c.static_relocs.len;
+    for i in 0..count {
+        base := i * ev_sd.size;
+        sp := push_rodata_text(c, descriptors.variant_name_text(c, ty, i));
+        write_rodata_slice(c, bstart, base + off_name, sp);
+        write_u64_static(c, bstart + base + off_disc, 8, descriptors.variant_tag_val(c, ty, i));
+        write_u64_static(c, bstart + base + off_idx, 8, i);
+        if payload := descriptors.variant_payload_ty(c, ty, i) {
+            write_u64_static(c, bstart + base + off_pay, 1, 1);
+            write_u64_static(c, bstart + base + off_pay + 8, 8, registry.meta_id(c, payload));
+        }
+        if descriptors.variant_is_struct(c, ty, i) {
+            write_u64_static(c, bstart + base + off_struct, 1, 1);
+        }
+    }
+    return finish_blob(c, bstart, count * ev_sd.size, ev_sd.align, rstart);
+}
+
+fun build_error_variants_blob(c: &!Checker, err_id: usize) -> usize {
+    sw := mir.slice_width();
+    if err_id < c.t.errors.len {
+        er := c.t.errors[err_id];
+        bstart := push_zeros_static(c, sw);
+        rstart := c.static_relocs.len;
+        sp := push_rodata_text(c, er.variant);
+        write_rodata_slice(c, bstart, 0, sp);
+        return finish_blob(c, bstart, sw, 8, rstart);
+    }
+    ed := c.error_defs[err_id - c.t.errors.len];
+    bstart := push_zeros_static(c, ed.variants_len * sw);
+    rstart := c.static_relocs.len;
+    for i in 0..ed.variants_len {
+        vsp := c.error_variants[ed.variants_start + i];
+        sp := push_rodata_text(c, c.source[vsp.start..vsp.end]);
+        write_rodata_slice(c, bstart, i * sw, sp);
+    }
+    return finish_blob(c, bstart, ed.variants_len * sw, 8, rstart);
+}
+
+type ChildData struct {
+    blob: usize;
+    len: usize;
+    aux1: usize;
+    aux2: usize;
+}
+
+// The element a slice type reports. `&str` and `&!str` have none.
+fun slice_element(c: &!Checker, ty: TypeId) -> usize {
+    if c.slices[ty.id].kind == TypeKind.Str {
+        return 0;
+    }
+    return registry.meta_id(c, c.slices[ty.id]);
+}
+
+fun prepare_child_data(c: &!Checker, ty: TypeId) -> ChildData {
+    ch := ChildData {
+        blob = 0,
+        len = 0,
+        aux1 = 0,
+        aux2 = 0,
+    };
+    match ty.kind {
+        Struct -> {
+            sd := c.struct_defs[ty.id];
+            ch.len = sd.fields_len;
+            if sd.is_tuple {
+                ch.blob = build_tuple_elems_blob(c, sd);
+            } else {
+                if word := sd.bit_word {
+                    ch.aux1 = registry.meta_id(c, mir.prim(word));
+                }
+                ch.blob = build_struct_fields_blob(c, sd);
+            }
+        }
+        Enum | PayloadEnum -> {
+            ed := c.enum_defs[ty.id];
+            ch.blob = build_enum_variants_blob(c, ty);
+            ch.len = ed.variants_len;
+            ch.aux1 = registry.meta_id(c, ed.repr);
+        }
+        Error -> {
+            ch.len = 1;
+            if ty.id >= c.t.errors.len {
+                ch.len = c.error_defs[ty.id - c.t.errors.len].variants_len;
+            }
+            ch.blob = build_error_variants_blob(c, ty.id);
+        }
+        Array -> {
+            ad := c.array_defs[ty.id];
+            ch.len = ad.len;
+            ch.aux1 = registry.meta_id(c, ad.elem);
+        }
+        SliceU8 | MutSlice -> {
+            ch.aux1 = slice_element(c, ty);
+        }
+        Ref | MutRef -> {
+            ch.aux1 = registry.meta_id(c, typeintern.ref_inner(c, ty));
+        }
+        Optional -> {
+            ch.aux1 = registry.meta_id(c, c.optionals[ty.id]);
+        }
+        Buffer -> {
+            ch.aux1 = registry.meta_id(c, c.buffers[ty.id]);
+        }
+        Result -> {
+            rd := c.result_defs[ty.id];
+            ch.aux1 = registry.meta_id(c, rd.ok);
+            ch.aux2 = registry.meta_id(c, rd.err);
+        }
+        _ -> {}
+    }
+    return ch;
+}
+
+fun write_detail_payload(c: &!Checker, bstart: usize, pay_off: usize, ty: TypeId, kind_tag: u8, ch: ChildData) {
+    if kind_tag == 2 {
+        w := typeintern.type_width(c, ty);
+        write_u64_static(c, bstart + pay_off, 2, w * 8);
+        sg: usize = 0;
+        if mir.is_signed(ty) {
+            sg = 1;
+        }
+        write_u64_static(c, bstart + pay_off + 2, 1, sg);
+        return;
+    }
+    if kind_tag == 3 {
+        write_u64_static(c, bstart + pay_off, 2, typeintern.type_width(c, ty) * 8);
+        return;
+    }
+    if kind_tag == 4 || kind_tag == 7 || kind_tag == 8 {
+        write_static_range(c, bstart, pay_off, ch.blob, 0, ch.len);
+        return;
+    }
+    if kind_tag == 25 {
+        id := meta_struct_id(c, c.t.names.bit_info.meta_bits_info);
+        write_u64_static(c, bstart + pay_off + sfield_off(c, id, c.t.names.bit_info.meta_backing), 8, ch.aux1);
+        write_static_range(c, bstart, pay_off + sfield_off(c, id, c.t.names.bit_info.meta_fields), ch.blob, 0, ch.len);
+        return;
+    }
+    if kind_tag == 5 {
+        ei_id := meta_struct_id(c, b"EnumInfo");
+        write_u64_static(c, bstart + pay_off + sfield_off(c, ei_id, b"repr"), 8, ch.aux1);
+        has_payloads: usize = 0;
+        if ty.kind == TypeKind.PayloadEnum {
+            has_payloads = 1;
+        }
+        flag := sfield_off(c, ei_id, c.t.names.meta_has_payloads);
+        write_u64_static(c, bstart + pay_off + flag, 1, has_payloads);
+        write_static_range(c, bstart, pay_off + sfield_off(c, ei_id, b"variants"), ch.blob, 0, ch.len);
+        return;
+    }
+    if kind_tag == 9 {
+        ai_id := meta_struct_id(c, b"ArrayInfo");
+        write_u64_static(c, bstart + pay_off + sfield_off(c, ai_id, b"elem"), 8, ch.aux1);
+        write_u64_static(c, bstart + pay_off + sfield_off(c, ai_id, b"len"), 8, ch.len);
+        return;
+    }
+    if kind_tag == 15 {
+        ri_id := meta_struct_id(c, b"ResultInfo");
+        write_u64_static(c, bstart + pay_off + sfield_off(c, ri_id, b"ok"), 8, ch.aux1);
+        write_u64_static(c, bstart + pay_off + sfield_off(c, ri_id, b"err"), 8, ch.aux2);
+        return;
+    }
+    if kind_tag >= 10 && kind_tag <= 16 {
+        write_u64_static(c, bstart + pay_off, 8, ch.aux1);
+    }
+}
+
+pub fun build_type_info_blob(c: &!Checker, ty: TypeId, has_drop: bool) -> usize {
+    mid := registry.intern_meta_type(c, ty) or {
+        return 0;
+    };
+    if c.meta_info_blobs[mid] != 0 {
+        return c.meta_info_blobs[mid] - 1;
+    }
+    ch := prepare_child_data(c, ty);
+    name_sp := push_type_name_rodata(c, ty);
+    ti_id := meta_struct_id(c, b"TypeInfo");
+    ti_sd := c.struct_defs[ti_id];
+    td_id := meta_payload_enum_id(c, b"TypeDetail");
+    detail := c.enum_defs[td_id];
+    kind_tag := meta_kind_tag(c, ty);
+    bstart := push_zeros_static(c, ti_sd.size);
+    rstart := c.static_relocs.len;
+    write_u64_static(c, bstart + sfield_off(c, ti_id, b"id"), 8, mid);
+    write_rodata_slice(c, bstart, sfield_off(c, ti_id, b"name"), name_sp);
+    write_u64_static(c, bstart + sfield_off(c, ti_id, b"size"), 8, typeintern.type_width(c, ty));
+    write_u64_static(c, bstart + sfield_off(c, ti_id, b"align"), 8, typeintern.type_align(c, ty));
+    write_u64_static(c, bstart + sfield_off(c, ti_id, b"kind"), 1, @cast(usize, kind_tag));
+    cp: usize = 0;
+    if !ctype.is_move_only(c, ty) {
+        cp = 1;
+    }
+    write_u64_static(c, bstart + sfield_off(c, ti_id, b"is_copy"), 1, cp);
+    hd: usize = 0;
+    if has_drop {
+        hd = 1;
+    }
+    write_u64_static(c, bstart + sfield_off(c, ti_id, b"has_drop"), 1, hd);
+    det_off := sfield_off(c, ti_id, b"detail");
+    // TypeDetail inherits TypeKind discriminants even if declaration order differs.
+    for i in 0..detail.variants_len {
+        vd := c.enum_vdefs[detail.variants_start + i];
+        if vd.value == @cast(usize, kind_tag) {
+            write_u64_static(c, bstart + det_off, typeintern.type_width(c, detail.repr), vd.value);
+            break;
+        }
+    }
+    write_detail_payload(c, bstart, det_off + detail.payload_offset, ty, kind_tag, ch);
+    blob_id := finish_blob(c, bstart, ti_sd.size, ti_sd.align, rstart);
+    c.meta_info_blobs[mid] = blob_id + 1;
+    return blob_id;
+}
+
+pub fun build_type_info_table(c: &!Checker) -> usize {
+    ti_id := meta_struct_id(c, b"TypeInfo");
+    ti_sd := c.struct_defs[ti_id];
+    cnt := c.meta_types.len;
+    bstart := push_zeros_static(c, cnt * ti_sd.size);
+    rstart := c.static_relocs.len;
+    for i in 0..cnt {
+        src_blob := c.static_blobs[c.meta_info_blobs[i] - 1];
+        dst_off := i * ti_sd.size;
+        sb := c.static_bytes;
+        for b in 0..src_blob.bytes_len {
+            sb[bstart + dst_off + b] = sb[src_blob.bytes_start + b];
+        }
+        for r in 0..src_blob.relocs_len {
+            rel := c.static_relocs[src_blob.relocs_start + r];
+            checkslots.grow_push[StaticReloc](
+                c,
+                c.static_relocs,
+                StaticReloc {
+                    blob_off = dst_off + rel.blob_off,
+                    target_kind = rel.target_kind,
+                    target_id = rel.target_id,
+                    target_off = rel.target_off,
+                }
+            );
+        }
+    }
+    return finish_blob(c, bstart, cnt * ti_sd.size, ti_sd.align, rstart);
+}
+
+pub fun find_field_binding(c: &Checker, span: Span) -> ?FieldBinding {
+    name := c.source[span.start..span.end];
+    i := c.field_bindings.len;
+    for i > c.field_binding_base {
+        i = i - 1;
+        fb := c.field_bindings[i];
+        sp := fb.name;
+        if bytes.same[u8](c.source[sp.start..sp.end], name) {
+            return fb;
+        }
+    }
+    return none;
+}
+
+pub fun pop_field_bindings(c: &!Checker, target_len: usize) {
+    for c.field_bindings.len > target_len {
+        _p := vec.pop[FieldBinding](c.field_bindings);
+    }
+}
+
+pub fun find_variant_binding(c: &Checker, span: Span) -> ?VariantBinding {
+    return variant_binding_named(c, c.source[span.start..span.end]);
+}
+
+fun variant_binding_named(c: &Checker, name: &Slice[u8]) -> ?VariantBinding {
+    i := c.variant_bindings.len;
+    for i > c.variant_binding_base {
+        i = i - 1;
+        vb := c.variant_bindings[i];
+        sp := vb.name;
+        if bytes.same[u8](c.source[sp.start..sp.end], name) {
+            return vb;
+        }
+    }
+    return none;
+}
+
+pub fun pop_variant_bindings(c: &!Checker, target_len: usize) {
+    for c.variant_bindings.len > target_len {
+        _p := vec.pop[VariantBinding](c.variant_bindings);
+    }
+}
+
+pub fun resolve_variant_payload(c: &!Checker, path: Span) -> ?TypeId ! Fail {
+    spelling := checkslots.span_text(c, path);
+    head := namespaces.next_part(spelling, 0);
+    if head.next >= spelling.len || spelling[head.next] != b'.' {
+        return none;
+    }
+    prop := namespaces.next_part(spelling, head.next + 1);
+    if prop.next != spelling.len || !bytes.same[u8](prop.text, c.t.names.meta_payload_type) {
+        return none;
+    }
+    vb := variant_binding_named(c, head.text) or {
+        return none;
+    };
+    if ty := descriptors.variant_payload_ty(c, vb.sum_ty, vb.variant_idx) {
+        return ty;
+    }
+    return diag.fail(c.pending, diag.named(DiagCode.MetaPayloadUnavailable, path));
+}

@@ -1,0 +1,410 @@
+// Quoted literals: strings, byte strings, characters and bytes.
+//
+// Scanners return the offset after the closing quote. Decoders trust spans
+// a scanner accepted.
+import bytes "std/bytes"
+import utf8 "std/utf8"
+import num "std/num"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+
+const MAX_SCALAR: usize = 0x10ffff;
+
+// What a literal may hold besides the shared escapes and its own quote.
+pub type QuoteStyle struct {
+    quote: u8;
+    // `\u{HEX}`: text literals.
+    unicode: bool;
+    // `\xHH` and printable ASCII only: byte literals.
+    raw_bytes: bool;
+}
+
+pub type Escape struct {
+    value: usize;
+    end: usize;
+}
+
+pub fun text_style(quote: u8) -> QuoteStyle {
+    return QuoteStyle {
+        quote,
+        unicode = true,
+        raw_bytes = false,
+    };
+}
+
+pub fun byte_style(quote: u8) -> QuoteStyle {
+    return QuoteStyle {
+        quote,
+        unicode = false,
+        raw_bytes = true,
+    };
+}
+
+fun is_line_end(source: &Slice[u8], pos: usize) -> bool {
+    return pos >= source.len || source[pos] is b'\n' | b'\r';
+}
+
+fun simple_escape(byte: u8, quote: u8) -> ?u8 {
+    if byte == quote {
+        return quote;
+    }
+    match byte {
+        b'n' -> {
+            return b'\n';
+        }
+        b'r' -> {
+            return b'\r';
+        }
+        b't' -> {
+            return b'\t';
+        }
+        b'\\' -> {
+            return b'\\';
+        }
+        b'0' -> {
+            return b'\0';
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+pub fun is_scalar(value: usize) -> bool {
+    return value <= MAX_SCALAR && !(value is 0xd800..=0xdfff);
+}
+
+fun word_end(source: &Slice[u8], start: usize, limit: usize) -> usize {
+    pos := start;
+    for pos < source.len && pos < limit && bytes.is_ident_continue(source[pos]) {
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+// `\u{HEX}` at `pos`: one to six digits naming a Unicode scalar value.
+fun unicode_escape(source: &Slice[u8], pos: usize) -> ?Escape {
+    open := pos + 2;
+    if open >= source.len || source[open] != b'{' {
+        return none;
+    }
+    end := word_end(source, open + 1, source.len);
+    count := end - open - 1;
+    if count == 0 || count > 6 || end >= source.len || source[end] != b'}' {
+        return none;
+    }
+    value := num.parse_uint[usize](source[open + 1..end], 16)?;
+    if !is_scalar(value) {
+        return none;
+    }
+    return Escape {
+        value,
+        end = end + 1,
+    };
+}
+
+// `\xHH` at `pos`: exactly two digits.
+fun hex_escape(source: &Slice[u8], pos: usize) -> ?Escape {
+    end := pos + 4;
+    if end > source.len {
+        return none;
+    }
+    return Escape {
+        value = num.parse_uint[usize](source[pos + 2..end], 16)?,
+        end,
+    };
+}
+
+fun decode_escape(source: &Slice[u8], pos: usize, style: QuoteStyle) -> ?Escape {
+    byte := source[pos + 1];
+    if style.unicode && byte == b'u' {
+        return unicode_escape(source, pos);
+    }
+    if style.raw_bytes && byte == b'x' {
+        return hex_escape(source, pos);
+    }
+    return Escape {
+        value = @cast(usize, simple_escape(byte, style.quote)?),
+        end = pos + 2,
+    };
+}
+
+// Covers the malformed digits of a `\u` or `\x` escape, up to the line's end.
+fun numeric_escape_end(source: &Slice[u8], pos: usize) -> usize {
+    start := pos + 2;
+    if source[pos + 1] == b'x' {
+        return word_end(source, start, start + 2);
+    }
+    if start >= source.len || source[start] != b'{' {
+        return start;
+    }
+    end := word_end(source, start + 1, source.len);
+    if end < source.len && source[end] == b'}' {
+        return end + 1;
+    }
+    return end;
+}
+
+// Reports the escape at `pos`. `literal` is the span an unsupported escape
+// points at. The escape itself is named in the message.
+fun invalid_escape(source: &Slice[u8], pos: usize, style: QuoteStyle, code: DiagCode, literal: Span) -> Diagnostic {
+    if style.unicode && source[pos + 1] == b'u' {
+        return diag.named(DiagCode.LexInvalidUnicodeEscape, diag.range(pos, numeric_escape_end(source, pos)));
+    }
+    if style.raw_bytes && source[pos + 1] == b'x' {
+        return diag.named(DiagCode.LexInvalidHexEscape, diag.range(pos, numeric_escape_end(source, pos)));
+    }
+    d := diag.make(code, literal.start, literal.end);
+    d.a = diag.range(pos, pos + 1 + utf8.sequence_width(source, pos + 1));
+    return d;
+}
+
+// Scans a string body from its opening quote at `open`.
+pub fun string_end(source: &Slice[u8], open: usize, style: QuoteStyle, pending: &!Pending) -> usize ! Fail {
+    unterminated := diag.make(DiagCode.LexUnterminatedString, open, open + 1);
+    pos := open + 1;
+    for !is_line_end(source, pos) {
+        b := source[pos];
+        if b == style.quote {
+            return pos + 1;
+        }
+        if b == b'\\' {
+            if is_line_end(source, pos + 1) {
+                return diag.fail(pending, unterminated);
+            }
+            esc := decode_escape(source, pos, style) or {
+                at := diag.range(pos, pos + 1 + utf8.sequence_width(source, pos + 1));
+                code := DiagCode.LexStringEscape;
+                if style.raw_bytes {
+                    code = DiagCode.LexByteStringEscape;
+                }
+                return diag.fail(pending, invalid_escape(source, pos, style, code, at));
+            };
+            pos = esc.end;
+            continue;
+        }
+        if style.raw_bytes && !bytes.is_printable_ascii(b) {
+            at := diag.range(pos, pos + utf8.sequence_width(source, pos));
+            return diag.fail(pending, diag.at(DiagCode.LexByteStringNonAscii, at));
+        }
+        pos = pos + 1;
+    }
+    return diag.fail(pending, unterminated);
+}
+
+// The opening quote of the raw string `r"..."` or `r#"..."#` at `start`, if
+// one starts there. Any number of `#`s can stand before the quote.
+pub fun raw_open(source: &Slice[u8], start: usize) -> ?usize {
+    if source[start] != b'r' {
+        return none;
+    }
+    pos := start + 1;
+    for pos < source.len && source[pos] == b'#' {
+        pos = pos + 1;
+    }
+    if pos < source.len && source[pos] == b'"' {
+        return pos;
+    }
+    return none;
+}
+
+// Whether the quote at `pos` is followed by the `count` `#`s that close a raw string.
+fun closes_raw(source: &Slice[u8], pos: usize, count: usize) -> bool {
+    if source[pos] != b'"' || source.len - pos - 1 < count {
+        return false;
+    }
+    for i in 0..count {
+        if source[pos + 1 + i] != b'#' {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Scans the raw string that starts at `start` with its quote at `open`. It may
+// span lines.
+pub fun raw_end(source: &Slice[u8], start: usize, open: usize, pending: &!Pending) -> usize ! Fail {
+    count := open - start - 1;
+    for pos in open + 1..source.len {
+        if closes_raw(source, pos, count) {
+            return pos + 1 + count;
+        }
+    }
+    return diag.fail(pending, diag.make(DiagCode.LexUnterminatedString, start, open + 1));
+}
+
+// The text between the quotes of the raw string `literal`.
+pub fun raw_body(literal: &Slice[u8]) -> &Slice[u8] {
+    count: usize = 0;
+    for literal[1 + count] == b'#' {
+        count = count + 1;
+    }
+    return literal[count + 2..literal.len - count - 1];
+}
+
+fun line_quote_end(source: &Slice[u8], start: usize) -> ?usize {
+    pos := start;
+    for !is_line_end(source, pos) {
+        if source[pos] == b'\'' {
+            return pos + 1;
+        }
+        pos = pos + 1;
+    }
+    return none;
+}
+
+// The diagnostics of `b'...'` and `'...'` differ only in their codes.
+type SingleCodes struct {
+    unterminated: DiagCode;
+    escape: DiagCode;
+    too_long: DiagCode;
+}
+
+fun byte_codes() -> SingleCodes {
+    return SingleCodes {
+        unterminated = DiagCode.LexUnterminatedByte,
+        escape = DiagCode.LexByteEscape,
+        too_long = DiagCode.LexByteNotAscii,
+    };
+}
+
+fun char_codes() -> SingleCodes {
+    return SingleCodes {
+        unterminated = DiagCode.LexUnterminatedChar,
+        escape = DiagCode.LexCharEscape,
+        too_long = DiagCode.LexCharTooLong,
+    };
+}
+
+// An escape at `pos` that must be the literal's only value.
+fun single_escape_end(
+    source: &Slice[u8],
+    start: usize,
+    pos: usize,
+    style: QuoteStyle,
+    codes: SingleCodes,
+    pending: &!Pending
+) -> usize ! Fail {
+    unterminated := diag.make(codes.unterminated, start, pos);
+    if is_line_end(source, pos + 1) {
+        return diag.fail(pending, unterminated);
+    }
+    if esc := decode_escape(source, pos, style) {
+        if !is_line_end(source, esc.end) && source[esc.end] == b'\'' {
+            return esc.end + 1;
+        }
+        end := line_quote_end(source, esc.end) or {
+            return diag.fail(pending, unterminated);
+        };
+        return diag.fail(pending, diag.make(codes.too_long, start, end));
+    }
+    end := line_quote_end(source, pos + 1 + utf8.sequence_width(source, pos + 1)) or {
+        return diag.fail(pending, unterminated);
+    };
+    return diag.fail(pending, invalid_escape(source, pos, style, codes.escape, diag.range(start, end)));
+}
+
+// Scans `b'...'` from its `b` at `start`.
+pub fun byte_end(source: &Slice[u8], start: usize, pending: &!Pending) -> usize ! Fail {
+    pos := start + 2;
+    if is_line_end(source, pos) {
+        return diag.fail(pending, diag.make(DiagCode.LexUnterminatedByte, start, pos));
+    }
+    first := source[pos];
+    if first == b'\'' {
+        return diag.fail(pending, diag.make(DiagCode.LexEmptyByte, start, pos + 1));
+    }
+    if first == b'\\' {
+        return single_escape_end(source, start, pos, byte_style(b'\''), byte_codes(), pending);
+    }
+    if pos + 1 < source.len && source[pos + 1] == b'\'' && bytes.is_printable_ascii(first) {
+        return pos + 2;
+    }
+    end := line_quote_end(source, pos + 1) or {
+        return diag.fail(pending, diag.make(DiagCode.LexUnterminatedByte, start, pos));
+    };
+    return diag.fail(pending, diag.make(DiagCode.LexByteNotAscii, start, end));
+}
+
+pub type CharScan struct {
+    end: usize;
+    is_label: bool;
+}
+
+fun scanned(end: usize, is_label: bool) -> CharScan {
+    return CharScan {
+        end,
+        is_label,
+    };
+}
+
+// Scans from an apostrophe: a character literal, or a loop label when an
+// identifier follows and no quote closes it after one scalar.
+pub fun char_or_label(source: &Slice[u8], start: usize, pending: &!Pending) -> CharScan ! Fail {
+    pos := start + 1;
+    if is_line_end(source, pos) {
+        return diag.fail(pending, diag.make(DiagCode.LexUnterminatedChar, start, pos));
+    }
+    first := source[pos];
+    if first == b'\'' {
+        return diag.fail(pending, diag.make(DiagCode.LexEmptyChar, start, pos + 1));
+    }
+    if first == b'\\' {
+        return scanned(single_escape_end(source, start, pos, text_style(b'\''), char_codes(), pending)?, false);
+    }
+    close := pos + utf8.sequence_width(source, pos);
+    if close < source.len && source[close] == b'\'' {
+        return scanned(close + 1, false);
+    }
+    if bytes.is_ident_start(first) {
+        end := word_end(source, pos, source.len);
+        // Nothing that continues a character can follow a label.
+        if end >= source.len || !(source[end] is b'\'' | b'\\' | 0x80..=0xff) {
+            return scanned(end, true);
+        }
+    }
+    end := line_quote_end(source, close) or {
+        return diag.fail(pending, diag.make(DiagCode.LexUnterminatedChar, start, pos));
+    };
+    return diag.fail(pending, diag.make(DiagCode.LexCharTooLong, start, end));
+}
+
+// The byte of a `b'...'` spelling.
+pub fun decode_byte(raw: &Slice[u8]) -> u8 {
+    if raw[2] == b'\\' {
+        if esc := decode_escape(raw, 2, byte_style(b'\'')) {
+            return @cast(u8, esc.value);
+        }
+    }
+    return raw[2];
+}
+
+// The scalar value of a `'...'` spelling.
+pub fun decode_char(raw: &Slice[u8]) -> usize {
+    if raw[1] == b'\\' {
+        if esc := decode_escape(raw, 1, text_style(b'\'')) {
+            return esc.value;
+        }
+    }
+    return utf8.codepoint(raw, 1)!;
+}
+
+// Appends the bytes a string body denotes.
+pub fun decode_string(body: &Slice[u8], style: QuoteStyle, out: &!VecBuffer[u8]) -> void ! AllocErr {
+    pos: usize = 0;
+    for pos < body.len {
+        if body[pos] == b'\\' {
+            if esc := decode_escape(body, pos, style) {
+                if style.unicode {
+                    utf8.push(out, esc.value)?;
+                } else {
+                    vec.push[u8](out, @cast(u8, esc.value))?;
+                }
+                pos = esc.end;
+                continue;
+            }
+        }
+        vec.push[u8](out, body[pos])?;
+        pos = pos + 1;
+    }
+}

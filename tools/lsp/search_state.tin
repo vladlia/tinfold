@@ -1,0 +1,310 @@
+// A question about the whole root while it waits for its answer: what it asks, how far it is, and
+// how the client hears of it.
+import _drop "std/drop"
+import json "std/json"
+import time "std/time"
+import vec "std/vec"
+import _module_model "driver/module_model"
+import _analyze "ide/analyze"
+import rootindex "root_index"
+import rpc "rpc"
+import vfs "vfs"
+
+pub type Question enum[u8] {
+    References = 0;
+    Rename = 1;
+    Symbols = 2;
+}
+
+pub type Progress enum[u8] {
+    // The root index has to be read first.
+    NeedsRoot = 0;
+    Working = 1;
+    Answered = 2;
+}
+
+const CANCELLED: i64 = -32800;
+
+const CONTENT_MODIFIED: i64 = -32801;
+
+const REQUEST_FAILED: i64 = -32803;
+
+const PROGRESS_MS: usize = 100;
+
+pub type Candidate struct {
+    path: Span;
+    // Whether an import list keeps the file from the module that asks.
+    hidden: bool;
+}
+
+// A file to check again with the new name.
+pub type Renamed struct {
+    path: Span;
+    uses: usize;
+}
+
+pub type Search struct {
+    question: Question;
+    // The request's ID and progress token, as JSON.
+    id: VecBuffer[u8];
+    token: VecBuffer[u8];
+    // The document and the place that it asks about.
+    slot: usize;
+    offset: usize;
+    with_declaration: bool;
+    // Whether the client has its answer already.
+    ended: bool;
+    // The new name, or the query for symbols.
+    name: VecBuffer[u8];
+    // What follows is found on the way, and lost when the search starts again.
+    prepared: bool;
+    // The paths below, and the renamed texts.
+    text: VecBuffer[u8];
+    old: Span;
+    // The declaration's name, in the file of the first candidate.
+    target: Span;
+    // The declaration's place after the rename.
+    renamed_target: Span;
+    candidates: VecBuffer[Candidate];
+    next: usize;
+    answer: VecBuffer[u8];
+    overlay: VecBuffer[OverlaySpan];
+    renamed: VecBuffer[Renamed];
+    verified: usize;
+    // When the client last heard about the progress. Zero before it begins.
+    told_ms: usize;
+}
+
+impl Drop for Search {
+    fun drop(self: Self) {
+        let Search{
+            question: _,
+            id,
+            token,
+            slot: _,
+            offset: _,
+            with_declaration: _,
+            ended: _,
+            name,
+            prepared: _,
+            text,
+            old: _,
+            target: _,
+            renamed_target: _,
+            candidates,
+            next: _,
+            answer,
+            overlay,
+            renamed,
+            verified: _,
+            told_ms: _,
+        } = self;
+        Drop.drop(renamed);
+        Drop.drop(overlay);
+        Drop.drop(answer);
+        Drop.drop(candidates);
+        Drop.drop(text);
+        Drop.drop(name);
+        Drop.drop(token);
+        Drop.drop(id);
+    }
+}
+
+// What a step reads.
+pub type Context struct {
+    store: &vfs.Vfs;
+    // One for each document.
+    indices: &Slice[IdeIndex];
+    root: &rootindex.RootIndex;
+    tables: &Tables;
+}
+
+const NOWHERE: Span = Span {
+    start = 0,
+    end = 0,
+};
+
+pub fun new(question: Question, slot: usize, offset: usize) -> Search {
+    return Search {
+        question,
+        id = vec.new[u8]()<heap>,
+        token = vec.new[u8]()<heap>,
+        slot,
+        offset,
+        with_declaration = question == Question.Rename,
+        ended = false,
+        name = vec.new[u8]()<heap>,
+        prepared = false,
+        text = vec.new[u8]()<heap>,
+        old = NOWHERE,
+        target = NOWHERE,
+        renamed_target = NOWHERE,
+        candidates = vec.new[Candidate]()<heap>,
+        next = 0,
+        answer = vec.new[u8]()<heap>,
+        overlay = vec.new[OverlaySpan]()<heap>,
+        renamed = vec.new[Renamed]()<heap>,
+        verified = 0,
+        told_ms = 0,
+    };
+}
+
+pub fun restart(s: &!Search) {
+    s.prepared = false;
+    vec.clear[u8](&!s.text);
+    vec.clear[Candidate](&!s.candidates);
+    s.next = 0;
+    vec.clear[u8](&!s.answer);
+    vec.clear[OverlaySpan](&!s.overlay);
+    vec.clear[Renamed](&!s.renamed);
+    s.verified = 0;
+}
+
+// Follows an edit of the document in `slot`, which replaces `from..to` with `len` bytes. An edit
+// of the name that the search is about ends it.
+pub fun follow_edit(s: &!Search, slot: usize, from: usize, to: usize, len: usize) {
+    restart(s);
+    if s.question == Question.Symbols || slot != s.slot || from > s.offset {
+        return;
+    }
+    if to >= s.offset {
+        outdated(s);
+        return;
+    }
+    s.offset = s.offset - (to - from) + len;
+}
+
+// --- Answers ---
+pub fun part<owner>(s: &<owner>Search, span: Span) -> &<owner>Slice[u8] {
+    text: &Slice[u8] = &s.text;
+    return text[span.start..span.end];
+}
+
+pub fun keep(s: &!Search, text: &Slice[u8]) -> Span ! JsonErr {
+    start := vec.len[u8](&s.text);
+    vec.extend[u8](&!s.text, text) or (_err) {
+        return JsonErr.AllocFailed;
+    };
+    return Span {
+        start,
+        end = vec.len[u8](&s.text),
+    };
+}
+
+fun send_error(s: &Search, code: i64, message: &Slice[u8]) -> void ! JsonErr {
+    with arena scratch(512) {
+        id := json.parse(&s.id)<scratch>?;
+        _sent := rpc.send_error(&id, json.root(&id), code, message);
+    }
+}
+
+pub fun cancel(s: &!Search) {
+    end(s, CANCELLED, b"cancelled");
+}
+
+pub fun outdated(s: &!Search) {
+    end(s, CONTENT_MODIFIED, b"the text changed");
+}
+
+fun end(s: &!Search, code: i64, message: &Slice[u8]) {
+    if s.ended {
+        return;
+    }
+    s.ended = true;
+    end_progress(s) or (_err) {
+        return;
+    };
+    send_error(s, code, message) or (_err) {
+        return;
+    };
+}
+
+pub fun add_parts(out: &!VecBuffer[u8], parts: &Slice[&Slice[u8]]) -> void ! AllocErr {
+    for i in 0..parts.len {
+        vec.extend[u8](out, parts[i])?;
+    }
+}
+
+pub fun refuse(s: &!Search, message: &Slice[u8]) -> Progress ! JsonErr {
+    end_progress(s)?;
+    send_error(s, REQUEST_FAILED, message)?;
+    return Progress.Answered;
+}
+
+pub fun send_answer(s: &!Search) -> Progress ! JsonErr {
+    end_progress(s)?;
+    with arena scratch(4096) {
+        body := vec.new[u8]()<scratch>;
+        w := json.writer(&!body);
+        match s.question {
+            References -> {
+                json.begin_array(&!w)?;
+                rpc.write_raw(&!w, &s.answer)?;
+                json.end_array(&!w)?;
+            }
+            Rename -> {
+                json.begin_obj(&!w)?;
+                json.field_key(&!w, b"changes")?;
+                json.begin_obj(&!w)?;
+                rpc.write_raw(&!w, &s.answer)?;
+                json.end_obj(&!w)?;
+                json.end_obj(&!w)?;
+            }
+            Symbols -> {
+                rpc.write_raw(&!w, &s.answer)?;
+            }
+        }
+        id := json.parse(&s.id)<scratch>?;
+        _sent := rpc.send_result_raw(&id, json.root(&id), &body);
+    }
+    return Progress.Answered;
+}
+
+fun send_progress(s: &Search, kind: &Slice[u8], percentage: ?usize) -> void ! JsonErr {
+    with arena scratch(512) {
+        body := vec.new[u8]()<scratch>;
+        w := json.writer(&!body);
+        json.begin_obj(&!w)?;
+        json.field_key(&!w, b"token")?;
+        rpc.write_raw(&!w, &s.token)?;
+        json.field_key(&!w, b"value")?;
+        json.begin_obj(&!w)?;
+        json.field_str(&!w, b"kind", kind)?;
+        if done := percentage {
+            if s.told_ms == 0 {
+                title := b"Finding references";
+                if s.question == Question.Rename {
+                    title = b"Renaming";
+                }
+                json.field_str(&!w, b"title", title)?;
+                json.field_bool(&!w, b"cancellable", true)?;
+            }
+            json.field_i64(&!w, b"percentage", @cast(i64, done))?;
+        }
+        json.end_obj(&!w)?;
+        json.end_obj(&!w)?;
+        _sent := rpc.send_notification_raw(b"$/progress", &body);
+    }
+}
+
+pub fun tell_progress(s: &!Search) -> void ! JsonErr {
+    now := time.now().ms;
+    if vec.is_empty[u8](&s.token) || (s.told_ms > 0 && now - s.told_ms < PROGRESS_MS) {
+        return;
+    }
+    done := s.next + s.verified;
+    all := vec.len[Candidate](&s.candidates) + vec.len[Renamed](&s.renamed);
+    kind := b"report";
+    if s.told_ms == 0 {
+        kind = b"begin";
+    }
+    send_progress(s, kind, done * 100 / (all + 1))?;
+    s.told_ms = now;
+}
+
+fun end_progress(s: &!Search) -> void ! JsonErr {
+    if s.told_ms > 0 {
+        send_progress(s, b"end", none)?;
+        s.told_ms = 0;
+    }
+}

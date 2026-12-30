@@ -1,0 +1,508 @@
+// Integer/float arithmetic, comparisons, casts, and slice/buffer/arena
+// helpers for the comptime MIR evaluator (pure usize two's-complement math).
+import _ops "ops"
+import _mir "mir"
+import fcasts "comptime/float_casts"
+import vmem "comptime/mem"
+import wrapping "comptime/wrapping"
+import num "std/num"
+
+pub type OpResult struct {
+    ok: bool;
+    val: usize;
+    trap: &Slice[u8];
+}
+
+pub type BufHeader struct {
+    ptr: usize;
+    len: usize;
+    cap: usize;
+    arena: usize;
+}
+
+fun ok_val(val: usize) -> OpResult {
+    return OpResult {
+        ok = true,
+        val,
+        trap = b"",
+    };
+}
+
+fun trap_msg(trap: &Slice[u8]) -> OpResult {
+    return OpResult {
+        ok = false,
+        val = 0,
+        trap,
+    };
+}
+
+pub fun mask_width(width: usize) -> usize {
+    if width == 1 {
+        return 0xff;
+    }
+    if width == 2 {
+        return 0xffff;
+    }
+    if width == 4 {
+        return 0xffffffff;
+    }
+    return 0xffffffffffffffff;
+}
+
+fun sign_bit(width: usize) -> usize {
+    if width == 1 {
+        return 0x80;
+    }
+    if width == 2 {
+        return 0x8000;
+    }
+    if width == 4 {
+        return 0x80000000;
+    }
+    return 0x8000000000000000;
+}
+
+fun sign_ext_mask(width: usize) -> usize {
+    if width == 1 {
+        return 0xffffffffffffff00;
+    }
+    if width == 2 {
+        return 0xffffffffffff0000;
+    }
+    if width == 4 {
+        return 0xffffffff00000000;
+    }
+    return 0;
+}
+
+pub fun sign_extend_u64(val: usize, width: usize) -> usize {
+    v := val & mask_width(width);
+    if (v & sign_bit(width)) != 0 {
+        return v | sign_ext_mask(width);
+    }
+    return v;
+}
+
+fun is_neg(val: usize, width: usize) -> bool {
+    return (val & sign_bit(width)) != 0;
+}
+
+fun abs_signed(val: usize, width: usize) -> usize {
+    v := sign_extend_u64(val, width);
+    if (v & 0x8000000000000000) != 0 {
+        return num.wrapping_sub[usize](0, v);
+    }
+    return v;
+}
+
+fun eval_signed_add(a: usize, b: usize, width: usize) -> OpResult {
+    mx := mask_width(width);
+    sb := sign_bit(width);
+    r := num.wrapping_add[usize](a, b) & mx;
+    sa := (a & sb) != 0;
+    sb_neg := (b & sb) != 0;
+    sr := (r & sb) != 0;
+    if sa == sb_neg && sr != sa {
+        return trap_msg(b"integer overflow in `+`");
+    }
+    return ok_val(r);
+}
+
+fun eval_signed_sub(a: usize, b: usize, width: usize) -> OpResult {
+    mx := mask_width(width);
+    sb := sign_bit(width);
+    r := num.wrapping_sub[usize](a, b) & mx;
+    sa := (a & sb) != 0;
+    sb_neg := (b & sb) != 0;
+    sr := (r & sb) != 0;
+    if sa != sb_neg && sr != sa {
+        return trap_msg(b"integer overflow in `-`");
+    }
+    return ok_val(r);
+}
+
+fun eval_signed_mul(a: usize, b: usize, width: usize) -> OpResult {
+    ua := abs_signed(a, width);
+    ub := abs_signed(b, width);
+    if ua == 0 || ub == 0 {
+        return ok_val(0);
+    }
+    neg := is_neg(a, width) != is_neg(b, width);
+    lim := sign_bit(width) - 1;
+    if neg {
+        lim = sign_bit(width);
+    }
+    if ua > lim / ub {
+        return trap_msg(b"integer overflow in `*`");
+    }
+    mag := ua * ub;
+    if neg {
+        return ok_val(num.wrapping_sub[usize](0, mag) & mask_width(width));
+    }
+    return ok_val(mag & mask_width(width));
+}
+
+fun eval_unsigned_arith(op: BinOp, a: usize, b: usize, width: usize) -> OpResult {
+    mx := mask_width(width);
+    match op {
+        Add -> {
+            if a > mx - b {
+                return trap_msg(b"integer overflow in `+`");
+            }
+            return ok_val((a + b) & mx);
+        }
+        Sub -> {
+            if a < b {
+                return trap_msg(b"integer overflow in `-`");
+            }
+            return ok_val((a - b) & mx);
+        }
+        Mul -> {
+            if b != 0 && a > mx / b {
+                return trap_msg(b"integer overflow in `*`");
+            }
+            return ok_val((a * b) & mx);
+        }
+        Div | Rem -> {
+            if b == 0 {
+                return trap_msg(b"division by zero");
+            }
+            if op == BinOp.Div {
+                return ok_val((a / b) & mx);
+            }
+            return ok_val((a % b) & mx);
+        }
+        _ -> {}
+    }
+    return ok_val(0);
+}
+
+fun eval_signed_arith(op: BinOp, raw_a: usize, raw_b: usize, width: usize) -> OpResult {
+    mx := mask_width(width);
+    a := raw_a & mx;
+    b := raw_b & mx;
+    match op {
+        Add -> {
+            return eval_signed_add(a, b, width);
+        }
+        Sub -> {
+            return eval_signed_sub(a, b, width);
+        }
+        Mul -> {
+            return eval_signed_mul(a, b, width);
+        }
+        Div -> {
+            if b == 0 {
+                return trap_msg(b"division by zero");
+            }
+            if a == sign_bit(width) && b == mx {
+                return trap_msg(b"integer overflow in `/`");
+            }
+            q := abs_signed(a, width) / abs_signed(b, width);
+            if is_neg(a, width) != is_neg(b, width) {
+                q = num.wrapping_sub[usize](0, q);
+            }
+            return ok_val(q & mx);
+        }
+        Rem -> {
+            if b == 0 {
+                return trap_msg(b"division by zero");
+            }
+            if a == sign_bit(width) && b == mx {
+                return trap_msg(b"integer overflow in `%`");
+            }
+            r := abs_signed(a, width) % abs_signed(b, width);
+            if is_neg(a, width) {
+                r = num.wrapping_sub[usize](0, r);
+            }
+            return ok_val(r & mx);
+        }
+        _ -> {}
+    }
+    return ok_val(0);
+}
+
+pub fun eval_int_binary(op: BinOp, width: usize, a: usize, b: usize, signed: bool) -> OpResult {
+    mx := mask_width(width);
+    match op {
+        Ctz -> {
+            return ok_val(num.ctz(a));
+        }
+        Clz -> {
+            return ok_val(num.clz(a));
+        }
+        BitAnd -> {
+            return ok_val((a & b) & mx);
+        }
+        BitOr -> {
+            return ok_val((a | b) & mx);
+        }
+        BitXor -> {
+            return ok_val((a ^ b) & mx);
+        }
+        Shl -> {
+            amt := b & 63;
+            return ok_val((a << amt) & mx);
+        }
+        Shr -> {
+            amt := b & 63;
+            if signed {
+                sa := sign_extend_u64(a, width);
+                shifted := sa >> amt;
+                if (sa & 0x8000000000000000) != 0 && amt > 0 {
+                    shifted = shifted | (0xffffffffffffffff << (64 - amt));
+                }
+                return ok_val(shifted & mx);
+            }
+            return ok_val(((a & mx) >> amt) & mx);
+        }
+        _ -> {}
+    }
+    if val := wrapping.eval(op, a & mx, b & mx, width) {
+        return ok_val(val & mx);
+    }
+    if signed {
+        return eval_signed_arith(op, a, b, width);
+    }
+    return eval_unsigned_arith(op, a & mx, b & mx, width);
+}
+
+pub fun eval_int_cmp(op: BinOp, width: usize, raw_a: usize, raw_b: usize, signed: bool) -> bool {
+    mx := mask_width(width);
+    a := raw_a & mx;
+    b := raw_b & mx;
+    if signed {
+        sb := sign_bit(width);
+        a = a ^ sb;
+        b = b ^ sb;
+    }
+    match op {
+        Eq -> {
+            return a == b;
+        }
+        Ne -> {
+            return a != b;
+        }
+        Lt -> {
+            return a < b;
+        }
+        Le -> {
+            return a <= b;
+        }
+        Gt -> {
+            return a > b;
+        }
+        Ge -> {
+            return a >= b;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun check_signed_cast_range(wide: usize, to_w: usize, to_s: bool) -> bool {
+    neg := (wide & 0x8000000000000000) != 0;
+    if !to_s {
+        if neg {
+            return false;
+        }
+        return to_w == 8 || wide <= mask_width(to_w);
+    }
+    if neg {
+        return abs_signed(wide, 8) <= sign_bit(to_w);
+    }
+    return wide <= sign_bit(to_w) - 1;
+}
+
+pub fun eval_int_cast(callee: usize, from_w: usize, to_w: usize, raw: usize, unchecked: bool) -> OpResult {
+    if (callee & 12) != 0 {
+        if (callee & 8) == 0 && !fcasts.fits_integer(from_w, to_w, (callee & 2) != 0, raw) {
+            return trap_msg(b"cast value out of range");
+        }
+        return ok_val(fcasts.eval_float_cast(callee, from_w, to_w, raw));
+    }
+    from_s := (callee & 1) != 0;
+    to_s := (callee & 2) != 0;
+    mx := mask_width(to_w);
+    if from_s {
+        wide := sign_extend_u64(raw, from_w);
+        if !unchecked && !check_signed_cast_range(wide, to_w, to_s) {
+            return trap_msg(b"cast value out of range");
+        }
+        return ok_val(wide & mx);
+    }
+    uv := raw & mask_width(from_w);
+    if !unchecked {
+        if !to_s && to_w < 8 && uv > mx {
+            return trap_msg(b"cast value out of range");
+        }
+        if to_s && uv > sign_bit(to_w) - 1 {
+            return trap_msg(b"cast value out of range");
+        }
+    }
+    return ok_val(uv & mx);
+}
+
+fun disallowed_sync_name(op: MirOp) -> ?&Slice[u8] {
+    match op {
+        AtomicLoad -> {
+            return b"@atomic_load";
+        }
+        AtomicStore -> {
+            return b"@atomic_store";
+        }
+        AtomicSwap -> {
+            return b"@atomic_swap";
+        }
+        AtomicCas -> {
+            return b"@atomic_cas";
+        }
+        AtomicAdd -> {
+            return b"@atomic_add";
+        }
+        ThreadSpawn -> {
+            return b"@thread_spawn";
+        }
+        ThreadJoin -> {
+            return b"@thread_join";
+        }
+        ThreadScope -> {
+            return b"@thread_scope";
+        }
+        ThreadSpawnIn -> {
+            return b"@thread_spawn_in";
+        }
+        ThreadJoinScoped -> {
+            return b"@thread_join_scoped";
+        }
+        ThreadJoinAll -> {
+            return b"@thread_join_all";
+        }
+        ChanOpen -> {
+            return b"@chan_open";
+        }
+        ChanClone -> {
+            return b"@chan_sender";
+        }
+        ChanSend -> {
+            return b"@chan_send";
+        }
+        ChanRecv -> {
+            return b"@chan_recv";
+        }
+        ChanClose -> {
+            return b"@chan_close";
+        }
+        ChanRelease -> {
+            return b"@chan_release";
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+pub fun disallowed_op_name(op: MirOp) -> &Slice[u8] {
+    if nm := disallowed_sync_name(op) {
+        return nm;
+    }
+    match op {
+        PrintBytes -> {
+            return b"print_bytes";
+        }
+        Sys -> {
+            return b"syscall";
+        }
+        MemSetHook -> {
+            return b"@mem_set_hook";
+        }
+        MemClearHook -> {
+            return b"@mem_clear_hook";
+        }
+        PanicSetReporter -> {
+            return b"@panic_set_reporter";
+        }
+        PanicClearReporter -> {
+            return b"@panic_clear_reporter";
+        }
+        PanicEnter -> {
+            return b"@panic_enter";
+        }
+        PanicLeave -> {
+            return b"@panic_leave";
+        }
+        MutexNew -> {
+            return b"@mutex_new";
+        }
+        MutexLock -> {
+            return b"@mutex_lock";
+        }
+        MutexValue -> {
+            return b"@mutex_value";
+        }
+        MutexUnlock -> {
+            return b"@mutex_unlock";
+        }
+        MutexIntoInner -> {
+            return b"@mutex_into_inner";
+        }
+        _ -> {
+            return b"disallowed operation";
+        }
+    }
+}
+
+pub fun is_indirect_op(op: MirOp) -> bool {
+    return op == MirOp.CallIndirect || op == MirOp.FunAddr || op == MirOp.ClosureHeap || op == MirOp.ClosureFree;
+}
+
+pub fun alloc_buf_result(
+    m: &!VmMem,
+    base: usize,
+    dst_off: usize,
+    dst_width: usize,
+    payload_off: usize,
+    count: usize,
+    elem_w: usize,
+    init_len: bool,
+    arena_id: usize
+) -> bool {
+    for i in 0..dst_width {
+        m.frames_bytes[base + dst_off + i] = 0;
+    }
+    if elem_w != 0 && count > m.mem_limit / elem_w {
+        m.mem_exceeded = true;
+        return false;
+    }
+    bytes := count * elem_w;
+    blk := vmem.alloc_block(m, bytes, arena_id) or {
+        return false;
+    };
+    ptr := vmem.make_ptr(vmem.tag_alloc(), blk, 0);
+    p := base + dst_off + payload_off;
+    vmem.write_u64(m.frames_bytes, p, 8, ptr);
+    if init_len {
+        vmem.write_u64(m.frames_bytes, p + 8, 8, count);
+    }
+    vmem.write_u64(m.frames_bytes, p + 16, 8, count);
+    vmem.write_u64(m.frames_bytes, p + 24, 8, arena_id);
+    return true;
+}
+
+pub fun read_buf_header(m: &VmMem, buf_ptr: usize) -> ?BufHeader {
+    ptr := vmem.read_ptr_u64(m, buf_ptr, 8)?;
+    len := vmem.read_ptr_u64(m, vmem.ptr_add(buf_ptr, 8), 8)?;
+    cap := vmem.read_ptr_u64(m, vmem.ptr_add(buf_ptr, 16), 8)?;
+    arena := vmem.read_ptr_u64(m, vmem.ptr_add(buf_ptr, 24), 8)?;
+    return BufHeader {
+        ptr,
+        len,
+        cap,
+        arena,
+    };
+}
+
+pub fun write_buf_word(m: &!VmMem, buf_ptr: usize, field_off: usize, val: usize) -> bool {
+    return vmem.write_ptr_u64(m, vmem.ptr_add(buf_ptr, field_off), 8, val);
+}

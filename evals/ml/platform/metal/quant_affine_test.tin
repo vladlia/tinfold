@@ -1,0 +1,132 @@
+// Exercises row-segmented 4-bit and 8-bit affine QuantMatrix on CPU and Metal.
+import q "ml/tensor/quant"
+import tcfg "ml/tensor/config"
+import vec "std/vec"
+import io "std/io"
+
+fun push_u16_le(dst: &!VecBuffer[u8], v: u16) {
+    vec.push(dst, @cast(u8, v & 0xff))!;
+    vec.push(dst, @cast(u8, (v >> 8) & 0xff))!;
+}
+
+fun push_u32_le(dst: &!VecBuffer[u8], v: u32) {
+    vec.push(dst, @cast(u8, v & 0xff))!;
+    vec.push(dst, @cast(u8, (v >> 8) & 0xff))!;
+    vec.push(dst, @cast(u8, (v >> 16) & 0xff))!;
+    vec.push(dst, @cast(u8, (v >> 24) & 0xff))!;
+}
+
+fun build_q4(rows: usize, cols: usize, gs: usize, cap: usize) -> q.QuantMatrix {
+    m := q.create_capped(rows, cols, 4, gs, q.ScaleDtype.BF16, cap)!;
+    w_words := cols / 8;
+    groups := cols / gs;
+    wb := vec.with_cap[u8](rows * w_words * 4)!;
+    sb := vec.with_cap[u8](rows * groups * 2)!;
+    bb := vec.with_cap[u8](rows * groups * 2)!;
+    for r in 0..rows {
+        for wi in 0..w_words {
+            word: u32 = 0;
+            for j in 0..8 {
+                nib := @cast(u32, (r * 3 + wi * 5 + j) % 16);
+                word = word | (nib << @cast(u32, j * 4));
+            }
+            push_u32_le(&!wb, word);
+        }
+        for g in 0..groups {
+            // BF16 0.5 = 0x3f00, 0.25 = 0x3e80; bias -1.0 = 0xbf80, -0.5 = 0xbf00
+            sc: u16 = if (r + g) % 2 == 0 { 0x3f00 } else { 0x3e80 };
+            bi: u16 = if (r + g) % 2 == 0 { 0xbf80 } else { 0xbf00 };
+            push_u16_le(&!sb, sc);
+            push_u16_le(&!bb, bi);
+        }
+    }
+    q.write_weights(&!m, 0, rows, &wb)!;
+    q.write_scales(&!m, 0, rows, &sb)!;
+    q.write_biases(&!m, 0, rows, &bb)!;
+    return m;
+}
+
+fun build_q8(rows: usize, cols: usize, gs: usize, cap: usize) -> q.QuantMatrix {
+    m := q.create_capped(rows, cols, 8, gs, q.ScaleDtype.BF16, cap)!;
+    w_words := cols / 4;
+    groups := cols / gs;
+    wb := vec.with_cap[u8](rows * w_words * 4)!;
+    sb := vec.with_cap[u8](rows * groups * 2)!;
+    bb := vec.with_cap[u8](rows * groups * 2)!;
+    for r in 0..rows {
+        for wi in 0..w_words {
+            word: u32 = 0;
+            for j in 0..4 {
+                bv := @cast(u32, (r * 7 + wi * 11 + j * 13) % 256);
+                word = word | (bv << @cast(u32, j * 8));
+            }
+            push_u32_le(&!wb, word);
+        }
+        for g in 0..groups {
+            // BF16 0.0625 = 0x3d80, bias -4.0 = 0xc080
+            push_u16_le(&!sb, 0x3d80);
+            push_u16_le(&!bb, 0xc080);
+        }
+    }
+    q.write_weights(&!m, 0, rows, &wb)!;
+    q.write_scales(&!m, 0, rows, &sb)!;
+    q.write_biases(&!m, 0, rows, &bb)!;
+    return m;
+}
+
+fun check_close(a: &Slice[f32], b: &Slice[f32], tol: f32) {
+    if a.len != b.len { @panic("length mismatch"); }
+    for i in 0..a.len {
+        diff := a[i] - b[i];
+        if diff < 0.0 { diff = -diff; }
+        if diff > tol { @panic("cpu/metal mismatch"); }
+    }
+}
+
+fun test_matrix(m: &q.QuantMatrix, m_rows: usize) {
+    x := vec.alloc[f32](m_rows * m.in_cols)!;
+    for i in 0..x.len {
+        x[i] = @cast(f32, (i % 11)) * 0.125 - 0.5;
+    }
+    y_cpu := vec.alloc[f32](m_rows * m.out_rows)!;
+    y_gpu := vec.alloc[f32](m_rows * m.out_rows)!;
+    q.project_cpu(m, m_rows, &x, &!y_cpu)!;
+    q.project_metal(m, m_rows, &x, &!y_gpu)!;
+    check_close(&y_cpu, &y_gpu, 0.002);
+}
+
+fun main() {
+    lim := q.device_limits();
+    if lim.max_buffer_bytes == 0 { @panic("expected Metal device limits"); }
+    base := tcfg.usage().resident;
+    {
+        // Q4 unsegmented + segmented across group sizes 32, 64, 128
+        m4_64 := build_q4(19, 128, 64, 0);
+        m4_seg := build_q4(19, 128, 64, 512);
+        m4_32 := build_q4(11, 64, 32, 0);
+        m4_128 := build_q4(9, 128, 128, 0);
+        test_matrix(&m4_64, 1);
+        test_matrix(&m4_64, 7);
+        test_matrix(&m4_seg, 1);
+        test_matrix(&m4_seg, 7);
+        test_matrix(&m4_32, 1);
+        test_matrix(&m4_128, 3);
+
+        // Verify exact embed + segmented embed match
+        e1 := vec.alloc[f32](2 * 128)!;
+        e2 := vec.alloc[f32](2 * 128)!;
+        ids: [usize; 2] = [0, 18];
+        q.embed(&m4_64, ids[..], &!e1)!;
+        q.embed(&m4_seg, ids[..], &!e2)!;
+        check_close(&e1, &e2, 0.00001);
+
+        // Q8 unsegmented + segmented
+        m8 := build_q8(17, 128, 64, 1024);
+        m8_shared := q.share(&m8)!;
+        test_matrix(&m8_shared, 1);
+        test_matrix(&m8_shared, 5);
+    }
+    after := tcfg.usage().resident;
+    if after != base { @panic("QuantMatrix resident memory leak"); }
+    io.println("ok")!;
+}

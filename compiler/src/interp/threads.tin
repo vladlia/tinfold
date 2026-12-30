@@ -1,0 +1,325 @@
+// Threads of the interpreted program. One runs at a time. They switch after a
+// fixed number of steps or when one waits, so a run is always the same.
+//
+// An operation that has to wait changes nothing. The thread runs it again once
+// it can go on.
+import _mir "mir"
+import _native "driver/native"
+import _code "interp/code"
+import loop "interp/loop"
+import _loop "interp/loop"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _panics "interp/panics"
+import _problem "interp/problem"
+import _recorder "interp/recorder"
+import _thread "interp/thread"
+import files "interp/files"
+import heap "interp/heap"
+import mem "interp/memory"
+import memory "std/mem"
+import process "std/process"
+import panics "interp/panics"
+import problem "interp/problem"
+import outside "interp/outside"
+import tensors "interp/tensors"
+import vec "std/vec"
+
+// How many steps a thread runs before the next one's turn.
+fun turn() -> usize {
+    return 10000;
+}
+
+pub fun registers(start: usize, base: usize, size: usize) -> Regs {
+    return Regs {
+        pc = start,
+        base,
+        size,
+        steps = 0,
+        limit = 0,
+        floor = 0,
+        shown = 0,
+        wake = 1,
+        awaiting = false,
+        report_at = start,
+        phase = Phase.Enter,
+        notice = Notice.Enter,
+    };
+}
+
+pub fun new_thread(r: Regs, arena: usize, stack: usize) -> ThreadState {
+    return ThreadState {
+        status = ThreadStatus.Running,
+        r,
+        panic = panics.calm(),
+        arena,
+        stack,
+        no_room = 0,
+        seen = false,
+        until = 0,
+        prev = 0,
+        next = 0,
+        scope = 0,
+        tensor_policy = [
+            0;
+            6
+        ],
+    };
+}
+
+// The frame below the first function of a thread, whose result goes to the
+// start of the stack.
+fun first_frame() -> Frame {
+    return Frame {
+        pc = 0,
+        base = 0,
+        size = 0,
+        result = 0,
+    };
+}
+
+// Adds the lists of a new thread `at`. They may be there already, after there
+// was no memory for the rest of one.
+fun add_lists(ts: &!Threads, at: usize) -> void ! AllocErr {
+    if ts.frames.len == at {
+        vec.push[VecBuffer[Frame]](ts.frames, vec.new[Frame]()<heap>)?;
+    }
+    if ts.open.len == at {
+        vec.push[VecBuffer[Open]](ts.open, vec.new[Open]()<heap>)?;
+    }
+    if ts.known.len == at {
+        vec.push[VecBuffer[Known]](ts.known, vec.new[Known]()<heap>)?;
+    }
+    frames := ts.frames;
+    vec.clear[Frame](&!frames[at]);
+}
+
+// Adds a thread that doesn't run yet. Returns its index. Without memory for it,
+// nothing changes.
+pub fun add(ts: &!Threads, t: ThreadState) -> usize ! AllocErr {
+    at := ts.all.len;
+    if old := vec.pop[usize](ts.idle) {
+        at = old;
+    } else {
+        add_lists(ts, at)?;
+    }
+    frames := ts.frames;
+    vec.push[Frame](&!frames[at], first_frame())?;
+    if at == ts.all.len {
+        vec.push[ThreadState](ts.all, t)?;
+    }
+    all := ts.all;
+    all[at] = t;
+    ts.active = ts.active + 1;
+    return at;
+}
+
+// The time until the next switch. A program with one thread has none.
+pub fun set_limit(x: &!Machine) {
+    ts := x.threads;
+    r := x.r;
+    r.limit = ts.limit;
+    if ts.active > 1 && r.steps < ts.limit && ts.limit - r.steps > turn() {
+        r.limit = r.steps + turn();
+    }
+}
+
+// Moves the values of `from` to the empty `to`.
+fun move_all[T](to: &!VecBuffer[T], from: &!VecBuffer[T]) -> void ! AllocErr {
+    vec.extend[T](to, from[..])?;
+    vec.clear[T](from);
+}
+
+// Exchanges what the recorder knows about the running thread for what it knows
+// about `to`. Without a recording, that is nothing.
+fun exchange(x: &!Machine, to: usize) -> void ! AllocErr {
+    ts := x.threads;
+    opens := ts.open;
+    knowns := ts.known;
+    move_all[Open](&!opens[ts.current], x.rec.open)?;
+    move_all[Known](&!knowns[ts.current], x.rec.known)?;
+    move_all[Open](x.rec.open, &!opens[to])?;
+    move_all[Known](x.rec.known, &!knowns[to])?;
+}
+
+// Makes `to` the running thread.
+fun switch(x: &!Machine, to: usize) -> void ! AllocErr {
+    ts := x.threads;
+    all := ts.all;
+    old := *x.r;
+    from := &!all[ts.current];
+    from.r = old;
+    from.panic = *x.panic;
+    exchange(x, to)?;
+    if x.m.world.tensor_used {
+        from_p := all[ts.current].tensor_policy;
+        next_p := all[to].tensor_policy;
+        tensors.swap_policy(&!from_p[..], &!next_p[..]);
+        f_slot := &!all[ts.current];
+        f_slot.tensor_policy = from_p;
+        n_slot := &!all[to];
+        n_slot.tensor_policy = next_p;
+    }
+    next := &all[to];
+    m := x.m;
+    m.own = next.stack;
+    r := next.r;
+    r.steps = old.steps;
+    r.shown = old.shown;
+    r.wake = old.wake;
+    r.awaiting = old.awaiting;
+    _r := memory.replace[Regs](x.r, r);
+    _p := memory.replace[PanicState](x.panic, next.panic);
+    x.main_arena = next.arena;
+    ts.current = to;
+}
+
+fun can_go(x: &Machine, t: &ThreadState) -> bool {
+    match t.status {
+        Free -> {
+            return false;
+        }
+        Done(_charge) -> {
+            return false;
+        }
+        Running -> {
+            return true;
+        }
+        Join(on) -> {
+            return x.threads.all[on].status is Done;
+        }
+        Receive(on) -> {
+            c := x.threads.chans[on];
+            return c.closed || c.len > 0;
+        }
+        Send(on) -> {
+            c := x.threads.chans[on];
+            return c.closed || c.len < c.cap;
+        }
+        Lock(on) -> {
+            return mem.load(x.m, on, 4) == 0;
+        }
+        Report -> {
+            if _thread := x.reports.by {
+                return false;
+            }
+            return true;
+        }
+        Interruptible(on) -> {
+            return files.is_ready(x.m.world, on) || outside.is_interrupted(x.m.world);
+        }
+        Events(at) -> {
+            return process.clock_us() >= at;
+        }
+        Outside(on) -> {
+            return files.is_ready(x.m.world, on) || (t.until != 0 && process.clock_us() >= t.until);
+        }
+    }
+}
+
+// Lets the next thread run that can. Returns whether there is one. Looking for
+// it counts, or threads that wait would be free.
+fun pick(x: &!Machine) -> bool ! AllocErr {
+    ts := x.threads;
+    count := ts.all.len;
+    for k in 1..count + 1 {
+        at := (ts.current + k) % count;
+        all := ts.all;
+        if !can_go(x, &all[at]) {
+            continue;
+        }
+        r := x.r;
+        r.steps = r.steps + k;
+        t := &!all[at];
+        t.status = ThreadStatus.Running;
+        if at != ts.current {
+            switch(x, at)?;
+        }
+        set_limit(x);
+        return true;
+    }
+    return false;
+}
+
+fun poll_wait(x: &!Machine, fd: usize) -> bool {
+    w := x.m.world;
+    r := x.r;
+    _ready := files.poll(w, fd, 1);
+    if w.sandbox {
+        r.steps = r.steps + 100000;
+    }
+    return r.steps <= x.threads.limit;
+}
+
+// Waits up to 1 ms for something outside the program, if a thread does. Returns
+// whether to look for a thread again. In the sandbox, the time counts as steps.
+fun rest(x: &!Machine) -> bool {
+    for k in 0..x.threads.all.len {
+        match x.threads.all[k].status {
+            Events(_at) -> {
+                return poll_wait(x, 0xffffffffffffffff);
+            }
+            Outside(fd) -> {
+                return poll_wait(x, fd);
+            }
+            Interruptible(fd) -> {
+                return poll_wait(x, fd);
+            }
+            _ -> {}
+        }
+    }
+    return false;
+}
+
+// Lets a thread run that can, and waits for one if necessary. Returns whether
+// there is one.
+pub fun choose(x: &!Machine) -> bool ! AllocErr {
+    for true {
+        if pick(x)? {
+            return true;
+        }
+        if !rest(x) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Remembers what the running thread waits for.
+pub fun wait_for(x: &!Machine, status: ThreadStatus) -> Problem {
+    all := x.threads.all;
+    t := &!all[x.threads.current];
+    t.status = status;
+    return problem.waits();
+}
+
+// Goes back to the current instruction, which the thread does again later.
+pub fun rewind(x: &!Machine) {
+    r := x.r;
+    r.pc = r.pc - 1;
+    r.steps = r.steps - loop.cost(x.p.code.insts[r.pc]);
+    r.phase = Phase.Execute;
+}
+
+// Whether another thread's report is with the program's reporter.
+pub fun must_wait(x: &Machine) -> bool {
+    by := x.reports.by or {
+        return false;
+    };
+    return by != x.threads.current;
+}
+
+// The running thread is over. `choose` has to follow.
+pub fun finish(x: &!Machine) {
+    heap.close_arena(x.m, mem.load(x.m, x.main_arena, 8));
+    heap.release(x.m, x.main_arena);
+    mem.close_reserve(x.m);
+    ts := x.threads;
+    all := ts.all;
+    t := &!all[ts.current];
+    t.status = ThreadStatus.Done(0);
+    ts.active = ts.active - 1;
+    frames := ts.frames;
+    // A deep recursion leaves a long list.
+    Drop.drop(memory.replace[VecBuffer[Frame]](&!frames[ts.current], vec.new[Frame]()<heap>));
+}

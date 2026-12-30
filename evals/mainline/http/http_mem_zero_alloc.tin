@@ -1,0 +1,239 @@
+import bytes "std/bytes"
+import http "std/http"
+import io "std/io"
+import mem "std/mem"
+import net "std/net"
+import num "std/num"
+import proto "std/http/proto"
+import thread "std/thread"
+import vec "std/vec"
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv: srv, router: router} = args;
+    http.serve(srv, router) or (e) {
+        return false;
+    };
+    return true;
+}
+
+fun steady_hook(ev: MemEvent) {
+    match ev.op {
+        MemOp.HeapAlloc -> {
+            io.println("UNEXPECTED_HEAP_ALLOC") or (e) {
+                return;
+            };
+        }
+        MemOp.ArenaAlloc -> {
+            io.println("UNEXPECTED_ARENA_ALLOC") or (e) {
+                return;
+            };
+        }
+        _ -> {}
+    }
+}
+
+fun assert_true(label: &Slice[u8], ok: bool) -> bool {
+    if !ok {
+        io.print("FAIL: ") or (e) {
+            return false;
+        };
+        io.write_stdout(label)!; io.write_stdout(b"\n") or (e) {
+            return false;
+        };
+        return false;
+    }
+    return true;
+}
+
+fun find_head_end(data: &VecBuffer[u8]) -> ?usize {
+    if data.len < 4 {
+        return none;
+    }
+    limit := data.len - 3;
+    for i in 0..limit {
+        if data[i] == b'\r' && data[i + 1] == b'\n' && data[i + 2] == b'\r' && data[i + 3] == b'\n' {
+            return i + 4;
+        }
+    }
+    return none;
+}
+
+fun eq_ci_buf(data: &VecBuffer[u8], start: usize, end: usize, target: &Slice[u8]) -> bool {
+    if end - start != target.len {
+        return false;
+    }
+    for i in 0..target.len {
+        a := bytes.to_lower_ascii(data[start + i]);
+        b := bytes.to_lower_ascii(target[i]);
+        if a != b {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun parse_cl(data: &VecBuffer[u8], head_end: usize) -> usize {
+    i: usize = 0;
+    for i < head_end {
+        line_start := i;
+        for i < head_end && data[i] != b'\r' {
+            i = i + 1;
+        }
+        line_end := i;
+        if i + 1 < head_end && data[i] == b'\r' && data[i + 1] == b'\n' {
+            i = i + 2;
+        } else {
+            i = head_end;
+        }
+        colon: ?usize = none;
+        for j in line_start..line_end {
+            if data[j] == b':' {
+                colon = j;
+                break;
+            }
+        }
+        c := colon or {
+            continue;
+        };
+        if eq_ci_buf(data, line_start, c, b"content-length") {
+            v_start := c + 1;
+            for v_start < line_end && (data[v_start] == b' ' || data[v_start] == b'\t') {
+                v_start = v_start + 1;
+            }
+            val: usize = 0;
+            for k in v_start..line_end {
+                d := num.digit_value(data[k]) or {
+                    return 0;
+                };
+                val = val * 10 + @cast(usize, d);
+            }
+            return val;
+        }
+    }
+    return 0;
+}
+
+fun check_pong(data: &VecBuffer[u8], head_end: usize, need: usize) -> bool {
+    if need - head_end != 4 {
+        return false;
+    }
+    return data[head_end] == b'p' && data[head_end + 1] == b'o' && data[head_end + 2] == b'n' && data[head_end + 3] == b'g';
+}
+
+// Pre-allocated client roundtrip: performs zero allocations during the call.
+fun ping_ka(conn: &TcpStream, buf: &!VecBuffer[u8]) -> bool {
+    vec.clear(buf);
+    net.write_all(conn, b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n") or (e) {
+        return false;
+    };
+    head_end: usize = 0;
+    for true {
+        if found := find_head_end(buf) {
+            head_end = found;
+            break;
+        }
+        n := net.read(conn, buf) or (e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    body_len := parse_cl(buf, head_end);
+    need := head_end + body_len;
+    for buf.len < need {
+        n := net.read(conn, buf) or (e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    return body_len == 4 && check_pong(buf, head_end, need);
+}
+
+fun main() {
+    r := http.router_new();
+    http.get(&!r, b"/ping") |_req, res| {
+        http.res_text(res, b"pong")?;
+    }
+    or (e) {
+        return;
+    };
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.max_requests = 1;
+    cfg.max_keepalive_requests = 50;
+    srv := http.bind(cfg) or (e) {
+        _a := assert_true(b"bind", false);
+        return;
+    };
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    sh := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv = srv,
+            router = &r,
+        },
+        run_server
+    ) or (e) {
+        _a := assert_true(b"spawn", false);
+        return;
+    };
+    conn := net.connect(b"127.0.0.1", port) or (e) {
+        _j := thread.join_scoped(sh) or (p) {
+            return;
+        };
+        _a := assert_true(b"connect", false);
+        return;
+    };
+    buf := vec.with_cap[u8](4096) or (e) {
+        net.close_stream(conn);
+        _j := thread.join_scoped(sh) or (p) {
+            return;
+        };
+        return;
+    };
+    // Warmup request: worker startup buffers are initialized before measuring.
+    if !ping_ka(&conn, &!buf) {
+        net.close_stream(conn);
+        _j := thread.join_scoped(sh) or (p) {
+            return;
+        };
+        _a := assert_true(b"warmup ping", false);
+        return;
+    }
+    // Steady-state measurement: 10 keep-alive requests must do 0 heap and 0 arena allocs.
+    mem.set_hook(steady_hook);
+    for _i in 0..10 {
+        if !ping_ka(&conn, &!buf) {
+            mem.clear_hook();
+            net.close_stream(conn);
+            _j := thread.join_scoped(sh) or (p) {
+                return;
+            };
+            _a := assert_true(b"steady ping", false);
+            return;
+        }
+    }
+    mem.clear_hook();
+    net.close_stream(conn);
+    srv_ok := thread.join_scoped(sh) or (p) {
+        _a := assert_true(b"join panic", false);
+        return;
+    };
+    if !assert_true(b"srv ok", srv_ok) {
+        return;
+    }
+    io.println("ok") or (e) {
+        return;
+    };
+}

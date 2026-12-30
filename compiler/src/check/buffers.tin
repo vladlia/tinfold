@@ -1,0 +1,597 @@
+import operand_order "check/operand_order"
+import identity "check/identity"
+import scopes "check/scopes"
+// Heap and buffer operations and indexed writes.
+import _lowering "check/lowering"
+import chunked "std/chunked"
+import bytes "std/bytes"
+import callscope "check/callscope"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import ctype "check/properties"
+import checkslots "check/slots"
+import avail "check/availability"
+import checklookup "check/lookup"
+import closures "check/closure"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import placeemit "check/place_emit"
+import coerce "check/coerce"
+import callvalues "check/callvalues"
+import system "check/system"
+import defaults "check/defaults"
+import addresses "check/addresses"
+import slicing "check/slicing"
+
+pub fun lower_heap_alloc[L: Lowering](c: &!Checker, call: CallExpr, arity: usize, init_len: usize, expected: ?TypeId) -> TypedPlace ! Fail {
+    if call.targs_len != 1 {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityTypeArgs, call.span, call.callee, 1, call.targs_len)
+        );
+    }
+    system.check_builtin_arity(c, call, arity)?;
+    elem_ty := Lowering.value_type[L](c, c.type_refs[call.targs_start])?;
+    coerce.forbid_scope_type(c, elem_ty, call.span)?;
+    cap_val := Lowering.expression[L](c, c.arg_ids[call.args_start], mir.prim(TypeKind.Usize))?;
+    buf_ty := typeintern.scoped_buffer(c, elem_ty, Backing.Heap);
+    alloc_err := TypeId {
+        kind = TypeKind.Error,
+        id = 0,
+    };
+    res_ty := typeintern.intern_result(c, buf_ty, alloc_err);
+    rdef := c.result_defs[res_ty.id];
+    dst := checkslots.alloc_slot(c, res_ty);
+    c.cur_span = call.span;
+    _hr := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.HeapReserve,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = cap_val.place.offset,
+            rhs_off = typeintern.type_width(c, elem_ty),
+            imm = rdef.payload_offset,
+            callee = init_len,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    defaults.init_buffer(c, init_len != 0, elem_ty, dst.offset + rdef.payload_offset, call.span)?;
+    result := TypedPlace {
+        place = dst,
+        ty = res_ty,
+    };
+    return coerce.wrap_if_needed(c, result, expected, call.span);
+}
+
+// Allocate a buffer in the selected scope.
+pub fun lower_buf_alloc[L: Lowering](c: &!Checker, call: CallExpr, r: BuiltinRow, expected: ?TypeId) -> TypedPlace ! Fail {
+    if call.targs_len != 1 {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityTypeArgs, call.span, call.callee, 1, call.targs_len)
+        );
+    }
+    dest := callscope.destination(c, call.args_start, call.args_len);
+    positional_len := callscope.positional_len(call.args_len, dest);
+    if positional_len != r.arity {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityBuiltin, call.span, call.callee, r.arity, positional_len)
+        );
+    }
+    elem_ty := Lowering.value_type[L](c, c.type_refs[call.targs_start])?;
+    coerce.forbid_scope_type(c, elem_ty, call.span)?;
+    cap_val := Lowering.expression[L](c, c.arg_ids[call.args_start], mir.prim(TypeKind.Usize))?;
+    target := callvalues.result_arena_for_call(c, dest, true, call.span)?;
+    buf_ty := typeintern.scoped_buffer(c, elem_ty, scopes.allocation(target));
+    alloc_err := TypeId {
+        kind = TypeKind.Error,
+        id = 0,
+    };
+    res_ty := typeintern.intern_result(c, buf_ty, alloc_err);
+    rdef := c.result_defs[res_ty.id];
+    dst := checkslots.alloc_slot(c, res_ty);
+    flags: usize = 0;
+    if r.op != Builtin.BufReserve {
+        flags = mir.buffer_alloc_flag();
+    }
+    if target.is_heap {
+        flags = flags | mir.buffer_heap_flag();
+    } else {
+        flags = flags | system.arena_pointer_flag(target);
+    }
+    c.cur_span = call.span;
+    identity.record(
+        c,
+        dst.offset + rdef.payload_offset,
+        0,
+        identity.allocator(target.is_heap, target.place.offset),
+        call.span
+    );
+    identity.record(c, dst.offset + rdef.payload_offset, identity.empty_buffer_key(), 1, call.span);
+    _br := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.BufReserve,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = cap_val.place.offset,
+            rhs_off = typeintern.type_width(c, elem_ty),
+            imm = rdef.payload_offset,
+            callee = flags,
+            args_start = target.place.offset,
+            args_len = typeintern.type_align(c, elem_ty),
+        }
+    );
+    // Raw map/set slots become live only after @slot_init.
+    defaults.init_buffer(c, r.op == Builtin.BufAlloc, elem_ty, dst.offset + rdef.payload_offset, call.span)?;
+    result := TypedPlace {
+        place = dst,
+        ty = res_ty,
+    };
+    return coerce.wrap_if_needed(c, result, expected, call.span);
+}
+
+pub fun lower_buf_reserve_like[L: Lowering](c: &!Checker, call: CallExpr, arity: usize, expected: ?TypeId) -> TypedPlace ! Fail {
+    if call.targs_len != 1 {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityTypeArgs, call.span, call.callee, 1, call.targs_len)
+        );
+    }
+    system.check_builtin_arity(c, call, arity)?;
+    elem := Lowering.value_type[L](c, c.type_refs[call.targs_start])?;
+    coerce.forbid_scope_type(c, elem, call.span)?;
+    buf := typeintern.intern_buffer(c, elem);
+    source := Lowering.expression[L](c, c.arg_ids[call.args_start], typeintern.intern_mut_ref(c, buf))?;
+    cap := Lowering.expression[L](c, c.arg_ids[call.args_start + 1], mir.prim(TypeKind.Usize))?;
+    res := typeintern.intern_result(
+        c,
+        c.mut_refs[source.ty.id],
+        TypeId {
+            kind = TypeKind.Error,
+            id = 0,
+        }
+    );
+    dst := checkslots.alloc_slot(c, res);
+    c.cur_span = call.span;
+    identity.reserve_like(c, dst.offset + c.result_defs[res.id].payload_offset, source.place.offset, call.span);
+    _reserve := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.BufReserve,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = cap.place.offset,
+            rhs_off = typeintern.type_width(c, elem),
+            imm = c.result_defs[res.id].payload_offset,
+            callee = mir.reserve_like_flag(),
+            args_start = source.place.offset,
+            args_len = typeintern.type_align(c, elem),
+        }
+    );
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = res,
+        },
+        expected,
+        call.span
+    );
+}
+
+pub fun lower_buf_special_call[L: Lowering](c: &!Checker, qc: QualCallExpr, mname: &Slice[u8], expected: ?TypeId) -> ?TypedPlace ! Fail {
+    grow := bytes.same[u8](mname, c.t.names.buf_grow);
+    if !grow && !bytes.same[u8](mname, c.t.names.buf_release) {
+        return none;
+    }
+    call := system.without_call_scope(
+        c,
+        CallExpr {
+            callee = qc.member,
+            targs_start = qc.targs_start,
+            targs_len = qc.targs_len,
+            args_start = qc.args_start,
+            args_len = qc.args_len,
+            span = qc.span,
+        }
+    )?;
+    if grow {
+        system.check_builtin_arity(c, call, 2)?;
+        return lower_heap_grow[L](c, call, false, expected)?;
+    }
+    system.check_builtin_arity(c, call, 1)?;
+    lower_heap_free[L](c, call, true, true)?;
+    return TypedPlace {
+        place = MirPlace {
+            offset = 0,
+            width = 0,
+            is_ptr = false,
+        },
+        ty = mir.prim(TypeKind.Void),
+    };
+}
+
+// `@buf_empty[T]()<dest> -> VecBuffer[T]`: infallible zero-capacity buffer.
+pub fun lower_buf_empty[L: Lowering](c: &!Checker, call: CallExpr, arity: usize, expected: ?TypeId) -> TypedPlace ! Fail {
+    if call.targs_len != 1 {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityTypeArgs, call.span, call.callee, 1, call.targs_len)
+        );
+    }
+    dest := callscope.destination(c, call.args_start, call.args_len);
+    positional_len := callscope.positional_len(call.args_len, dest);
+    if positional_len != arity {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityBuiltin, call.span, call.callee, arity, positional_len)
+        );
+    }
+    elem_ty := Lowering.value_type[L](c, c.type_refs[call.targs_start])?;
+    coerce.forbid_scope_type(c, elem_ty, call.span)?;
+    target := callvalues.result_arena_for_call(c, dest, true, call.span)?;
+    buf_ty := typeintern.scoped_buffer(c, elem_ty, scopes.allocation(target));
+    dst := checkslots.alloc_slot(c, buf_ty);
+    flags: usize = 0;
+    if target.is_heap {
+        flags = mir.buffer_heap_flag();
+    } else {
+        flags = system.arena_pointer_flag(target);
+    }
+    c.cur_span = call.span;
+    identity.record(c, dst.offset, 0, identity.allocator(target.is_heap, target.place.offset), call.span);
+    identity.record(c, dst.offset, identity.empty_buffer_key(), 1, call.span);
+    _be := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.BufEmpty,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = 0,
+            rhs_off = 0,
+            imm = 0,
+            callee = flags,
+            args_start = target.place.offset,
+            args_len = 0,
+        }
+    );
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = buf_ty,
+        },
+        expected,
+        call.span
+    );
+}
+
+pub fun lower_heap_free[L: Lowering](c: &!Checker, call: CallExpr, reject_linear_elem: bool, check_empty: bool) -> void ! Fail {
+    buf := Lowering.expression[L](c, c.arg_ids[call.args_start], none)?;
+    if buf.ty.kind != TypeKind.Buffer {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"an owned buffer", buf.ty));
+    }
+    elem_ty := c.buffers[buf.ty.id];
+    c.cur_span = call.span;
+    if check_empty && ctype.is_linear(c, elem_ty) {
+        if reject_linear_elem {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ReleaseLinearElem, call.span, elem_ty));
+        }
+        _ce := checkslots.emit_inst(
+            c,
+            MirInst {
+                op = MirOp.CheckEmpty,
+                bin_op = BinOp.Add,
+                dst_off = 0,
+                dst_width = 0,
+                lhs_off = buf.place.offset,
+                rhs_off = 0,
+                imm = 0,
+                callee = 0,
+                args_start = 0,
+                args_len = 0,
+            }
+        );
+    }
+    _hf := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.HeapFree,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = 0,
+            lhs_off = buf.place.offset,
+            rhs_off = 0,
+            imm = typeintern.type_width(c, elem_ty),
+            callee = 1,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+}
+
+// These in-place operations cannot replace a local buffer's allocator.
+fun lower_in_place_buffer[L: Lowering](c: &!Checker, arg: usize) -> TypedPlace ! Fail {
+    match chunked.at[Expr](c.exprs, arg) {
+        BorrowMut(name) -> {
+            if idx := checklookup.find_local(c, name) {
+                owner := c.locals[idx];
+                if owner.ty.kind == TypeKind.Buffer {
+                    avail.check_initialized(c, &owner, name)?;
+                    c.cur_span = name;
+                    ptr := placeemit.alloc_ptr_slot(c);
+                    placeemit.emit_addr_of_flagged(c, ptr.offset, owner.place.offset, true, 1);
+                    return TypedPlace {
+                        place = ptr,
+                        ty = typeintern.intern_mut_ref(c, owner.ty),
+                    };
+                }
+            }
+        }
+        _ -> {}
+    }
+    return Lowering.expression[L](c, arg, none);
+}
+
+// `heap_grow(buf: &!VecBuffer[T], cap: usize) -> void ! AllocErr`
+pub fun lower_heap_grow[L: Lowering](c: &!Checker, call: CallExpr, raw: bool, expected: ?TypeId) -> TypedPlace ! Fail {
+    ptr := lower_in_place_buffer[L](c, c.arg_ids[call.args_start])?;
+    if ptr.ty.kind != TypeKind.MutRef || c.mut_refs[ptr.ty.id].kind != TypeKind.Buffer {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"`&!VecBuffer[T]`", ptr.ty));
+    }
+    elem_ty := c.buffers[c.mut_refs[ptr.ty.id].id];
+    cap := Lowering.expression[L](c, c.arg_ids[call.args_start + 1], mir.prim(TypeKind.Usize))?;
+    alloc_err := TypeId {
+        kind = TypeKind.Error,
+        id = 0,
+    };
+    res_ty := typeintern.intern_result(c, mir.prim(TypeKind.Void), alloc_err);
+    dst := checkslots.alloc_slot(c, res_ty);
+    c.cur_span = call.span;
+    mode: usize = 0;
+    if raw {
+        mode = 1;
+    }
+    _hg := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.HeapGrow,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = ptr.place.offset,
+            rhs_off = cap.place.offset,
+            imm = typeintern.type_width(c, elem_ty),
+            callee = mode,
+            args_start = 0,
+            args_len = typeintern.type_align(c, elem_ty),
+        }
+    );
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = res_ty,
+        },
+        expected,
+        call.span
+    );
+}
+
+// `pop(buf: &!VecBuffer[T]) -> ?T`
+pub fun lower_pop[L: Lowering](c: &!Checker, call: CallExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    ptr := Lowering.expression[L](c, c.arg_ids[call.args_start], none)?;
+    if ptr.ty.kind != TypeKind.MutRef || c.mut_refs[ptr.ty.id].kind != TypeKind.Buffer {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"`&!VecBuffer[T]`", ptr.ty));
+    }
+    elem_ty := c.buffers[c.mut_refs[ptr.ty.id].id];
+    opt_ty := typeintern.intern_optional(c, elem_ty);
+    dst := checkslots.alloc_slot(c, opt_ty);
+    _hp := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.HeapPop,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = typeintern.type_width(c, elem_ty),
+            lhs_off = ptr.place.offset,
+            rhs_off = 0,
+            imm = typeintern.opt_layout(c, opt_ty).payload_offset,
+            callee = 0,
+            args_start = 0,
+            args_len = c.optional_layouts[opt_ty.id].index,
+        }
+    );
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = opt_ty,
+        },
+        expected,
+        call.span
+    );
+}
+
+pub fun lower_buf_clear[L: Lowering](c: &!Checker, call: CallExpr) -> void ! Fail {
+    ptr := Lowering.expression[L](c, c.arg_ids[call.args_start], none)?;
+    if ptr.ty.kind != TypeKind.MutRef || c.mut_refs[ptr.ty.id].kind != TypeKind.Buffer {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"`&!VecBuffer[T]`", ptr.ty));
+    }
+    elem_ty := c.buffers[c.mut_refs[ptr.ty.id].id];
+    if ctype.is_move_only(c, elem_ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ElemClear, call.span, elem_ty));
+    }
+    inst := checkslots.bare_inst(MirOp.BufClear, 0, 0);
+    inst.lhs_off = ptr.place.offset;
+    c.cur_span = call.span;
+    _bc := checkslots.emit_inst(c, inst);
+}
+
+pub fun lower_push_within_cap[L: Lowering](c: &!Checker, call: CallExpr) -> void ! Fail {
+    ptr := lower_in_place_buffer[L](c, c.arg_ids[call.args_start])?;
+    if ptr.ty.kind != TypeKind.MutRef || c.mut_refs[ptr.ty.id].kind != TypeKind.Buffer {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"`&!VecBuffer[T]`", ptr.ty));
+    }
+    elem_ty := c.buffers[c.mut_refs[ptr.ty.id].id];
+    val := Lowering.expression[L](c, c.arg_ids[call.args_start + 1], elem_ty)?;
+    identity.check_insert(c, ptr.place, val.place, call.span)?;
+    c.cur_span = call.span;
+    _hp := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.HeapPush,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = val.place.width,
+            lhs_off = ptr.place.offset,
+            rhs_off = val.place.offset,
+            imm = 0,
+            callee = 0,
+            args_start = checkslots.store_mark(c, elem_ty),
+            args_len = 0,
+        }
+    );
+}
+
+pub fun lower_extend_within_cap[L: Lowering](c: &!Checker, call: CallExpr) -> void ! Fail {
+    ptr := Lowering.expression[L](c, c.arg_ids[call.args_start], none)?;
+    if ptr.ty.kind != TypeKind.MutRef || c.mut_refs[ptr.ty.id].kind != TypeKind.Buffer {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"`&!VecBuffer[T]`", ptr.ty));
+    }
+    elem_ty := c.buffers[c.mut_refs[ptr.ty.id].id];
+    if ctype.is_move_only(c, elem_ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ElemMove, call.span, elem_ty));
+    }
+    slice_ty := typeintern.intern_slice(c, elem_ty);
+    src := Lowering.expression[L](c, c.arg_ids[call.args_start + 1], slice_ty)?;
+    if !mir.same_type(src.ty, slice_ty) {
+        return diag.fail(c.pending, checkdiag.mismatch(c, call.span, slice_ty, src.ty));
+    }
+    copy_flag: usize = 0;
+    if !checkslots.type_has_borrow(c, elem_ty) {
+        copy_flag = mir.copy_without_borrows();
+    }
+    c.cur_span = call.span;
+    _he := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.HeapExtend,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = typeintern.type_width(c, elem_ty),
+            lhs_off = ptr.place.offset,
+            rhs_off = src.place.offset,
+            imm = copy_flag,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+}
+
+// A local buffer named directly as an index target: assigning into it
+// doesn't move it.
+fun local_buffer(c: &!Checker, expr_id: usize) -> ?usize {
+    if chunked.at[Expr](c.exprs, expr_id) is Var(name) {
+        idx := checklookup.find_local(c, name)?;
+        if c.locals[idx].ty.kind == TypeKind.Buffer {
+            return idx;
+        }
+    }
+    return none;
+}
+
+pub fun lower_index_assign_stmt[L: Lowering](c: &!Checker, stmt: IndexAssignStmt) -> void ! Fail {
+    if lidx := local_buffer(c, stmt.target) {
+        slot := c.locals[lidx];
+        avail.check_initialized(c, &slot, stmt.span)?;
+        elem := c.buffers[slot.ty.id];
+        return store_indexed[L](c, stmt, placeemit.emit_place_slice(c, slot.place.offset, elem, true), elem);
+    }
+    match chunked.at[Expr](c.exprs, stmt.target) {
+        Var(vname) -> {
+            if idx := checklookup.find_local(c, vname) {
+                slot := c.locals[idx];
+                if slot.ty.kind == TypeKind.Array {
+                    closures.check_writable(c, idx, vname)?;
+                    avail.check_initialized(c, &slot, stmt.span)?;
+                    adef := c.array_defs[slot.ty.id];
+                    return store_indexed[L](
+                        c,
+                        stmt,
+                        addresses.emit_array_slice(c, slot.place.offset, adef, true),
+                        adef.elem
+                    );
+                }
+            }
+        }
+        _ -> {}
+    }
+    if view := slicing.field_elements[L](c, stmt.target, stmt.span)? {
+        return store_indexed[L](c, stmt, view.place, c.slices[view.ty.id]);
+    }
+    target := Lowering.expression[L](c, stmt.target, none)?;
+    if target.ty.kind == TypeKind.MutSlice {
+        return store_indexed[L](c, stmt, target.place, c.slices[target.ty.id]);
+    }
+    if target.ty.kind == TypeKind.MutRef {
+        inner := c.mut_refs[target.ty.id];
+        if inner.kind == TypeKind.Array {
+            adef := c.array_defs[inner.id];
+            view := addresses.emit_array_ptr_slice(c, target.place.offset, adef, true);
+            return store_indexed[L](c, stmt, view, adef.elem);
+        }
+        if inner.kind == TypeKind.Buffer {
+            elem := c.buffers[inner.id];
+            pa := PlaceAddr {
+                in_frame = false,
+                off = target.place.offset,
+                ty = inner,
+                projection = none,
+                via_shared = false,
+            };
+            view := addresses.place_buffer_slice(c, pa, typeintern.intern_mut_slice(c, elem));
+            return store_indexed[L](c, stmt, view.place, elem);
+        }
+    }
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.IndexMutInvalid, stmt.span, target.ty));
+}
+
+fun store_indexed[L: Lowering](c: &!Checker, stmt: IndexAssignStmt, slice_place: MirPlace, elem_ty: TypeId) -> void ! Fail {
+    if elem_ty.kind == TypeKind.Str {
+        return diag.fail(c.pending, diag.at(DiagCode.StrIndexDisallowed, stmt.span));
+    }
+    if ctype.is_linear(c, elem_ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ElemOverwrite, stmt.span, elem_ty));
+    }
+    view := operand_order.keep_view(c, slice_place, elem_ty, true, stmt.index);
+    view = operand_order.keep_view(c, view, elem_ty, true, stmt.expr);
+    idx := Lowering.expression[L](c, stmt.index, mir.prim(TypeKind.Usize))?;
+    idx = operand_order.keep(c, idx, stmt.expr);
+    val := Lowering.expression[L](c, stmt.expr, elem_ty)?;
+    c.cur_span = stmt.span;
+    _ss := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.SliceStore,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = val.place.width,
+            lhs_off = view.offset,
+            rhs_off = idx.place.offset,
+            imm = ctype.payload_replacement(c, elem_ty),
+            callee = val.place.offset,
+            args_start = checkslots.store_mark(c, elem_ty),
+            args_len = 0,
+        }
+    );
+}

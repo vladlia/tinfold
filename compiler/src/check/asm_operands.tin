@@ -1,0 +1,308 @@
+// Register resolution, operand fitting, and read/write tracking for `asm` blocks
+// (docs/ASSEMBLY.md).
+import asmnames "check/asm_names"
+import asmtables "tables/assembly"
+import asmwrites "check/asm_writes"
+import bytes "std/bytes"
+import checkslots "check/slots"
+import diag "diagnostics/diagnostic"
+
+pub fun is_condition(b: &AsmBlock, name: &Slice[u8]) -> bool {
+    if b.target != Target.MacosArm64 {
+        return false;
+    }
+    names := asmtables.conditions();
+    for i in 0..names.len {
+        if bytes.same[u8](names[i], name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A parameter, output, register, vector alias or label from the block's names, else a condition.
+pub fun resolve_raw(c: &!Checker, b: &AsmBlock, span: Span) -> AsmName {
+    name := checkslots.span_text(c, span);
+    found := asmnames.lookup(c, b, name);
+    if found.kind != AsmNameKind.Unknown {
+        return found;
+    }
+    if is_condition(b, name) {
+        return AsmName {
+            kind = AsmNameKind.Condition,
+            index = 0,
+        };
+    }
+    return AsmName {
+        kind = AsmNameKind.Unknown,
+        index = 0,
+    };
+}
+
+pub fun resolve(c: &!Checker, b: &AsmBlock, span: Span) -> AsmName {
+    found := resolve_raw(c, b, span);
+    if found.kind is VecAlias | VecAliasD {
+        return AsmName {
+            kind = AsmNameKind.Register,
+            index = found.index,
+        };
+    }
+    return found;
+}
+
+fun resolve_piece_raw(c: &!Checker, b: &AsmBlock, piece: AsmPiece) -> AsmName {
+    if piece.kind == AsmPieceKind.Vector {
+        base := Span {
+            start = piece.span.start,
+            end = piece.span.start + (piece.value >> 3),
+        };
+        return resolve_raw(c, b, base);
+    }
+    return resolve_raw(c, b, piece.span);
+}
+
+pub fun resolve_piece(c: &!Checker, b: &AsmBlock, piece: AsmPiece) -> AsmName {
+    found := resolve_piece_raw(c, b, piece);
+    if found.kind is VecAlias | VecAliasD {
+        return AsmName {
+            kind = AsmNameKind.Register,
+            index = found.index,
+        };
+    }
+    return found;
+}
+
+pub fun is_register(c: &!Checker, b: &AsmBlock, piece: AsmPiece) -> bool {
+    if piece.kind == AsmPieceKind.Length {
+        return true;
+    }
+    if piece.kind != AsmPieceKind.Name && piece.kind != AsmPieceKind.Index {
+        return false;
+    }
+    raw := resolve_raw(c, b, piece.span);
+    if raw.kind == AsmNameKind.Register {
+        return !asmtables.registers()[raw.index].is_vec;
+    }
+    return raw.kind is Param | Output;
+}
+
+// A 32-bit GP operand on x86-64: a parameter/output (`:k` view) or `eax`..`r15d` alias.
+pub fun gp32_fits(c: &!Checker, b: &AsmBlock, piece: AsmPiece) -> bool {
+    if piece.kind == AsmPieceKind.Length {
+        return true;
+    }
+    if piece.kind != AsmPieceKind.Name {
+        return false;
+    }
+    raw := resolve_raw(c, b, piece.span);
+    if raw.kind == AsmNameKind.VecAlias {
+        return !asmtables.registers()[raw.index].is_vec;
+    }
+    return raw.kind is Param | Output;
+}
+
+fun is_vec_name(c: &!Checker, b: &AsmBlock, piece: AsmPiece) -> bool {
+    found := resolve_piece_raw(c, b, piece);
+    return found.kind == AsmNameKind.Register && asmtables.registers()[found.index].is_vec;
+}
+
+pub fun is_vec_code(code: u8) -> bool {
+    if code is b'q' | b'Q' | b'v' | b'F' | b'G' | b'b' | b'B' | b'f' {
+        return true;
+    }
+    if code is b'x' | b'X' | b'z' | b'0' | b'y' | b'Y' {
+        return true;
+    }
+    return code is b's' | b'S' | b't' | b'd' | b'D' | b'e' | b'h' | b'P' | b'j' | b'J' | b'k' | b'K' | b'o';
+}
+
+fun x64_vec_fits(c: &!Checker, b: &AsmBlock, code: u8, piece: AsmPiece) -> bool {
+    if piece.kind != AsmPieceKind.Name {
+        return false;
+    }
+    raw := resolve_raw(c, b, piece.span);
+    if code == b'0' {
+        return raw.kind == AsmNameKind.Register && raw.index == b.first_vec && is_vec_name(c, b, piece);
+    }
+    if code is b'x' | b'X' | b'z' {
+        return raw.kind == AsmNameKind.Register && is_vec_name(c, b, piece);
+    }
+    return raw.kind == AsmNameKind.VecAlias && asmtables.registers()[raw.index].is_vec;
+}
+
+pub fun vec_fits(c: &!Checker, b: &AsmBlock, code: u8, piece: AsmPiece) -> bool {
+    if code is b'q' | b'Q' | b'v' {
+        return piece.kind == AsmPieceKind.Name && resolve_raw(c, b, piece.span).kind == AsmNameKind.VecAlias;
+    }
+    if code is b'F' | b'G' {
+        return piece.kind == AsmPieceKind.Name && resolve_raw(c, b, piece.span).kind == AsmNameKind.VecAliasD;
+    }
+    if code is b'x' | b'X' | b'z' | b'0' | b'y' | b'Y' {
+        return x64_vec_fits(c, b, code, piece);
+    }
+    if piece.kind != AsmPieceKind.Vector || !is_vec_name(c, b, piece) {
+        return false;
+    }
+    arr := piece.value & 7;
+    if code is b'b' | b'B' | b'f' {
+        return arr == asmtables.ARR_16B;
+    }
+    if code is b's' | b'S' | b't' {
+        return arr == asmtables.ARR_4S;
+    }
+    if code == b'h' {
+        return arr == asmtables.ARR_1Q;
+    }
+    if code == b'P' {
+        return arr == asmtables.ARR_1D;
+    }
+    if code is b'j' | b'J' | b'k' {
+        return arr == asmtables.ARR_8H;
+    }
+    if code is b'K' | b'o' {
+        return arr == asmtables.ARR_8B;
+    }
+    return arr == asmtables.ARR_2D;
+}
+
+pub fun is_write_code(code: u8) -> bool {
+    if code is b'w' | b'u' | b'W' | b'U' | b'q' | b'v' | b'G' | b'b' | b'f' {
+        return true;
+    }
+    return code is b's' | b't' | b'd' | b'e' | b'h' | b'j' | b'k' | b'o' | b'x' | b'z' | b'y';
+}
+
+pub fun is_read_code(code: u8) -> bool {
+    if code is b'r' | b'u' | b'n' | b'p' | b'R' | b'U' | b'N' | b'Q' | b'v' {
+        return true;
+    }
+    if code is b'F' | b'B' | b'f' | b'S' | b't' | b'D' | b'e' | b'P' {
+        return true;
+    }
+    return code is b'J' | b'k' | b'K' | b'X' | b'z' | b'0' | b'Y';
+}
+
+pub fun mark_vec_wide(c: &!Checker, b: &!AsmBlock, code: u8, piece: AsmPiece) {
+    if code is b'y' | b'Y' {
+        found := resolve_piece(c, b, piece);
+        if found.kind == AsmNameKind.Register {
+            b.vec_wide_used = b.vec_wide_used | asmwrites.bit(found.index - b.first_vec);
+        }
+    }
+}
+
+// A register that reads as zero, which can't be written or stand for the stack pointer.
+pub fun is_zero(c: &!Checker, b: &AsmBlock, piece: AsmPiece) -> bool {
+    if piece.kind != AsmPieceKind.Name && piece.kind != AsmPieceKind.Index {
+        return false;
+    }
+    name := resolve(c, b, piece.span);
+    return name.kind == AsmNameKind.Register && asmtables.registers()[name.index].is_zero;
+}
+
+pub fun same_register(c: &!Checker, b: &AsmBlock, x: AsmPiece, y: AsmPiece) -> bool {
+    if (x.kind == AsmPieceKind.Length) != (y.kind == AsmPieceKind.Length) {
+        return false;
+    }
+    p := resolve_piece(c, b, x);
+    q := resolve_piece(c, b, y);
+    return p.kind == q.kind && p.index == q.index;
+}
+
+// `xor r, r` on x86-64 zeroes `r` without reading its prior value (hardware zero-idiom).
+pub fun is_xor_self(c: &!Checker, b: &AsmBlock, mnemonic: &Slice[u8], op0: AsmPiece, op1: AsmPiece) -> bool {
+    if b.target != Target.LinuxX64 || !bytes.same[u8](mnemonic, b"xor") {
+        return false;
+    }
+    if !(op0.kind is Name | Length) || !(op1.kind is Name | Length) {
+        return false;
+    }
+    return (is_register(c, b, op0) || gp32_fits(c, b, op0)) && same_register(c, b, op0, op1);
+}
+
+pub fun read(c: &!Checker, b: &!AsmBlock, span: Span) -> void ! Fail {
+    return read_name(c, b, resolve(c, b, span), span, false);
+}
+
+pub fun read_piece(c: &!Checker, b: &!AsmBlock, piece: AsmPiece, full_ymm: bool) -> void ! Fail {
+    return read_name(c, b, resolve_piece(c, b, piece), piece.span, full_ymm);
+}
+
+fun read_name(c: &!Checker, b: &!AsmBlock, name: AsmName, span: Span, full_ymm: bool) -> void ! Fail {
+    ready := true;
+    if name.kind == AsmNameKind.Output {
+        ready = b.written & asmwrites.bit(name.index) != 0;
+    }
+    if name.kind == AsmNameKind.Register {
+        row := asmtables.registers()[name.index];
+        use_register(b, name.index, row.counts, row.is_vec);
+        if row.is_vec {
+            v := name.index - b.first_vec;
+            ready = b.vec_written & asmwrites.bit(v) != 0;
+            if full_ymm {
+                ready = ready && b.vec_written & asmwrites.bit(32 + v) != 0;
+            }
+        } else {
+            ready = row.readable || b.registers_written & asmwrites.bit(name.index) != 0;
+        }
+    }
+    if !ready {
+        return diag.fail(c.pending, diag.named(DiagCode.AsmReadBeforeWrite, span));
+    }
+}
+
+fun use_register(b: &!AsmBlock, index: usize, counts: bool, is_vec: bool) {
+    if is_vec {
+        b.vec_used = b.vec_used | asmwrites.bit(index - b.first_vec);
+    } else if counts {
+        b.registers_used = b.registers_used | asmwrites.bit(index);
+    }
+}
+
+pub fun write(b: &!AsmBlock, name: AsmName, writes_ymm: bool) {
+    if name.kind == AsmNameKind.Param {
+        b.params_written = true;
+    }
+    if name.kind == AsmNameKind.Output {
+        b.written = b.written | asmwrites.bit(name.index);
+    }
+    if name.kind == AsmNameKind.Register {
+        row := asmtables.registers()[name.index];
+        use_register(b, name.index, row.counts, row.is_vec);
+        if row.is_vec {
+            v := name.index - b.first_vec;
+            b.vec_written = b.vec_written | asmwrites.bit(v);
+            if writes_ymm {
+                b.vec_written = b.vec_written | asmwrites.bit(32 + v);
+            }
+        } else {
+            b.registers_written = b.registers_written | asmwrites.bit(name.index);
+        }
+    }
+}
+
+// Implicit registers an instruction reads before writing its outputs (e.g. `rdx` for `mulx`/`mul`).
+pub fun implicit_reads(c: &!Checker, b: &!AsmBlock, f: AsmForm, span: Span) -> void ! Fail {
+    registers := asmtables.registers();
+    for i in 0..registers.len {
+        row := registers[i];
+        if row.target == b.target && row.bit & f.reads_also != 0 {
+            use_register(b, i, true, false);
+            if b.registers_written & asmwrites.bit(i) == 0 {
+                return diag.fail(c.pending, diag.named(DiagCode.AsmReadBeforeWrite, span));
+            }
+        }
+    }
+}
+
+// Implicit registers an instruction writes (e.g. `rax` and `rdx` for `mul`).
+pub fun implicit_writes(b: &!AsmBlock, f: AsmForm) {
+    registers := asmtables.registers();
+    for i in 0..registers.len {
+        row := registers[i];
+        if row.target == b.target && row.bit & f.writes_also != 0 {
+            use_register(b, i, true, false);
+            b.registers_written = b.registers_written | asmwrites.bit(i);
+        }
+    }
+}

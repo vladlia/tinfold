@@ -1,0 +1,296 @@
+// Traverse dependencies from heads to inputs. Tarjan then emits each
+// component after all its dependencies, so no separate DAG sort is needed.
+// Adjacency lists use one-based edge indices, reserving zero for the end.
+import names "syntax/flow_check_names"
+import diag "diagnostics/diagnostic"
+import fmt "std/fmt"
+import vec "std/vec"
+import cursor "syntax/cursor"
+
+// Each relation receives its SCC's dense dependency-first ordinal. A
+// component is recursive precisely when it has an internal edge.
+pub type FlowComponent struct {
+    id: usize;
+    recursive: bool;
+    stratum: usize;
+}
+
+type Edge struct {
+    src: usize;
+    dst: usize;
+    next: usize;
+    weight: usize;
+    head: Span;
+    cause: Span;
+    negative: bool;
+}
+
+type Node struct {
+    first: usize;
+    cursor: usize;
+    parent: usize;
+    number: usize;
+    low: usize;
+    active: bool;
+    component: usize;
+}
+
+fun vertex() -> Node {
+    return Node {
+        first = 0,
+        cursor = 0,
+        parent = 0,
+        number = 0,
+        low = 0,
+        active = false,
+        component = 0,
+    };
+}
+
+fun cause(p: &!Parser, head: FlowAtom, item: FlowBodyItem) -> Span {
+    if item.kind == FlowBodyKind.PosAtom {
+        for i in head.args_start..head.args_start + head.args_len {
+            arg := p.flow_args[i];
+            if arg.term_kind == FlowTermKind.Agg {
+                return arg.span;
+            }
+        }
+    }
+    return item.span;
+}
+
+fun link(p: &!Parser, f: FlowDecl, rule: FlowRuleDecl, nodes: &!VecBuffer[Node], edges: &!VecBuffer[Edge]) {
+    target := names.rel_index(p, f, rule.head.rel_name) or {
+        return;
+    };
+    dst := target - f.rels_start;
+    agg := names.aggregate(p, rule.head);
+    v := nodes[dst];
+    for j in rule.body_start..rule.body_start + rule.body_len {
+        item := p.flow_body[j];
+        if item.kind == FlowBodyKind.Guard {
+            continue;
+        }
+        src := names.rel_index(p, f, item.atom.rel_name) or {
+            continue;
+        };
+        negative := item.kind == FlowBodyKind.NegAtom;
+        weight: usize = 0;
+        if negative || agg {
+            weight = 1;
+        }
+        cursor.push_item[Edge](
+            p,
+            edges,
+            Edge {
+                src = src - f.rels_start,
+                dst,
+                next = v.first,
+                weight,
+                head = rule.head.rel_name,
+                cause = cause(p, rule.head, item),
+                negative,
+            }
+        );
+        v.first = edges.len;
+    }
+    nodes[dst] = v;
+}
+
+fun discover(nodes: &!VecBuffer[Node], at: usize, parent: usize, number: usize) {
+    v := nodes[at];
+    v.number = number;
+    v.low = number;
+    v.parent = parent;
+    v.cursor = v.first;
+    v.active = true;
+    nodes[at] = v;
+}
+
+fun finish(p: &!Parser, nodes: &!VecBuffer[Node], stack: &!VecBuffer[usize], order: &!VecBuffer[usize], root: usize) {
+    for stack.len > 0 {
+        at := vec.pop[usize](stack) or {
+            return;
+        };
+        v := nodes[at];
+        v.active = false;
+        v.component = root;
+        nodes[at] = v;
+        cursor.push_item[usize](p, order, at);
+        if at == root {
+            return;
+        }
+    }
+}
+
+fun lower(nodes: &!VecBuffer[Node], at: usize, candidate: usize) {
+    v := nodes[at];
+    if candidate < v.low {
+        v.low = candidate;
+        nodes[at] = v;
+    }
+}
+
+// Each vertex stores its DFS parent and the next edge to visit, avoiding
+// compiler stack growth for long chains of relations.
+fun walk(p: &!Parser, nodes: &!VecBuffer[Node], edges: &VecBuffer[Edge], root: usize, order: &!VecBuffer[usize]) {
+    stack := vec.new[usize]();
+    at := root;
+    discover(nodes, root, root, order.len + 1);
+    cursor.push_item[usize](p, &!stack, root);
+    for stack.len > 0 && !p.alloc_failed {
+        v := nodes[at];
+        if v.cursor > 0 {
+            e := edges[v.cursor - 1];
+            v.cursor = e.next;
+            nodes[at] = v;
+            child := nodes[e.src];
+            if child.number == 0 {
+                discover(nodes, e.src, at, order.len + stack.len + 1);
+                cursor.push_item[usize](p, &!stack, e.src);
+                at = e.src;
+            } else if child.active {
+                lower(nodes, at, child.number);
+            }
+        } else {
+            if v.low == v.number {
+                finish(p, nodes, &!stack, order, at);
+            }
+            lower(nodes, v.parent, v.low);
+            at = v.parent;
+        }
+    }
+}
+
+// A strict edge inside one SCC has a return path. Search backwards from
+// its input and follow parent links forwards to render the witness.
+fun witness(
+    p: &!Parser,
+    f: FlowDecl,
+    nodes: &VecBuffer[Node],
+    edges: &VecBuffer[Edge],
+    edge: Edge,
+    arena: &!VecBuffer[u8]
+) -> Span {
+    queue := vec.new[usize]();
+    parent := vec.new[usize]();
+    for i in 0..nodes.len {
+        cursor.push_item[usize](p, &!parent, nodes.len);
+    }
+    if p.alloc_failed {
+        return diag.none_span();
+    }
+    parent[edge.src] = edge.src;
+    cursor.push_item[usize](p, &!queue, edge.src);
+    pos: usize = 0;
+    for pos < queue.len && parent[edge.dst] == nodes.len {
+        at := queue[pos];
+        pos = pos + 1;
+        link := nodes[at].first;
+        for link != 0 {
+            e := edges[link - 1];
+            link = e.next;
+            if parent[e.src] == nodes.len {
+                parent[e.src] = at;
+                cursor.push_item[usize](p, &!queue, e.src);
+            }
+        }
+    }
+    start := arena.len;
+    node := edge.dst;
+    for node != edge.src && node < nodes.len {
+        name := p.flow_rels[f.rels_start + node].name;
+        fmt.push_slice[u8](arena, p.source[name.start..name.end]);
+        fmt.push_slice[u8](arena, b" -> ");
+        node = parent[node];
+    }
+    src := p.flow_rels[f.rels_start + edge.src].name;
+    fmt.push_slice[u8](arena, p.source[src.start..src.end]);
+    fmt.push_slice[u8](arena, b" -> ");
+    fmt.push_slice[u8](arena, p.source[edge.head.start..edge.head.end]);
+    return diag.range(start, arena.len);
+}
+
+type Dag struct {
+    nodes: &VecBuffer[Node];
+    edges: &VecBuffer[Edge];
+    order: &VecBuffer[usize];
+}
+
+fun rank(p: &!Parser, f: FlowDecl, g: Dag, strata: &!VecBuffer[FlowComponent], arena: &!VecBuffer[u8]) -> void ! Fail {
+    id: usize = 0;
+    for i in 0..g.order.len {
+        at := g.order[i];
+        dst := g.nodes[at].component;
+        current := strata[dst];
+        current.id = id;
+        link := g.nodes[at].first;
+        for link != 0 {
+            e := g.edges[link - 1];
+            link = e.next;
+            src := g.nodes[e.src].component;
+            if src == dst && e.weight > 0 {
+                code := DiagCode.FlowUnstratifiedAgg;
+                if e.negative {
+                    code = DiagCode.FlowUnstratified;
+                }
+                d := diag.with_sec(diag.named(code, e.head), e.cause);
+                d.t = witness(p, f, g.nodes, g.edges, e, arena);
+                return diag.fail(p.pending, d);
+            }
+            if src == dst {
+                current.recursive = true;
+            }
+            next := strata[src].stratum + e.weight;
+            if next > current.stratum {
+                current.stratum = next;
+            }
+        }
+        strata[dst] = current;
+        // Tarjan pops the root last among its members.
+        if at == dst {
+            id = id + 1;
+        }
+    }
+    for i in 0..g.nodes.len {
+        strata[i] = strata[g.nodes[i].component];
+    }
+}
+
+pub fun stratify(p: &!Parser, f: FlowDecl, strata: &!VecBuffer[FlowComponent], arena: &!VecBuffer[u8]) -> void ! Fail {
+    edges := vec.new[Edge]();
+    nodes := vec.new[Node]();
+    order := vec.new[usize]();
+    for i in 0..f.rels_len {
+        cursor.push_item[FlowComponent](
+            p,
+            strata,
+            FlowComponent {
+                id = 0,
+                recursive = false,
+                stratum = 0,
+            }
+        );
+        cursor.push_item[Node](p, &!nodes, vertex());
+    }
+    if p.alloc_failed {
+        return diag.fail(p.pending, diag.bare(DiagCode.Internal));
+    }
+    for i in f.rules_start..f.rules_start + f.rules_len {
+        link(p, f, p.flow_rules[i], &!nodes, &!edges);
+    }
+    for i in 0..nodes.len {
+        if nodes[i].number == 0 {
+            walk(p, &!nodes, &edges, i, &!order);
+        }
+    }
+    if p.alloc_failed {
+        return diag.fail(p.pending, diag.bare(DiagCode.Internal));
+    }
+    view := Dag {
+        nodes = &nodes,
+        edges = &edges,
+        order = &order,
+    };
+    rank(p, f, view, strata, arena)?;
+}

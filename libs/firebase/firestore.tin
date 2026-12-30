@@ -1,0 +1,494 @@
+// Cloud Firestore v1 REST client (sans-I/O request builders + typed value codec + response helpers).
+//
+// SECURITY NOTE: Requests authenticated with a Google Service Account OAuth2 bearer token
+// bypass Firestore Security Rules and run with IAM permissions. Route handlers MUST wrap this
+// low-level client in an application authorization layer that derives document ownership from
+// verified Firebase ID tokens or admin sessions.
+import _drop "std/drop"
+import base64 "std/base64"
+import bytes "std/bytes"
+import client "std/http/client"
+import fmt "std/fmt"
+import json "std/json"
+import mem "std/mem"
+import num "std/num"
+import time "std/time"
+import url "std/url"
+import vec "std/vec"
+
+pub const DEFAULT_BASE: &Slice[u8] = b"https://firestore.googleapis.com/v1/projects/";
+
+pub type FirestoreErr error {
+    NotFound;
+    AlreadyExists;
+    PermissionDenied;
+    Unauthenticated;
+    Aborted;
+    PreconditionFailed;
+    InvalidArgument;
+    RateLimited;
+    ServerError;
+    Malformed;
+    OutOfMemory;
+}
+
+// Prepared Firestore HTTP request. Caller MUST call `defer firestore.wipe(&!p)`.
+pub type Prepared struct {
+    method: client.Method;
+    url: VecBuffer[u8];
+    auth_value: VecBuffer[u8];
+    body: VecBuffer[u8];
+}
+
+pub fun wipe(p: &!Prepared) {
+    if vec.len[u8](&p.auth_value) > 0 {
+        mem.wipe(&!p.auth_value[..]);
+    }
+}
+
+// Populates `headers` and returns a `client.Request` borrowing from `p` and `headers`.
+pub fun request(
+    p: &Prepared,
+    headers: &![
+        client.Header;
+        2
+    ]
+) -> client.Request {
+    headers[0] = client.Header {
+        name = b"Authorization",
+        value = &p.auth_value,
+    };
+    headers[1] = client.Header {
+        name = b"Content-Type",
+        value = b"application/json",
+    };
+    req := client.request(p.method, &p.url);
+    req.headers = headers[..];
+    req.body = &p.body;
+    return req;
+}
+
+// --- Document CRUD, Queries, and Atomic Commits ---
+
+// `GET .../documents/{doc_path}`
+pub fun get_doc(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    doc_path: &Slice[u8]
+) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url(project_id)<out>?;
+    append_doc_path(&!u, doc_path)?;
+    auth_value := make_auth(access_token)<out>?;
+    return Prepared { method = client.Method.Get, url = u, auth_value, body = vec.new[u8]()<out> };
+}
+
+// `POST .../documents/{collection_path}?documentId={doc_id}`
+pub fun create_doc(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    collection_path: &Slice[u8],
+    doc_id: &Slice[u8],
+    fields_json: &Slice[u8]
+) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url(project_id)<out>?;
+    append_doc_path(&!u, collection_path)?;
+    if doc_id.len > 0 {
+        push_raw(&!u, b"?documentId=")?;
+        url.encode(&!u, doc_id) or (_e) { return FirestoreErr.OutOfMemory; };
+    }
+    auth_value := make_auth(access_token)<out>?;
+    body := wrap_fields(fields_json)<out>?;
+    return Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// `PATCH .../documents/{doc_path}` (full document overwrite)
+pub fun set_doc(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    doc_path: &Slice[u8],
+    fields_json: &Slice[u8]
+) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url(project_id)<out>?;
+    append_doc_path(&!u, doc_path)?;
+    auth_value := make_auth(access_token)<out>?;
+    body := wrap_fields(fields_json)<out>?;
+    return Prepared { method = client.Method.Patch, url = u, auth_value, body };
+}
+
+// `PATCH .../documents/{doc_path}?updateMask.fieldPaths=...`
+// Including a field path in `field_paths` while omitting it from `fields_json` deletes that field.
+// Rejects empty `field_paths` with `InvalidArgument` to prevent accidental full-document overwrites.
+pub fun patch_doc(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    doc_path: &Slice[u8],
+    fields_json: &Slice[u8],
+    field_paths: &Slice[&Slice[u8]]
+) -> Prepared<out> ! FirestoreErr {
+    if field_paths.len == 0 {
+        return FirestoreErr.InvalidArgument;
+    }
+    u := base_documents_url(project_id)<out>?;
+    append_doc_path(&!u, doc_path)?;
+    for i in 0..field_paths.len {
+        push_raw(&!u, if i == 0 { b"?updateMask.fieldPaths=" } else { b"&updateMask.fieldPaths=" })?;
+        url.encode(&!u, field_paths[i]) or (_e) { return FirestoreErr.OutOfMemory; };
+    }
+    auth_value := make_auth(access_token)<out>?;
+    body := wrap_fields(fields_json)<out>?;
+    return Prepared { method = client.Method.Patch, url = u, auth_value, body };
+}
+
+// `DELETE .../documents/{doc_path}`
+pub fun delete_doc(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    doc_path: &Slice[u8]
+) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url(project_id)<out>?;
+    append_doc_path(&!u, doc_path)?;
+    auth_value := make_auth(access_token)<out>?;
+    return Prepared { method = client.Method.Delete, url = u, auth_value, body = vec.new[u8]()<out> };
+}
+
+// `POST .../documents/{parent_path}:runQuery` (pass empty `parent_path` for root collections)
+pub fun run_query(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    parent_path: &Slice[u8],
+    structured_query_json: &Slice[u8]
+) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url(project_id)<out>?;
+    if parent_path.len > 0 {
+        append_doc_path(&!u, parent_path)?;
+    }
+    push_raw(&!u, b":runQuery")?;
+    auth_value := make_auth(access_token)<out>?;
+    body := vec.new[u8]()<out>;
+    push_raw(&!body, b"{\"structuredQuery\":")?;
+    push_raw(&!body, structured_query_json)?;
+    push_raw(&!body, b"}")?;
+    return Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// `POST .../documents:commit` with caller-assembled JSON `writes` array (`[{...}, ...]`).
+pub fun commit(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    writes_array_json: &Slice[u8]
+) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url(project_id)<out>?;
+    push_raw(&!u, b":commit")?;
+    auth_value := make_auth(access_token)<out>?;
+    body := vec.new[u8]()<out>;
+    push_raw(&!body, b"{\"writes\":")?;
+    push_raw(&!body, writes_array_json)?;
+    push_raw(&!body, b"}")?;
+    return Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// Classifies a Firestore HTTP response status/body into `FirestoreErr`.
+// NOTE: On transport/timeout failure for `:commit`, the outcome is unknown; callers MUST NOT
+// blindly retry non-idempotent `increment` writes.
+pub fun check_status(status: usize, body: &Slice[u8]) -> void ! FirestoreErr {
+    if status >= 200 && status < 300 {
+        return;
+    }
+    if status == 404 {
+        return FirestoreErr.NotFound;
+    }
+    if status == 401 {
+        return FirestoreErr.Unauthenticated;
+    }
+    if status == 403 {
+        return FirestoreErr.PermissionDenied;
+    }
+    if status == 429 {
+        return FirestoreErr.RateLimited;
+    }
+    if status == 409 {
+        if has_error_status(body, b"ALREADY_EXISTS") {
+            return FirestoreErr.AlreadyExists;
+        }
+        return FirestoreErr.Aborted;
+    }
+    if status == 400 || status == 412 {
+        if has_error_status(body, b"FAILED_PRECONDITION") {
+            return FirestoreErr.PreconditionFailed;
+        }
+        return FirestoreErr.InvalidArgument;
+    }
+    return FirestoreErr.ServerError;
+}
+
+// --- Zero-AST Streaming Firestore Fields Writer ---
+
+pub type FieldsWriter struct {
+    count: usize;
+}
+
+pub fun fields_start(out: &!VecBuffer[u8]) -> FieldsWriter ! FirestoreErr {
+    push_raw(out, b"{")?;
+    return FieldsWriter { count = 0 };
+}
+
+pub fun fields_end(out: &!VecBuffer[u8]) -> void ! FirestoreErr {
+    push_raw(out, b"}")?;
+}
+
+pub fun put_string(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8], val: &Slice[u8]) -> void ! FirestoreErr {
+    write_field_key(w, out, key)?;
+    push_raw(out, b"{\"stringValue\":")?;
+    push_json_str(out, val)?;
+    push_raw(out, b"}")?;
+}
+
+// Firestore v1 encodes 64-bit integers as JSON strings (`{"integerValue":"42"}`).
+pub fun put_i64(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8], val: i64) -> void ! FirestoreErr {
+    write_field_key(w, out, key)?;
+    push_raw(out, b"{\"integerValue\":\"")?;
+    fmt.push_dec[i64](out, val);
+    push_raw(out, b"\"}")?;
+}
+
+pub fun put_bool(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8], val: bool) -> void ! FirestoreErr {
+    write_field_key(w, out, key)?;
+    if val {
+        push_raw(out, b"{\"booleanValue\":true}")?;
+    } else {
+        push_raw(out, b"{\"booleanValue\":false}")?;
+    }
+}
+
+pub fun put_null(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8]) -> void ! FirestoreErr {
+    write_field_key(w, out, key)?;
+    push_raw(out, b"{\"nullValue\":null}")?;
+}
+
+// Encodes Unix seconds as RFC 3339 UTC `{"timestampValue":"YYYY-MM-DDTHH:MM:SSZ"}`.
+pub fun put_timestamp(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8], unix_s: usize) -> void ! FirestoreErr {
+    date := time.date_of(unix_s) or {
+        return FirestoreErr.InvalidArgument;
+    };
+    write_field_key(w, out, key)?;
+    push_raw(out, b"{\"timestampValue\":\"")?;
+    push_rfc3339(out, &date)?;
+    push_raw(out, b"\"}")?;
+}
+
+pub fun put_bytes(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8], raw: &Slice[u8]) -> void ! FirestoreErr {
+    write_field_key(w, out, key)?;
+    push_raw(out, b"{\"bytesValue\":\"")?;
+    enc_len := base64.encoded_len(raw.len, base64.Alphabet.Standard);
+    start := vec.len[u8](out);
+    vec.reserve[u8](out, enc_len) or (_e) {
+        return FirestoreErr.OutOfMemory;
+    };
+    vec.fill[u8](out, 0, enc_len) or (_e) {
+        return FirestoreErr.OutOfMemory;
+    };
+    _n := base64.encode(&!out[start..start + enc_len], raw, base64.Alphabet.Standard);
+    push_raw(out, b"\"}")?;
+}
+
+// --- Typed Firestore Value Readers (over `std/json.JsonDoc`) ---
+
+// Returns the `"fields"` object of a Firestore document JSON root.
+pub fun doc_fields(doc: &json.JsonDoc, root: json.JsonVal) -> ?json.JsonVal {
+    return json.object_get(doc, root, b"fields");
+}
+
+pub fun get_string<owner>(doc: &<owner>json.JsonDoc, fields: json.JsonVal, key: &Slice[u8]) -> ?&<owner>Slice[u8] {
+    obj := json.object_get(doc, fields, key)?;
+    return json.as_str(doc, json.object_get(doc, obj, b"stringValue")?);
+}
+
+// Decodes Firestore's string-encoded 64-bit integer (`{"integerValue":"42"}`).
+pub fun get_i64(doc: &json.JsonDoc, fields: json.JsonVal, key: &Slice[u8]) -> ?i64 {
+    obj := json.object_get(doc, fields, key)?;
+    s := json.as_str(doc, json.object_get(doc, obj, b"integerValue")?)?;
+    return parse_i64_dec(s);
+}
+
+fun parse_i64_dec(s: &Slice[u8]) -> ?i64 {
+    if s.len == 0 {
+        return none;
+    }
+    neg := s[0] == b'-';
+    start: usize = if neg { 1 } else { 0 };
+    if start >= s.len {
+        return none;
+    }
+    mag := num.parse_uint[u64](s[start..], 10)?;
+    if neg {
+        if mag > 9223372036854775808 {
+            return none;
+        }
+        if mag == 9223372036854775808 {
+            return -9223372036854775807 - 1;
+        }
+        return -@cast(i64, mag);
+    }
+    if mag > 9223372036854775807 {
+        return none;
+    }
+    return @cast(i64, mag);
+}
+
+pub fun get_bool(doc: &json.JsonDoc, fields: json.JsonVal, key: &Slice[u8]) -> ?bool {
+    obj := json.object_get(doc, fields, key)?;
+    return json.as_bool(doc, json.object_get(doc, obj, b"booleanValue")?);
+}
+
+pub fun get_timestamp<owner>(doc: &<owner>json.JsonDoc, fields: json.JsonVal, key: &Slice[u8]) -> ?&<owner>Slice[u8] {
+    obj := json.object_get(doc, fields, key)?;
+    return json.as_str(doc, json.object_get(doc, obj, b"timestampValue")?);
+}
+
+// --- Internal helpers ---
+
+pub fun base_documents_url(project_id: &Slice[u8]) -> VecBuffer[u8]<out> ! FirestoreErr {
+    return base_documents_url_at(DEFAULT_BASE, project_id)<out>;
+}
+
+// Builds `{base}{url_encoded_project_id}/databases/(default)/documents` (supports local emulators).
+pub fun base_documents_url_at(base: &Slice[u8], project_id: &Slice[u8]) -> VecBuffer[u8]<out> ! FirestoreErr {
+    if base.len == 0 || project_id.len == 0 {
+        return FirestoreErr.InvalidArgument;
+    }
+    u := vec.new[u8]()<out>;
+    push_raw(&!u, base)?;
+    if base[base.len - 1] != b'/' {
+        push_raw(&!u, b"/")?;
+    }
+    url.encode(&!u, project_id) or (_e) {
+        return FirestoreErr.OutOfMemory;
+    };
+    push_raw(&!u, b"/databases/(default)/documents")?;
+    return u;
+}
+
+// Appends `/<segment>` for each `/`-separated path segment, percent-encoding each segment.
+pub fun append_doc_path(out: &!VecBuffer[u8], path: &Slice[u8]) -> void ! FirestoreErr {
+    if path.len == 0 {
+        return FirestoreErr.InvalidArgument;
+    }
+    pos: usize = 0;
+    if path[0] == b'/' {
+        pos = 1;
+    }
+    for pos < path.len {
+        end := pos;
+        for end < path.len && path[end] != b'/' {
+            end = end + 1;
+        }
+        seg := path[pos..end];
+        if seg.len == 0 {
+            return FirestoreErr.InvalidArgument;
+        }
+        push_raw(out, b"/")?;
+        url.encode(out, seg) or (_e) {
+            return FirestoreErr.OutOfMemory;
+        };
+        pos = end + 1;
+    }
+}
+
+fun wrap_fields(fields_json: &Slice[u8]) -> VecBuffer[u8]<out> ! FirestoreErr {
+    body := vec.new[u8]()<out>;
+    push_raw(&!body, b"{\"fields\":")?;
+    push_raw(&!body, fields_json)?;
+    push_raw(&!body, b"}")?;
+    return body;
+}
+
+pub fun make_auth(access_token: &Slice[u8]) -> VecBuffer[u8]<out> ! FirestoreErr {
+    if access_token.len == 0 {
+        return FirestoreErr.InvalidArgument;
+    }
+    auth_value := vec.new[u8]()<out>;
+    push_raw(&!auth_value, b"Bearer ")?;
+    push_raw(&!auth_value, access_token)?;
+    return auth_value;
+}
+
+pub fun write_field_key(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8]) -> void ! FirestoreErr {
+    if w.count > 0 {
+        push_raw(out, b",")?;
+    }
+    w.count = w.count + 1;
+    push_json_str(out, key)?;
+    push_raw(out, b":")?;
+}
+
+pub fun push_rfc3339(out: &!VecBuffer[u8], d: &time.Date) -> void ! FirestoreErr {
+    push_pad4(out, @cast(usize, d.year))?;
+    push_raw(out, b"-")?;
+    push_pad2(out, @cast(usize, d.month))?;
+    push_raw(out, b"-")?;
+    push_pad2(out, @cast(usize, d.day))?;
+    push_raw(out, b"T")?;
+    push_pad2(out, @cast(usize, d.hour))?;
+    push_raw(out, b":")?;
+    push_pad2(out, @cast(usize, d.minute))?;
+    push_raw(out, b":")?;
+    push_pad2(out, @cast(usize, d.second))?;
+    push_raw(out, b"Z")?;
+}
+
+fun push_pad2(out: &!VecBuffer[u8], v: usize) -> void ! FirestoreErr {
+    buf := [u8; 2] { b'0' + @cast(u8, (v / 10) % 10), b'0' + @cast(u8, v % 10) };
+    push_raw(out, buf[..])?;
+}
+
+fun push_pad4(out: &!VecBuffer[u8], v: usize) -> void ! FirestoreErr {
+    buf := [u8; 4] {
+        b'0' + @cast(u8, (v / 1000) % 10),
+        b'0' + @cast(u8, (v / 100) % 10),
+        b'0' + @cast(u8, (v / 10) % 10),
+        b'0' + @cast(u8, v % 10),
+    };
+    push_raw(out, buf[..])?;
+}
+
+fun has_error_status(body: &Slice[u8], want: &Slice[u8]) -> bool {
+    with arena scratch {
+        doc := json.parse(body) or (_e) {
+            return false;
+        };
+        top := json.root(&doc);
+        err_obj := json.object_get(&doc, top, b"error") or {
+            return false;
+        };
+        st_val := json.object_get(&doc, err_obj, b"status") or {
+            return false;
+        };
+        st := json.as_str(&doc, st_val) or {
+            return false;
+        };
+        return bytes.same[u8](st, want);
+    }
+}
+
+pub fun push_raw(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! FirestoreErr {
+    vec.extend[u8](out, s) or (_e) {
+        return FirestoreErr.OutOfMemory;
+    };
+}
+
+pub fun push_json_str(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! FirestoreErr {
+    hex := b"0123456789abcdef";
+    vec.push[u8](out, b'"') or (_e) { return FirestoreErr.OutOfMemory; };
+    for b in s {
+        if b == b'"' || b == b'\\' {
+            vec.push[u8](out, b'\\') or (_e) { return FirestoreErr.OutOfMemory; };
+            vec.push[u8](out, b) or (_e) { return FirestoreErr.OutOfMemory; };
+        } else if b < 0x20 {
+            esc := [u8; 6] { b'\\', b'u', b'0', b'0', hex[@cast(usize, b >> 4)], hex[@cast(usize, b & 15)] };
+            push_raw(out, esc[..])?;
+        } else {
+            vec.push[u8](out, b) or (_e) { return FirestoreErr.OutOfMemory; };
+        }
+    }
+    vec.push[u8](out, b'"') or (_e) { return FirestoreErr.OutOfMemory; };
+}

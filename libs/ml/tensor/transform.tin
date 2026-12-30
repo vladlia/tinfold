@@ -1,0 +1,179 @@
+// Host transforms for contiguous rows. Offsets are in elements.
+import t "ml/tensor"
+import simd "std/simd"
+
+pub fun add_into(x: &!Slice[f32], update: &Slice[f32]) -> void ! TensorErr {
+    if x.len < update.len { return TensorErr.ShapeMismatch; }
+    t.disjoint(t.readonly(x), update, true)?;
+    for j in 0..update.len / 4 {
+        i := j * 4;
+        simd.store(x, i, simd.add(simd.load(x[..], i), simd.load(update, i)));
+    }
+    for i in (update.len / 4 * 4)..update.len { x[i] = x[i] + update[i]; }
+}
+
+fun inverse(sum: f64, n: usize, eps: f32) -> f32 {
+    mean := @cast(f32, sum / @cast(f64, n));
+    return 1.0 / t.root(mean + eps);
+}
+
+pub fun inverse_rms(x: &Slice[f32], eps: f32) -> f32 {
+    sum: f64 = 0.0;
+    for v in x {
+        a := @cast(f64, v);
+        sum = sum + a * a;
+    }
+    return inverse(sum, x.len, eps);
+}
+
+// Interleave independent reductions to hide the dependency on each sum.
+pub fun inverse_four(x: &Slice[f32], eps: f32) -> [f32;4] {
+    n := x.len / 4;
+    a: f64 = 0.0;
+    b: f64 = 0.0;
+    c: f64 = 0.0;
+    d: f64 = 0.0;
+    for i in 0..n {
+        u := @cast(f64, x[i]);
+        v := @cast(f64, x[n+i]);
+        w := @cast(f64, x[2*n+i]);
+        z := @cast(f64, x[3*n+i]);
+        a = a + u * u;
+        b = b + v * v;
+        c = c + w * w;
+        d = d + z * z;
+    }
+    return [inverse(a,n,eps),inverse(b,n,eps),inverse(c,n,eps),inverse(d,n,eps)];
+}
+
+// Preserve ordered FP64 squares and round the mean once before the FP32 scale.
+pub fun rms_wide_into(x: &Slice[f32], gain: &Slice[f32], eps: f32, dst: &!Slice[f32]) -> void ! TensorErr {
+    n := gain.len;
+    if n == 0 || x.len % n != 0 || dst.len < x.len { return TensorErr.ShapeMismatch; }
+    t.disjoint(t.readonly(dst), x, true)?;
+    t.disjoint(t.readonly(dst), gain, false)?;
+    rows := x.len / n;
+    scales := [f32; _] { 0.0; 4 };
+    for r in 0..rows {
+        base := r * n;
+        if r % 4 == 0 && rows - r >= 4 {
+            scales = inverse_four(x[base..base + 4 * n], eps);
+        }
+        scale := scales[r % 4];
+        if r >= rows / 4 * 4 { scale = inverse_rms(x[base..base+n], eps); }
+        for j in 0..n / 4 {
+            i := j * 4;
+            v := simd.mul(simd.load(x, base + i), simd.splat(scale));
+            simd.store(dst, base + i, simd.mul(v, simd.load(gain, i)));
+        }
+        for i in (n / 4 * 4)..n { dst[base + i] = x[base + i] * scale * gain[i]; }
+    }
+}
+
+// Broadcast each angle row over all split-half heads in the input row.
+pub fun rotate_heads(
+    x: &Slice[f32], stride: usize, width: usize, cos: &Slice[f32], sin: &Slice[f32],
+    dst: &!Slice[f32], offset: usize
+) -> void ! TensorErr {
+    if width == 0 || width % 2 != 0 || stride == 0 || stride % width != 0 || x.len % stride != 0 {
+        return TensorErr.InvalidLayout;
+    }
+    half := width / 2;
+    rows := x.len / stride;
+    if offset > dst.len || x.len > dst.len - offset || rows * half > cos.len || rows * half > sin.len {
+        return TensorErr.ShapeMismatch;
+    }
+    t.disjoint(t.readonly(dst), x, false)?;
+    t.disjoint(t.readonly(dst), cos, false)?;
+    t.disjoint(t.readonly(dst), sin, false)?;
+    for r in 0..rows {
+        for h in 0..stride / width {
+            base := r * stride + h * width;
+            for j in 0..half / 4 {
+                i := base + j * 4;
+                a := simd.load(x, i);
+                b := simd.load(x, i + half);
+                co := simd.load(cos, r * half + j * 4);
+                si := simd.load(sin, r * half + j * 4);
+                simd.store(dst, offset + i, simd.sub(simd.mul(a, co), simd.mul(b, si)));
+                simd.store(dst, offset + i + half, simd.add(simd.mul(b, co), simd.mul(a, si)));
+            }
+            for j in (half / 4 * 4)..half {
+                i := base + j;
+                k := r * half + j;
+                dst[offset + i] = x[i] * cos[k] - x[i + half] * sin[k];
+                dst[offset + i + half] = x[i + half] * cos[k] + x[i] * sin[k];
+            }
+        }
+    }
+}
+
+// In-place split-half rotation of each head's final 2*cos.len features.
+// Forward uses [cos sin; -sin cos]. Inverse transposes the rotation.
+pub fun rotate_suffix(
+    x: &!Slice[f32], width: usize, cos: &Slice[f32], sin: &Slice[f32], inverse: bool
+) -> void ! TensorErr {
+    half := cos.len;
+    if width == 0 || x.len % width != 0 || half != sin.len || half > width / 2 {
+        return TensorErr.ShapeMismatch;
+    }
+    if x.len == 0 { return; }
+    rotate_suffix_rows(x, 1, x.len, width, half, cos, sin, inverse)?;
+}
+
+// One angle row per position, shared by the heads within that row.
+pub fun rotate_suffix_rows(
+    x: &!Slice[f32], rows: usize, stride: usize, width: usize, half: usize,
+    cos: &Slice[f32], sin: &Slice[f32], inverse: bool
+) -> void ! TensorErr {
+    if width == 0 || stride == 0 || stride % width != 0 || half > width / 2 ||
+        rows > x.len / stride || (half > 0 && (rows > cos.len / half || rows > sin.len / half)) {
+        return TensorErr.ShapeMismatch;
+    }
+    t.disjoint(t.readonly(x), cos, false)?;
+    t.disjoint(t.readonly(x), sin, false)?;
+    sign: f32 = 1.0;
+    if inverse { sign = -1.0; }
+    for h in 0..rows * (stride / width) {
+        base := h / (stride / width) * half;
+        start := (h + 1) * width - half * 2;
+        for j in 0..half / 4 {
+            i := start + j * 4;
+            a := simd.load(x[..], i);
+            b := simd.load(x[..], i + half);
+            co := simd.load(cos, base + j * 4);
+            si := simd.mul(simd.load(sin, base + j * 4), simd.splat(sign));
+            simd.store(x, i, simd.add(simd.mul(a, co), simd.mul(b, si)));
+            simd.store(x, i + half, simd.sub(simd.mul(b, co), simd.mul(a, si)));
+        }
+        for j in (half / 4 * 4)..half {
+            i := start + j;
+            a := x[i];
+            b := x[i + half];
+            si := sign * sin[base + j];
+            x[i] = a * cos[base + j] + b * si;
+            x[i + half] = b * cos[base + j] - a * si;
+        }
+    }
+}
+
+// Scale one contribution and either initialize or accumulate its output.
+// Round the product before addition. Exact in-place use is valid.
+pub fun weighted_into(
+    dst: &!Slice[f32], src: &Slice[f32], weight: f32, first: bool
+) -> void ! TensorErr {
+    if dst.len < src.len { return TensorErr.ShapeMismatch; }
+    t.disjoint(t.readonly(dst), src, true)?;
+    scale := simd.splat(weight);
+    for j in 0..src.len / 4 {
+        i := j * 4;
+        term := simd.mul(simd.load(src, i), scale);
+        if !first { term = simd.add(simd.load(dst[..], i), term); }
+        simd.store(dst, i, term);
+    }
+    for i in (src.len / 4 * 4)..src.len {
+        term := src[i] * weight;
+        if !first { term = dst[i] + term; }
+        dst[i] = term;
+    }
+}

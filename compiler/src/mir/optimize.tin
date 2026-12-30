@@ -1,0 +1,756 @@
+// Safe check elision pass on checked MIR (runs before site-table building
+// and LLVM codegen). Marks `MirInst.imm = 1` on `Binary` and `Cast` ops whose
+// overflow, div-by-zero, or narrowing check is guaranteed not to fail:
+//   1. `for i in lo..hi` induction steps when `i` is not mutated in the body.
+//   2. Monotonic `usize` counters starting at a constant <= 2^32 and stepping
+//      only by `+ 1` (subtractions stay checked for underflow).
+//   3. Division / remainder by a non-zero constant.
+//   4. Narrowing casts of a value bounded by a constant, `& mask`, or `% k`.
+import mir "mir"
+import vec "std/vec"
+import bf "borrow/facts"
+import ag "mir/arith_guards"
+import aext "mir/arith_ext"
+import cells "mir/cells"
+import jumps "mir/jumps"
+
+pub type SlotKind enum[u8] {
+    Unseen = 0;
+    Const = 1;
+    Counter = 2;
+    Dynamic = 3;
+    // Holds one function's code address: `val` is the function.
+    Fun = 4;
+}
+
+pub type CandState enum[u8] {
+    Unseen = 0;
+    Valid = 1;
+    Invalid = 2;
+}
+
+fun u64_max() -> usize {
+    return 0xffffffffffffffff;
+}
+
+fun small_init_max() -> usize {
+    return 0xffffffff;
+}
+
+fun width_max(w: usize) -> usize {
+    if w == 1 {
+        return 255;
+    }
+    if w == 2 {
+        return 65535;
+    }
+    if w == 4 {
+        return 4294967295;
+    }
+    return u64_max();
+}
+
+fun is_write_op(op: MirOp) -> bool {
+    if op is StoreConst | FunAddr | Copy | Binary | CheckedBinary | Cmp | Cast | Not | StoreNone | WrapSome | IsSome {
+        return true;
+    }
+    if op is UnwrapSome | AddrOf | PtrOffset | LoadPtr | StoreSlice | StoreStaticSlice | StoreStaticPtr | SliceLen {
+        return true;
+    }
+    if op is SubSlice | SliceIndex | SliceElemAddr | BufferAsSlice | HeapReserve | ClosureHeap | BufReserve | BufEmpty {
+        return true;
+    }
+    if op is HeapGrow | HeapPop | ArenaCopy | ArenaBox | MainArena | ProvenEq | ProvenOutlives | Call | CallIndirect {
+        return true;
+    }
+    if op is Sys | PanicEnter | PanicLeave | AtomicLoad | AtomicSwap | AtomicCas | AtomicAdd | ThreadSpawn | ThreadJoin {
+        return true;
+    }
+    if op is ThreadScope | ThreadSpawnIn | ThreadJoinScoped | ChanOpen | ChanClone | ChanSend | ChanRecv {
+        return true;
+    }
+    return op is MutexNew | MutexLock | MutexValue | MutexIntoInner;
+}
+
+@inline
+fun full_dst(slots: &Slice[SlotCell], mf: MirFun, s: usize, off: usize, width: usize) -> bool {
+    sl := slots[mf.slots_start + s];
+    return off == cells.slot_offset(sl) && width == cells.slot_width(sl);
+}
+
+@inline
+fun full_off(slots: &Slice[SlotCell], mf: MirFun, s: usize, off: usize) -> bool {
+    return off == cells.slot_offset(slots[mf.slots_start + s]);
+}
+
+// Pass 1: count all writes and address escapes before any Const propagation
+// so a later write or `AddrOf` in a loop can never be missed.
+fun count_writes(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!Slice[MirCell],
+    writes: &!Slice[usize],
+    escaped: &!Slice[u8],
+    addr_taken: &!Slice[u8],
+    def_pc: &!Slice[usize]
+) {
+    for p in 0..mf.params_len {
+        pp := params[mf.params_start + p];
+        if pp.width > 0 {
+            ps := bf.slot_of(slots, mf, pp.offset);
+            if ps < mf.slots_len {
+                escaped[ps] = 1;
+            }
+        }
+    }
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.op == MirOp.AddrOf {
+            ls := bf.slot_of(slots, mf, inst.lhs_off);
+            if ls < mf.slots_len {
+                escaped[ls] = 1;
+                addr_taken[ls] = 1;
+            }
+        }
+        if !is_write_op(inst.op) || inst.dst_width == 0 {
+            continue;
+        }
+        ds := bf.slot_of(slots, mf, inst.dst_off);
+        if ds < mf.slots_len {
+            writes[ds] = writes[ds] + 1;
+            if writes[ds] == 1 && full_dst(slots, mf, ds, inst.dst_off, inst.dst_width) {
+                def_pc[ds] = pc + 1;
+            } else {
+                def_pc[ds] = 0;
+            }
+        }
+    }
+    for s in 0..mf.slots_len {
+        if escaped[s] != 0 {
+            def_pc[s] = 0;
+        }
+    }
+}
+
+fun is_known(kind: SlotKind) -> bool {
+    return kind is Const | Fun;
+}
+
+// Pass 2: mark finalized single-write, unescaped constant slots.
+fun mark_consts(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &!Slice[MirCell],
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    kind: &!Slice[SlotKind],
+    val: &!Slice[usize],
+    is_const: &!Slice[u8]
+) {
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.dst_width == 0 {
+            continue;
+        }
+        ds := bf.slot_of(slots, mf, inst.dst_off);
+        if ds >= mf.slots_len || writes[ds] != 1 || escaped[ds] != 0 {
+            continue;
+        }
+        if !full_dst(slots, mf, ds, inst.dst_off, inst.dst_width) {
+            continue;
+        }
+        if inst.op == MirOp.StoreConst {
+            kind[ds] = SlotKind.Const;
+            val[ds] = inst.imm;
+            is_const[ds] = 1;
+        }
+        if inst.op == MirOp.FunAddr && inst.imm == 0 {
+            kind[ds] = SlotKind.Fun;
+            val[ds] = inst.callee;
+        }
+        if inst.op == MirOp.Copy {
+            ss := bf.slot_of(slots, mf, inst.lhs_off);
+            if ss < mf.slots_len && is_known(kind[ss]) && full_off(slots, mf, ss, inst.lhs_off) {
+                kind[ds] = kind[ss];
+                val[ds] = val[ss];
+                is_const[ds] = 1;
+            }
+        }
+        if inst.op == MirOp.Binary && inst.callee == 0 {
+            ls := bf.slot_of(slots, mf, inst.lhs_off);
+            rs := bf.slot_of(slots, mf, inst.rhs_off);
+            if ls < mf.slots_len && rs < mf.slots_len && kind[ls] == SlotKind.Const && kind[rs] == SlotKind.Const && full_off(
+                slots,
+                mf,
+                ls,
+                inst.lhs_off
+            ) && full_off(slots, mf, rs, inst.rhs_off) {
+                wmax := width_max(inst.dst_width);
+                lv := val[ls];
+                rv := val[rs];
+                if inst.bin_op == BinOp.Add && lv <= wmax && rv <= wmax - lv {
+                    kind[ds] = SlotKind.Const;
+                    val[ds] = lv + rv;
+                    is_const[ds] = 1;
+                }
+                if inst.bin_op == BinOp.Sub && lv >= rv {
+                    kind[ds] = SlotKind.Const;
+                    val[ds] = lv - rv;
+                    is_const[ds] = 1;
+                }
+                if inst.bin_op == BinOp.Mul && (lv == 0 || rv <= wmax / lv) {
+                    kind[ds] = SlotKind.Const;
+                    val[ds] = lv * rv;
+                    is_const[ds] = 1;
+                }
+            }
+        }
+    }
+}
+
+// Pass 3: compute single-write upper bounds (`maxv`) for narrowing casts and arithmetic.
+fun mark_bounds(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &!Slice[MirCell],
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    kind: &!Slice[SlotKind],
+    val: &Slice[usize],
+    maxv: &!Slice[usize]
+) {
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.dst_width == 0 {
+            continue;
+        }
+        ds := bf.slot_of(slots, mf, inst.dst_off);
+        if ds >= mf.slots_len || writes[ds] != 1 || escaped[ds] != 0 {
+            continue;
+        }
+        if !full_dst(slots, mf, ds, inst.dst_off, inst.dst_width) {
+            continue;
+        }
+        if kind[ds] == SlotKind.Const {
+            maxv[ds] = val[ds];
+            continue;
+        }
+        if inst.op == MirOp.Copy {
+            ss := bf.slot_of(slots, mf, inst.lhs_off);
+            if ss < mf.slots_len && full_off(slots, mf, ss, inst.lhs_off) && maxv[ss] < maxv[ds] {
+                maxv[ds] = maxv[ss];
+            }
+        }
+        if inst.op == MirOp.Cast && inst.callee == 0 && inst.rhs_off < inst.dst_width {
+            maxv[ds] = width_max(inst.rhs_off);
+        }
+        if inst.op == MirOp.Binary && inst.callee == 0 {
+            wmax := width_max(inst.dst_width);
+            rs := bf.slot_of(slots, mf, inst.rhs_off);
+            if rs < mf.slots_len && kind[rs] == SlotKind.Const && full_off(slots, mf, rs, inst.rhs_off) {
+                match inst.bin_op {
+                    BitAnd -> {
+                        maxv[ds] = val[rs];
+                    }
+                    Rem -> {
+                        if val[rs] > 0 {
+                            maxv[ds] = val[rs] - 1;
+                        }
+                    }
+                    Div -> {
+                        if val[rs] > 0 {
+                            maxv[ds] = wmax / val[rs];
+                        }
+                    }
+                    Shr -> {
+                        sh := val[rs] & 63;
+                        if sh > 0 {
+                            maxv[ds] = wmax >> sh;
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            ls := bf.slot_of(slots, mf, inst.lhs_off);
+            if ls < mf.slots_len && rs < mf.slots_len && full_off(slots, mf, ls, inst.lhs_off) && full_off(
+                slots,
+                mf,
+                rs,
+                inst.rhs_off
+            ) {
+                if inst.bin_op == BinOp.Add && maxv[ls] <= wmax && maxv[rs] <= wmax - maxv[ls] {
+                    maxv[ds] = maxv[ls] + maxv[rs];
+                }
+                if inst.bin_op == BinOp.Mul && (maxv[ls] == 0 || maxv[rs] <= wmax / maxv[ls]) {
+                    maxv[ds] = maxv[ls] * maxv[rs];
+                }
+            }
+        }
+    }
+}
+
+fun is_small_init(mf: MirFun, slots: &Slice[SlotCell], inst: MirInst, kind: &!Slice[SlotKind], val: &Slice[usize]) -> bool {
+    if inst.op == MirOp.StoreConst {
+        return inst.imm <= small_init_max();
+    }
+    if inst.op == MirOp.Copy {
+        ss := bf.slot_of(slots, mf, inst.lhs_off);
+        return ss < mf.slots_len && kind[ss] == SlotKind.Const && full_off(slots, mf, ss, inst.lhs_off) && val[ss] <= small_init_max();
+    }
+    return false;
+}
+
+fun is_unit_inc(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    inst: MirInst,
+    ds: usize,
+    kind: &!Slice[SlotKind],
+    val: &Slice[usize],
+    add_src: &Slice[usize]
+) -> bool {
+    if inst.op == MirOp.Binary && inst.bin_op == BinOp.Add && inst.dst_off == inst.lhs_off {
+        rs := bf.slot_of(slots, mf, inst.rhs_off);
+        return rs < mf.slots_len && kind[rs] == SlotKind.Const && full_off(slots, mf, rs, inst.rhs_off) && val[rs] == 1;
+    }
+    if inst.op == MirOp.Copy {
+        ss := bf.slot_of(slots, mf, inst.lhs_off);
+        return ss < mf.slots_len && full_off(slots, mf, ss, inst.lhs_off) && add_src[ss] == ds;
+    }
+    return false;
+}
+
+// Pass 4: detect monotonic small-start `usize` counters (`s = s + 1`).
+fun mark_counters(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &!Slice[MirCell],
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    kind: &!Slice[SlotKind],
+    val: &Slice[usize],
+    cand: &!Slice[CandState],
+    add_src: &!Slice[usize]
+) {
+    for i in 0..mf.slots_len {
+        cand[i] = CandState.Unseen;
+        add_src[i] = bf.no_slot();
+    }
+    for pc in 0..mf.insts_len {
+        cell := insts[mf.insts_start + pc];
+        if !is_write_op(cell.op) || cell.dst_width == 0 {
+            continue;
+        }
+        inst := mir.unpack(cell);
+        ds := bf.slot_at(slots, mf.slots_start, mf.slots_len, inst.dst_off);
+        if ds >= mf.slots_len {
+            continue;
+        }
+        if inst.op == MirOp.Binary && inst.bin_op == BinOp.Add && inst.dst_width == 8 && writes[ds] == 1 && escaped[ds] == 0 && full_dst(
+            slots,
+            mf,
+            ds,
+            inst.dst_off,
+            8
+        ) {
+            rs := bf.slot_at(slots, mf.slots_start, mf.slots_len, inst.rhs_off);
+            ls := bf.slot_at(slots, mf.slots_start, mf.slots_len, inst.lhs_off);
+            if rs < mf.slots_len && ls < mf.slots_len && kind[rs] == SlotKind.Const && full_off(
+                slots,
+                mf,
+                rs,
+                inst.rhs_off
+            ) && full_off(slots, mf, ls, inst.lhs_off) && val[rs] == 1 {
+                add_src[ds] = ls;
+            }
+        }
+        if escaped[ds] != 0 || cells.slot_width(slots[mf.slots_start + ds]) != 8 {
+            continue;
+        }
+        if !full_dst(slots, mf, ds, inst.dst_off, inst.dst_width) {
+            cand[ds] = CandState.Invalid;
+            continue;
+        }
+        if cand[ds] == CandState.Unseen {
+            if is_small_init(mf, slots, inst, kind, val) {
+                cand[ds] = CandState.Valid;
+            } else {
+                cand[ds] = CandState.Invalid;
+            }
+            continue;
+        }
+        if cand[ds] == CandState.Valid {
+            if !is_unit_inc(mf, slots, inst, ds, kind, val, add_src[0..add_src.len]) {
+                cand[ds] = CandState.Invalid;
+            }
+        }
+    }
+    for s in 0..mf.slots_len {
+        if cand[s] == CandState.Valid && writes[s] > 1 {
+            kind[s] = SlotKind.Counter;
+        }
+    }
+}
+
+fun try_elide_binary(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    inst: MirInst,
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    kind: &!Slice[SlotKind],
+    val: &Slice[usize],
+    maxv: &Slice[usize]
+) -> usize {
+    // Validate for-range step candidates marked in `check/lower.tin`.
+    if inst.bin_op == BinOp.Add && inst.imm != 0 {
+        ds := bf.slot_of(slots, mf, inst.dst_off);
+        if ds < mf.slots_len && writes[ds] == 2 && escaped[ds] == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    ls := bf.slot_of(slots, mf, inst.lhs_off);
+    rs := bf.slot_of(slots, mf, inst.rhs_off);
+    if inst.callee == 0 && ls < mf.slots_len && rs < mf.slots_len && full_off(slots, mf, ls, inst.lhs_off) && full_off(
+        slots,
+        mf,
+        rs,
+        inst.rhs_off
+    ) {
+        wmax := width_max(inst.dst_width);
+        if inst.bin_op == BinOp.Add && maxv[ls] <= wmax && maxv[rs] <= wmax - maxv[ls] {
+            return 1;
+        }
+        if inst.bin_op == BinOp.Mul && (maxv[ls] == 0 || maxv[rs] <= wmax / maxv[ls]) {
+            return 1;
+        }
+    }
+    if rs >= mf.slots_len || kind[rs] != SlotKind.Const || !full_off(slots, mf, rs, inst.rhs_off) {
+        return 0;
+    }
+    if (inst.bin_op is Div | Rem) && val[rs] != 0 {
+        return 1;
+    }
+    if inst.bin_op == BinOp.Add && inst.dst_width == 8 && inst.callee == 0 {
+        if ls >= mf.slots_len || !full_off(slots, mf, ls, inst.lhs_off) {
+            return 0;
+        }
+        if kind[ls] == SlotKind.Counter && val[rs] == 1 {
+            return 1;
+        }
+        if kind[ls] == SlotKind.Const && val[ls] <= small_init_max() && val[rs] <= small_init_max() {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The largest value that both sides of a cast hold and read as not negative.
+fun cast_limit(inst: MirInst) -> usize {
+    limit := width_max(inst.dst_width);
+    if (inst.callee & 2) != 0 {
+        limit = limit >> 1;
+    }
+    from := width_max(inst.rhs_off);
+    if (inst.callee & 1) != 0 && from >> 1 < limit {
+        return from >> 1;
+    }
+    return limit;
+}
+
+fun try_elide_cast(mf: MirFun, slots: &Slice[SlotCell], inst: MirInst, maxv: &Slice[usize]) -> usize {
+    if !(inst.dst_width is 1 | 2 | 4) || (inst.callee & 12) != 0 {
+        return 0;
+    }
+    ls := bf.slot_of(slots, mf, inst.lhs_off);
+    if ls < mf.slots_len && full_off(slots, mf, ls, inst.lhs_off) && maxv[ls] <= cast_limit(inst) {
+        return 1;
+    }
+    return 0;
+}
+
+fun is_overflow_binary(inst: MirInst) -> bool {
+    if inst.callee == 2 {
+        return false;
+    }
+    return inst.bin_op is Add | Sub | Mul;
+}
+
+type OptScratch struct {
+    kind: &!Slice[SlotKind];
+    val: &!Slice[usize];
+    writes: &!Slice[usize];
+    escaped: &!Slice[u8];
+    addr_taken: &!Slice[u8];
+    def_pc: &!Slice[usize];
+    is_const: &!Slice[u8];
+    maxv: &!Slice[usize];
+    cand: &!Slice[CandState];
+    add_src: &!Slice[usize];
+    gbuf: &!Slice[ArithGuard];
+    in_jumps: &!Slice[u16];
+    edges: &!VecBuffer[JumpEdge];
+}
+
+fun has_elidable_op(mf: MirFun, insts: &Slice[MirCell]) -> bool {
+    for pc in 0..mf.insts_len {
+        if insts[mf.insts_start + pc].op is Binary | Cast {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun reset_scratch(sc: &!OptScratch, ns: usize) {
+    for i in 0..ns {
+        sc.kind[i] = SlotKind.Unseen;
+        sc.val[i] = 0;
+        sc.writes[i] = 0;
+        sc.escaped[i] = 0;
+        sc.addr_taken[i] = 0;
+        sc.def_pc[i] = 0;
+        sc.is_const[i] = 0;
+        sc.maxv[i] = u64_max();
+    }
+}
+
+fun opt_fun(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!Slice[MirCell],
+    no_overflow_checks: bool,
+    sc: &!OptScratch
+) {
+    ns := mf.slots_len;
+    if ns == 0 || mf.insts_len == 0 || !has_elidable_op(mf, insts[0..insts.len]) {
+        return;
+    }
+    reset_scratch(sc, ns);
+    if !jumps.build(insts[0..insts.len], mf.insts_start, mf.insts_len, sc.in_jumps, sc.edges) {
+        return;
+    }
+    count_writes(mf, slots, params, insts, sc.writes, sc.escaped, sc.addr_taken, sc.def_pc);
+    wr := sc.writes[0..sc.writes.len];
+    esc := sc.escaped[0..sc.escaped.len];
+    mark_consts(mf, slots, insts, wr, esc, sc.kind, sc.val, sc.is_const);
+    vl := sc.val[0..sc.val.len];
+    mark_bounds(mf, slots, insts, wr, esc, sc.kind, vl, sc.maxv);
+    mark_counters(mf, slots, insts, wr, esc, sc.kind, vl, sc.cand, sc.add_src);
+    at_r := sc.addr_taken[0..sc.addr_taken.len];
+    ic_r := sc.is_const[0..sc.is_const.len];
+    dp_r := sc.def_pc[0..sc.def_pc.len];
+    mv_r := sc.maxv[0..sc.maxv.len];
+    es := sc.edges;
+    ij := sc.in_jumps;
+    jidx := JumpIndex {
+        in_jumps = ij[0..ij.len],
+        edges = es[0..es.len],
+    };
+    gs := ag.empty(sc.gbuf);
+    for pc in 0..mf.insts_len {
+        ag.expire(&!gs, pc);
+        at := mf.insts_start + pc;
+        cell := insts[at];
+        if !(cell.op is BranchFalse | Binary | Cast) {
+            continue;
+        }
+        inst := mir.unpack(cell);
+        if inst.op == MirOp.BranchFalse {
+            ctx := OptCtx {
+                mf,
+                slots,
+                insts,
+                escaped = at_r,
+                is_const = ic_r,
+                val = vl,
+                def_pc = dp_r,
+                jumps = jidx,
+            };
+            ag.on_branch_false(&ctx, pc, inst, &!gs);
+            aext.on_branch_false(&ctx, pc, inst, esc, &!gs);
+            continue;
+        }
+        if inst.op == MirOp.Binary {
+            nv := try_elide_binary(mf, slots, inst, wr, esc, sc.kind, vl, mv_r);
+            if nv == 0 && inst.callee == 0 {
+                ctx := OptCtx {
+                    mf,
+                    slots,
+                    insts,
+                    escaped = at_r,
+                    is_const = ic_r,
+                    val = vl,
+                    def_pc = dp_r,
+                    jumps = jidx,
+                };
+                if ag.is_guarded_arith(&ctx, pc, inst, &gs) || aext.is_guarded_len_sub(&ctx, pc, inst, &gs) {
+                    nv = 1;
+                }
+            }
+            if nv == 0 && no_overflow_checks && is_overflow_binary(inst) {
+                nv = 2;
+            }
+            if nv != inst.imm {
+                out := &!insts[at];
+                out.imm = nv;
+            }
+        }
+        if inst.op == MirOp.Cast {
+            nv := try_elide_cast(mf, slots, inst, mv_r);
+            if nv != inst.imm {
+                out := &!insts[at];
+                out.imm = nv;
+            }
+        }
+    }
+}
+
+pub fun elide_checks(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!Slice[MirCell],
+    no_overflow_checks: bool
+) {
+    max_slots: usize = 0;
+    max_insts: usize = 0;
+    for fi in 0..funs.len {
+        if funs[fi].slots_len > max_slots {
+            max_slots = funs[fi].slots_len;
+        }
+        if funs[fi].insts_len > max_insts {
+            max_insts = funs[fi].insts_len;
+        }
+    }
+    if max_slots == 0 || max_insts == 0 {
+        return;
+    }
+    with arena scratch {
+        kind := vec.alloc[SlotKind](max_slots) or {
+            return;
+        };
+        val := vec.alloc[usize](max_slots) or {
+            return;
+        };
+        writes := vec.alloc[usize](max_slots) or {
+            return;
+        };
+        escaped := vec.alloc[u8](max_slots) or {
+            return;
+        };
+        addr_taken := vec.alloc[u8](max_slots) or {
+            return;
+        };
+        def_pc := vec.alloc[usize](max_slots) or {
+            return;
+        };
+        is_const := vec.alloc[u8](max_slots) or {
+            return;
+        };
+        maxv := vec.alloc[usize](max_slots) or {
+            return;
+        };
+        cand := vec.alloc[CandState](max_slots) or {
+            return;
+        };
+        add_src := vec.alloc[usize](max_slots) or {
+            return;
+        };
+        gbuf := vec.alloc[ArithGuard](16) or {
+            return;
+        };
+        in_jumps := vec.alloc[u16](max_insts + 1) or {
+            return;
+        };
+        edges := vec.new[JumpEdge]();
+        sc := OptScratch {
+            kind = &!kind,
+            val = &!val,
+            writes = &!writes,
+            escaped = &!escaped,
+            addr_taken = &!addr_taken,
+            def_pc = &!def_pc,
+            is_const = &!is_const,
+            maxv = &!maxv,
+            cand = &!cand,
+            add_src = &!add_src,
+            gbuf = &!gbuf,
+            in_jumps = &!in_jumps,
+            edges = &!edges,
+        };
+        for fi in 0..funs.len {
+            opt_fun(funs[fi], slots, params, insts, no_overflow_checks, &!sc);
+        }
+    }
+}
+
+// Resolve indirect calls only when their callee slots have a single write
+// and never escape by address. Run before call-scope and borrow summaries.
+fun resolve_fun_calls(
+    funs: &Slice[MirFun],
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!Slice[MirCell]
+) {
+    has_indirect := false;
+    for pc in 0..mf.insts_len {
+        if insts[mf.insts_start + pc].op == MirOp.CallIndirect {
+            has_indirect = true;
+            break;
+        }
+    }
+    if !has_indirect {
+        return;
+    }
+    with arena scratch {
+        kind := vec.alloc[SlotKind](mf.slots_len) or {
+            return;
+        };
+        val := vec.alloc[usize](mf.slots_len) or {
+            return;
+        };
+        writes := vec.alloc[usize](mf.slots_len) or {
+            return;
+        };
+        escaped := vec.alloc[u8](mf.slots_len) or {
+            return;
+        };
+        addr_taken := vec.alloc[u8](mf.slots_len) or {
+            return;
+        };
+        def_pc := vec.alloc[usize](mf.slots_len) or {
+            return;
+        };
+        is_const := vec.alloc[u8](mf.slots_len) or {
+            return;
+        };
+        count_writes(mf, slots, params, insts, &!writes, &!escaped, &!addr_taken, &!def_pc);
+        mark_consts(mf, slots, insts, &writes, &escaped, &!kind, &!val, &!is_const);
+        for pc in 0..mf.insts_len {
+            at := mf.insts_start + pc;
+            inst := mir.unpack(insts[at]);
+            if inst.op != MirOp.CallIndirect {
+                continue;
+            }
+            slot := bf.slot_of(slots, mf, inst.lhs_off);
+            if slot >= mf.slots_len || kind[slot] != SlotKind.Fun {
+                continue;
+            }
+            callee := val[slot];
+            if callee >= funs.len || !funs[callee].addr_taken || funs[callee].has_env {
+                continue;
+            }
+            cells.call_directly(&!insts[at], callee, true);
+        }
+    }
+}
+
+pub fun resolve_calls(funs: &Slice[MirFun], slots: &Slice[SlotCell], params: &Slice[MirPlace], insts: &!Slice[MirCell]) {
+    for fi in 0..funs.len {
+        resolve_fun_calls(funs, funs[fi], slots, params, insts);
+    }
+}

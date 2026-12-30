@@ -1,0 +1,500 @@
+// Pure-Tinfold RFC 1952 (gzip) streaming and one-shot decompressor.
+enable @internals
+
+import crc32 "std/crc32"
+import deflate "std/deflate"
+import direct "std/deflate/direct"
+import num "std/num"
+import vec "std/vec"
+
+pub type GzipErr = deflate.FlateErr;
+
+pub type Status = deflate.Status;
+
+pub type Step = deflate.Step;
+
+// Limits for gzip decompression.
+pub type Limits struct {
+    // Maximum total decompressed bytes across all members. 0 allows only empty output.
+    max_out: usize;
+    // Aggregate budget for optional gzip header bytes across all members:
+    // FEXTRA payload + FNAME (including NUL) + FCOMMENT (including NUL).
+    max_header: usize;
+}
+
+// Default limits: 16 MiB decompressed output, 64 KiB aggregate optional headers.
+pub fun default_limits() -> Limits {
+    return Limits {
+        max_out = 16 * 1024 * 1024,
+        max_header = 65536,
+    };
+}
+
+const FLG_FHCRC: u8 = 0x02;
+
+const FLG_FEXTRA: u8 = 0x04;
+
+const FLG_FNAME: u8 = 0x08;
+
+const FLG_FCOMMENT: u8 = 0x10;
+
+const FLG_RESERVED: u8 = 0xe0;
+
+// Hash committed output in L2-warm chunks during one-shot decompression (0 = whole member).
+const CRC_CHUNK_BYTES: usize = 131072;
+
+type Phase enum[u8] {
+    MemberHeader = 0;
+    ExtraLen = 1;
+    ExtraData = 2;
+    Name = 3;
+    Comment = 4;
+    HeaderCrc = 5;
+    Payload = 6;
+    Trailer = 7;
+    NextMember = 8;
+    Done = 9;
+    Failed = 10;
+}
+
+type Act enum[u8] {
+    Continue = 0;
+    NeedInput = 1;
+    NeedOutput = 2;
+}
+
+type GzipFrame struct {
+    crc: crc32.Hasher;
+    header_crc: crc32.Hasher;
+    phase: Phase;
+    fail_err: GzipErr;
+    limits: Limits;
+    total_out: usize;
+    header_bytes: usize;
+    member_isize: u32;
+    flg: u8;
+    buf: [
+        u8;
+        10
+    ];
+    got: usize;
+    extra_rem: usize;
+}
+
+// Move-only arena-backed gzip decoder. Create with `open`, reuse with `reset`.
+pub type Decoder<s> struct {
+    priv frame: GzipFrame;
+    priv flate: deflate.Decoder<s>;
+}
+
+fun init_frame(limits: Limits) -> GzipFrame {
+    return GzipFrame {
+        crc = crc32.new(),
+        header_crc = crc32.new(),
+        phase = Phase.MemberHeader,
+        fail_err = GzipErr.UnexpectedEof,
+        limits,
+        total_out = 0,
+        header_bytes = 0,
+        member_isize = 0,
+        flg = 0,
+        buf = [
+            0;
+            10
+        ],
+        got = 0,
+        extra_rem = 0,
+    };
+}
+
+fun reset_frame(f: &!GzipFrame, limits: Limits) {
+    *f = init_frame(limits);
+}
+
+// Allocates a gzip decoder in the caller's arena (`<out>`).
+pub fun open(limits: Limits) -> Decoder<out> ! GzipErr {
+    flate := deflate.open(limits.max_out)<out>?;
+    return Decoder {
+        frame = init_frame(limits),
+        flate,
+    };
+}
+
+// Resets `dec` for a new gzip stream without allocating.
+pub fun reset<s>(dec: &!Decoder<s>, limits: Limits) {
+    deflate.reset(&!dec.flate, limits.max_out);
+    reset_frame(&!dec.frame, limits);
+}
+
+fun set_fail(f: &!GzipFrame, err: GzipErr) -> GzipErr {
+    f.phase = Phase.Failed;
+    f.fail_err = err;
+    return err;
+}
+
+fun next_header_phase(f: &!GzipFrame, after: Phase) {
+    flg := f.flg;
+    if after == Phase.MemberHeader && (flg & FLG_FEXTRA) != 0 {
+        f.got = 0;
+        f.phase = Phase.ExtraLen;
+        return;
+    }
+    if (after == Phase.MemberHeader || after == Phase.ExtraData) && (flg & FLG_FNAME) != 0 {
+        f.phase = Phase.Name;
+        return;
+    }
+    if (after == Phase.MemberHeader || after == Phase.ExtraData || after == Phase.Name) && (flg & FLG_FCOMMENT) != 0 {
+        f.phase = Phase.Comment;
+        return;
+    }
+    if after != Phase.HeaderCrc && (flg & FLG_FHCRC) != 0 {
+        f.got = 0;
+        f.phase = Phase.HeaderCrc;
+        return;
+    }
+    f.crc = crc32.new();
+    f.member_isize = 0;
+    f.phase = Phase.Payload;
+}
+
+fun fill_buf(f: &!GzipFrame, want: usize, src: &Slice[u8], src_pos: &!usize) -> bool {
+    for f.got < want && *src_pos < src.len {
+        f.buf[f.got] = src[*src_pos];
+        f.got = f.got + 1;
+        *src_pos = *src_pos + 1;
+    }
+    return f.got == want;
+}
+
+fun read_u16_le(buf: &Slice[u8], off: usize) -> u16 {
+    return @cast(u16, buf[off]) | (@cast(u16, buf[off + 1]) << 8);
+}
+
+fun read_u32_le(buf: &Slice[u8], off: usize) -> u32 {
+    return @cast(u32, buf[off]) | (@cast(u32, buf[off + 1]) << 8) | (@cast(u32, buf[off + 2]) << 16) | (
+        @cast(u32, buf[off + 3]) << 24
+    );
+}
+
+fun scan_cstr_field(f: &!GzipFrame, src: &Slice[u8], src_pos: &!usize) -> bool ! GzipErr {
+    start := *src_pos;
+    for *src_pos < src.len {
+        if f.header_bytes >= f.limits.max_header {
+            return set_fail(f, GzipErr.LimitExceeded);
+        }
+        b := src[*src_pos];
+        *src_pos = *src_pos + 1;
+        f.header_bytes = f.header_bytes + 1;
+        if b == 0 {
+            if (f.flg & FLG_FHCRC) != 0 {
+                crc32.update(&!f.header_crc, src[start..*src_pos]);
+            }
+            return true;
+        }
+    }
+    if (f.flg & FLG_FHCRC) != 0 && *src_pos > start {
+        crc32.update(&!f.header_crc, src[start..*src_pos]);
+    }
+    return false;
+}
+
+fun step_member_header(f: &!GzipFrame, src: &Slice[u8], src_pos: &!usize) -> bool ! GzipErr {
+    if !fill_buf(f, 10, src, src_pos) {
+        return false;
+    }
+    if f.buf[0] != 0x1f || f.buf[1] != 0x8b || f.buf[2] != 8 || (f.buf[3] & FLG_RESERVED) != 0 {
+        return set_fail(f, GzipErr.InvalidHeader);
+    }
+    f.flg = f.buf[3];
+    if (f.flg & FLG_FHCRC) != 0 {
+        f.header_crc = crc32.new();
+        crc32.update(&!f.header_crc, f.buf[0..10]);
+    }
+    f.got = 0;
+    next_header_phase(f, Phase.MemberHeader);
+    return true;
+}
+
+fun step_extra_len(f: &!GzipFrame, src: &Slice[u8], src_pos: &!usize) -> bool ! GzipErr {
+    if !fill_buf(f, 2, src, src_pos) {
+        return false;
+    }
+    if (f.flg & FLG_FHCRC) != 0 {
+        crc32.update(&!f.header_crc, f.buf[0..2]);
+    }
+    xlen := @cast(usize, read_u16_le(f.buf[0..2], 0));
+    if xlen > f.limits.max_header - f.header_bytes {
+        return set_fail(f, GzipErr.LimitExceeded);
+    }
+    f.header_bytes = f.header_bytes + xlen;
+    f.extra_rem = xlen;
+    f.got = 0;
+    f.phase = Phase.ExtraData;
+    if xlen == 0 {
+        next_header_phase(f, Phase.ExtraData);
+    }
+    return true;
+}
+
+fun step_extra_data(f: &!GzipFrame, src: &Slice[u8], src_pos: &!usize) -> bool {
+    avail := src.len - *src_pos;
+    if avail == 0 {
+        return false;
+    }
+    take := if avail < f.extra_rem {
+        avail
+    } else {
+        f.extra_rem
+    };
+    if (f.flg & FLG_FHCRC) != 0 {
+        crc32.update(&!f.header_crc, src[*src_pos..*src_pos + take]);
+    }
+    *src_pos = *src_pos + take;
+    f.extra_rem = f.extra_rem - take;
+    if f.extra_rem == 0 {
+        next_header_phase(f, Phase.ExtraData);
+    }
+    return true;
+}
+
+fun step_header_crc(f: &!GzipFrame, src: &Slice[u8], src_pos: &!usize) -> bool ! GzipErr {
+    if !fill_buf(f, 2, src, src_pos) {
+        return false;
+    }
+    want := read_u16_le(f.buf[0..2], 0);
+    if @cast(u16, crc32.finish(f.header_crc) & 0xffff) != want {
+        return set_fail(f, GzipErr.HeaderCrcMismatch);
+    }
+    f.got = 0;
+    next_header_phase(f, Phase.HeaderCrc);
+    return true;
+}
+
+fun step_trailer(f: &!GzipFrame, src: &Slice[u8], src_pos: &!usize) -> bool ! GzipErr {
+    if !fill_buf(f, 8, src, src_pos) {
+        return false;
+    }
+    if crc32.finish(f.crc) != read_u32_le(f.buf[0..8], 0) {
+        return set_fail(f, GzipErr.CrcMismatch);
+    }
+    if f.member_isize != read_u32_le(f.buf[0..8], 4) {
+        return set_fail(f, GzipErr.SizeMismatch);
+    }
+    f.got = 0;
+    f.phase = Phase.NextMember;
+    return true;
+}
+
+fun payload<s>(d: &!Decoder<s>, s: &Slice[u8], sp: &!usize, o: &!Slice[u8], op: &!usize, eof: bool) -> Act ! GzipErr {
+    f := &!d.frame;
+    st := deflate.step(&!d.flate, s[*sp..], &!o[*op..], eof) or (err) {
+        return set_fail(f, err);
+    };
+    *sp = *sp + st.read;
+    if st.written > 0 {
+        crc32.update(&!f.crc, o[*op..*op + st.written]);
+        f.member_isize = num.wrapping_add[u32](f.member_isize, @cast(u32, st.written & 0xffffffff));
+        f.total_out = f.total_out + st.written;
+        *op = *op + st.written;
+    }
+    if st.status == Status.Done {
+        f.got = 0;
+        f.phase = Phase.Trailer;
+        return Act.Continue;
+    }
+    return if st.status == Status.NeedOutput {
+        Act.NeedOutput
+    } else {
+        Act.NeedInput
+    };
+}
+
+fun step_next_member(f: &!GzipFrame, src: &Slice[u8], src_pos: &!usize, eof: bool) -> Act ! GzipErr {
+    if *src_pos < src.len {
+        b := src[*src_pos];
+        if f.got == 0 {
+            if b != 0x1f {
+                return set_fail(f, GzipErr.TrailingData);
+            }
+            f.buf[0] = b;
+            f.got = 1;
+            *src_pos = *src_pos + 1;
+        } else {
+            if b != 0x8b {
+                return set_fail(f, GzipErr.TrailingData);
+            }
+            f.buf[1] = b;
+            f.got = 2;
+            *src_pos = *src_pos + 1;
+            f.phase = Phase.MemberHeader;
+        }
+        return Act.Continue;
+    }
+    if eof {
+        if f.got == 0 {
+            f.phase = Phase.Done;
+            return Act.Continue;
+        }
+        return set_fail(f, GzipErr.UnexpectedEof);
+    }
+    return Act.NeedInput;
+}
+
+fun step_header_part(f: &!GzipFrame, src: &Slice[u8], src_pos: &!usize) -> bool ! GzipErr {
+    match f.phase {
+        Phase.MemberHeader -> {
+            return step_member_header(f, src, src_pos);
+        }
+        Phase.ExtraLen -> {
+            return step_extra_len(f, src, src_pos);
+        }
+        Phase.ExtraData -> {
+            return step_extra_data(f, src, src_pos);
+        }
+        Phase.Name | Phase.Comment -> {
+            if !scan_cstr_field(f, src, src_pos)? {
+                return false;
+            }
+            next_header_phase(f, f.phase);
+            return true;
+        }
+        _ -> {
+            return step_header_crc(f, src, src_pos);
+        }
+    }
+}
+
+fun step_frame_non_payload(f: &!GzipFrame, s: &Slice[u8], sp: &!usize, eof: bool) -> Act ! GzipErr {
+    match f.phase {
+        Phase.Trailer -> {
+            return if step_trailer(f, s, sp)? {
+                Act.Continue
+            } else {
+                Act.NeedInput
+            };
+        }
+        Phase.NextMember -> {
+            return step_next_member(f, s, sp, eof);
+        }
+        Phase.Done | Phase.Failed -> {
+            return Act.Continue;
+        }
+        _ -> {
+            return if step_header_part(f, s, sp)? {
+                Act.Continue
+            } else {
+                Act.NeedInput
+            };
+        }
+    }
+}
+
+fun step_once<s>(d: &!Decoder<s>, s: &Slice[u8], sp: &!usize, o: &!Slice[u8], op: &!usize, eof: bool) -> Act ! GzipErr {
+    if d.frame.phase == Phase.Payload {
+        return payload(d, s, sp, o, op, eof);
+    }
+    act := step_frame_non_payload(&!d.frame, s, sp, eof)?;
+    if d.frame.phase == Phase.Payload {
+        deflate.reset(&!d.flate, d.frame.limits.max_out - d.frame.total_out);
+    }
+    return act;
+}
+
+// Advances gzip decompression using `src` into `dst`. Set `eof = true` at end of input.
+pub fun step<s>(dec: &!Decoder<s>, src: &Slice[u8], dst: &!Slice[u8], eof: bool) -> Step ! GzipErr {
+    if dec.frame.phase == Phase.Failed {
+        return dec.frame.fail_err;
+    }
+    src_pos: usize = 0;
+    dst_pos: usize = 0;
+    for dec.frame.phase != Phase.Done {
+        match step_once(dec, src, &!src_pos, dst, &!dst_pos, eof)? {
+            Act.Continue -> {}
+            Act.NeedInput -> {
+                if eof {
+                    return set_fail(&!dec.frame, GzipErr.UnexpectedEof);
+                }
+                return Step {
+                    read = src_pos,
+                    written = dst_pos,
+                    status = Status.NeedInput,
+                };
+            }
+            Act.NeedOutput -> {
+                return Step {
+                    read = src_pos,
+                    written = dst_pos,
+                    status = Status.NeedOutput,
+                };
+            }
+        }
+    }
+    return Step {
+        read = src_pos,
+        written = dst_pos,
+        status = Status.Done,
+    };
+}
+
+// One-shot gzip decompression into a reusable `dst` (clears `dst` at start and on error).
+pub fun decompress_into(src: &Slice[u8], dst: &!VecBuffer[u8], limits: Limits) -> void ! GzipErr {
+    vec.clear[u8](dst);
+    with arena scratch {
+        flate := direct.open(limits.max_out) or (err) {
+            return err;
+        };
+        frame := init_frame(limits);
+        pos: usize = 0;
+        for frame.phase != Phase.Done {
+            if frame.phase == Phase.Payload {
+                member_start := dst.len;
+                checked := member_start;
+                direct.reset(&!flate, member_start, frame.limits.max_out - frame.total_out);
+                done := false;
+                for !done {
+                    done = direct.step_to_vec(&!flate, src, &!pos, dst, CRC_CHUNK_BYTES) or (err) {
+                        vec.clear[u8](dst);
+                        return err;
+                    };
+                    avail := dst.len - checked;
+                    hash_len := avail;
+                    if !done {
+                        hash_len = (avail >> 7) << 7;
+                    }
+                    if hash_len > 0 {
+                        crc32.update(&!frame.crc, dst[checked..checked + hash_len]);
+                        checked = checked + hash_len;
+                    }
+                }
+                produced := dst.len - member_start;
+                frame.member_isize = num.wrapping_add[u32](frame.member_isize, @cast(u32, produced & 0xffffffff));
+                frame.total_out = frame.total_out + produced;
+                frame.got = 0;
+                frame.phase = Phase.Trailer;
+                continue;
+            }
+            act := step_frame_non_payload(&!frame, src, &!pos, true) or (err) {
+                vec.clear[u8](dst);
+                return err;
+            };
+            if act == Act.NeedInput {
+                vec.clear[u8](dst);
+                return GzipErr.UnexpectedEof;
+            }
+        }
+    }
+}
+
+// One-shot gzip decompression into the caller's arena (`<out>`) with explicit `limits`.
+pub fun decompress_with(src: &Slice[u8], limits: Limits) -> VecBuffer[u8]<out> ! GzipErr {
+    out := vec.new[u8]()<out>;
+    decompress_into(src, &!out, limits)?;
+    return out;
+}
+
+// One-shot gzip decompression into the caller's arena (`<out>`) using `default_limits()` with `max_out`.
+pub fun decompress(src: &Slice[u8], max_out: usize) -> VecBuffer[u8]<out> ! GzipErr {
+    lim := default_limits();
+    lim.max_out = max_out;
+    return decompress_with(src, lim)<out>;
+}

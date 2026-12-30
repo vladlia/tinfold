@@ -1,0 +1,201 @@
+// Marks the slots that take an origin when a call or a store runs.
+import facts "borrow/facts"
+import kept "borrow/loan_types"
+import mir "mir"
+import projection "borrow/projection"
+
+// The per-solve view of which slots carry the origin and which alias which.
+pub type AliasMasks struct {
+    aliases: &Slice[usize];
+    flagged: &Slice[usize];
+    words: usize;
+    slots: usize;
+}
+
+pub fun origin_bit(bits: &!Slice[usize], base: usize, slot: usize, limit: usize) -> bool {
+    return slot < limit && ((bits[base + slot / 64] >> (slot % 64)) & 1) != 0;
+}
+
+// The summary has already identified the roots a pointer can address.
+// At a store, give the origin to the holder and its aliases at this point.
+pub fun mark_owner_aliases(masks: AliasMasks, touched: &!Slice[usize], owner: usize) {
+    if owner >= masks.slots {
+        return;
+    }
+    row := owner * masks.words;
+    for w in 0..masks.words {
+        mine: usize = 0;
+        if owner / 64 == w {
+            mine = 1 << (owner % 64);
+        }
+        touched[w] = touched[w] | ((masks.aliases[row + w] | mine) & masks.flagged[w]);
+    }
+}
+
+// A callee store into `owner` may go through a pointer held in its field
+// `through` (zero: any field), as `hold_through_fields` records, so the
+// locals that field points to take the origin too.
+fun mark_field_pointees(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    regs: &RowTable,
+    masks: AliasMasks,
+    touched: &!Slice[usize],
+    owner: usize,
+    through: ?usize
+) {
+    field := through or {
+        return;
+    };
+    if owner >= mf.slots_len {
+        return;
+    }
+    if field != 0 {
+        field = projection.outer_field(mir.unpack_slot(slots[mf.slots_start + owner]), (field - 1) * 8);
+    }
+    cur := facts.row_head(regs, owner);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        q := node.val;
+        cur = node.next;
+        if !facts.is_local(q) || facts.reg_held(q) != 0 || facts.reg_id(q) == owner {
+            continue;
+        }
+        tag := facts.reg_field(q);
+        if !projection.may_share_field(mir.unpack_slot(slots[mf.slots_start + owner]), tag, field) {
+            continue;
+        }
+        mark_owner_aliases(masks, touched, facts.reg_id(q));
+    }
+}
+
+pub fun mark_origin_store(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    regs: &RowTable,
+    masks: AliasMasks,
+    touched: &!Slice[usize],
+    dst: usize,
+    through: ?usize
+) {
+    if dst >= mf.slots_len {
+        return;
+    }
+    touched[dst / 64] = touched[dst / 64] | (masks.flagged[dst / 64] & (1 << (dst % 64)));
+    cur := facts.row_head(regs, dst);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if !facts.is_local(r) || facts.reg_held(r) != 0 {
+            continue;
+        }
+        mark_owner_aliases(masks, touched, facts.reg_id(r));
+        r_through := through;
+        if _field := through {
+            if facts.reg_field(r) != 0 {
+                r_through = 0;
+            }
+        }
+        mark_field_pointees(slots, mf, regs, masks, touched, facts.reg_id(r), r_through);
+    }
+}
+
+// Closures that run during the call keep what it lends them.
+pub fun origin_closure_stores(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    regs: &RowTable,
+    masks: AliasMasks,
+    bits: &!Slice[usize],
+    touched: &!Slice[usize],
+    base: usize,
+    sums: &!Summaries
+) {
+    pc := base / masks.words;
+    for i in kept.first(sums.loans, pc)..kept.count(sums.loans) {
+        found := kept.at(sums.loans, i);
+        if found.pc != pc {
+            break;
+        }
+        src := kept.source_slot(found.loan) or {
+            continue;
+        };
+        if found.target is Slot(dst) && origin_bit(bits, base, src, mf.slots_len) {
+            mark_origin_store(slots, mf, regs, masks, touched, dst, 0);
+        }
+    }
+}
+
+// Whether `slot` holds a closure, or points to a local that does.
+fun has_closure(slots: &Slice[SlotCell], mf: MirFun, regs: &RowTable, slot: usize) -> bool {
+    if mir.unpack_slot(slots[mf.slots_start + slot]).has_closure {
+        return true;
+    }
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        cur = node.next;
+        id := facts.reg_id(node.val);
+        if facts.is_local(node.val) && id < mf.slots_len && mir.unpack_slot(slots[mf.slots_start + id]).has_closure {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the call gets a closure that may hold the origin.
+fun carries_origin(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    regs: &RowTable,
+    bits: &!Slice[usize],
+    base: usize,
+    inst: MirInst,
+    call_args: &Slice[MirPlace]
+) -> bool {
+    for i in 0..inst.args_len {
+        arg := call_args[inst.args_start + i];
+        if arg.width == 0 {
+            continue;
+        }
+        slot := facts.slot_of(slots, mf, arg.offset);
+        if origin_bit(bits, base, slot, mf.slots_len) && has_closure(slots, mf, regs, slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A closure stores what it captured whenever it runs. Any call that gets the
+// origin, and may run one that stores, may run one that holds it.
+pub fun origin_captured_stores(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    regs: &RowTable,
+    masks: AliasMasks,
+    bits: &!Slice[usize],
+    touched: &!Slice[usize],
+    base: usize,
+    inst: MirInst,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace]
+) {
+    created := kept.created_count(sums.loans);
+    if created == 0 || !kept.may_store(sums.loans, base / masks.words) || !carries_origin(
+        slots,
+        mf,
+        regs,
+        bits,
+        base,
+        inst,
+        call_args
+    ) {
+        return;
+    }
+    for i in 0..created {
+        if kept.created_at(sums.loans, i).target is Slot(dst) {
+            mark_origin_store(slots, mf, regs, masks, touched, dst, 0);
+        }
+    }
+}

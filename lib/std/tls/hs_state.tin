@@ -1,0 +1,316 @@
+// TLS 1.3 initial handshake state transitions (RFC 8446 §4, docs/TLS13-SPEC.md §5.4).
+import bytes "std/bytes"
+import chain "std/crypto/chain"
+import hkdf "std/crypto/hkdf"
+import hs "std/tls/handshake"
+import keys "std/tls/keys"
+import mem "std/mem"
+import roots_mod "std/crypto/roots"
+import sha256 "std/sha256"
+import state "std/tls/state"
+import tables "std/tls/tables"
+import time "std/time"
+import x25519 "std/crypto/x25519"
+
+type Core = state.TlsCore;
+
+type Bufs = state.Bufs;
+
+type Err = state.TlsErr;
+
+type Roots = roots_mod.Roots;
+
+fun map_cert_err(e: chain.CertErr) -> state.TlsErr {
+    match e {
+        chain.CertErr.UnknownAuthority -> {
+            return state.TlsErr.UnknownAuthority;
+        }
+        chain.CertErr.WrongName -> {
+            return state.TlsErr.WrongName;
+        }
+        chain.CertErr.Expired -> {
+            return state.TlsErr.Expired;
+        }
+        chain.CertErr.BadCertificate -> {
+            return state.TlsErr.BadCertificate;
+        }
+        chain.CertErr.BadSignature -> {
+            return state.TlsErr.BadSignature;
+        }
+    }
+}
+
+fun map_hs_err(e: hs.HsErr) -> state.TlsErr {
+    match e {
+        hs.HsErr.NoCommonCipher -> {
+            return state.TlsErr.NoCommonCipher;
+        }
+        hs.HsErr.BadSignature -> {
+            return state.TlsErr.BadSignature;
+        }
+        hs.HsErr.Damaged -> {
+            return state.TlsErr.Damaged;
+        }
+    }
+}
+
+fun handle_hrr(c: &!Core, bufs: &!Bufs, msg: &Slice[u8], cookie: &Slice[u8]) -> void ! Err {
+    // RFC 8446 §4.4.1 HRR transcript transformation.
+    ch1_hash := sha256.finish(c.transcript);
+    c.transcript = sha256.new();
+    mh := &Slice[u8] { tables.HS_MESSAGE_HASH, 0, 0, 32 };
+    sha256.update(&!c.transcript, mh);
+    sha256.update(&!c.transcript, ch1_hash[..]);
+    sha256.update(&!c.transcript, msg);
+    // Write ClientHello2 into hs scratch after `msg` (copy cookie to stack first).
+    cookie_copy := [u8; _] { 0; 4096 };
+    bytes.copy[u8](&!cookie_copy[..cookie.len], cookie);
+    ch2_len := hs.write_client_hello(
+        bufs.hs,
+        &c.client_random,
+        &c.session_id,
+        &c.eph_pub,
+        c.host[..@cast(usize, c.host_len)],
+        c.alpn[..@cast(usize, c.alpn_len)],
+        cookie_copy[..cookie.len],
+    ) or {
+        return state.fail(c, Err.Damaged);
+    };
+    sha256.update(&!c.transcript, bufs.hs[..ch2_len]);
+    if !state.write_plain_out(c, tables.REC_HANDSHAKE, 0x03, bufs.hs[..ch2_len], bufs.out) {
+        return state.fail(c, Err.Damaged);
+    }
+    c.state = state.State.WaitServerHello2;
+}
+
+fun handle_server_hello(c: &!Core, bufs: &!Bufs, msg: &Slice[u8]) -> void ! Err {
+    allow_hrr := c.state == state.State.WaitServerHello;
+    parsed := hs.parse_server_hello(msg[4..], &c.session_id, allow_hrr) or (e) {
+        return state.fail(c, map_hs_err(e));
+    };
+    if parsed.is_hrr {
+        cookie := msg[4 + parsed.cookie_start..4 + parsed.cookie_start + parsed.cookie_len];
+        return handle_hrr(c, bufs, msg, cookie);
+    }
+    // Real ServerHello: update transcript, run X25519, derive handshake keys.
+    sha256.update(&!c.transcript, msg);
+    shared := x25519.shared_secret(&c.eph_priv, &parsed.server_pub) or {
+        return state.fail(c, state.TlsErr.Damaged);
+    };
+    mem.wipe(&!c.eph_priv[..]);
+    zeros := [u8; _] { 0; 32 };
+    empty_h := keys.empty_hash();
+    early := hkdf.extract_sha256(zeros[..], zeros[..]);
+    derived_hs := [u8; _] { 0; 32 };
+    keys.derive_secret(&early, b"derived", &empty_h, &!derived_hs);
+    c.hs_secret = hkdf.extract_sha256(derived_hs[..], shared[..]);
+    mem.wipe(&!early[..]);
+    mem.wipe(&!derived_hs[..]);
+    mem.wipe(&!shared[..]);
+    th_sh := sha256.finish(c.transcript);
+    keys.derive_secret(&c.hs_secret, b"c hs traffic", &th_sh, &!c.c_hs_secret);
+    keys.derive_secret(&c.hs_secret, b"s hs traffic", &th_sh, &!c.s_hs_secret);
+    keys.derive_traffic_keys(&c.c_hs_secret, &!c.write_keys);
+    keys.derive_traffic_keys(&c.s_hs_secret, &!c.read_keys);
+    c.state = state.State.WaitEncryptedExtensions;
+}
+
+fun derive_app_secrets(c: &!state.TlsCore) {
+    th_sfin := sha256.finish(c.transcript);
+    empty_h := keys.empty_hash();
+    derived_app := [u8; _] { 0; 32 };
+    keys.derive_secret(&c.hs_secret, b"derived", &empty_h, &!derived_app);
+    zeros := [u8; _] { 0; 32 };
+    master := hkdf.extract_sha256(derived_app[..], zeros[..]);
+    keys.derive_secret(&master, b"c ap traffic", &th_sfin, &!c.c_app_secret);
+    keys.derive_secret(&master, b"s ap traffic", &th_sfin, &!c.s_app_secret);
+    mem.wipe(&!derived_app[..]);
+    mem.wipe(&!master[..]);
+}
+
+fun send_client_finished(c: &!state.TlsCore, out_buf: &!Slice[u8]) -> void ! state.TlsErr {
+    // Queue middlebox-compat plaintext CCS, optional empty Certificate, and ClientFinished.
+    ccs_byte := &Slice[u8] { 1 };
+    if !state.write_plain_out(c, tables.REC_CCS, 0x03, ccs_byte, out_buf) {
+        return state.fail(c, state.TlsErr.Damaged);
+    }
+    if c.client_cert_requested {
+        empty_cert := &Slice[u8] { tables.HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0 };
+        sha256.update(&!c.transcript, empty_cert);
+        if !state.write_encrypted_out(c, tables.REC_HANDSHAKE, empty_cert, out_buf, true) {
+            return state.fail(c, state.TlsErr.Damaged);
+        }
+    }
+    th_cfin := sha256.finish(c.transcript);
+    cfin_mac := keys.compute_finished(&c.c_hs_secret, &th_cfin);
+    cfin_msg := [u8; _] { 0; 36 };
+    cfin_msg[0] = tables.HS_FINISHED;
+    cfin_msg[3] = 32;
+    bytes.copy[u8](&!cfin_msg[4..36], cfin_mac[..]);
+    mem.wipe(&!cfin_mac[..]);
+    if !state.write_encrypted_out(c, tables.REC_HANDSHAKE, cfin_msg[..], out_buf, true) {
+        mem.wipe(&!cfin_msg[..]);
+        return state.fail(c, state.TlsErr.Damaged);
+    }
+    mem.wipe(&!cfin_msg[..]);
+}
+
+fun handle_finished(c: &!state.TlsCore, bufs: &!state.Bufs, msg: &Slice[u8]) -> void ! state.TlsErr {
+    if msg.len != 36 {
+        return state.fail(c, state.TlsErr.Damaged);
+    }
+    th_cv := sha256.finish(c.transcript);
+    expected := keys.compute_finished(&c.s_hs_secret, &th_cv);
+    ok := bytes.same_constant_time(expected[..], msg[4..36]);
+    mem.wipe(&!expected[..]);
+    if !ok {
+        return state.fail(c, state.TlsErr.Damaged);
+    }
+    sha256.update(&!c.transcript, msg);
+    derive_app_secrets(c);
+    send_client_finished(c, bufs.out)?;
+    // Switch to application traffic keys and wipe all handshake secrets.
+    keys.wipe_keys(&!c.write_keys);
+    keys.wipe_keys(&!c.read_keys);
+    keys.derive_traffic_keys(&c.c_app_secret, &!c.write_keys);
+    keys.derive_traffic_keys(&c.s_app_secret, &!c.read_keys);
+    mem.wipe(&!c.hs_secret[..]);
+    mem.wipe(&!c.c_hs_secret[..]);
+    mem.wipe(&!c.s_hs_secret[..]);
+    sha256.wipe(&!c.transcript);
+    c.leaf_key = none;
+    c.hs_len = 0;
+    c.hs_scratch_done = true;
+    c.state = state.State.Open;
+}
+
+fun handle_encrypted_extensions(c: &!state.TlsCore, msg: &Slice[u8]) -> void ! state.TlsErr {
+    if !hs.parse_encrypted_extensions(msg[4..], c.alpn[..@cast(usize, c.alpn_len)], &!c.alpn_negotiated) {
+        return state.fail(c, state.TlsErr.Damaged);
+    }
+    sha256.update(&!c.transcript, msg);
+    c.state = state.State.WaitCertOrCertReq;
+}
+
+fun handle_cert_request(c: &!state.TlsCore, msg: &Slice[u8]) -> void ! state.TlsErr {
+    if !hs.parse_cert_request(msg[4..]) {
+        return state.fail(c, state.TlsErr.Damaged);
+    }
+    c.client_cert_requested = true;
+    sha256.update(&!c.transcript, msg);
+    c.state = state.State.WaitCertificate;
+}
+
+fun handle_certificate(c: &!state.TlsCore, roots: &roots_mod.Roots, msg: &Slice[u8]) -> void ! state.TlsErr {
+    if msg.len > hs.MAX_CERT_MSG {
+        return state.fail(c, state.TlsErr.BadCertificate);
+    }
+    certs := [&Slice[u8]; _] { b""; 6 };
+    count := hs.parse_certificate_list(msg[4..], &!certs) or {
+        return state.fail(c, state.TlsErr.BadCertificate);
+    };
+    lk := chain.check(certs[..count], c.host[..@cast(usize, c.host_len)], time.unix_now(), roots) or (e) {
+        return state.fail(c, map_cert_err(e));
+    };
+    c.leaf_key = lk;
+    sha256.update(&!c.transcript, msg);
+    c.state = state.State.WaitCertVerify;
+}
+
+fun handle_cert_verify(c: &!state.TlsCore, msg: &Slice[u8]) -> void ! state.TlsErr {
+    lk := c.leaf_key or {
+        return state.fail(c, state.TlsErr.Damaged);
+    };
+    th := sha256.finish(c.transcript);
+    hs.verify_cert_verify(msg[4..], &lk, &th) or (e) {
+        return state.fail(c, map_hs_err(e));
+    };
+    sha256.update(&!c.transcript, msg);
+    c.state = state.State.WaitFinished;
+}
+
+fun dispatch_handshake_msg(c: &!Core, bufs: &!Bufs, roots: &Roots, msg: &Slice[u8], at_end: bool) -> void ! Err {
+    mtype := msg[0];
+    match c.state {
+        state.State.WaitServerHello | state.State.WaitServerHello2 -> {
+            if mtype != tables.HS_SERVER_HELLO || !at_end {
+                return state.fail(c, Err.Damaged);
+            }
+            return handle_server_hello(c, bufs, msg);
+        }
+        state.State.WaitEncryptedExtensions -> {
+            if mtype != tables.HS_ENCRYPTED_EXTENSIONS {
+                return state.fail(c, Err.Damaged);
+            }
+            return handle_encrypted_extensions(c, msg);
+        }
+        state.State.WaitCertOrCertReq -> {
+            if mtype == tables.HS_CERTIFICATE_REQUEST {
+                return handle_cert_request(c, msg);
+            }
+            if mtype == tables.HS_CERTIFICATE {
+                return handle_certificate(c, roots, msg);
+            }
+            return state.fail(c, Err.Damaged);
+        }
+        state.State.WaitCertificate -> {
+            if mtype != tables.HS_CERTIFICATE {
+                return state.fail(c, Err.Damaged);
+            }
+            return handle_certificate(c, roots, msg);
+        }
+        state.State.WaitCertVerify -> {
+            if mtype != tables.HS_CERTIFICATE_VERIFY {
+                return state.fail(c, Err.Damaged);
+            }
+            return handle_cert_verify(c, msg);
+        }
+        state.State.WaitFinished -> {
+            if mtype != tables.HS_FINISHED || !at_end {
+                return state.fail(c, Err.Damaged);
+            }
+            return handle_finished(c, bufs, msg);
+        }
+        _ -> {
+            return state.fail(c, Err.Damaged);
+        }
+    }
+}
+
+// Reassembles handshake messages in `bufs.hs` during the initial handshake.
+pub fun feed_handshake(c: &!Core, bufs: &!Bufs, roots: &roots_mod.Roots, data: &Slice[u8]) -> void ! Err {
+    if data.len == 0 {
+        return state.fail(c, state.TlsErr.Damaged);
+    }
+    hs_len := @cast(usize, c.hs_len);
+    if data.len > bufs.hs.len - hs_len {
+        return state.fail(c, state.TlsErr.BadCertificate);
+    }
+    bytes.copy[u8](&!bufs.hs[hs_len..hs_len + data.len], data);
+    hs_len = hs_len + data.len;
+    c.hs_len = @cast(u32, hs_len);
+    for c.hs_len >= 4 {
+        hs_len = @cast(usize, c.hs_len);
+        mlen := hs.read_u24(bufs.hs[..hs_len], 1);
+        total := 4 + mlen;
+        if total > hs.MAX_CERT_MSG {
+            return state.fail(c, state.TlsErr.BadCertificate);
+        }
+        if hs_len < total {
+            return;
+        }
+        at_record_end := hs_len == total;
+        // Dispatch message (slice inside bufs.hs; HRR rewrites bufs.hs after copying cookie).
+        dispatch_handshake_msg(c, bufs, roots, bufs.hs[..total], at_record_end)?;
+        if c.state == state.State.Open {
+            c.hs_len = 0;
+            return;
+        }
+        cur_len := @cast(usize, c.hs_len);
+        rem := cur_len - total;
+        if rem > 0 {
+            state.copy_down(bufs.hs, 0, total, rem);
+        }
+        c.hs_len = @cast(u32, rem);
+    }
+}

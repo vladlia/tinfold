@@ -1,0 +1,372 @@
+// Static facts about unaliased buffer descriptors, after borrow checking.
+import cells "mir/cells"
+import facts "borrow/facts"
+import jumps "mir/jumps"
+import mir "mir"
+import bnd "mir/bounds"
+import bext "mir/bounds_ext"
+import vec "std/vec"
+
+pub type BufferDefs struct {
+    function: &MirFun;
+    slots: &Slice[SlotCell];
+    insts: &!Slice[MirCell];
+    defs: &!Slice[usize];
+    len_defs: &!Slice[usize];
+    addr_taken: &!Slice[u8];
+    jumps: JumpIndex;
+    params: &Slice[MirPlace];
+    args: &Slice[MirPlace];
+}
+
+fun bounds_ctx(b: BufferDefs) -> BoundsCtx {
+    at := b.addr_taken;
+    return BoundsCtx {
+        function = *b.function,
+        slots = b.slots,
+        insts = b.insts,
+        defs = b.defs,
+        addr_taken = at[0..at.len],
+        jumps = b.jumps,
+        params = b.params,
+        args = b.args,
+    };
+}
+
+fun slot_of(b: BufferDefs, off: usize) -> usize {
+    return facts.slot_at(b.slots, b.function.slots_start, b.function.slots_len, off);
+}
+
+fun definition(b: BufferDefs, slot: usize) -> ?MirInst {
+    if slot >= b.function.slots_len {
+        return none;
+    }
+    index := b.defs[slot];
+    if index == 0 || index > b.function.insts_len {
+        return none;
+    }
+    return mir.unpack(b.insts[b.function.insts_start + index - 1]);
+}
+
+fun len_definition(b: BufferDefs, slot: usize) -> ?MirInst {
+    if slot >= b.function.slots_len {
+        return none;
+    }
+    index := b.len_defs[slot];
+    if index == 0 || index > b.function.insts_len {
+        return none;
+    }
+    return mir.unpack(b.insts[b.function.insts_start + index - 1]);
+}
+
+fun record_partial_len(len_defs: &!Slice[usize], slot: SlotCell, s: usize, inst: MirInst, pc: usize, unknown: usize) {
+    sw := mir.slice_width();
+    lo := mir.slice_len_offset();
+    so := cells.slot_offset(slot);
+    if cells.slot_width(slot) != sw || inst.dst_off >= so + sw || inst.dst_off + inst.dst_width <= so + lo {
+        return;
+    }
+    if len_defs[s] == 0 && inst.dst_off == so + lo && inst.dst_width == 8 {
+        len_defs[s] = pc + 1;
+    } else {
+        len_defs[s] = unknown;
+    }
+}
+
+// Use whole-slot definitions only, plus single-write length-field definitions
+// for 16-byte fixed-array slice descriptors. Taking even a read-only address
+// of a slot makes its descriptor opaque here.
+fun collect_defs(b: BufferDefs, params: &Slice[MirPlace]) {
+    defs := b.defs;
+    len_defs := b.len_defs;
+    addr_taken := b.addr_taken;
+    ns := b.function.slots_len;
+    for i in 0..ns {
+        defs[i] = 0;
+        len_defs[i] = 0;
+        addr_taken[i] = 0;
+    }
+    unknown := b.function.insts_len + 1;
+    for i in 0..b.function.params_len {
+        param := params[b.function.params_start + i];
+        if param.width == 0 {
+            continue;
+        }
+        s := slot_of(b, param.offset);
+        if s < ns {
+            defs[s] = unknown;
+            len_defs[s] = unknown;
+        }
+    }
+    for pc in 0..b.function.insts_len {
+        cell := b.insts[b.function.insts_start + pc];
+        if cell.op == MirOp.AddrOf {
+            s := slot_of(b, @cast(usize, cell.lhs_off));
+            if s < ns {
+                defs[s] = unknown;
+                len_defs[s] = unknown;
+                addr_taken[s] = 1;
+            }
+        }
+        if cell.dst_width == 0 || cell.op is Return | SliceStore | StorePtr {
+            continue;
+        }
+        inst := mir.unpack(cell);
+        s := slot_of(b, inst.dst_off);
+        if s >= ns {
+            continue;
+        }
+        slot := b.slots[b.function.slots_start + s];
+        if inst.dst_off == cells.slot_offset(slot) && inst.dst_width == cells.slot_width(slot) {
+            if defs[s] == 0 {
+                defs[s] = pc + 1;
+            } else {
+                defs[s] = unknown;
+            }
+            len_defs[s] = unknown;
+            continue;
+        }
+        defs[s] = unknown;
+        record_partial_len(len_defs, slot, s, inst, pc, unknown);
+    }
+}
+
+// Follow full descriptor copies or projection of the successful Result
+// payload. Recognize the Result layout only at its known producer.
+fun buffer_origin(b: BufferDefs, off: usize) -> ?MirInst {
+    for _i in 0..16 {
+        inst := definition(b, slot_of(b, off))?;
+        rel := off - inst.dst_off;
+        if rel > inst.dst_width || inst.dst_width - rel < 32 {
+            return none;
+        }
+        if inst.op == MirOp.Copy && inst.imm != mir.copy_without_borrows() {
+            off = inst.lhs_off + rel;
+            continue;
+        }
+        if rel == 0 && inst.op == MirOp.BufEmpty {
+            return inst;
+        }
+        if inst.op == MirOp.BufReserve && rel == inst.imm {
+            return inst;
+        }
+        if rel == 8 && inst.op == MirOp.Call && inst.rhs_off == mir.vector_alloc_call() {
+            return inst;
+        }
+        return none;
+    }
+    return none;
+}
+
+// Flag on `BufReserve` MIR instructions that leave the returned bytes uninitialized.
+pub fun buffer_raw_flag() -> usize {
+    return 16;
+}
+
+fun buffer_length(b: BufferDefs, off: usize) -> ?usize {
+    inst := buffer_origin(b, off)?;
+    if inst.op == MirOp.BufEmpty {
+        return 0;
+    }
+    bc := bounds_ctx(b);
+    if inst.op == MirOp.Call {
+        return bnd.constant_at(&bc, b.args[inst.args_start].offset);
+    }
+    if (inst.callee & (mir.buffer_alloc_flag() | buffer_raw_flag())) == 0 {
+        return 0;
+    }
+    return bnd.constant_at(&bc, inst.lhs_off);
+}
+
+fun slice_length(b: BufferDefs, off: usize) -> ?usize {
+    for _i in 0..16 {
+        s := slot_of(b, off);
+        if s >= b.function.slots_len {
+            return none;
+        }
+        if linst := len_definition(b, s) {
+            if cells.slot_offset(b.slots[b.function.slots_start + s]) == off && linst.op == MirOp.StoreConst {
+                return linst.imm;
+            }
+        }
+        inst := definition(b, s)?;
+        if inst.dst_off != off || inst.dst_width != mir.slice_width() {
+            return none;
+        }
+        if inst.op == MirOp.StoreSlice || inst.op == MirOp.StoreStaticSlice {
+            return inst.imm;
+        }
+        if inst.op == MirOp.BufferAsSlice && inst.imm == 0 {
+            return buffer_length(b, inst.lhs_off);
+        }
+        if inst.op != MirOp.Copy {
+            return none;
+        }
+        off = inst.lhs_off;
+    }
+    return none;
+}
+
+fun can_skip_bounds(b: BufferDefs, inst: MirInst, sl_len: ?usize) -> bool {
+    len := sl_len or {
+        return false;
+    };
+    ctx := bounds_ctx(b);
+    upper := bnd.index_upper_bound(&ctx, inst.rhs_off) or {
+        return false;
+    };
+    return upper < len;
+}
+
+fun skip_bounds(b: BufferDefs, pc: usize, check_targeted: bool) {
+    at := b.function.insts_start + pc;
+    insts := b.insts;
+    access := &!insts[at];
+    access.args_len = 1;
+    if pc + 1 >= b.function.insts_len || check_targeted {
+        return;
+    }
+    check := &!insts[at + 1];
+    if check.op != MirOp.UnwindCheck {
+        return;
+    }
+    check.op = MirOp.Jump;
+    check.imm = pc + 2;
+}
+
+fun handle_slice_access(b: BufferDefs, pc: usize, inst: MirInst, check_targeted: bool, gs: &!GuardSet) {
+    bc := bounds_ctx(b);
+    sl_len := slice_length(b, inst.lhs_off);
+    proven := can_skip_bounds(b, inst, sl_len) || bnd.is_guarded(&bc, pc, inst.rhs_off, inst.lhs_off, sl_len, gs) || bext.is_mask_guarded(
+        &bc,
+        pc,
+        inst.rhs_off,
+        inst.lhs_off
+    );
+    if proven {
+        skip_bounds(b, pc, check_targeted);
+        return;
+    }
+    if !bnd.has_addr_taken(&bc, slot_of(b, inst.rhs_off)) && !bnd.has_addr_taken(&bc, slot_of(b, inst.lhs_off)) {
+        gs.dup_valid = true;
+        gs.dup_idx = inst.rhs_off;
+        gs.dup_sl = inst.lhs_off;
+    }
+}
+
+fun simplify_fun(b: BufferDefs, params: &Slice[MirPlace], gbuf: &!Slice[RangeGuard]) {
+    collect_defs(b, params);
+    bc := bounds_ctx(b);
+    gs := bnd.empty_guards(gbuf);
+    for pc in 0..b.function.insts_len {
+        if b.jumps.in_jumps[pc] != 0 {
+            gs.dup_valid = false;
+        }
+        bnd.expire_guards(&!gs, pc);
+        at := b.function.insts_start + pc;
+        cell := b.insts[at];
+        if cell.op == MirOp.BranchFalse {
+            inst := mir.unpack(cell);
+            bnd.on_branch_false(&bc, pc, inst, &!gs);
+            bext.on_loop_branch(&bc, pc, inst, &!gs);
+            continue;
+        }
+        if mir.is_slice_access(cell.op) {
+            handle_slice_access(b, pc, mir.unpack(cell), b.jumps.in_jumps[pc + 1] != 0, &!gs);
+            continue;
+        }
+        if cell.op == MirOp.Copy {
+            bnd.on_copy(&bc, pc, mir.unpack(cell), &!gs);
+        }
+        if gs.dup_valid && (
+            cell.op is Jump | Return | Panic || bnd.is_mutating_cell(&bc, cell, slot_of(b, gs.dup_idx)) || bnd.is_mutating_cell(
+                &bc,
+                cell,
+                slot_of(b, gs.dup_sl)
+            )
+        ) {
+            gs.dup_valid = false;
+        }
+    }
+}
+
+fun has_slice_access(mf: MirFun, insts: &Slice[MirCell]) -> bool {
+    for pc in 0..mf.insts_len {
+        if mir.is_slice_access(insts[mf.insts_start + pc].op) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun simplify(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    args: &Slice[MirPlace],
+    insts: &!Slice[MirCell]
+) -> bool {
+    max_slots: usize = 0;
+    max_insts: usize = 0;
+    for fi in 0..funs.len {
+        mf := funs[fi];
+        if !has_slice_access(mf, insts[0..insts.len]) {
+            continue;
+        }
+        if mf.slots_len > max_slots {
+            max_slots = mf.slots_len;
+        }
+        if mf.insts_len > max_insts {
+            max_insts = mf.insts_len;
+        }
+    }
+    if max_slots == 0 || max_insts == 0 {
+        return true;
+    }
+    with arena scratch {
+        defs := vec.alloc[usize](max_slots) or {
+            return false;
+        };
+        len_defs := vec.alloc[usize](max_slots) or {
+            return false;
+        };
+        addr_taken := vec.alloc[u8](max_slots) or {
+            return false;
+        };
+        in_jumps := vec.alloc[u16](max_insts + 1) or {
+            return false;
+        };
+        edges := vec.new[JumpEdge]();
+        gbuf := vec.alloc[RangeGuard](16) or {
+            return false;
+        };
+        for fi in 0..funs.len {
+            mf := funs[fi];
+            if mf.slots_len == 0 || !has_slice_access(mf, insts[0..insts.len]) {
+                continue;
+            }
+            if !jumps.build(insts[0..insts.len], mf.insts_start, mf.insts_len, &!in_jumps, &!edges) {
+                return false;
+            }
+            simplify_fun(
+                BufferDefs {
+                    function = &mf,
+                    slots,
+                    insts,
+                    defs = &!defs,
+                    len_defs = &!len_defs,
+                    addr_taken = &!addr_taken,
+                    jumps = JumpIndex {
+                        in_jumps = &in_jumps,
+                        edges = &edges,
+                    },
+                    params,
+                    args,
+                },
+                params,
+                &!gbuf
+            );
+        }
+    }
+    return true;
+}

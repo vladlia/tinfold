@@ -1,0 +1,224 @@
+// Constant-time ECDSA P-256 SHA-256 signing (`ES256`, RFC 6979 deterministic nonce,
+// IEEE P1363 64-byte `r || s` format). Secret scalar lives in stable storage and is wiped on Drop.
+import _drop "std/drop"
+import bytes "std/bytes"
+import ct_curve "std/crypto/curves_ct"
+import hmac "std/crypto/hmac"
+import mem "std/mem"
+import modulus "std/crypto/modulus"
+import ct "std/crypto/modulus_ct"
+import pkcs8 "std/crypto/pkcs8"
+import sha256 "std/sha256"
+import vec "std/vec"
+
+pub type SignErr error {
+    InvalidKey;
+    OutOfMemory;
+}
+
+type SecretScalar struct {
+    d: ct_curve.Fe;
+    d_mont: ct_curve.Fe;
+    d_bytes: [
+        u8;
+        32
+    ];
+    tables: ct_curve.BaseTables;
+}
+
+// Linear ECDSA P-256 private key. Moves by handle without copying secret bytes; wipes on Drop.
+pub type PrivateKey<s> struct {
+    priv secret: VecBuffer[SecretScalar]<s>;
+}
+
+impl Drop for PrivateKey {
+    fun drop(self: Self) {
+        let PrivateKey{secret} = self;
+        s := secret;
+        if vec.len[SecretScalar](&s) > 0 {
+            ct.wipe_u64(&!s[0].d[..]);
+            ct.wipe_u64(&!s[0].d_mont[..]);
+            mem.wipe(&!s[0].d_bytes[..]);
+        }
+        Drop.drop(s);
+    }
+}
+
+// Builds a validated P-256 `PrivateKey` from big-endian scalar bytes (1..=32 bytes, `1 <= d < n`).
+pub fun from_bytes(raw_d: &Slice[u8]) -> PrivateKey<out> ! SignErr {
+    if raw_d.len == 0 || raw_d.len > 32 {
+        return SignErr.InvalidKey;
+    }
+    d_bytes := [u8; _] { 0; 32 };
+    bytes.copy[u8](&!d_bytes[32 - raw_d.len..32], raw_d);
+    d := [u64; 4] { 0, 0, 0, 0 };
+    modulus.read(&!d[..], d_bytes[..]);
+    if ct_curve.sc_is_zero(d) != 0 || !ct_curve.sc_is_less_n(d) {
+        mem.wipe(&!d_bytes[..]);
+        ct.wipe_u64(&!d[..]);
+        return SignErr.InvalidKey;
+    }
+    d_mont := ct_curve.sc_enter(d);
+    secret := vec.with_cap[SecretScalar](1)<out> or (_e) {
+        mem.wipe(&!d_bytes[..]);
+        ct.wipe_u64(&!d[..]);
+        ct.wipe_u64(&!d_mont[..]);
+        return SignErr.OutOfMemory;
+    };
+    vec.push[SecretScalar](
+        &!secret,
+        SecretScalar {
+            d,
+            d_mont,
+            d_bytes,
+            tables = ct_curve.build_base_tables(),
+        }
+    ) or (_e) {
+        mem.wipe(&!d_bytes[..]);
+        ct.wipe_u64(&!d[..]);
+        ct.wipe_u64(&!d_mont[..]);
+        return SignErr.OutOfMemory;
+    };
+    mem.wipe(&!d_bytes[..]);
+    ct.wipe_u64(&!d[..]);
+    ct.wipe_u64(&!d_mont[..]);
+    return PrivateKey {
+        secret,
+    };
+}
+
+// Parses a PKCS#8 PEM EC P-256 private key, wiping the intermediate DER buffer on all paths.
+pub fun from_pkcs8_pem(pem: &Slice[u8]) -> PrivateKey<out> ! SignErr {
+    der_buf := [u8; _] { 0; pkcs8.MAX_DER_BYTES };
+    der_len := pkcs8.decode_pem(pem, &!der_buf[..]) or (_e) {
+        mem.wipe(&!der_buf[..]);
+        return SignErr.InvalidKey;
+    };
+    parts := pkcs8.parse_ec_p256_der(der_buf[..der_len]) or (_e) {
+        mem.wipe(&!der_buf[..der_len]);
+        return SignErr.InvalidKey;
+    };
+    key := from_bytes(parts.d)<out> or (err) {
+        mem.wipe(&!der_buf[..der_len]);
+        return err;
+    };
+    mem.wipe(&!der_buf[..der_len]);
+    return key;
+}
+
+// Derives the uncompressed SEC1 public key (`04 || x || y`, 65 bytes) corresponding to `key`.
+pub fun public_key_bytes(key: &PrivateKey) -> [
+    u8;
+    65
+] {
+    sec := &key.secret[0];
+    return ct_curve.base_mul_sec1_with(sec.d, &sec.tables);
+}
+
+// Signs `message` with ECDSA P-256 SHA-256 (`ES256`, RFC 6979 deterministic nonce),
+// returning the 64-byte IEEE P1363 `r || s` signature.
+pub fun sign_p256_fixed(key: &PrivateKey, message: &Slice[u8]) -> [
+    u8;
+    64
+] {
+    digest := sha256.hash(message);
+    return sign_p256_digest(key, digest[..]);
+}
+
+// Signs a precomputed 32-byte SHA-256 digest with RFC 6979 deterministic ECDSA P-256.
+pub fun sign_p256_digest(key: &PrivateKey, digest: &Slice[u8]) -> [
+    u8;
+    64
+] {
+    sec := &key.secret[0];
+    // Convert hash to scalar e = bits2int(digest) mod n.
+    z_raw := [u64; 4] { 0, 0, 0, 0 };
+    modulus.read(&!z_raw[..], digest);
+    e := ct_curve.sc_reduce(z_raw);
+    e_mont := ct_curve.sc_enter(e);
+    e_bytes := [u8; _] { 0; 32 };
+    modulus.write(&!e_bytes[..], e[..]);
+
+    // RFC 6979 §3.2 HMAC-SHA-256 DRBG initialization.
+    v := [u8; _] { 0x01; 32 };
+    k_mac := [u8; _] { 0x00; 32 };
+    k_mac = hmac_seed(k_mac[..], v[..], 0x00, sec.d_bytes[..], e_bytes[..]);
+    v = hmac_v(k_mac[..], v[..]);
+    k_mac = hmac_seed(k_mac[..], v[..], 0x01, sec.d_bytes[..], e_bytes[..]);
+    v = hmac_v(k_mac[..], v[..]);
+
+    out := [u8; _] { 0; 64 };
+    for true {
+        v = hmac_v(k_mac[..], v[..]);
+        k := [u64; 4] { 0, 0, 0, 0 };
+        modulus.read(&!k[..], v[..]);
+        if ct_curve.sc_is_zero(k) == 0 && ct_curve.sc_is_less_n(k) {
+            r := ct_curve.base_mul_x_mod_n_with(k, &sec.tables);
+            if ct_curve.sc_is_zero(r) == 0 {
+                // s = k^-1 * (e + r * d) mod n
+                k_mont := ct_curve.sc_enter(k);
+                k_inv := ct_curve.sc_inv_mont(k_mont);
+                r_mont := ct_curve.sc_enter(r);
+                rd_mont := ct_curve.sc_mul(r_mont, sec.d_mont);
+                sum_mont := ct_curve.sc_add(e_mont, rd_mont);
+                s_mont := ct_curve.sc_mul(k_inv, sum_mont);
+                s := ct_curve.sc_leave(s_mont);
+                ct.wipe_u64(&!k_mont[..]);
+                ct.wipe_u64(&!k_inv[..]);
+                ct.wipe_u64(&!rd_mont[..]);
+                ct.wipe_u64(&!sum_mont[..]);
+                ct.wipe_u64(&!s_mont[..]);
+                if ct_curve.sc_is_zero(s) == 0 {
+                    modulus.write(&!out[0..32], r[..]);
+                    modulus.write(&!out[32..64], s[..]);
+                    ct.wipe_u64(&!k[..]);
+                    break;
+                }
+            }
+        }
+        ct.wipe_u64(&!k[..]);
+        k_mac = hmac_retry(k_mac[..], v[..]);
+        v = hmac_v(k_mac[..], v[..]);
+    }
+
+    mem.wipe(&!v[..]);
+    mem.wipe(&!k_mac[..]);
+    mem.wipe(&!e_bytes[..]);
+    ct.wipe_u64(&!e[..]);
+    ct.wipe_u64(&!e_mont[..]);
+    return out;
+}
+
+fun hmac_seed(key_bytes: &Slice[u8], v: &Slice[u8], sep: u8, x: &Slice[u8], h: &Slice[u8]) -> [
+    u8;
+    32
+] {
+    hk := hmac.key(key_bytes);
+    mac := hmac.start(&hk);
+    hmac.update(&!mac, v);
+    sep_arr := [u8; 1] { sep };
+    hmac.update(&!mac, sep_arr[..]);
+    hmac.update(&!mac, x);
+    hmac.update(&!mac, h);
+    return hmac.finish(mac);
+}
+
+fun hmac_v(key_bytes: &Slice[u8], v: &Slice[u8]) -> [
+    u8;
+    32
+] {
+    hk := hmac.key(key_bytes);
+    return hmac.sign(&hk, v);
+}
+
+fun hmac_retry(key_bytes: &Slice[u8], v: &Slice[u8]) -> [
+    u8;
+    32
+] {
+    hk := hmac.key(key_bytes);
+    mac := hmac.start(&hk);
+    hmac.update(&!mac, v);
+    zero := [u8; 1] { 0x00 };
+    hmac.update(&!mac, zero[..]);
+    return hmac.finish(mac);
+}

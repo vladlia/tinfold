@@ -1,0 +1,215 @@
+// In-place RFC 8259 string unescaping and escape decoding for `std/json/reader`.
+import bytes "std/bytes"
+import json "std/json"
+import num "std/num"
+import utf8 "std/utf8"
+
+// Reads the four hexadecimal digits of a `\u` escape (`UnexpectedEof` or `InvalidEscape`).
+pub fun parse_hex4(buf: &Slice[u8], pos: &!usize) -> usize ! json.JsonErr {
+    if buf.len - *pos < 4 {
+        return json.JsonErr.UnexpectedEof;
+    }
+    val: usize = 0;
+    for _i in 0..4 {
+        d := num.digit_value(buf[*pos]) or {
+            return json.JsonErr.InvalidEscape;
+        };
+        val = (val << 4) | @cast(usize, d);
+        *pos = *pos + 1;
+    }
+    return val;
+}
+
+fun write_utf8_in_place(buf: &!Slice[u8], w: &!usize, cp: usize) {
+    if cp <= 0x7f {
+        buf[*w] = @cast(u8, cp);
+        *w = *w + 1;
+    } else if cp <= 0x7ff {
+        buf[*w] = @cast(u8, (cp >> 6) | 0xc0);
+        buf[*w + 1] = @cast(u8, (cp & 0x3f) | 0x80);
+        *w = *w + 2;
+    } else if cp <= 0xffff {
+        buf[*w] = @cast(u8, (cp >> 12) | 0xe0);
+        buf[*w + 1] = @cast(u8, ((cp >> 6) & 0x3f) | 0x80);
+        buf[*w + 2] = @cast(u8, (cp & 0x3f) | 0x80);
+        *w = *w + 3;
+    } else {
+        buf[*w] = @cast(u8, (cp >> 18) | 0xf0);
+        buf[*w + 1] = @cast(u8, ((cp >> 12) & 0x3f) | 0x80);
+        buf[*w + 2] = @cast(u8, ((cp >> 6) & 0x3f) | 0x80);
+        buf[*w + 3] = @cast(u8, (cp & 0x3f) | 0x80);
+        *w = *w + 4;
+    }
+}
+
+fun decode_unicode_escape(buf: &!Slice[u8], r: &!usize, w: &!usize) -> void ! json.JsonErr {
+    cp := parse_hex4(buf[..], r)?;
+    if cp is 0xdc00..=0xdfff {
+        return json.JsonErr.InvalidEscape;
+    }
+    if cp is 0xd800..=0xdbff {
+        if buf.len - *r < 2 || buf[*r] != b'\\' || buf[*r + 1] != b'u' {
+            return json.JsonErr.InvalidEscape;
+        }
+        *r = *r + 2;
+        low := parse_hex4(buf[..], r)?;
+        if !(low is 0xdc00..=0xdfff) {
+            return json.JsonErr.InvalidEscape;
+        }
+        scalar: usize = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        write_utf8_in_place(buf, w, scalar);
+        return;
+    }
+    write_utf8_in_place(buf, w, cp);
+}
+
+fun decode_escape_in_place(buf: &!Slice[u8], r: &!usize, w: &!usize) -> void ! json.JsonErr {
+    if *r >= buf.len {
+        return json.JsonErr.UnexpectedEof;
+    }
+    esc := buf[*r];
+    *r = *r + 1;
+    out: u8 = esc;
+    match esc {
+        b'"' | b'\\' | b'/' -> {}
+        b'b' -> {
+            out = 0x08;
+        }
+        b'f' -> {
+            out = 0x0c;
+        }
+        b'n' -> {
+            out = b'\n';
+        }
+        b'r' -> {
+            out = b'\r';
+        }
+        b't' -> {
+            out = b'\t';
+        }
+        b'u' -> {
+            return decode_unicode_escape(buf, r, w);
+        }
+        _ -> {
+            return json.JsonErr.InvalidEscape;
+        }
+    }
+    buf[*w] = out;
+    *w = *w + 1;
+}
+
+// Copies `n` bytes forward from `r` to `w` (where `r > w`), reading each 8-byte word
+// into a register before writing so overlapping `r - w < 8` shifts are safe.
+@inline
+fun copy_down(buf: &!Slice[u8], w: usize, r: usize, n: usize) {
+    k: usize = 0;
+    for n - k >= 8 {
+        v := bytes.read_u64_le(buf[..], num.wrapping_add[usize](r, k));
+        bytes.write_u64_le(buf, num.wrapping_add[usize](w, k), v);
+        k = num.wrapping_add[usize](k, 8);
+    }
+    for k < n {
+        buf[num.wrapping_add[usize](w, k)] = buf[num.wrapping_add[usize](r, k)];
+        k = num.wrapping_add[usize](k, 1);
+    }
+}
+
+fun copy_utf8_run(buf: &!Slice[u8], start: usize, cap: usize, r_ref: &!usize, w_ref: &!usize) -> void ! json.JsonErr {
+    r := *r_ref;
+    w := *w_ref;
+    for r < buf.len && buf[r] >= 0x80 {
+        width := utf8.sequence_width(buf[..], r);
+        if width == 0 {
+            return json.JsonErr.InvalidToken;
+        }
+        if cap > 0 && (w - start) + width > cap {
+            return json.JsonErr.LimitExceeded;
+        }
+        if w != r {
+            for k in 0..width {
+                buf[w + k] = buf[r + k];
+            }
+        }
+        r = r + width;
+        w = w + width;
+    }
+    *r_ref = r;
+    *w_ref = w;
+}
+
+// Scans the next plain ASCII run via `scan_plain_ascii` and compacts downward when `r > w`.
+@inline
+fun copy_plain_run[const LIMITED: usize](buf: &!Slice[u8], start: usize, cap: usize, r_in: usize, w_in: usize) -> (
+    usize,
+    usize
+) ! json.JsonErr {
+    r := r_in;
+    w := w_in;
+    run_limit := buf.len;
+    comptime if LIMITED != 0 {
+        rem := num.wrapping_sub[usize](cap, num.wrapping_sub[usize](w, start));
+        if rem < run_limit - r {
+            run_limit = r + rem + 1;
+        }
+    }
+    end := json.scan_plain_ascii(buf[..], r, run_limit);
+    if end > r {
+        n := end - r;
+        if r > w {
+            copy_down(buf, w, r, n);
+        }
+        w = num.wrapping_add[usize](w, n);
+        r = end;
+    }
+    comptime if LIMITED != 0 {
+        if w - start > cap {
+            return json.JsonErr.LimitExceeded;
+        }
+    }
+    return (r, w);
+}
+
+fun decode[const L: usize](b: &!Slice[u8], p: &!usize, cap: usize, lo: usize, r0: usize) -> &Slice[u8] ! json.JsonErr {
+    len := b.len;
+    r := r0;
+    w := r0;
+    for r < len {
+        ch := b[r];
+        if ch == b'"' {
+            *p = num.wrapping_add[usize](r, 1);
+            return b[lo..w];
+        }
+        if ch == b'\\' {
+            r = num.wrapping_add[usize](r, 1);
+            decode_escape_in_place(b, &!r, &!w)?;
+        } else if ch < 0x20 {
+            return json.JsonErr.InvalidToken;
+        } else {
+            copy_utf8_run(b, lo, cap, &!r, &!w)?;
+        }
+        comptime if L != 0 {
+            if w - lo > cap {
+                return json.JsonErr.LimitExceeded;
+            }
+        }
+        if r >= len {
+            break;
+        }
+        next_b := b[r];
+        if num.wrapping_sub[u8](next_b, 0x20) < 0x60 && !(next_b is b'"' | b'\\') {
+            pair := copy_plain_run[L](b, lo, cap, r, w)?;
+            r = pair.0;
+            w = pair.1;
+        }
+    }
+    return json.JsonErr.UnexpectedEof;
+}
+
+// Unescapes the remainder of a string starting at `r0` (which points to a non-plain byte).
+// Precondition: `beg <= r0`, and when `cap > 0`, `r0 - beg <= cap`.
+pub fun read_string_slow(buf: &!Slice[u8], p: &!usize, cap: usize, beg: usize, r0: usize) -> &Slice[u8] ! json.JsonErr {
+    if cap == 0 {
+        return decode[0](buf, p, 0, beg, r0);
+    }
+    return decode[1](buf, p, cap, beg, r0);
+}

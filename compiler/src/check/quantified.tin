@@ -1,0 +1,410 @@
+import bytes "std/bytes"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import lookup "check/lookup"
+import _lowering "check/lowering"
+import slots "check/slots"
+
+// Element binders and indexed expressions share one representation.
+type Domain struct {
+    source: Span;
+    binder: Span;
+    elements: bool;
+    from_one: bool;
+}
+
+type Operand struct {
+    member: Span;
+    length: bool;
+    previous: bool;
+}
+
+type Clause struct {
+    domain: Domain;
+    left: Operand;
+    right: Operand;
+    equal: bool;
+}
+
+fun same(c: &!Checker, a: Span, b: Span) -> bool {
+    return bytes.same[u8](slots.span_text(c, a), slots.span_text(c, b));
+}
+
+fun variable(c: &!Checker, id: usize) -> ?Span {
+    if chunked.at[Expr](c.exprs, id) is Var(name) {
+        return name;
+    }
+    return none;
+}
+
+fun digit(c: &!Checker, id: usize, value: u8) -> bool {
+    if chunked.at[Expr](c.exprs, id) is Int(s) {
+        return s.end == s.start + 1 && c.source[s.start] == value;
+    }
+    return false;
+}
+
+fun length(c: &!Checker, id: usize) -> ?Span {
+    if chunked.at[Expr](c.exprs, id) is Field(f) {
+        if bytes.same[u8](slots.span_text(c, f.field), c.t.names.len_field) {
+            return variable(c, f.target);
+        }
+    }
+    return none;
+}
+
+fun range_domain(c: &!Checker, fr: ForRangeStmt) -> ?Domain {
+    one := digit(c, fr.start, 49);
+    if fr.inclusive || (!one && !digit(c, fr.start, 48)) {
+        return none;
+    }
+    source := length(c, fr.end)?;
+    return Domain {
+        source,
+        binder = fr.var,
+        elements = false,
+        from_one = one,
+    };
+}
+
+fun index_offset(c: &!Checker, d: Domain, id: usize) -> ?bool {
+    if d.elements {
+        name := variable(c, id)?;
+        if same(c, name, d.binder) {
+            return false;
+        }
+        return none;
+    }
+    if chunked.at[Expr](c.exprs, id) is Index(ix) {
+        name := variable(c, ix.target)?;
+        if !same(c, name, d.source) {
+            return none;
+        }
+        idx := ix.index;
+        prev := false;
+        if chunked.at[Expr](c.exprs, idx) is Binary(sub) {
+            if !d.from_one || sub.op != BinOp.Sub || !digit(c, sub.right, 49) {
+                return none;
+            }
+            prev = true;
+            idx = sub.left;
+        }
+        binder := variable(c, idx)?;
+        if same(c, binder, d.binder) {
+            return prev;
+        }
+    }
+    return none;
+}
+
+fun operand(c: &!Checker, d: Domain, id: usize) -> ?Operand {
+    if name := length(c, id) {
+        if !same(c, name, d.binder) {
+            return Operand {
+                member = name,
+                length = true,
+                previous = false,
+            };
+        }
+    }
+    if chunked.at[Expr](c.exprs, id) is Field(f) {
+        prev := index_offset(c, d, f.target)?;
+        return Operand {
+            member = f.field,
+            length = false,
+            previous = prev,
+        };
+    }
+    prev := index_offset(c, d, id)?;
+    return Operand {
+        member = diag.none_span(),
+        length = false,
+        previous = prev,
+    };
+}
+
+fun comparison(c: &!Checker, d: Domain, id: usize, negative: bool) -> ?Clause {
+    if same(c, d.source, d.binder) {
+        return none;
+    }
+    if chunked.at[Expr](c.exprs, id) is Binary(test) {
+        equal := test.op == BinOp.Eq;
+        if negative {
+            equal = test.op == BinOp.Ne;
+            if !equal && test.op != BinOp.Gt {
+                return none;
+            }
+        } else if !equal && test.op != BinOp.Le {
+            return none;
+        }
+        left := operand(c, d, test.left)?;
+        right := operand(c, d, test.right)?;
+        if !left.length {
+            return Clause {
+                domain = d,
+                left,
+                right,
+                equal,
+            };
+        }
+    }
+    return none;
+}
+
+fun predicate(c: &!Checker, d: Domain, start: usize) -> ?Clause {
+    if chunked.at[Stmt](c.stmts, start) is ExprStmt(id) {
+        return comparison(c, d, id, false);
+    }
+    return none;
+}
+
+// Use the same clause as the explicit one-based range, with no synthetic names.
+fun sorted_clause(c: &!Checker, id: usize) -> ?Clause {
+    member := diag.none_span();
+    if chunked.at[Expr](c.exprs, id) is Field(f) {
+        id = f.target;
+        member = f.field;
+    }
+    source := variable(c, id)?;
+    return Clause {
+        domain = Domain {
+            source,
+            binder = source,
+            elements = false,
+            from_one = true,
+        },
+        left = Operand {
+            member,
+            length = false,
+            previous = true,
+        },
+        right = Operand {
+            member,
+            length = false,
+            previous = false,
+        },
+        equal = false,
+    };
+}
+
+fun declaration(c: &!Checker, pos: usize) -> ?Clause {
+    match chunked.at[Stmt](c.stmts, pos) {
+        ExprStmt(id) -> {
+            return sorted_clause(c, id);
+        }
+        ForRange(fr) -> {
+            d := range_domain(c, fr)?;
+            return predicate(c, d, fr.body_start);
+        }
+        ForIter(fi) -> {
+            source := variable(c, fi.expr)?;
+            d := Domain {
+                source,
+                binder = fi.var,
+                elements = true,
+                from_one = false,
+            };
+            return predicate(c, d, fi.body_start);
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun slice_field(c: &!Checker, sd: StructDecl, types: &Slice[TypeId], name: Span) -> ?TypeId {
+    for i in 0..types.len {
+        if same(c, c.struct_fields[sd.fields_start + i].name, name) && types[i].kind == TypeKind.SliceU8 {
+            return c.slices[types[i].id];
+        }
+    }
+    return none;
+}
+
+fun valid(c: &!Checker, sd: StructDecl, types: &Slice[TypeId], elem: TypeId, op: Operand) -> bool {
+    if op.length {
+        return slice_field(c, sd, types, op.member) is Some;
+    }
+    if op.member.end == 0 {
+        return false;
+    }
+    field := lookup.field_def(c, elem.id, slots.span_text(c, op.member)) or {
+        return false;
+    };
+    return field.ty.kind == TypeKind.Usize && !field.is_priv;
+}
+
+pub fun validate[L: Lowering](c: &!Checker, sd: StructDecl, types: &Slice[TypeId]) -> void ! Fail {
+    for i in 0..sd.quantified.len {
+        q := declaration(c, sd.quantified.start + i) or {
+            return diag.fail(c.pending, diag.at(DiagCode.QuantifiedConstraint, sd.name));
+        };
+        elem := slice_field(c, sd, types, q.domain.source) or {
+            return diag.fail(c.pending, diag.at(DiagCode.QuantifiedConstraint, q.domain.source));
+        };
+        if elem.kind is Usize | U8 | U16 | U32 | U64 {
+            if q.left.member.end == 0 && q.right.member.end == 0 && !q.right.length {
+                continue;
+            }
+        }
+        if elem.kind != TypeKind.Struct {
+            return diag.fail(c.pending, diag.at(DiagCode.QuantifiedConstraint, q.domain.source));
+        }
+        Lowering.layout[L](c, elem)?;
+        if !valid(c, sd, types, elem, q.left) || !valid(c, sd, types, elem, q.right) {
+            return diag.fail(c.pending, diag.at(DiagCode.QuantifiedConstraint, q.domain.binder));
+        }
+    }
+}
+
+fun evidence(c: &!Checker, d: Domain, pos: usize) -> ?Clause {
+    if chunked.at[Stmt](c.stmts, pos) is If(branch) {
+        if branch.has_else || branch.then_len != 1 || !(chunked.at[Stmt](c.stmts, branch.then_start) is Return) {
+            return none;
+        }
+        if chunked.at[Expr](c.exprs, branch.cond) is Binary(test) {
+            if test.op == BinOp.And && !d.from_one && chunked.at[Expr](c.exprs, test.left) is Binary(prefix) {
+                name := variable(c, prefix.left)?;
+                if prefix.op == BinOp.Gt && same(c, name, d.binder) && digit(c, prefix.right, 48) {
+                    d.from_one = true;
+                    return comparison(c, d, test.right, true);
+                }
+            }
+        }
+        return comparison(c, d, branch.cond, true);
+    }
+    return none;
+}
+
+fun binds(c: &!Checker, si: StructInitExpr, base: usize, field: Span, name: Span) -> bool {
+    for i in 0..si.fields_len {
+        init := c.field_inits[si.fields_start + i];
+        key := init.name;
+        if si.positional { key = c.struct_fields[base + i].name; }
+        if same(c, key, field) {
+            local := variable(c, init.value) or {
+                return false;
+            };
+            idx := lookup.find_local(c, local) or {
+                return false;
+            };
+            return c.locals[idx].ty.kind == TypeKind.SliceU8 && same(c, local, name);
+        }
+    }
+    return false;
+}
+
+fun matches(c: &!Checker, si: StructInitExpr, base: usize, expected: Operand, actual: Operand) -> bool {
+    if expected.length != actual.length || expected.previous != actual.previous {
+        return false;
+    }
+    if expected.length {
+        return binds(c, si, base, expected.member, actual.member);
+    }
+    return same(c, expected.member, actual.member);
+}
+
+fun direct(c: &!Checker, pos: usize) -> ?usize {
+    match chunked.at[Stmt](c.stmts, pos) {
+        Local(s) -> {
+            return s.expr;
+        }
+        Return(r) -> {
+            return r.expr;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun holds(c: &!Checker, si: StructInitExpr, base: usize, clauses: BlockRange) -> bool {
+    before := c.before_stmt;
+    if before.len == 0 {
+        return false;
+    }
+    pos := before.start + before.len;
+    id := direct(c, pos) or {
+        return false;
+    };
+    if chunked.at[Expr](c.exprs, id) is StructInit(literal) {
+        if literal.fields_start != si.fields_start {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    for i in 0..si.fields_len {
+        if !(chunked.at[Expr](c.exprs, c.field_inits[si.fields_start + i].value) is Var) {
+            return false;
+        }
+    }
+    remaining := clauses.len;
+    for remaining > 0 && pos > before.start {
+        pos = pos - 1;
+        if chunked.at[Stmt](c.stmts, pos) is ForRange(fr) {
+            if fr.body_len == 0 || fr.body_len > remaining {
+                return false;
+            }
+            remaining = remaining - fr.body_len;
+            if !covers(c, si, base, fr, clauses.start + remaining) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return remaining == 0;
+}
+
+fun covers(c: &!Checker, si: StructInitExpr, base: usize, fr: ForRangeStmt, start: usize) -> bool {
+    d := range_domain(c, fr) or {
+        return false;
+    };
+    for i in 0..fr.body_len {
+        q := declaration(c, start + i) or {
+            return false;
+        };
+        e := evidence(c, d, fr.body_start + i) or {
+            return false;
+        };
+        if q.equal != e.equal || q.domain.from_one != e.domain.from_one || !binds(
+            c,
+            si,
+            base,
+            q.domain.source,
+            e.domain.source
+        ) {
+            return false;
+        }
+        if !matches(c, si, base, q.left, e.left) || !matches(c, si, base, q.right, e.right) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fun construct(c: &!Checker, si: StructInitExpr, clauses: BlockRange, base: usize) -> void ! Fail {
+    if !holds(c, si, base, clauses) {
+        return diag.fail(c.pending, diag.at(DiagCode.UnprovedConstraint, si.span));
+    }
+}
+
+// Instantiate a full-domain predicate for an element already read successfully.
+pub fun implies(c: &!Checker, clauses: BlockRange, source: Span, a: Span, b: Span, length_bound: bool) -> bool {
+    for i in 0..clauses.len {
+        q := declaration(c, clauses.start + i) or {
+            return false;
+        };
+        if q.domain.from_one || !same(c, q.domain.source, source) || q.right.length != length_bound {
+            continue;
+        }
+        if same(c, q.left.member, a) && same(c, q.right.member, b) {
+            return true;
+        }
+        if q.equal && !length_bound && same(c, q.left.member, b) && same(c, q.right.member, a) {
+            return true;
+        }
+    }
+    return false;
+}

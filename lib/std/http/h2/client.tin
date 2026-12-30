@@ -1,0 +1,460 @@
+// Reusable blocking HTTP/2-over-TLS+ALPN client built on `std/net/loop`, `std/tls`, and `std/http/h2`.
+// Designed for h2-only upstreams such as Apple Push Notification service (APNs).
+import _drop "std/drop"
+import bytes "std/bytes"
+import h2 "std/http/h2"
+import net "std/net/loop"
+import process "std/process"
+import tls "std/tls"
+import vec "std/vec"
+import wire "std/http/proto"
+
+pub type ClientErr error {
+    ConnectFailed;
+    TlsFailed;
+    AlpnMismatch;
+    TimedOut;
+    Closed;
+    ProtocolError;
+    OutOfMemory;
+}
+
+pub type Config struct {
+    max_head: usize;
+    max_reply: usize;
+    timeout_ms: usize;
+}
+
+pub fun default_config() -> Config {
+    return Config {
+        max_head = 16384,
+        max_reply = 65536,
+        timeout_ms = 10000,
+    };
+}
+
+pub type Response struct {
+    status: usize;
+    headers: VecBuffer[u8];
+    body: VecBuffer[u8];
+}
+
+// Looks up a response header by ASCII case-insensitive name in `raw_headers` (`name: value\r\n`).
+pub fun header_in(raw_headers: &Slice[u8], name: &Slice[u8]) -> ?&Slice[u8] {
+    rest := raw_headers;
+    for rest.len > 0 {
+        nl := bytes.find_byte(rest, b'\n') or rest.len;
+        line := if nl > 0 && rest[nl - 1] == b'\r' { rest[..nl - 1] } else { rest[..nl] };
+        if colon := bytes.find_byte(line, b':') {
+            k := line[..colon];
+            if wire.eq_ignore_ascii_case(k, name) {
+                v := line[colon + 1..];
+                lo: usize = 0;
+                for lo < v.len && (v[lo] == b' ' || v[lo] == b'\t') { lo = lo + 1; }
+                return v[lo..];
+            }
+        }
+        if nl == rest.len { break; }
+        rest = rest[nl + 1..];
+    }
+    return none;
+}
+
+// Looks up a response header by ASCII case-insensitive name in `res.headers`.
+pub fun header(res: &Response, name: &Slice[u8]) -> ?&Slice[u8] {
+    return header_in(&res.headers, name);
+}
+
+// Linear HTTP/2 client connection. Release with `close`.
+pub type Client struct {
+    priv lp: net.Loop;
+    priv conn: net.Conn;
+    priv sess: tls.Session;
+    priv h2c: h2.Conn;
+    priv tls_in: VecBuffer[u8];
+    priv in_buf: VecBuffer[u8];
+    priv out_buf: VecBuffer[u8];
+}
+
+// Decodes a `net.resolve` payload (`[status, count, ipv4...]`) into dotted IPv4 text in `out`.
+pub fun decode_dns_ipv4(raw: &Slice[u8], out: &!Slice[u8]) -> ?usize {
+    if raw.len < 2 || out.len < 15 { return none; }
+    status := raw[0];
+    count := @cast(usize, raw[1]);
+    if status != 0 || count == 0 || count > 8 || raw.len != 2 + count * 4 {
+        return none;
+    }
+    return format_ipv4(raw[2..6], out);
+}
+
+fun format_ipv4(ip: &Slice[u8], out: &!Slice[u8]) -> usize {
+    pos: usize = 0;
+    for i in 0..4 {
+        if i > 0 { out[pos] = b'.'; pos = pos + 1; }
+        v := @cast(usize, ip[i]);
+        if v >= 100 { out[pos] = b'0' + @cast(u8, v / 100); pos = pos + 1; }
+        if v >= 10 { out[pos] = b'0' + @cast(u8, (v / 10) % 10); pos = pos + 1; }
+        out[pos] = b'0' + @cast(u8, v % 10);
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+fun resolve_ipv4(lp: &!net.Loop, host: &Slice[u8], deadline: usize, ip_out: &!Slice[u8]) -> usize ! ClientErr {
+    rc := net.resolve(lp, host) or (_e) { return ClientErr.ConnectFailed; };
+    net.set_deadline(lp, rc, deadline);
+    buf := [u8; _] { 0; 34 };
+    blen: usize = 0;
+    for true {
+        net.wait(lp) or (_e) { net.abort(lp, rc); return ClientErr.ConnectFailed; };
+        for true {
+            ev := net.next(lp) or { break; };
+            match ev {
+                net.Event.Received(r) -> {
+                    raw := net.received(lp, r);
+                    if blen + raw.len > buf.len {
+                        net.abort(lp, rc);
+                        return ClientErr.ConnectFailed;
+                    }
+                    bytes.copy[u8](&!buf[blen..blen + raw.len], raw);
+                    blen = blen + raw.len;
+                }
+                net.Event.Ended(_c) -> {
+                    net.abort(lp, rc);
+                    return decode_dns_ipv4(buf[..blen], ip_out) or { return ClientErr.ConnectFailed; };
+                }
+                net.Event.Closed(_cl) -> {
+                    net.abort(lp, rc);
+                    return decode_dns_ipv4(buf[..blen], ip_out) or { return ClientErr.ConnectFailed; };
+                }
+                net.Event.Expired(_ex) -> {
+                    net.abort(lp, rc);
+                    return ClientErr.TimedOut;
+                }
+                _ -> {}
+            }
+        }
+    }
+    return ClientErr.ConnectFailed;
+}
+
+fun wait_connected(lp: &!net.Loop, conn: net.Conn) -> void ! ClientErr {
+    for true {
+        net.wait(lp) or (_e) { return ClientErr.ConnectFailed; };
+        for true {
+            ev := net.next(lp) or { break; };
+            match ev {
+                net.Event.Opened(c) -> {
+                    if c.slot == conn.slot && c.gen == conn.gen { return; }
+                }
+                net.Event.Expired(_ex) -> { return ClientErr.TimedOut; }
+                net.Event.Closed(cl) -> {
+                    if cl.conn.slot == conn.slot && cl.conn.gen == conn.gen {
+                        return ClientErr.ConnectFailed;
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+}
+
+fun flush_tls_out(lp: &!net.Loop, conn: net.Conn, sess: &!tls.Session) -> void ! ClientErr {
+    for true {
+        out := tls.outgoing(sess);
+        if out.len == 0 { return; }
+        n := net.send_some(lp, conn, out) or (e) {
+            if e == net.SendErr.Full { return; }
+            return ClientErr.Closed;
+        };
+        if n == 0 { return; }
+        tls.advance_outgoing(sess, n);
+    }
+}
+
+fun flush_plain(lp: &!net.Loop, conn: net.Conn, sess: &!tls.Session, plain: &!VecBuffer[u8]) -> void ! ClientErr {
+    flush_tls_out(lp, conn, sess)?;
+    sent: usize = 0;
+    for sent < plain.len {
+        n := tls.send(sess, plain[sent..]) or (_e) { return ClientErr.TlsFailed; };
+        flush_tls_out(lp, conn, sess)?;
+        if n == 0 { break; }
+        sent = sent + n;
+    }
+    if sent > 0 {
+        rem := plain.len - sent;
+        for i in 0..rem { plain[i] = plain[sent + i]; }
+        vec.truncate[u8](plain, rem);
+    }
+}
+
+fun drain_handshake_chunk(
+    lp: &!net.Loop,
+    conn: net.Conn,
+    sess: &!tls.Session,
+    roots: &tls.Roots,
+    raw: &Slice[u8],
+    in_buf: &!VecBuffer[u8],
+    tls_in: &!VecBuffer[u8]
+) -> void ! ClientErr {
+    pos: usize = 0;
+    for pos < raw.len {
+        used := tls.receive(sess, roots, raw[pos..]) or (_e) { return ClientErr.TlsFailed; };
+        flush_tls_out(lp, conn, sess)?;
+        dec := tls.received(sess);
+        dec_len := dec.len;
+        if dec_len > 0 {
+            vec.extend[u8](in_buf, dec) or (_e) { return ClientErr.OutOfMemory; };
+            tls.consume_received(sess, dec_len);
+        }
+        pos = pos + used;
+        if tls.is_open(sess) {
+            if pos < raw.len {
+                vec.extend[u8](tls_in, raw[pos..]) or (_e) { return ClientErr.OutOfMemory; };
+            }
+            return;
+        }
+        if used == 0 && dec_len == 0 { break; }
+    }
+}
+
+fun drive_handshake(
+    lp: &!net.Loop,
+    conn: net.Conn,
+    sess: &!tls.Session,
+    roots: &tls.Roots,
+    in_buf: &!VecBuffer[u8],
+    tls_in: &!VecBuffer[u8]
+) -> void ! ClientErr {
+    flush_tls_out(lp, conn, sess)?;
+    for !tls.is_open(sess) {
+        net.wait(lp) or (_e) { return ClientErr.ConnectFailed; };
+        for true {
+            ev := net.next(lp) or { break; };
+            match ev {
+                net.Event.Received(r) -> {
+                    raw := net.received(lp, r);
+                    drain_handshake_chunk(lp, conn, sess, roots, raw, in_buf, tls_in)?;
+                    if tls.is_open(sess) { return; }
+                }
+                net.Event.Room(_c) -> { flush_tls_out(lp, conn, sess)?; }
+                net.Event.Expired(_ex) -> { return ClientErr.TimedOut; }
+                net.Event.Ended(_c) -> { return ClientErr.Closed; }
+                net.Event.Closed(_cl) -> { return ClientErr.Closed; }
+                _ -> {}
+            }
+        }
+    }
+}
+
+// Dials `host:port`, performs TLS 1.3 handshake requiring ALPN `h2`, and queues the HTTP/2 preface.
+pub fun connect(host: &Slice[u8], port: usize, roots: &tls.Roots, cfg: Config) -> Client ! ClientErr {
+    lcfg := net.Config { connections = 4, receive = 32768, send = 32768 };
+    lp := net.open(lcfg) or (_e) { return ClientErr.OutOfMemory; };
+    deadline := process.clock_ms() + cfg.timeout_ms;
+    ip_buf := [u8; _] { 0; 16 };
+    ip_len := resolve_ipv4(&!lp, host, deadline, &!ip_buf[..]) or (e) {
+        net.close(lp);
+        return e;
+    };
+    conn := net.connect(&!lp, ip_buf[..ip_len], port) or (_e) {
+        net.close(lp);
+        return ClientErr.ConnectFailed;
+    };
+    net.set_deadline(&!lp, conn, deadline);
+    wait_connected(&!lp, conn) or (e) {
+        net.close(lp);
+        return e;
+    };
+    sess := tls.connect(host, b"h2") or (_e) {
+        net.close(lp);
+        return ClientErr.TlsFailed;
+    };
+    tls_in := vec.new[u8]()<heap>;
+    in_buf := vec.new[u8]()<heap>;
+    drive_handshake(&!lp, conn, &!sess, roots, &!in_buf, &!tls_in) or (e) {
+        Drop.drop(tls_in);
+        Drop.drop(in_buf);
+        tls.close(sess);
+        net.close(lp);
+        return e;
+    };
+    if !tls.alpn_negotiated(&sess) {
+        Drop.drop(tls_in);
+        Drop.drop(in_buf);
+        tls.close(sess);
+        net.close(lp);
+        return ClientErr.AlpnMismatch;
+    }
+    net.clear_deadline(&!lp, conn);
+    out_buf := vec.new[u8]()<heap>;
+    h2.write_preface(&!out_buf) or (_e) {
+        Drop.drop(tls_in);
+        Drop.drop(in_buf);
+        Drop.drop(out_buf);
+        tls.close(sess);
+        net.close(lp);
+        return ClientErr.OutOfMemory;
+    };
+    flush_plain(&!lp, conn, &!sess, &!out_buf) or (e) {
+        Drop.drop(tls_in);
+        Drop.drop(in_buf);
+        Drop.drop(out_buf);
+        tls.close(sess);
+        net.close(lp);
+        return e;
+    };
+    h2c := h2.open(cfg.max_head, cfg.max_reply)<heap>;
+    return Client {
+        lp,
+        conn,
+        sess,
+        h2c,
+        tls_in,
+        in_buf,
+        out_buf,
+    };
+}
+
+fun consume_prefix(buf: &!VecBuffer[u8], n: usize) {
+    if n == 0 { return; }
+    if n >= buf.len { vec.clear[u8](buf); return; }
+    rem := buf.len - n;
+    for i in 0..rem { buf[i] = buf[n + i]; }
+    vec.truncate[u8](buf, rem);
+}
+
+fun pump_h2(c: &!Client, hdrs: &!VecBuffer[u8], body: &!VecBuffer[u8]) -> ?usize ! ClientErr {
+    if c.in_buf.len == 0 { return none; }
+    fr := h2.feed(&!c.h2c, &c.in_buf, &!c.out_buf, hdrs, body) or (_e) {
+        return ClientErr.ProtocolError;
+    };
+    consume_prefix(&!c.in_buf, fr.consumed);
+    flush_plain(&!c.lp, c.conn, &!c.sess, &!c.out_buf)?;
+    match fr.event {
+        h2.Event.ResponseDone(code) -> { return code; }
+        h2.Event.NeedMore -> { return none; }
+    }
+}
+
+fun feed_buffered(
+    c: &!Client,
+    roots: &tls.Roots,
+    hdrs: &!VecBuffer[u8],
+    body: &!VecBuffer[u8]
+) -> ?usize ! ClientErr {
+    if code := pump_h2(c, hdrs, body)? {
+        return code;
+    }
+    for c.tls_in.len > 0 {
+        used := tls.receive(&!c.sess, roots, &c.tls_in) or (_e) { return ClientErr.TlsFailed; };
+        consume_prefix(&!c.tls_in, used);
+        dec := tls.received(&c.sess);
+        dec_len := dec.len;
+        if dec_len > 0 {
+            vec.extend[u8](&!c.in_buf, dec) or (_e) { return ClientErr.OutOfMemory; };
+            tls.consume_received(&!c.sess, dec_len);
+        }
+        if code := pump_h2(c, hdrs, body)? {
+            return code;
+        }
+        if used == 0 && dec_len == 0 { break; }
+    }
+    return none;
+}
+
+fun send_more_body(c: &!Client, body: &Slice[u8], body_sent: usize) -> usize ! ClientErr {
+    if body_sent >= body.len || h2.send_window(&c.h2c) == 0 {
+        return body_sent;
+    }
+    n := h2.write_data(&!c.h2c, body[body_sent..], true, &!c.out_buf) or (_e) {
+        return ClientErr.ProtocolError;
+    };
+    flush_plain(&!c.lp, c.conn, &!c.sess, &!c.out_buf)?;
+    return body_sent + n;
+}
+
+fun wait_response(
+    c: &!Client,
+    roots: &tls.Roots,
+    body: &Slice[u8],
+    body_sent_init: usize,
+    hdrs_out: &!VecBuffer[u8],
+    body_out: &!VecBuffer[u8]
+) -> usize ! ClientErr {
+    if status := feed_buffered(c, roots, hdrs_out, body_out)? {
+        return status;
+    }
+    body_sent := body_sent_init;
+    for true {
+        body_sent = send_more_body(c, body, body_sent)?;
+        net.wait(&!c.lp) or (_e) { return ClientErr.Closed; };
+        for true {
+            ev := net.next(&!c.lp) or { break; };
+            match ev {
+                net.Event.Received(r) -> {
+                    raw := net.received(&c.lp, r);
+                    vec.extend[u8](&!c.tls_in, raw) or (_e) { return ClientErr.OutOfMemory; };
+                    if status := feed_buffered(c, roots, hdrs_out, body_out)? {
+                        return status;
+                    }
+                }
+                net.Event.Room(_cn) -> { flush_plain(&!c.lp, c.conn, &!c.sess, &!c.out_buf)?; }
+                net.Event.Expired(_ex) -> { return ClientErr.TimedOut; }
+                net.Event.Ended(_cn) -> { return ClientErr.Closed; }
+                net.Event.Closed(_cl) -> { return ClientErr.Closed; }
+                _ -> {}
+            }
+        }
+    }
+    return ClientErr.Closed;
+}
+
+// Sends one HTTP/2 request on `c` and waits for the complete response within `timeout_ms`.
+pub fun request(
+    c: &!Client,
+    roots: &tls.Roots,
+    method: wire.Method,
+    authority: &Slice[u8],
+    path: &Slice[u8],
+    headers: &Slice[wire.Header],
+    body: &Slice[u8],
+    timeout_ms: usize
+) -> Response<out> ! ClientErr {
+    _sid := h2.write_request_head(&!c.h2c, method, authority, path, headers, body.len == 0, &!c.out_buf) or (_e) {
+        return ClientErr.ProtocolError;
+    };
+    body_sent: usize = 0;
+    if body.len > 0 {
+        body_sent = h2.write_data(&!c.h2c, body, true, &!c.out_buf) or (_e) {
+            return ClientErr.ProtocolError;
+        };
+    }
+    net.set_deadline(&!c.lp, c.conn, process.clock_ms() + timeout_ms);
+    flush_plain(&!c.lp, c.conn, &!c.sess, &!c.out_buf)?;
+    hdrs_out := vec.new[u8]()<out>;
+    body_out := vec.new[u8]()<out>;
+    status := wait_response(c, roots, body, body_sent, &!hdrs_out, &!body_out)?;
+    net.clear_deadline(&!c.lp, c.conn);
+    return Response { status, headers = hdrs_out, body = body_out };
+}
+
+fun send_close_notify(lp: &!net.Loop, conn: net.Conn, sess: &!tls.Session) {
+    tls.close_notify(sess) or (_e) { return; };
+    flush_tls_out(lp, conn, sess) or (_e) { return; };
+}
+
+// Gracefully closes TLS and tears down the underlying event loop and buffers.
+pub fun close(c: Client) {
+    let Client{lp, conn, sess, h2c, tls_in, in_buf, out_buf} = c;
+    mut_lp := lp;
+    mut_sess := sess;
+    send_close_notify(&!mut_lp, conn, &!mut_sess);
+    tls.close(mut_sess);
+    net.abort(&!mut_lp, conn);
+    net.close(mut_lp);
+    Drop.drop(h2c);
+    Drop.drop(tls_in);
+    Drop.drop(in_buf);
+    Drop.drop(out_buf);
+}

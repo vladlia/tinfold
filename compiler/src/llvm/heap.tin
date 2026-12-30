@@ -1,0 +1,363 @@
+// Slices, buffers and heap instructions (docs/COMPILER.md §5, §8).
+import mir "mir"
+import facts "mir/constraints"
+import gen "llvm/builder"
+import mem "llvm/memory"
+import ircompact "llvm/compact"
+import closures "llvm/closures"
+import alloc "llvm/allocation"
+import arena_ll "llvm/arena"
+
+// Writes the slice (addr, len) at `off`.
+fun store_slice(g: &!Gen, off: usize, at: Ref, len: Val) {
+    mem.stp(g, at, mem.addr(g, off + mir.slice_addr_offset()));
+    mem.stf(g, 8, len, off + mir.slice_len_offset());
+}
+
+fun emit_store_static_slice(g: &!Gen, inst: MirInst) {
+    n := gen.def(g);
+    gen.put(g, b"getelementptr i8, ptr @tf_sdata_");
+    gen.num(g, inst.lhs_off);
+    gen.put(g, b", i64 ");
+    gen.num(g, inst.rhs_off);
+    gen.eol(g);
+    store_slice(g, inst.dst_off, gen.tmp_ref(n), gen.k(inst.imm));
+}
+
+fun emit_store_slice(g: &!Gen, inst: MirInst) {
+    n := gen.def(g);
+    gen.put(g, b"getelementptr i8, ptr ");
+    gen.put(g, g.rt.rodata);
+    gen.put(g, b", i64 ");
+    gen.num(g, inst.lhs_off);
+    gen.eol(g);
+    store_slice(g, inst.dst_off, gen.tmp_ref(n), gen.k(inst.imm));
+}
+
+// The element address of `slice[index]`, trapping when out of bounds.
+fun checked_elem(g: &!Gen, inst: MirInst, width: usize, at: usize) -> Ref {
+    base := mem.ldf_ptr(g, inst.lhs_off + mir.slice_addr_offset());
+    index := mem.ldf_val(g, 8, inst.rhs_off);
+    if !mir.bounds_proven(inst) {
+        len := mem.ldf(g, 8, inst.lhs_off + mir.slice_len_offset());
+        gen.trap_if(g, mem.icmp(g, b"uge", 8, index, gen.v(len)), at);
+    }
+    return mem.elem_addr(g, base, index, width);
+}
+
+fun emit_sub_slice(g: &!Gen, inst: MirInst, at: usize) {
+    base := mem.ldf_ptr(g, inst.lhs_off + mir.slice_addr_offset());
+    lo := mem.ldf_val(g, 8, inst.rhs_off);
+    hi := mem.ldf_val(g, 8, inst.callee);
+    if !mir.bounds_proven(inst) {
+        if inst.args_len != facts.OMIT_ORDER {
+            gen.trap_if(g, mem.icmp(g, b"ugt", 8, lo, hi), at);
+        }
+        if inst.args_len != facts.OMIT_UPPER {
+            len := mem.ldf(g, 8, inst.lhs_off + mir.slice_len_offset());
+            gen.trap_if(g, mem.icmp(g, b"ugt", 8, hi, gen.v(len)), at);
+        }
+    }
+    first := mem.elem_addr(g, base, lo, inst.dst_width);
+    store_slice(g, inst.dst_off, first, gen.v(mem.arith(g, b"sub", 8, hi, lo)));
+}
+
+fun emit_heap_push(g: &!Gen, inst: MirInst, at: usize) {
+    buf := mem.ldf_ptr(g, inst.lhs_off);
+    base := mem.ldp(g, gen.tmp_ref(buf));
+    len := mem.ld_at(g, buf, 8);
+    cap := mem.ld_at(g, buf, 16);
+    gen.trap_if(g, mem.icmp(g, b"uge", 8, gen.v(len), gen.v(cap)), at);
+    mem.copy(g, mem.elem_addr(g, base, gen.v(len), inst.dst_width), mem.addr(g, inst.rhs_off), inst.dst_width);
+    mem.st_at(g, gen.v(mem.arith(g, b"add", 8, gen.v(len), gen.k(1))), buf, 8);
+}
+
+fun emit_heap_extend(g: &!Gen, inst: MirInst, at: usize) {
+    buf := mem.ldf_ptr(g, inst.lhs_off);
+    base := mem.ldp(g, gen.tmp_ref(buf));
+    len := mem.ld_at(g, buf, 8);
+    cap := mem.ld_at(g, buf, 16);
+    src_ptr := mem.ldf_ptr(g, inst.rhs_off + mir.slice_addr_offset());
+    src_len := mem.ldf(g, 8, inst.rhs_off + mir.slice_len_offset());
+    avail := mem.arith(g, b"sub", 8, gen.v(cap), gen.v(len));
+    gen.trap_if(g, mem.icmp(g, b"ugt", 8, gen.v(src_len), gen.v(avail)), at);
+    if inst.dst_width > 0 {
+        skip := gen.new_inner(g);
+        do_copy := gen.new_inner(g);
+        gen.br_if(g, mem.icmp(g, b"eq", 8, gen.v(src_len), gen.k(0)), skip, do_copy, true);
+        gen.start(g, do_copy);
+        bytes := gen.v(src_len);
+        if inst.dst_width > 1 {
+            bytes = gen.v(mem.arith(g, b"mul", 8, gen.v(src_len), gen.k(inst.dst_width)));
+        }
+        mem.copy_n(g, mem.elem_addr(g, base, gen.v(len), inst.dst_width), gen.tmp_ref(src_ptr), bytes);
+        gen.br(g, skip);
+        gen.start(g, skip);
+    }
+    mem.st_at(g, gen.v(mem.arith(g, b"add", 8, gen.v(len), gen.v(src_len))), buf, 8);
+}
+
+fun emit_heap_free(g: &!Gen, inst: MirInst, at: usize) {
+    arena := mem.ldf_ptr(g, inst.lhs_off + 24);
+    do_heap := gen.new_inner(g);
+    done := gen.new_inner(g);
+    if inst.imm > 0 {
+        check_arena := gen.new_inner(g);
+        do_arena := gen.new_inner(g);
+        gen.br_if(g, mem.is_null(g, arena), do_heap, check_arena, false);
+        gen.start(g, check_arena);
+        cap := mem.ldf(g, 8, inst.lhs_off + 16);
+        reserved := cap;
+        if inst.imm > 1 {
+            reserved = mem.arith(g, b"mul", 8, gen.v(cap), gen.k(inst.imm));
+        }
+        gen.br_if(g, mem.icmp(g, b"uge", 8, gen.v(reserved), gen.k(16384)), do_arena, done, false);
+        gen.start(g, do_arena);
+        arena_block := mem.ldf_ptr(g, inst.lhs_off);
+        if g.has_mem_obs && inst.callee != 0 {
+            _call := gen.call_rt(g, none, g.rt.buf.fn_moved);
+            gen.arg_ptr(g, gen.tmp_ref(arena), true);
+            gen.arg_ptr(g, gen.tmp_ref(arena_block), true);
+            gen.arg_ptr(
+                g,
+                Ref {
+                    kind = RefKind.Null,
+                    n = 0,
+                },
+                true
+            );
+            gen.arg_i64(g, gen.v(reserved), false);
+            gen.end_call(g);
+        } else {
+            _ok := gen.call_rt(g, b"i8", g.rt.buf.fn_free);
+            gen.arg_ptr(g, gen.tmp_ref(arena), true);
+            gen.arg_ptr(g, gen.tmp_ref(arena_block), true);
+            gen.arg_i64(g, gen.v(reserved), false);
+            gen.end_call(g);
+        }
+        gen.br(g, done);
+    } else {
+        gen.br_if(g, mem.is_null(g, arena), do_heap, done, false);
+    }
+    gen.start(g, do_heap);
+    block_ptr := mem.ldf_ptr(g, inst.lhs_off);
+    if g.has_mem_obs {
+        mem.record_alloc_site(g, at);
+    }
+    ok := gen.call_rt(g, b"i8", g.rt.fn_free);
+    gen.arg_ptr(g, gen.tmp_ref(block_ptr), false);
+    gen.end_call(g);
+    gen.trap_if(g, mem.icmp(g, b"eq", 1, gen.v(ok), gen.k(0)), at);
+    gen.br(g, done);
+    gen.start(g, done);
+}
+
+// Raw buffers preserve every slot. Regular vectors only copy live elements.
+fun emit_heap_grow(g: &!Gen, inst: MirInst, at: usize) {
+    buf := mem.ldf_ptr(g, inst.lhs_off);
+    old_cap := mem.ld_at(g, buf, 16);
+    len := old_cap;
+    if inst.callee == 0 {
+        len = mem.ld_at(g, buf, 8);
+    }
+    cap := mem.ldf(g, 8, inst.rhs_off);
+    gen.trap_if(g, mem.icmp(g, b"ult", 8, gen.v(cap), gen.v(len)), at);
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    old := mem.ldp(g, gen.tmp_ref(buf));
+    arena := mem.ldp(g, mem.offset(g, gen.tmp_ref(buf), 24));
+    reserved := mem.arith(g, b"mul", 8, gen.v(old_cap), gen.k(inst.imm));
+    keep := mem.arith(g, b"mul", 8, gen.v(len), gen.k(inst.imm));
+    bytes := alloc.byte_size(g, cap, inst.imm);
+    if g.has_mem_obs {
+        mem.record_alloc_site(g, at);
+    }
+    p := gen.call_rt(g, b"ptr", g.rt.buf.fn_grow);
+    gen.arg_ptr(g, gen.tmp_ref(arena), true);
+    gen.arg_ptr(g, gen.tmp_ref(old), true);
+    gen.arg_i64(g, gen.v(keep), true);
+    gen.arg_i64(g, gen.v(reserved), true);
+    gen.arg_i64(g, gen.v(bytes), true);
+    gen.arg_i64(g, gen.k(inst.args_len), false);
+    gen.end_call(g);
+    done := alloc.on_null(g, p, inst.dst_off);
+    mem.stp(g, gen.tmp_ref(p), gen.tmp_ref(buf));
+    mem.st_at(g, gen.v(cap), buf, 16);
+    // Only a hook can panic when the old block is freed, so only a build with
+    // hooks needs a call of its own, after the buffer has its new block.
+    if g.has_mem_obs {
+        _call := gen.call_rt(g, none, g.rt.buf.fn_moved);
+        gen.arg_ptr(g, gen.tmp_ref(arena), true);
+        gen.arg_ptr(g, gen.tmp_ref(old), true);
+        gen.arg_ptr(g, gen.tmp_ref(p), true);
+        gen.arg_i64(g, gen.v(reserved), false);
+        gen.end_call(g);
+    }
+    gen.start(g, done);
+}
+
+// heap_reserve / heap_alloc: Ok(buffer) with tag 0, or AllocErr (tag 1).
+// `callee` is set for heap_alloc, whose length starts at the count.
+fun emit_heap_reserve(g: &!Gen, inst: MirInst, at: usize) {
+    count := mem.ldf(g, 8, inst.lhs_off);
+    bytes := alloc.byte_size(g, count, inst.rhs_off);
+    if g.has_mem_obs {
+        mem.record_alloc_site(g, at);
+    }
+    p := gen.call_rt(g, b"ptr", g.rt.fn_alloc);
+    gen.arg_i64(g, gen.v(bytes), false);
+    gen.end_call(g);
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    done := alloc.on_null(g, p, inst.dst_off);
+    payload := inst.dst_off + inst.imm;
+    mem.stp(g, gen.tmp_ref(p), mem.addr(g, payload));
+    if inst.callee != 0 {
+        mem.stf(g, 8, gen.v(count), payload + 8);
+    }
+    mem.stf(g, 8, gen.v(count), payload + 16);
+    gen.start(g, done);
+}
+
+// pop: none (tag 0) when empty; otherwise move the last element into the
+// payload, set tag 1 and shorten the buffer.
+fun emit_heap_pop(g: &!Gen, inst: MirInst) {
+    w := inst.dst_width;
+    mem.store_absent(g, inst, inst.imm + w);
+    buf := mem.ldf_ptr(g, inst.lhs_off);
+    len := mem.ld_at(g, buf, 8);
+    some := gen.new_inner(g);
+    done := gen.new_inner(g);
+    gen.br_if(g, mem.icmp(g, b"eq", 8, gen.v(len), gen.k(0)), done, some, false);
+    gen.start(g, some);
+    last := mem.arith(g, b"sub", 8, gen.v(len), gen.k(1));
+    mem.st_at(g, gen.v(last), buf, 8);
+    base := mem.ldp(g, gen.tmp_ref(buf));
+    mem.copy(g, mem.addr(g, inst.dst_off + inst.imm), mem.elem_addr(g, base, gen.v(last), w), w);
+    mem.store_present(g, inst);
+    gen.start(g, done);
+}
+
+fun emit_buffer_as_slice(g: &!Gen, inst: MirInst) {
+    base := mem.ldf_ptr(g, inst.lhs_off);
+    size_off: usize = 8;
+    if inst.imm != 0 {
+        size_off = 16;
+    }
+    store_slice(g, inst.dst_off, gen.tmp_ref(base), gen.v(mem.ldf(g, 8, inst.lhs_off + size_off)));
+}
+
+fun emit_check_empty(g: &!Gen, inst: MirInst, at: usize) {
+    gen.trap_if(g, mem.icmp(g, b"ne", 8, gen.v(mem.ldf(g, 8, inst.lhs_off + 8)), gen.k(0)), at);
+}
+
+pub fun emit_load_ptr(g: &!Gen, inst: MirInst) {
+    if inst.dst_width == 0 {
+        return;
+    }
+    p := mem.ldf_ptr(g, inst.lhs_off);
+    ircompact.load_to_frame(g, inst.dst_off, mem.offset(g, gen.tmp_ref(p), inst.imm), inst.dst_width);
+}
+
+pub fun emit_store_ptr(g: &!Gen, inst: MirInst) {
+    if inst.dst_width == 0 {
+        return;
+    }
+    p := mem.ldf_ptr(g, inst.dst_off);
+    ircompact.store_from_frame(g, mem.offset(g, gen.tmp_ref(p), inst.imm), inst.lhs_off, inst.dst_width);
+}
+
+// Calls (§4): a value of width 1, 2, 4 or 8 travels as an integer, any
+// other as a pointer to the caller's slot, and a wide result through a
+// trailing pointer to the caller's result slot.
+pub fun emit_slice_op(g: &!Gen, inst: MirInst, at: usize) {
+    match inst.op {
+        StoreSlice -> {
+            emit_store_slice(g, inst);
+        }
+        StoreStaticSlice -> {
+            emit_store_static_slice(g, inst);
+        }
+        SliceLen -> {
+            mem.copy_frame(g, inst.dst_off, inst.lhs_off + mir.slice_len_offset(), 8);
+        }
+        SubSlice -> {
+            emit_sub_slice(g, inst, at);
+        }
+        SliceIndex -> {
+            elem := checked_elem(g, inst, inst.dst_width, at);
+            ircompact.load_to_frame(g, inst.dst_off, elem, inst.dst_width);
+        }
+        SliceStore -> {
+            elem := checked_elem(g, inst, inst.dst_width, at);
+            ircompact.store_from_frame(g, elem, inst.callee, inst.dst_width);
+        }
+        SliceElemAddr -> {
+            elem := checked_elem(g, inst, inst.imm, at);
+            mem.stp(g, mem.borrow_element(g, inst, elem), mem.addr(g, inst.dst_off));
+        }
+        BufferAsSlice -> {
+            emit_buffer_as_slice(g, inst);
+        }
+        _ -> {}
+    }
+}
+
+pub fun emit_heap_op(g: &!Gen, inst: MirInst, at: usize) {
+    match inst.op {
+        HeapReserve -> {
+            emit_heap_reserve(g, inst, at);
+        }
+        BufReserve -> {
+            arena_ll.emit_buf_reserve(g, inst, at);
+        }
+        BufEmpty -> {
+            arena_ll.emit_buf_empty(g, inst);
+        }
+        ArenaCopy -> {
+            arena_ll.emit_arena_copy(g, inst, at);
+        }
+        ArenaBox -> {
+            arena_ll.emit_arena_box(g, inst, at);
+        }
+        MainArena -> {
+            mem.stp(g, mem.tls_ptr(g, g.rt.tls_main_arena), mem.addr(g, inst.dst_off));
+        }
+        ArenaOpen -> {
+            if g.has_mem_obs {
+                arena_ll.emit_arena_event(g, inst, at, g.rt.fn_arena_open);
+            }
+        }
+        ArenaClose -> {
+            if g.has_mem_obs {
+                arena_ll.emit_arena_event(g, inst, at, g.rt.fn_arena_close);
+            } else {
+                arena_ll.emit_arena_close_fast(g, inst);
+            }
+        }
+        HeapPush -> {
+            emit_heap_push(g, inst, at);
+        }
+        HeapExtend -> {
+            emit_heap_extend(g, inst, at);
+        }
+        HeapFree -> {
+            emit_heap_free(g, inst, at);
+        }
+        HeapGrow -> {
+            emit_heap_grow(g, inst, at);
+        }
+        HeapPop -> {
+            emit_heap_pop(g, inst);
+        }
+        BufClear -> {
+            if inst.imm == 0 {
+                mem.st_at(g, gen.k(0), mem.ldf_ptr(g, inst.lhs_off), 8);
+            }
+        }
+        CheckEmpty -> {
+            emit_check_empty(g, inst, at);
+        }
+        _ -> {
+            closures.emit_op(g, inst, at);
+        }
+    }
+}

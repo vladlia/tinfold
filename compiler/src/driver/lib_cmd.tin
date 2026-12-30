@@ -1,0 +1,437 @@
+// `tinfold lib {link, unlink, list, verify, fetch, update, add}` and delegation to `tinfold-lib`.
+import bytes "std/bytes"
+import env "std/env"
+import fmt "std/fmt"
+import fs "std/fs"
+import io "std/io"
+import process "std/process"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import rootpaths "driver/paths"
+import manifest "driver/manifest"
+import mjson "driver/mini_json"
+import driverreport "driver/report"
+import _args "driver/args"
+import toolchain "driver/toolchain"
+
+fun layer_label(layer: u8) -> &Slice[u8] {
+    if layer == 1 {
+        return b"override";
+    }
+    if layer == 2 {
+        return b"local-override";
+    }
+    if layer == 3 {
+        return b"manifest";
+    }
+    return b"global";
+}
+
+fun copy_other_deps(out: &!VecBuffer[u8], deps_raw: &Slice[u8], target_name: &Slice[u8]) -> bool {
+    de := vec.new[JsonEntry]();
+    dt := vec.new[u8]();
+    if !mjson.parse_object(deps_raw, &!de, &!dt) {
+        return true;
+    }
+    first := true;
+    de_view: &Slice[JsonEntry] = &de;
+    dt_view: &Slice[u8] = &dt;
+    for i in 0..de_view.len {
+        e := de_view[i];
+        k := dt_view[e.key.start..e.key.end];
+        if !e.is_object || bytes.same[u8](k, target_name) {
+            continue;
+        }
+        if !first {
+            fmt.push_byte(out, b',');
+        }
+        first = false;
+        mjson.write_quoted(out, k);
+        fmt.push_byte(out, b':');
+        fmt.push_slice[u8](out, deps_raw[e.val.start..e.val.end]);
+    }
+    return first;
+}
+
+fun copy_existing_section(out: &!VecBuffer[u8], data: &Slice[u8], section: &Slice[u8], skip_name: &Slice[u8]) -> bool {
+    if data.len == 0 {
+        return true;
+    }
+    re := vec.new[JsonEntry]();
+    rt := vec.new[u8]();
+    if !mjson.parse_object(data, &!re, &!rt) {
+        return true;
+    }
+    if sec_raw := mjson.find_obj(&re, &rt, data, section) {
+        return copy_other_deps(out, sec_raw, skip_name);
+    }
+    return true;
+}
+
+fun edit_json_section(
+    config_path: &Slice[u8],
+    section: &Slice[u8],
+    other_section: &Slice[u8],
+    target_name: &Slice[u8],
+    target_dir: &Slice[u8],
+    add_entry: bool
+) -> bool {
+    existing := vec.new[u8]();
+    if fs.exists(config_path) {
+        data := fs.read_file(config_path) or (_err) {
+            return false;
+        };
+        vec.extend[u8](&!existing, &data) or (_err) {
+            return false;
+        };
+    }
+    out := vec.new[u8]();
+    fmt.push_byte(&!out, b'{');
+    if other_section.len > 0 {
+        mjson.write_quoted(&!out, other_section);
+        fmt.push_slice[u8](&!out, b":{");
+        _f := copy_existing_section(&!out, &existing, other_section, b"");
+        fmt.push_slice[u8](&!out, b"},");
+    }
+    mjson.write_quoted(&!out, section);
+    fmt.push_slice[u8](&!out, b":{");
+    first := copy_existing_section(&!out, &existing, section, target_name);
+    if add_entry {
+        if !first {
+            fmt.push_byte(&!out, b',');
+        }
+        mjson.write_quoted(&!out, target_name);
+        fmt.push_slice[u8](&!out, b":{");
+        mjson.write_kv_str(&!out, true, b"path", target_dir);
+        fmt.push_byte(&!out, b'}');
+    }
+    fmt.push_slice[u8](&!out, b"}}\n");
+    if fs.exists(config_path) {
+        fs.replace_file(config_path, &out) or (_err) {
+            return false;
+        };
+    } else {
+        fs.write_file(config_path, &out) or (_err) {
+            return false;
+        };
+    }
+    return true;
+}
+
+fun resolve_override_file(home_dir: &Slice[u8], global_scope: bool, out: &!VecBuffer[u8]) -> bool {
+    if global_scope {
+        rootpaths.join(home_dir, b"config.json", b"", out) or (_err) {
+            return false;
+        };
+        return true;
+    }
+    cwd := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    if !fs.canonical_path(b".", &!cwd) {
+        return false;
+    }
+    mpath := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    if manifest.find_manifest_upward(&cwd, &!mpath) {
+        ms: &Slice[u8] = &mpath;
+        rootpaths.join(ms[0..rootpaths.parent_end(ms)], b"tinfold.local.json", b"", out) or (_err) {
+            return false;
+        };
+        return true;
+    }
+    rootpaths.join(&cwd, b"tinfold.local.json", b"", out) or (_err) {
+        return false;
+    };
+    return true;
+}
+
+fun run_link_or_override(
+    home_dir: &Slice[u8],
+    start_idx: usize,
+    unlink: bool,
+    is_override: bool,
+    global_scope: bool,
+    color: bool,
+    arena: &!VecBuffer[u8]
+) -> u8 {
+    name := env.arg(start_idx) or (_err) {
+        driverreport.driver_error(diag.bare(DiagCode.Usage), arena, color);
+        return driverreport.exit_driver();
+    };
+    if !manifest.is_valid_lib_name(&name) {
+        d := diag.bare(DiagCode.ReservedLibName);
+        if !bytes.same[u8](&name, b"std") {
+            d = diag.bare(DiagCode.InvalidLibOverride);
+        }
+        start := arena.len;
+        fmt.push_slice[u8](arena, &name);
+        d.t = diag.range(start, arena.len);
+        driverreport.driver_error(d, arena, color);
+        return driverreport.exit_driver();
+    }
+    cfg_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return driverreport.exit_driver();
+    };
+    section: &Slice[u8] = b"deps";
+    other: &Slice[u8] = b"overrides";
+    if is_override {
+        if !resolve_override_file(home_dir, global_scope, &!cfg_path) {
+            return driverreport.exit_driver();
+        }
+        if global_scope {
+            section = b"overrides";
+            other = b"deps";
+        } else {
+            section = b"deps";
+            other = b"";
+        }
+    } else {
+        rootpaths.join(home_dir, b"config.json", b"", &!cfg_path) or (_err) {
+            return driverreport.exit_driver();
+        };
+    }
+    if unlink {
+        if !edit_json_section(&cfg_path, section, other, &name, b"", false) {
+            return driverreport.exit_driver();
+        }
+        return 0;
+    }
+    raw_dir := env.arg(start_idx + 1) or (_err) {
+        driverreport.driver_error(diag.bare(DiagCode.Usage), arena, color);
+        return driverreport.exit_driver();
+    };
+    canon := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return driverreport.exit_driver();
+    };
+    if !fs.canonical_path(&raw_dir, &!canon) || !rootpaths.is_dir(&canon) {
+        d := diag.bare(DiagCode.InvalidLibOverride);
+        start := arena.len;
+        fmt.push_slice[u8](arena, &raw_dir);
+        d.t = diag.range(start, arena.len);
+        driverreport.driver_error(d, arena, color);
+        return driverreport.exit_driver();
+    }
+    if !edit_json_section(&cfg_path, section, other, &name, &canon, true) {
+        return driverreport.exit_driver();
+    }
+    return 0;
+}
+
+fun run_list(inv: &Invocation, home_dir: &Slice[u8], arena: &!VecBuffer[u8]) -> u8 {
+    cwd := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return driverreport.exit_driver();
+    };
+    _ok := fs.canonical_path(b".", &!cwd);
+    pending := diag.new_pending();
+    no_m := inv.no_manifest || inv.global_scope;
+    res := manifest.load(&cwd, home_dir, b"", no_m, inv.no_overrides, false, [], b"", arena, &!pending) or (_err) {
+        driverreport.driver_error(pending.diag, arena, inv.color);
+        return driverreport.exit_driver();
+    };
+    out := vec.new[u8]();
+    libs: &Slice[ExternalLib] = &res.libs;
+    text: &Slice[u8] = &res.text;
+    for i in 0..libs.len {
+        lib := libs[i];
+        fmt.push_slice[u8](&!out, text[lib.name.start..lib.name.end]);
+        fmt.push_slice[u8](&!out, b"  ");
+        fmt.push_slice[u8](&!out, layer_label(lib.layer));
+        fmt.push_slice[u8](&!out, b"  ");
+        fmt.push_slice[u8](&!out, text[lib.root.start..lib.root.end]);
+        if lib.rev.end > lib.rev.start {
+            fmt.push_slice[u8](&!out, b"  ");
+            fmt.push_slice[u8](&!out, text[lib.rev.start..lib.rev.end]);
+        }
+        fmt.push_byte(&!out, b'\n');
+    }
+    io.write_stdout(&out) or (_err) {
+        return driverreport.exit_driver();
+    };
+    return 0;
+}
+
+fun find_tinfold_lib(home_dir: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    rootpaths.join(home_dir, b"bin/tinfold-lib", b"", out) or (_err) {
+        return false;
+    };
+    if fs.exists(&out) {
+        return true;
+    }
+    vec.clear[u8](out);
+    rootpaths.join(home_dir, b"build/tinfold-lib", b"", out) or (_err) {
+        return false;
+    };
+    return fs.exists(&out);
+}
+
+// Delegates `tinfold <test|eval>` or `tinfold lib <fetch|update|verify|add>` to `$TINFOLD_HOME/bin/tinfold-lib`.
+pub fun delegate_tool(inv: &Invocation, t: Tables, cfg: &Slice[u8], arg0: usize, arena: &!VecBuffer[u8]) -> u8 {
+    explicit_home := toolchain.home_of(&inv.tools, cfg);
+    home_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return driverreport.exit_driver();
+    };
+    lib_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return driverreport.exit_driver();
+    };
+    if !rootpaths.find_home(t, explicit_home, &!home_dir, &!lib_dir) {
+        driverreport.driver_error(diag.bare(DiagCode.LibraryRootMissing), arena, inv.color);
+        return driverreport.exit_driver();
+    }
+    bin_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return driverreport.exit_driver();
+    };
+    if !find_tinfold_lib(&home_dir, &!bin_path) {
+        d := diag.bare(DiagCode.RunFailed);
+        start := arena.len;
+        fmt.push_slice[u8](arena, &bin_path);
+        d.t = diag.range(start, arena.len);
+        driverreport.driver_error(d, arena, inv.color);
+        return driverreport.exit_driver();
+    }
+    argv := vec.new[u8]();
+    fmt.push_slice[u8](&!argv, &bin_path);
+    fmt.push_byte(&!argv, 0);
+    fmt.push_slice[u8](&!argv, b"--home=");
+    fmt.push_slice[u8](&!argv, &home_dir);
+    fmt.push_byte(&!argv, 0);
+    count := env.arg_count();
+    for i in arg0..count {
+        a := env.arg(i) or (_err) {
+            return driverreport.exit_driver();
+        };
+        fmt.push_slice[u8](&!argv, &a);
+        fmt.push_byte(&!argv, 0);
+    }
+    code := process.spawn(&argv) or {
+        return driverreport.exit_driver();
+    };
+    return code;
+}
+
+pub fun check_clashes(p: &Slice[u8], res: &ResolvedManifest, a: &!VecBuffer[u8], pend: &!Pending) -> void ! Fail {
+    resolved_libs: &Slice[ExternalLib] = &res.libs;
+    resolved_text: &Slice[u8] = &res.text;
+    for i in 0..resolved_libs.len {
+        n := resolved_libs[i].name;
+        lname := resolved_text[n.start..n.end];
+        probe := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return diag.fail(pend, diag.bare(DiagCode.Internal));
+        };
+        rootpaths.join(p, lname, b"", &!probe) or (_err) {
+            return diag.fail(pend, diag.bare(DiagCode.Internal));
+        };
+        if rootpaths.is_dir(&probe) {
+            d := diag.bare(DiagCode.LibDirCollision);
+            start := a.len;
+            vec.extend[u8](a, lname) or (_err) {
+                return diag.fail(pend, diag.bare(DiagCode.Internal));
+            };
+            d.t = diag.range(start, a.len);
+            return diag.fail(pend, d);
+        }
+    }
+}
+
+pub fun verify_locked_deps(home_dir: &Slice[u8]) -> bool {
+    bin_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    if !find_tinfold_lib(home_dir, &!bin_path) {
+        return false;
+    }
+    argv := vec.new[u8]();
+    fmt.push_slice[u8](&!argv, &bin_path);
+    fmt.push_byte(&!argv, 0);
+    fmt.push_slice[u8](&!argv, b"--home=");
+    fmt.push_slice[u8](&!argv, home_dir);
+    fmt.push_byte(&!argv, 0);
+    fmt.push_slice[u8](&!argv, b"verify");
+    fmt.push_byte(&!argv, 0);
+    code := process.spawn(&argv) or {
+        return false;
+    };
+    return code == 0;
+}
+
+pub fun log_verbose_libs(inv: &Invocation, home_dir: &Slice[u8], library: &Slice[u8], res: &ResolvedManifest) {
+    if !inv.verbose {
+        return;
+    }
+    ms := process.clock_ms() - inv.start_ms;
+    out := vec.new[u8]();
+    fmt.push_slice[u8](&!out, b"tinfold: ");
+    fmt.push_dec(&!out, ms);
+    fmt.push_slice[u8](&!out, b" ms home ");
+    fmt.push_slice[u8](&!out, home_dir);
+    fmt.push_slice[u8](&!out, b" (std: ");
+    fmt.push_slice[u8](&!out, library);
+    fmt.push_slice[u8](&!out, b"/std)\n");
+    libs: &Slice[ExternalLib] = &res.libs;
+    text: &Slice[u8] = &res.text;
+    for i in 0..libs.len {
+        lib := libs[i];
+        fmt.push_slice[u8](&!out, b"tinfold: ");
+        fmt.push_dec(&!out, ms);
+        fmt.push_slice[u8](&!out, b" ms lib ");
+        fmt.push_slice[u8](&!out, text[lib.name.start..lib.name.end]);
+        fmt.push_slice[u8](&!out, b" [");
+        fmt.push_slice[u8](&!out, layer_label(lib.layer));
+        fmt.push_slice[u8](&!out, b"] -> ");
+        fmt.push_slice[u8](&!out, text[lib.root.start..lib.root.end]);
+        if lib.rev.end > lib.rev.start {
+            fmt.push_slice[u8](&!out, b" (rev ");
+            fmt.push_slice[u8](&!out, text[lib.rev.start..lib.rev.end]);
+            fmt.push_byte(&!out, b')');
+        }
+        fmt.push_byte(&!out, b'\n');
+    }
+    _ignored := io.write_stderr(&out);
+}
+
+fun is_delegated_sub(sub: &Slice[u8]) -> bool {
+    if bytes.same[u8](sub, b"fetch") || bytes.same[u8](sub, b"update") {
+        return true;
+    }
+    return bytes.same[u8](sub, b"verify") || bytes.same[u8](sub, b"add");
+}
+
+pub fun run_lib(inv: &Invocation, t: Tables, settings: &Slice[u8], arena: &!VecBuffer[u8]) -> u8 {
+    explicit_home := toolchain.home_of(&inv.tools, settings);
+    home_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return driverreport.exit_driver();
+    };
+    lib_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return driverreport.exit_driver();
+    };
+    if !rootpaths.find_home(t, explicit_home, &!home_dir, &!lib_dir) {
+        driverreport.driver_error(diag.bare(DiagCode.LibraryRootMissing), arena, inv.color);
+        return driverreport.exit_driver();
+    }
+    sub_idx := inv.path_index;
+    sub := env.arg(sub_idx) or (_err) {
+        driverreport.driver_error(diag.bare(DiagCode.Usage), arena, inv.color);
+        return driverreport.exit_driver();
+    };
+    if bytes.same[u8](&sub, b"link") {
+        return run_link_or_override(&home_dir, sub_idx + 1, false, false, false, inv.color, arena);
+    }
+    if bytes.same[u8](&sub, b"unlink") {
+        return run_link_or_override(&home_dir, sub_idx + 1, true, false, false, inv.color, arena);
+    }
+    if bytes.same[u8](&sub, b"override") {
+        return run_link_or_override(&home_dir, sub_idx + 1, false, true, inv.global_scope, inv.color, arena);
+    }
+    if bytes.same[u8](&sub, b"unoverride") {
+        return run_link_or_override(&home_dir, sub_idx + 1, true, true, inv.global_scope, inv.color, arena);
+    }
+    if bytes.same[u8](&sub, b"list") {
+        return run_list(inv, &home_dir, arena);
+    }
+    if is_delegated_sub(&sub) {
+        return delegate_tool(inv, t, settings, sub_idx, arena);
+    }
+    driverreport.driver_error(diag.bare(DiagCode.Usage), arena, inv.color);
+    return driverreport.exit_driver();
+}

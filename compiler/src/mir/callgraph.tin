@@ -1,0 +1,495 @@
+// Whole-program call-graph depth bounds and interprocedural cannot-panic
+// analysis on checked MIR (runs before site-table building and LLVM emission).
+//
+// `max_depth[fi]` is an upper bound on `tf_depth` upon entering function `fi`,
+// or `call_depth + 1` when `fi` is reachable from a cycle or indirect entry
+// (`addr_taken`), or when the frames up to and including its own can exceed
+// `stack_bytes`. Such a function can overflow the stack without recursion.
+// `cannot_panic[fi]` is 1 when `fi` cannot trap, invoke hooks or traces, hit
+// E0607, or transitively call any function that can.
+import mir "mir"
+import vec "std/vec"
+import _rows "tables/rows"
+import specialize "mir/specialize"
+import panics "mir/panics"
+
+fun has_trap(inst: MirInst) -> bool {
+    if inst.op is CheckedBinary | Call | CallIndirect {
+        return false;
+    }
+    if _c := panics.panic_code(inst) {
+        return true;
+    }
+    return false;
+}
+
+fun is_mem_obs_op(op: MirOp) -> bool {
+    return op is HeapReserve | ClosureHeap | ClosureFree | BufReserve | ArenaOpen | ArenaCopy | ArenaBox | ArenaClose;
+}
+
+fun is_panic_or_hook_op(op: MirOp, mem_hooks: bool) -> bool {
+    if op is PanicEnter | PanicLeave | PanicSetReporter | PanicClearReporter {
+        return true;
+    }
+    return mem_hooks && (op is MemSetHook | MemClearHook);
+}
+
+fun has_direct_obs_op(inst: MirInst, mem_hooks: bool, has_mem_obs: bool) -> bool {
+    if has_trap(inst) || (inst.op == MirOp.ChanRelease && inst.imm != 0) {
+        return true;
+    }
+    if (has_mem_obs && is_mem_obs_op(inst.op)) || is_panic_or_hook_op(inst.op, mem_hooks) {
+        return true;
+    }
+    return inst.op is Panic | MetaError | HeapFree | HeapGrow | Sys;
+}
+
+fun fun_has_direct_obs(f: MirFun, insts: &Slice[MirCell], mem_hooks: bool, has_mem_obs: bool) -> bool {
+    for pc in 0..f.insts_len {
+        if has_direct_obs_op(mir.unpack(insts[f.insts_start + pc]), mem_hooks, has_mem_obs) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun fun_is_small_pure_leaf(f: MirFun, insts: &Slice[MirCell], mem_hooks: bool, has_mem_obs: bool) -> bool {
+    if f.frame_size > 4096 {
+        return false;
+    }
+    for pc in 0..f.insts_len {
+        inst := mir.unpack(insts[f.insts_start + pc]);
+        if inst.op is Call | CallIndirect || mir.bounds_proven(inst) {
+            return false;
+        }
+        if has_direct_obs_op(inst, mem_hooks, has_mem_obs) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Count only reachable incoming calls. A dead recursive caller must not
+// make a live callee unbounded. The depth sentinel doubles as a seen bit.
+fun count_incoming(
+    funs: &Slice[MirFun],
+    insts: &Slice[MirCell],
+    entry: usize,
+    unbounded: usize,
+    depth: &!Slice[usize],
+    incoming: &!Slice[usize],
+    queue: &!Slice[usize]
+) {
+    unseen := unbounded + 1;
+    tail: usize = 0;
+    for fi in 0..funs.len {
+        depth[fi] = unseen;
+        if fi == entry || funs[fi].addr_taken {
+            depth[fi] = 0;
+            if funs[fi].addr_taken {
+                depth[fi] = unbounded;
+            }
+            queue[tail] = fi;
+            tail = tail + 1;
+        }
+    }
+    head: usize = 0;
+    for head < tail {
+        f := funs[queue[head]];
+        head = head + 1;
+        for pc in f.insts_start..f.insts_start + f.insts_len {
+            cell := insts[pc];
+            dst := @cast(usize, cell.callee);
+            if cell.op != MirOp.Call || dst >= funs.len {
+                continue;
+            }
+            incoming[dst] = incoming[dst] + 1;
+            if depth[dst] == unseen {
+                depth[dst] = 0;
+                queue[tail] = dst;
+                tail = tail + 1;
+            }
+        }
+    }
+}
+
+// `above + frame`, or `limit + 1` when that is more than `limit`.
+fun chain_bytes(above: usize, frame: usize, limit: usize) -> usize {
+    if above > limit || frame > limit - above {
+        return limit + 1;
+    }
+    return above + frame;
+}
+
+// Peel reachable functions in topological order. Only cycles and their
+// descendants retain incoming edges. This avoids a whole MIR scan per
+// depth increment while keeping the instruction slices as adjacency lists.
+fun compute_max_depth(
+    funs: &Slice[MirFun],
+    insts: &Slice[MirCell],
+    entry: usize,
+    limits: &Limits,
+    depth: &!Slice[usize]
+) -> void ! AllocErr {
+    call_depth := limits.call_depth;
+    unbounded := call_depth + 1;
+    with arena scratch {
+        // Frame bytes of the callers on the deepest chain.
+        above := vec.alloc[usize](funs.len)?;
+        incoming := vec.alloc[usize](funs.len)?;
+        queue := vec.alloc[usize](funs.len)?;
+        count_incoming(funs, insts, entry, unbounded, depth, &!incoming, &!queue);
+        tail: usize = 0;
+        for fi in 0..funs.len {
+            if depth[fi] <= unbounded && incoming[fi] == 0 {
+                queue[tail] = fi;
+                tail = tail + 1;
+            }
+        }
+        head: usize = 0;
+        for head < tail {
+            fi := queue[head];
+            head = head + 1;
+            bytes := chain_bytes(above[fi], funs[fi].frame_size, limits.stack_bytes);
+            if bytes > limits.stack_bytes {
+                depth[fi] = unbounded;
+            }
+            next := unbounded;
+            if depth[fi] < call_depth {
+                next = depth[fi] + 1;
+            }
+            f := funs[fi];
+            for pc in f.insts_start..f.insts_start + f.insts_len {
+                cell := insts[pc];
+                dst := @cast(usize, cell.callee);
+                if cell.op != MirOp.Call || dst >= funs.len {
+                    continue;
+                }
+                if depth[dst] < next {
+                    depth[dst] = next;
+                }
+                if above[dst] < bytes {
+                    above[dst] = bytes;
+                }
+                incoming[dst] = incoming[dst] - 1;
+                if incoming[dst] == 0 {
+                    queue[tail] = dst;
+                    tail = tail + 1;
+                }
+            }
+        }
+        for fi in 0..funs.len {
+            if incoming[fi] != 0 || depth[fi] > unbounded {
+                depth[fi] = unbounded;
+            }
+        }
+    }
+}
+
+// Returns true when every matching `addr_taken` candidate for `CallIndirect`
+// is proved `cannot_panic` (and at least one candidate exists).
+pub fun indirect_cannot_panic(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    caller: MirFun,
+    inst: MirInst,
+    call_args: &Slice[MirPlace],
+    cannot_panic: &Slice[u8]
+) -> bool {
+    found := false;
+    for c in 0..funs.len {
+        if !funs[c].addr_taken {
+            continue;
+        }
+        if !specialize.sig_matches(funs[c], params, slots, caller, inst, call_args) {
+            continue;
+        }
+        found = true;
+        if c >= cannot_panic.len || cannot_panic[c] == 0 {
+            return false;
+        }
+    }
+    return found;
+}
+
+type CallerEdge struct {
+    caller: u32;
+    next: u32;
+}
+
+fun indirect_candidates_cannot_panic(
+    funs: &Slice[MirFun],
+    addr_funs: &Slice[u32],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    caller: MirFun,
+    inst: MirInst,
+    call_args: &Slice[MirPlace],
+    cannot_panic: &!Slice[u8]
+) -> bool {
+    found := false;
+    for i in 0..addr_funs.len {
+        c := @cast(usize, addr_funs[i]);
+        if !specialize.sig_matches(funs[c], params, slots, caller, inst, call_args) {
+            continue;
+        }
+        found = true;
+        if c >= cannot_panic.len || cannot_panic[c] == 0 {
+            return false;
+        }
+    }
+    return found;
+}
+
+fun mark_may_panic(fi: usize, cannot_panic: &!Slice[u8], queue: &!Slice[u32], tail: usize) -> usize {
+    if cannot_panic[fi] == 0 {
+        return tail;
+    }
+    cannot_panic[fi] = 0;
+    queue[tail] = @cast(u32, fi);
+    return tail + 1;
+}
+
+fun check_indirect_callers(
+    funs: &Slice[MirFun],
+    addr_funs: &Slice[u32],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    indirect_callers: &Slice[u32],
+    cannot_panic: &!Slice[u8],
+    queue: &!Slice[u32],
+    tail: usize
+) -> usize {
+    for k in 0..indirect_callers.len {
+        fi := @cast(usize, indirect_callers[k]);
+        if cannot_panic[fi] == 0 {
+            continue;
+        }
+        f := funs[fi];
+        for pc in 0..f.insts_len {
+            cell := insts[f.insts_start + pc];
+            if cell.op != MirOp.CallIndirect {
+                continue;
+            }
+            if !indirect_candidates_cannot_panic(
+                funs,
+                addr_funs,
+                slots,
+                params,
+                f,
+                mir.unpack(cell),
+                call_args,
+                cannot_panic
+            ) {
+                tail = mark_may_panic(fi, cannot_panic, queue, tail);
+                break;
+            }
+        }
+    }
+    return tail;
+}
+
+fun build_reverse_edges(
+    funs: &Slice[MirFun],
+    insts: &Slice[MirCell],
+    cannot_panic: &!Slice[u8],
+    rev_head: &!Slice[u32],
+    rev_edges: &!VecBuffer[CallerEdge],
+    indirect_callers: &!VecBuffer[u32],
+    queue: &!Slice[u32],
+    tail: usize
+) -> usize ! AllocErr {
+    for fi in 0..funs.len {
+        if cannot_panic[fi] == 0 {
+            continue;
+        }
+        f := funs[fi];
+        has_indirect := false;
+        bad := false;
+        for pc in 0..f.insts_len {
+            cell := insts[f.insts_start + pc];
+            if cell.op == MirOp.CallIndirect {
+                has_indirect = true;
+                continue;
+            }
+            if cell.op != MirOp.Call {
+                continue;
+            }
+            callee := @cast(usize, cell.callee);
+            if callee >= funs.len || cannot_panic[callee] == 0 {
+                bad = true;
+                break;
+            }
+            vec.push[CallerEdge](
+                rev_edges,
+                CallerEdge {
+                    caller = @cast(u32, fi),
+                    next = rev_head[callee],
+                }
+            )?;
+            rev_head[callee] = @cast(u32, rev_edges.len);
+        }
+        if bad {
+            tail = mark_may_panic(fi, cannot_panic, queue, tail);
+        } else if has_indirect {
+            vec.push[u32](indirect_callers, @cast(u32, fi))?;
+        }
+    }
+    return tail;
+}
+
+fun propagate_may_panic(
+    funs: &Slice[MirFun],
+    addr_funs: &Slice[u32],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    rev_head: &Slice[u32],
+    rev_edges: &Slice[CallerEdge],
+    indirect_callers: &Slice[u32],
+    cannot_panic: &!Slice[u8],
+    queue: &!Slice[u32],
+    tail: usize
+) {
+    if indirect_callers.len > 0 {
+        tail = check_indirect_callers(
+            funs,
+            addr_funs,
+            slots,
+            params,
+            insts,
+            call_args,
+            indirect_callers,
+            cannot_panic,
+            queue,
+            tail
+        );
+    }
+    head: usize = 0;
+    for head < tail {
+        callee := @cast(usize, queue[head]);
+        head = head + 1;
+        edge := @cast(usize, rev_head[callee]);
+        for edge != 0 {
+            node := rev_edges[edge - 1];
+            tail = mark_may_panic(@cast(usize, node.caller), cannot_panic, queue, tail);
+            edge = @cast(usize, node.next);
+        }
+        if funs[callee].addr_taken && indirect_callers.len > 0 {
+            tail = check_indirect_callers(
+                funs,
+                addr_funs,
+                slots,
+                params,
+                insts,
+                call_args,
+                indirect_callers,
+                cannot_panic,
+                queue,
+                tail
+            );
+        }
+    }
+}
+
+// Marks `cannot_panic[fi] = 1` when `fi` cannot panic, unwind, fire hooks,
+// or hit E0607, nor call any function that can.
+fun compute_cannot_panic(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    max_depth: &!Slice[usize],
+    call_depth: usize,
+    mem_hooks: bool,
+    has_mem_obs: bool,
+    cannot_panic: &!Slice[u8]
+) -> void ! AllocErr {
+    with arena scratch {
+        rev_head := vec.alloc[u32](funs.len)?;
+        rev_edges := vec.new[CallerEdge]();
+        addr_funs := vec.new[u32]();
+        indirect_callers := vec.new[u32]();
+        queue := vec.alloc[u32](funs.len)?;
+        tail: usize = 0;
+        for fi in 0..funs.len {
+            f := funs[fi];
+            if f.addr_taken {
+                vec.push[u32](&!addr_funs, @cast(u32, fi))?;
+            }
+            if fun_is_small_pure_leaf(f, insts, mem_hooks, has_mem_obs) {
+                cannot_panic[fi] = 1;
+            } else if max_depth[fi] + 2 <= call_depth && !fun_has_direct_obs(f, insts, mem_hooks, has_mem_obs) {
+                cannot_panic[fi] = 1;
+            } else {
+                cannot_panic[fi] = 0;
+                queue[tail] = @cast(u32, fi);
+                tail = tail + 1;
+            }
+        }
+        tail = build_reverse_edges(
+            funs,
+            insts,
+            cannot_panic,
+            &!rev_head,
+            &!rev_edges,
+            &!indirect_callers,
+            &!queue,
+            tail
+        )?;
+        propagate_may_panic(
+            funs,
+            &addr_funs,
+            slots,
+            params,
+            insts,
+            call_args,
+            &rev_head,
+            &rev_edges,
+            &indirect_callers,
+            cannot_panic,
+            &!queue,
+            tail
+        );
+    }
+}
+
+pub fun analyze(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    entry: usize,
+    limits: &Limits,
+    mem_hooks: bool,
+    has_mem_obs: bool,
+    cannot_panic: &!Slice[u8]
+) -> VecBuffer[usize]<out> ! AllocErr {
+    max_depth := vec.alloc[usize](funs.len + 1)<out>?;
+    compute_max_depth(funs, insts, entry, limits, &!max_depth) or (err) {
+        Drop.drop(max_depth);
+        return err;
+    };
+    compute_cannot_panic(
+        funs,
+        slots,
+        params,
+        insts,
+        call_args,
+        &!max_depth,
+        limits.call_depth,
+        mem_hooks,
+        has_mem_obs,
+        cannot_panic
+    ) or (err) {
+        Drop.drop(max_depth);
+        return err;
+    };
+    return max_depth;
+}

@@ -1,0 +1,301 @@
+// `file://` URI encoding/decoding and UTF-8 / UTF-16 LSP position mapping.
+import _drop "std/drop"
+import bytes "std/bytes"
+import fs "std/fs"
+import json "std/json"
+import codec "std/json/codec"
+import num "std/num"
+import search "std/search"
+import strbuf "std/strbuf"
+import utf8 "std/utf8"
+import vec "std/vec"
+import paths "driver/paths"
+
+pub type PositionEncoding enum[u8] {
+    Utf16 = 0;
+    Utf8 = 1;
+}
+
+pub type LspPos struct {
+    line: usize;
+    character: usize;
+}
+
+pub type LspRange struct {
+    start: LspPos;
+    end: LspPos;
+}
+
+fun clear_bytes(buf: &!VecBuffer[u8]) {
+    for vec.len[u8](buf) > 0 {
+        _b := vec.pop[u8](buf);
+    }
+}
+
+fun set_bytes(buf: &!VecBuffer[u8], data: &Slice[u8]) {
+    clear_bytes(buf);
+    vec.extend[u8](buf, data) or (_err) {
+        return;
+    };
+}
+
+fun hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 {
+        return b'0' + nibble;
+    }
+    return b'A' + (nibble - 10);
+}
+
+fun is_uri_unreserved(b: u8) -> bool {
+    return b is b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':';
+}
+
+// Decodes a `file://` URI into a filesystem path (canonicalized if on disk).
+pub fun uri_to_path(uri: &Slice[u8], out: &!VecBuffer[u8]) {
+    clear_bytes(out);
+    raw := uri;
+    if bytes.starts_with[u8](raw, b"file://") {
+        raw = raw[7..raw.len];
+        if bytes.starts_with[u8](raw, b"localhost/") {
+            raw = raw[9..raw.len];
+        }
+    }
+    with arena scratch(1024) {
+        decoded := vec.new[u8]()<scratch>;
+        i: usize = 0;
+        for i < raw.len {
+            if raw[i] == b'%' && i + 2 < raw.len {
+                hi: u8 = 255;
+                lo: u8 = 255;
+                if h := num.digit_value(raw[i + 1]) {
+                    hi = h;
+                }
+                if l := num.digit_value(raw[i + 2]) {
+                    lo = l;
+                }
+                if hi < 16 && lo < 16 {
+                    b: u8 = @cast(u8, (hi << 4) | lo);
+                    vec.push[u8](&!decoded, b) or (_err) {
+                        break;
+                    };
+                    i = i + 3;
+                    continue;
+                }
+            }
+            vec.push[u8](&!decoded, raw[i]) or (_err) {
+                break;
+            };
+            i = i + 1;
+        }
+        canon := vec.with_cap[u8](paths.capacity())<scratch> or (_err) {
+            set_bytes(out, &decoded);
+            return;
+        };
+        if fs.canonical_path(&decoded, &!canon) {
+            set_bytes(out, &canon);
+        } else {
+            set_bytes(out, &decoded);
+        }
+    }
+}
+
+// Encodes an absolute filesystem path into a `file://` URI.
+pub fun path_to_uri(path: &Slice[u8], out: &!VecBuffer[u8]) {
+    clear_bytes(out);
+    vec.extend[u8](out, b"file://") or (_err) {
+        return;
+    };
+    for i in 0..path.len {
+        b := path[i];
+        if is_uri_unreserved(b) {
+            vec.push[u8](out, b) or (_err) {
+                return;
+            };
+        } else {
+            vec.push[u8](out, b'%') or (_err) {
+                return;
+            };
+            vec.push[u8](out, hex_upper((b >> 4) & 0x0f)) or (_err) {
+                return;
+            };
+            vec.push[u8](out, hex_upper(b & 0x0f)) or (_err) {
+                return;
+            };
+        }
+    }
+}
+
+pub fun build_line_starts(text: &Slice[u8], out: &!VecBuffer[usize]) {
+    for vec.len[usize](out) > 0 {
+        _v := vec.pop[usize](out);
+    }
+    vec.push[usize](out, 0) or (_err) {
+        return;
+    };
+    for i in 0..text.len {
+        if text[i] == b'\n' {
+            vec.push[usize](out, i + 1) or (_err) {
+                return;
+            };
+        }
+    }
+}
+
+fun utf16_units_in_slice(s: &Slice[u8]) -> usize {
+    units: usize = 0;
+    i: usize = 0;
+    for i < s.len {
+        b := s[i];
+        if b < 0x80 {
+            units = units + 1;
+            i = i + 1;
+        } else {
+            w := utf8.sequence_width(s, i);
+            if w == 0 {
+                units = units + 1;
+                i = i + 1;
+            } else if w == 4 {
+                units = units + 2;
+                i = i + 4;
+            } else {
+                units = units + 1;
+                i = i + w;
+            }
+        }
+    }
+    return units;
+}
+
+// Converts a byte offset in `text` to an LSP 0-based (line, character).
+pub fun offset_to_pos(text: &Slice[u8], line_starts: &Slice[usize], offset: usize, encoding: PositionEncoding,) -> LspPos {
+    clamped := offset;
+    if clamped > text.len {
+        clamped = text.len;
+    }
+    if line_starts.len == 0 {
+        return LspPos {
+            line = 0,
+            character = clamped,
+        };
+    }
+    line := search.floor_index[usize](line_starts, clamped);
+    start := line_starts[line];
+    if clamped <= start {
+        return LspPos {
+            line,
+            character = 0,
+        };
+    }
+    if encoding == PositionEncoding.Utf8 {
+        return LspPos {
+            line,
+            character = clamped - start,
+        };
+    }
+    col := utf16_units_in_slice(text[start..clamped]);
+    return LspPos {
+        line,
+        character = col,
+    };
+}
+
+fun line_end_byte(text: &Slice[u8], line_starts: &Slice[usize], line: usize) -> usize {
+    if line + 1 < line_starts.len {
+        end := line_starts[line + 1];
+        if end > 0 && text[end - 1] == b'\n' {
+            end = end - 1;
+        }
+        if end > 0 && text[end - 1] == b'\r' {
+            end = end - 1;
+        }
+        return end;
+    }
+    return text.len;
+}
+
+// Converts an LSP 0-based (line, character) to a byte offset in `text`.
+pub fun pos_to_offset(
+    text: &Slice[u8],
+    line_starts: &Slice[usize],
+    line: usize,
+    character: usize,
+    encoding: PositionEncoding,
+) -> usize {
+    if line_starts.len == 0 {
+        return 0;
+    }
+    if line >= line_starts.len {
+        return text.len;
+    }
+    start := line_starts[line];
+    end := line_end_byte(text, line_starts, line);
+    if encoding == PositionEncoding.Utf8 {
+        if character >= end - start {
+            return end;
+        }
+        return start + character;
+    }
+    units: usize = 0;
+    i := start;
+    for i < end && units < character {
+        b := text[i];
+        if b < 0x80 {
+            units = units + 1;
+            i = i + 1;
+        } else {
+            w := utf8.sequence_width(text, i);
+            if w == 0 {
+                units = units + 1;
+                i = i + 1;
+            } else if w == 4 {
+                if units + 2 > character {
+                    break;
+                }
+                units = units + 2;
+                i = i + 4;
+            } else {
+                units = units + 1;
+                i = i + w;
+            }
+        }
+    }
+    return i;
+}
+
+fun write_raw_json(w: &!JsonWriter, raw: &Slice[u8]) -> void ! JsonErr {
+    if w.after_key {
+        w.after_key = false;
+    } else if w.need_comma {
+        vec.push[u8](w.out, b',') or {
+            return JsonErr.AllocFailed;
+        };
+    }
+    vec.extend[u8](w.out, raw) or {
+        return JsonErr.AllocFailed;
+    };
+    w.need_comma = true;
+}
+
+pub fun write_lsp_pos(w: &!JsonWriter, p: LspPos) -> void ! JsonErr {
+    with arena scratch(128) {
+        sb := strbuf.new()<scratch>;
+        codec.to_json[LspPos](&p, &!sb) or {
+            return JsonErr.AllocFailed;
+        };
+        write_raw_json(w, strbuf.as_slice(&sb))?;
+    }
+}
+
+pub fun write_lsp_range(w: &!JsonWriter, start: LspPos, end: LspPos) -> void ! JsonErr {
+    rng := LspRange {
+        start = start,
+        end = end,
+    };
+    with arena scratch(256) {
+        sb := strbuf.new()<scratch>;
+        codec.to_json[LspRange](&rng, &!sb) or {
+            return JsonErr.AllocFailed;
+        };
+        write_raw_json(w, strbuf.as_slice(&sb))?;
+    }
+}

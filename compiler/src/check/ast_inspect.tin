@@ -1,0 +1,441 @@
+// Structural operations run before the inspected parameter is lowered.
+import checkemit "check/emit"
+import nodes "check/ast_nodes"
+import ctype "check/properties"
+import context "check/ast_context"
+import _lowering "check/lowering"
+import bytes "std/bytes"
+import chunked "std/chunked"
+import tables "tables"
+import diag "diagnostics/diagnostic"
+import avail "check/availability"
+import lookup "check/lookup"
+import slots "check/slots"
+import intern "check/intern"
+import coerce "check/coerce"
+import emit "check/place_emit"
+import callscope "check/callscope"
+import checkdiag "check/diagnostics"
+import ide "ide/record"
+import meta_info "check/meta_info"
+import mir "mir"
+
+pub fun entry_span(c: &Checker, f: &FunDecl) -> Span {
+    if f.tparams_len > 0 {
+        return c.decl_param_names[f.tparams_start];
+    }
+    return f.name;
+}
+
+fun ordinary_params(c: &!Checker, start: usize, len: usize) -> void ! Fail {
+    for i in start..(start + len) {
+        if c.params[i].is_ast {
+            return diag.fail(c.pending, diag.at(DiagCode.AstOutside, c.params[i].name));
+        }
+    }
+}
+
+pub fun check_modes(c: &!Checker) -> void ! Fail {
+    funs := c.funs;
+    for i in 0..funs.len {
+        f := &funs[i];
+        if !f.is_ast {
+            ordinary_params(c, f.params_start, f.params_len)?;
+        }
+    }
+    trait_funs := c.traits.trait_funs;
+    for i in 0..trait_funs.len {
+        f := &trait_funs[i];
+        ordinary_params(c, f.params_start, f.params_len)?;
+    }
+    impl_funs := c.traits.impl_funs;
+    for i in 0..impl_funs.len {
+        f := &impl_funs[i];
+        ordinary_params(c, f.params_start, f.params_len)?;
+    }
+}
+
+comptime if @has_feature("nested_field_assignment") {
+    pub fun restore(c: &!Checker, previous: ?ExpansionFrame) {
+        c.stage.expansion = previous;
+    }
+} else {
+    pub fun restore(c: &!Checker, previous: ?ExpansionFrame) {
+        stage := c.stage;
+        stage.expansion = previous;
+        c.stage = stage;
+    }
+}
+
+pub fun enter(c: &!Checker, decl: usize, start: usize, len: usize, span: Span) -> void ! Fail {
+    funs := c.funs;
+    f := &funs[decl];
+    argc := callscope.positional_len(len, callscope.destination(c, start, len));
+    if argc != f.params_len {
+        return diag.fail(c.pending, checkdiag.counted(DiagCode.ArityCall, span, f.name, f.params_len, argc));
+    }
+    depth: usize = 1;
+    if parent := c.stage.expansion {
+        depth = parent.depth + 1;
+    }
+    stage := c.stage;
+    stage.count = stage.count + 1;
+    if depth > 64 || stage.count > 10000 {
+        return diag.fail(c.pending, diag.at(DiagCode.AstBudget, span));
+    }
+    slots.grow_push[Span](c, c.lexeme_spans, span);
+    stage.expansion = ExpansionFrame {
+        occurrences = 0,
+        location = c.lexeme_spans.len,
+        caller_mod = c.current_mod,
+        decl,
+        signature = 0,
+        args_start = start,
+        call_site = span,
+        depth,
+    };
+    c.stage = stage;
+}
+
+pub fun is_of(c: &!Checker, decl: usize) -> bool {
+    funs := c.funs;
+    f := &funs[decl];
+    if !c.mod_is_std[f.module_id] || !bytes.same[u8](slots.span_text(c, f.name), tables.ast_of()) {
+        return false;
+    }
+    return lookup.module_has_path(c, f.module_id, tables.ast_module());
+}
+
+pub fun prepare(c: &!Checker, sig: usize, pool: &!VecBuffer[SyntaxNode]) -> ExpansionFrame ! Fail {
+    frame := c.stage.expansion or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    frame.signature = sig;
+    context.prepare(c, frame, pool)?;
+    return frame;
+}
+
+fun inspected_arg(c: &!Checker, frame: ExpansionFrame, arg: usize) -> ?usize {
+    if chunked.at[Expr](c.exprs, arg) is Var(name) {
+        funs := c.funs;
+        f := &funs[frame.decl];
+        for i in 0..f.params_len {
+            p := c.params[f.params_start + i];
+            if p.is_ast && bytes.same[u8](slots.span_text(c, p.name), slots.span_text(c, name)) {
+                if _index := c.ide {
+                    ide.record_ref_to_span(c, name, p.name);
+                }
+                return i;
+            }
+        }
+    }
+    return none;
+}
+
+pub fun lower_of(c: &!Checker, decl: usize, start: usize, len: usize, span: Span, hint: ?TypeId) -> TypedPlace ! Fail {
+    frame := c.stage.expansion or {
+        return diag.fail(c.pending, diag.at(DiagCode.AstOutside, span));
+    };
+    if !c.in_comptime {
+        return diag.fail(c.pending, diag.at(DiagCode.ComptimeNotConst, span));
+    }
+    if len != 1 {
+        return diag.fail(c.pending, diag.at(DiagCode.AstArgument, span));
+    }
+    index := inspected_arg(c, frame, c.arg_ids[start]) or {
+        return diag.fail(c.pending, diag.at(DiagCode.AstArgument, span));
+    };
+    funs := c.funs;
+    f := &funs[decl];
+    if _index := c.ide {
+        ide.record_ref_to_span(c, span, f.name);
+    }
+    sid := lookup.find_sym(c, SymKind.Struct, f.module_id, tables.ast_expr_id()) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    inner := TypeId {
+        kind = TypeKind.Struct,
+        id = sid,
+    };
+    ty := intern.intern_optional(c, inner);
+    dst := slots.alloc_slot(c, ty);
+    arg := c.arg_ids[frame.args_start + index];
+    formal := c.sig_params[c.sigs[frame.signature].params_start + index];
+    callable := formal.kind is Fun | FunRef | FunHeap;
+    if callable && !(chunked.at[Expr](c.exprs, arg) is Closure) {
+        _none := slots.emit_inst(c, slots.optional_inst(c, ty, MirOp.StoreNone, dst, 0));
+    } else {
+        syntax := c.syntax_nodes or {
+            return diag.fail(c.pending, diag.at(DiagCode.AstOutside, span));
+        };
+        pool := syntax.nodes;
+        value := emit.emit_const(c, mir.prim(TypeKind.Usize), nodes.handle(frame.signature, pool[index].left, 0));
+        some := slots.dst_inst(MirOp.WrapSome, dst.offset, value.width, value.offset);
+        some.args_len = c.optional_layouts[ty.id].index;
+        some.imm = intern.opt_layout(c, ty).payload_offset;
+        _some := slots.emit_inst(c, some);
+    }
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        hint,
+        span
+    );
+}
+
+pub fun query[L: Lowering](c: &!Checker, call: CallExpr, builtin: Builtin, expected: ?TypeId) -> TypedPlace ! Fail {
+    ty := mir.prim(TypeKind.Usize);
+    id := Lowering.expression[L](c, c.arg_ids[call.args_start], ty)?;
+    op := Lowering.expression[L](c, c.arg_ids[call.args_start + 1], ty)?;
+    if builtin == Builtin.MetaAstText {
+        ty = intern.intern_slice(c, mir.prim(TypeKind.U8));
+    }
+    if builtin == Builtin.MetaAstSpan {
+        ty = meta_info.find_meta_type(c, c.t.names.meta_source_span) or {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    place := slots.alloc_slot(c, ty);
+    inst := slots.dst_inst(MirOp.MetaAst, place.offset, place.width, id.place.offset);
+    inst.rhs_off = op.place.offset;
+    _q := slots.emit_inst(c, inst);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place,
+            ty,
+        },
+        expected,
+        call.span
+    );
+}
+
+// Keep the source argument list immutable. A specialization owns a compact
+// list of arguments that actually cross its runtime call boundary.
+pub fun finish(c: &!Checker, index: usize, pool: &!VecBuffer[SyntaxNode]) -> void ! Fail {
+    frame := c.stage.expansion or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    sig := c.sigs[index];
+    f := c.out_funs[index];
+    sig.ast_args = c.ast_args.len;
+    types := c.sig_params.len;
+    places := c.out_params.len;
+    for i in 0..sig.params_len {
+        ty := c.sig_params[sig.params_start + i];
+        if keep(c, pool, i, ty, i + 1 == sig.params_len)? {
+            slots.grow_push[usize](c, c.ast_args, c.arg_ids[frame.args_start + i]);
+            slots.grow_push[TypeId](c, c.sig_params, ty);
+            slots.grow_push[MirPlace](c, c.out_params, c.out_params[f.params_start + i]);
+        }
+    }
+    for i in 0..pool.len {
+        n := pool[i];
+        if n.captured && n.hidden is Some(place) {
+            slots.grow_push[usize](c, c.ast_args, n.expr);
+            slots.grow_push[TypeId](c, c.sig_params, c.meta_types[n.type_id - 1]);
+            slots.grow_push[MirPlace](c, c.out_params, place);
+        }
+    }
+    slots.grow_push[MirPlace](c, c.out_params, c.out_params[f.params_start + sig.params_len]);
+    f.params_start = places;
+    f.params_len = c.out_params.len - places;
+    sig.params_start = types;
+    sig.params_len = c.sig_params.len - types;
+    c.sigs[index] = sig;
+    c.out_funs[index] = f;
+}
+
+// A borrowed literal closure can supply copied operands for generated
+// comparisons while remaining callable in the caller's frame. Require
+// the final argument so no later argument can mutate a captured value
+// before hidden captures are passed. Never duplicate a caller operation.
+fun copied_operands(pool: &VecBuffer[SyntaxNode], end: usize, root: SyntaxNode) -> bool {
+    if root.tag != 10 || root.left == 0 || pool[root.left - 1].spliced {
+        return false;
+    }
+    for j in (end - root.size)..end {
+        n := pool[j];
+        if !n.spliced {
+            continue;
+        }
+        if n.tag == 1 || n.tag == 4 || n.tag == 8 && n.op == 1 && pool[n.left - 1].tag == 1 {
+            continue;
+        }
+        if !n.copyable || (n.tag != 6 && n.tag != 7) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun keep(c: &!Checker, pool: &!VecBuffer[SyntaxNode], i: usize, ty: TypeId, last: bool) -> bool ! Fail {
+    head := pool[i];
+    if head.left == 0 {
+        return true;
+    }
+    root := pool[head.left - 1];
+    if head.materialized && head.spliced {
+        if ty.kind == TypeKind.FunRef && last && copied_operands(pool, head.left, root) {
+            return true;
+        }
+        return diag.fail(c.pending, diag.at(DiagCode.AstMixed, root.span));
+    }
+    if head.materialized {
+        return true;
+    }
+    if (ty.kind is Fun | FunRef | FunHeap) && root.tag != 10 {
+        return diag.fail(c.pending, diag.at(DiagCode.AstDiscard, root.span));
+    }
+    for j in (head.left - root.size)..head.left {
+        n := pool[j];
+        if !n.spliced && (n.tag == 0 || (n.tag == 10 && n.left == 0)) {
+            return diag.fail(c.pending, diag.at(DiagCode.AstDiscard, n.span));
+        }
+    }
+    return !root.copyable && !head.spliced;
+}
+
+pub fun make[L: Lowering](c: &!Checker, call: CallExpr, hint: ?TypeId) -> TypedPlace ! Fail {
+    t := mir.prim(TypeKind.Usize);
+    sp := meta_info.find_meta_type(c, c.t.names.meta_source_span) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    start := call.args_start;
+    tag := Lowering.expression[L](c, c.arg_ids[start], t)?;
+    op := Lowering.expression[L](c, c.arg_ids[start + 1], t)?;
+    left := Lowering.expression[L](c, c.arg_ids[start + 2], t)?;
+    right := Lowering.expression[L](c, c.arg_ids[start + 3], t)?;
+    location := Lowering.expression[L](c, c.arg_ids[start + 4], sp)?;
+    place := slots.alloc_slot(c, t);
+    inst := slots.dst_inst(MirOp.MetaAst, place.offset, place.width, tag.place.offset);
+    inst.callee = 1;
+    inst.rhs_off = op.place.offset;
+    inst.imm = left.place.offset;
+    inst.args_start = right.place.offset;
+    inst.args_len = location.place.offset;
+    _q := slots.emit_inst(c, inst);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place,
+            ty = t,
+        },
+        hint,
+        call.span
+    );
+}
+
+// Put caller captures under keys that cannot be spelled as identifiers.
+// Only references resolved to the same binding can request these slots.
+pub fun reserve_captures(c: &!Checker) {
+    syntax := c.syntax_nodes or {
+        return;
+    };
+    pool := syntax.nodes;
+    for i in 0..pool.len {
+        n := pool[i];
+        if n.tag != 6 || n.binding != i + 1 || n.op == 0 {
+            continue;
+        }
+        ty := c.meta_types[n.type_id - 1];
+        place := slots.alloc_slot(c, ty);
+        if place.width > 0 && !c.no_emit && ctype.is_linear(c, ty) {
+            index := c.fn_slot_count - 1;
+            slot := mir.unpack_slot(c.fn_slots[index]);
+            slot.owns_storage = true;
+            checkemit.set_slot(c, index, slot);
+        }
+        name := diag.range(0, n.name.end);
+        n.rebind = name;
+        n.hidden = place;
+        pool[i] = n;
+        lookup.push_local(c, avail.live_slot(name, ty, place));
+    }
+}
+
+pub fun spell[L: Lowering](c: &!Checker, call: CallExpr, hint: ?TypeId) -> TypedPlace ! Fail {
+    t := mir.prim(TypeKind.Usize);
+    sp := meta_info.find_meta_type(c, c.t.names.meta_source_span) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    start := call.args_start;
+    tag := Lowering.expression[L](c, c.arg_ids[start], t)?;
+    text := Lowering.expression[L](c, c.arg_ids[start + 1], intern.intern_slice(c, mir.prim(TypeKind.U8)))?;
+    location := Lowering.expression[L](c, c.arg_ids[start + 2], sp)?;
+    place := slots.alloc_slot(c, t);
+    inst := slots.dst_inst(MirOp.MetaAst, place.offset, place.width, tag.place.offset);
+    inst.callee = 2;
+    inst.rhs_off = text.place.offset;
+    inst.args_len = location.place.offset;
+    _q := slots.emit_inst(c, inst);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place,
+            ty = t,
+        },
+        hint,
+        call.span
+    );
+}
+
+pub fun trace(c: &!Checker, decl: usize, site: Span) {
+    funs := c.funs;
+    f := &funs[decl];
+    if !f.is_ast {
+        return;
+    }
+    trace_expansion(c.pending, site, f.name);
+}
+
+fun trace_expansion(pending: &!Pending, site: Span, definition: Span) {
+    d := pending.diag;
+    if d.code == DiagCode.AstMalformed && d.trace.count == 0 {
+        d.span = site;
+    }
+    trace := d.trace;
+    if trace.count >= 6 {
+        return;
+    }
+    sites := trace.sites;
+    sites[trace.count] = site;
+    sites[trace.count + 1] = definition;
+    trace.sites = sites;
+    trace.count = trace.count + 2;
+    d.trace = trace;
+    pending.diag = d;
+}
+
+// Captures are reserved before lowering, but only spliced ones become
+// parameters. Leave cleanup disabled for slots the caller never initializes.
+pub fun disable_unused_drops(c: &!Checker, first: usize) {
+    syntax := c.syntax_nodes or {
+        return;
+    };
+    local := first;
+    for i in 0..syntax.nodes.len {
+        n := syntax.nodes[i];
+        if n.hidden is None {
+            continue;
+        }
+        slot := c.locals[local];
+        local = local + 1;
+        if n.captured {
+            continue;
+        }
+        if flag := slot.drop_flag {
+            for j in 0..c.fn_inst_count {
+                inst := mir.unpack(c.fn_insts[j]);
+                if inst.op == MirOp.StoreConst && inst.dst_off == flag.offset && inst.callee == mir.drop_flag_write() {
+                    inst.imm = 0;
+                    checkemit.patch_inst(c, j, inst);
+                    break;
+                }
+            }
+        }
+    }
+}

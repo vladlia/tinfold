@@ -1,0 +1,286 @@
+import vec "std/vec"
+import ast "std/meta/ast"
+import meta "std/meta"
+import str "std/str"
+
+pub type Schema trait {
+    fun count() -> usize;
+    fun column(slot: usize, pos: usize) -> usize;
+}
+
+type Constraint struct {
+    op: ast.BinOp;
+    column: usize;
+    before: ast.ExprId;
+    through: ast.ExprId;
+}
+
+fun invariant(e: ast.ExprId, row: ast.BindingId) -> bool {
+    if ast.view(e) is Int | Bool {
+        return true;
+    }
+    if ast.view(e) is Unary(u), u.op == ast.UnaryOp.Neg, ast.view(u.operand) is Int {
+        return true;
+    }
+    if ast.view(e) is Field(f), copy := ast.is_copy(e) {
+        return copy && invariant(f.target, row);
+    }
+    if ast.view(e) is Var(v), !ast.binding_eq(row, v.binding), copy := ast.is_copy(e) {
+        return copy;
+    }
+    return false;
+}
+
+fun bounds(field: ast.ExprId, value: ast.ExprId, row: ast.BindingId, op: ast.BinOp) -> ?Constraint {
+    if ast.view(field) is Field(f), idx := f.field_idx, ast.view(f.target) is Var(v), ast.binding_eq(v.binding, row),
+        kind := ast.type_kind(field), invariant(value, row) {
+        span := ast.span_of(field);
+        if kind == meta.TypeKind.Bool && op == ast.BinOp.Eq {
+            // false sorts before true. Comparisons are logical, so neither
+            // bound needs an integer conversion.
+            neg := ast.unary(ast.UnaryOp.Not, field, span);
+            return Constraint {
+                op,
+                column = idx,
+                before = ast.binary(ast.BinOp.And, neg, value, span),
+                through = ast.binary(ast.BinOp.Or, neg, value, span),
+            };
+        }
+        if kind != meta.TypeKind.Int {
+            return none;
+        }
+        lt := ast.binary(ast.BinOp.Lt, field, value, span);
+        le := ast.binary(ast.BinOp.Le, field, value, span);
+        yes := ast.bool_lit(true, span);
+        no := ast.bool_lit(false, span);
+        match op {
+            Eq -> {
+                return interval(idx, op, lt, le);
+            }
+            Lt -> {
+                return interval(idx, op, no, lt);
+            }
+            Le -> {
+                return interval(idx, op, no, le);
+            }
+            Gt -> {
+                return interval(idx, op, le, yes);
+            }
+            Ge -> {
+                return interval(idx, op, lt, yes);
+            }
+            _ -> {}
+        }
+    }
+    return none;
+}
+
+fun interval(idx: usize, op: ast.BinOp, before: ast.ExprId, through: ast.ExprId) -> Constraint {
+    return Constraint {
+        op,
+        column = idx,
+        before,
+        through,
+    };
+}
+
+fun reverse_op(op: ast.BinOp) -> ast.BinOp {
+    match op {
+        Lt -> {
+            return ast.BinOp.Gt;
+        }
+        Gt -> {
+            return ast.BinOp.Lt;
+        }
+        Le -> {
+            return ast.BinOp.Ge;
+        }
+        Ge -> {
+            return ast.BinOp.Le;
+        }
+        _ -> {
+            return op;
+        }
+    }
+}
+
+// Keep the original expression intact for residual verification. Each
+// recognized comparison contributes a pair of monotone partition tests.
+fun collect(body: ast.ExprId, row: ast.BindingId, terms: &!VecBuffer[Constraint]) -> usize {
+    if ast.view(body) is Binary(b) {
+        if b.op == ast.BinOp.And {
+            left := collect(b.left, row, terms);
+            return left + collect(b.right, row, terms);
+        }
+        if direct := bounds(b.left, b.right, row, b.op) {
+            vec.push(terms, direct)!;
+        } else if swapped := bounds(b.right, b.left, row, reverse_op(b.op)) {
+            vec.push(terms, swapped)!;
+        }
+    }
+    return 1;
+}
+
+type Candidate struct {
+    slot: usize;
+    columns: usize;
+    equalities: usize;
+    range_sides: usize;
+    covered: usize;
+}
+
+fun position[S: Schema](index: usize, pos: usize) -> usize {
+    if index == 0 {
+        return pos;
+    }
+    return S.column(index, pos);
+}
+
+fun score[S: Schema](terms: &Slice[Constraint], index: usize) -> Candidate {
+    c := Candidate {
+        slot = index,
+        columns = 0,
+        equalities = 0,
+        range_sides = 0,
+        covered = 0,
+    };
+    for pos in 0..terms.len {
+        if c.covered == terms.len {
+            break;
+        }
+        col := position[S](index, pos);
+        eq := false;
+        lower := false;
+        upper := false;
+        for i in 0..terms.len {
+            t := terms[i];
+            if t.column != col {
+                continue;
+            }
+            c.covered = c.covered + 1;
+            if t.op == ast.BinOp.Eq {
+                eq = true;
+            } else if t.op is Lt | Le {
+                upper = true;
+            } else {
+                lower = true;
+            }
+        }
+        if eq {
+            c.equalities = c.equalities + 1;
+            c.columns = c.columns + 1;
+            continue;
+        }
+        if upper {
+            c.range_sides = c.range_sides + 1;
+        }
+        if lower {
+            c.range_sides = c.range_sides + 1;
+        }
+        if lower || upper {
+            c.columns = c.columns + 1;
+        }
+        break;
+    }
+    return c;
+}
+
+pub type WhereBounds struct {
+    slot: usize;
+    residual: bool;
+    before: ast.ExprId;
+    through: ast.ExprId;
+}
+
+fun intersect(terms: &Slice[Constraint], col: usize, span: meta.SourceSpan) -> ?Constraint {
+    result: ?Constraint = none;
+    for i in 0..terms.len {
+        t := terms[i];
+        if t.column != col {
+            continue;
+        }
+        if prev := result {
+            t.before = ast.binary(ast.BinOp.Or, prev.before, t.before, span);
+            t.through = ast.binary(ast.BinOp.And, prev.through, t.through, span);
+        }
+        result = t;
+    }
+    return result;
+}
+
+// Prepend each equality to the tail range. For (x,y) < (a,b) the
+// partition test is x < a || (x <= a && y < b). Building right to
+// left keeps both generated predicates linear in the prefix length.
+fun combine[S: Schema](terms: &Slice[Constraint], c: Candidate, span: meta.SourceSpan) -> ?Constraint {
+    pos := c.columns;
+    suffix: ?Constraint = none;
+    for pos > 0 {
+        pos = pos - 1;
+        head := intersect(terms, position[S](c.slot, pos), span)?;
+        if tail := suffix {
+            lo := ast.binary(ast.BinOp.And, head.through, tail.before, span);
+            hi := ast.binary(ast.BinOp.And, head.through, tail.through, span);
+            head.through = ast.binary(ast.BinOp.Or, head.before, hi, span);
+            head.before = ast.binary(ast.BinOp.Or, head.before, lo, span);
+        }
+        suffix = head;
+    }
+    return suffix;
+}
+
+pub fun plan_where[S: Schema](body: ast.ExprId, row: ast.BindingId) -> ?WhereBounds {
+    terms := vec.new[Constraint]();
+    defer Drop.drop(terms);
+    total := collect(body, row, &!terms);
+    best := score[S](&terms, 0);
+    for i in 0..S.count() {
+        c := score[S](&terms, i + 1);
+        if c.equalities > best.equalities || c.equalities == best.equalities && c.range_sides > best.range_sides {
+            best = c;
+        }
+    }
+    test := combine[S](&terms, best, ast.span_of(body))?;
+    return WhereBounds {
+        slot = best.slot,
+        residual = best.covered < total,
+        before = test.before,
+        through = test.through,
+    };
+}
+
+pub fun unindexed[R, S: Schema]() -> bool {
+    msg := vec.new[u8]();
+    defer Drop.drop(msg);
+    vec.extend[u8](&!msg, b"flow.where requires a bound on a leading index column (")!;
+    if meta.type_info[R]().detail is Struct(info) {
+        for i in 0..info.fields.len {
+            if slot[S](i) is Some {
+                if i > 0 {
+                    vec.extend[u8](&!msg, b", ")!;
+                }
+                vec.extend[u8](&!msg, info.fields[i].name)!;
+            }
+        }
+    }
+    vec.extend[u8](&!msg, b"); add `index relation(column);` or iterate explicitly")!;
+    meta.error_at(ast.call_site_span(), str.from_utf8(&msg)!);
+}
+
+pub fun query_body(id: ast.ExprId) -> ?ast.ExprId {
+    if ast.view(id) is Closure(cl) {
+        return cl.expr_body;
+    }
+    return none;
+}
+
+fun slot[S: Schema](column: usize) -> ?usize {
+    if column == 0 {
+        return 0;
+    }
+    for i in 0..S.count() {
+        if S.column(i + 1, 0) == column {
+            return i + 1;
+        }
+    }
+    return none;
+}

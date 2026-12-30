@@ -1,0 +1,733 @@
+// Shared region representation and fact-table access for borrow checking.
+import _loans "borrow/loan_types"
+import rowset "borrow/rowset"
+import mir "mir"
+import _tablerows "tables/rows"
+import vec "std/vec"
+import set "std/set"
+import _hash "std/hash"
+
+pub type RootKind enum[u8] {
+    Local = 0;
+    Param = 1;
+    Static = 2;
+    Thread = 3;
+}
+
+pub type InvalOp enum[u8] {
+    HeapFree = 0;
+    HeapGrow = 1;
+    Pop = 2;
+    Call = 3;
+    ArenaExit = 4;
+    Move = 5;
+    ScopeEnd = 6;
+    Clear = 7;
+    ReplaceOptional = 8;
+    IndirectOptional = 9;
+    SlotMove = 10;
+    ReplaceEnum = 11;
+    ClosureCall = 12;
+}
+
+// Packed region: `(kind << 48) | (id << 16) | (field << 4) | depth`.
+pub fun pack_reg(kind: RootKind, id: usize, field: usize, depth: usize) -> usize {
+    return rowset.pack_reg(@cast(usize, kind), id, field, depth);
+}
+
+pub fun out_region(mf: MirFun) -> usize {
+    return pack_reg(RootKind.Param, mf.params_len - 1, 0, 1);
+}
+
+pub fun named_region(mf: MirFun) -> usize {
+    return pack_reg(RootKind.Param, mf.return_source, 0, 0);
+}
+
+pub fun static_region() -> usize {
+    return pack_reg(RootKind.Static, 0, 0, 0);
+}
+
+@inline
+pub fun reg_held(r: usize) -> usize {
+    return (r >> 50) & 1;
+}
+
+// A word (`borrow/words`) counts from another place once this mark changes.
+pub fun without_word(r: usize) -> usize {
+    if is_param(r) {
+        return r & ((1 << 59) - 1);
+    }
+    return r;
+}
+
+// Whether `a` and `b` are one borrow, whoever holds it and wherever it lies.
+pub fun same_borrow(a: usize, b: usize) -> bool {
+    return without_word(without_held(a)) == without_word(without_held(b));
+}
+
+pub fun with_held(r: usize) -> usize {
+    if reg_held(r) != 0 {
+        return r;
+    }
+    return without_word(r) | (1 << 50);
+}
+
+pub fun without_held(r: usize) -> usize {
+    if (r & (1 << 50)) != 0 {
+        return without_word(r) - (1 << 50);
+    }
+    return r;
+}
+
+@inline
+pub fun reg_excl(r: usize) -> usize {
+    return (r >> 51) & 1;
+}
+
+pub fun with_excl(r: usize) -> usize {
+    return r | (1 << 51);
+}
+
+pub fun without_excl(r: usize) -> usize {
+    return r - (r & (1 << 51));
+}
+
+pub fun reg_unwrap(r: usize) -> usize {
+    return (r >> 52) & 1;
+}
+
+pub fun with_unwrap(r: usize) -> usize {
+    return r | (1 << 52);
+}
+
+pub fun reg_elem(r: usize) -> usize {
+    return (r >> 53) & 1;
+}
+
+pub fun with_elem(r: usize) -> usize {
+    return (r - (r & (1 << 47))) | (1 << 53);
+}
+
+pub fun without_elem(r: usize) -> usize {
+    return r - (r & (1 << 53));
+}
+
+pub fun reg_slice_address(r: usize) -> bool {
+    return ((r >> 54) & 1) != 0;
+}
+
+pub fun with_slice_address(r: usize) -> usize {
+    return r | (1 << 54);
+}
+
+pub fun reg_slice_value(r: usize) -> bool {
+    return ((r >> 55) & 1) != 0;
+}
+
+pub fun with_slice_value(r: usize) -> usize {
+    return r | (1 << 55);
+}
+
+@inline
+pub fun is_optional_payload(r: usize) -> bool {
+    return ((r >> 56) & 1) != 0;
+}
+
+pub fun with_optional_payload(r: usize) -> usize {
+    return r | (1 << 56);
+}
+
+pub fun without_optional_payload(r: usize) -> usize {
+    return r - (r & (1 << 56));
+}
+
+// The parameter is a reference and only the borrows in its value travel.
+pub fun reg_pointee(r: usize) -> bool {
+    return ((r >> 57) & 1) != 0;
+}
+
+pub fun with_pointee(r: usize) -> usize {
+    return (r - (r & (1 << 47))) | (1 << 57);
+}
+
+// Bytes of a parameter that a `&str` stored behind it already borrows. The
+// caller that made the view keeps them unchanged for the whole call.
+pub fun reg_text(r: usize) -> bool {
+    return is_param(r) && ((r >> 58) & 1) != 0;
+}
+
+pub fun with_text(r: usize) -> usize {
+    if !is_param(r) {
+        return r;
+    }
+    return r | (1 << 58);
+}
+
+@inline
+pub fun reg_kind(r: usize) -> usize {
+    return (r >> 48) & 3;
+}
+
+@inline
+pub fun reg_id(r: usize) -> usize {
+    return (r >> 16) & 0x7fffffff;
+}
+
+@inline
+pub fun reg_field(r: usize) -> usize {
+    return (r >> 4) & 4095;
+}
+
+pub fun param_field_id(offset: usize) -> usize {
+    return rowset.param_field_id(offset);
+}
+
+// The field id an effect carries when it goes through a pointer loaded
+// from a slice element: it reaches what any stored element points to.
+pub fun element_field() -> usize {
+    return 4095;
+}
+
+pub fun replacement_kind(inst: MirInst) -> InvalOp {
+    if mir.replaces_enum(inst) {
+        return InvalOp.ReplaceEnum;
+    }
+    return InvalOp.ReplaceOptional;
+}
+
+pub fun replaced_optional_field(inst: MirInst) -> usize {
+    if inst.op == MirOp.StorePtr && inst.callee == mir.field_replaced_optional() {
+        return param_field_id(inst.imm);
+    }
+    return 0;
+}
+
+pub fun replaced_load_field(inst: MirInst) -> usize {
+    if inst.op == MirOp.LoadPtr && inst.callee == mir.load_replaced_field() {
+        return param_field_id(inst.imm);
+    }
+    return 0;
+}
+
+@inline
+pub fun reg_depth(r: usize) -> usize {
+    return r & 15;
+}
+
+pub fun with_local_field(r: usize, id: usize) -> usize {
+    return rowset.with_local_field(r, id);
+}
+
+pub fun pack_inv(param: usize, field: usize, depth: usize, exact: usize) -> usize {
+    return rowset.pack_inv(param, field, depth, exact);
+}
+
+@inline
+pub fun inv_param(v: usize) -> usize {
+    return (v >> 17) & 0xffff;
+}
+
+@inline
+pub fun inv_field(v: usize) -> usize {
+    return (v >> 5) & 4095;
+}
+
+@inline
+pub fun inv_depth(v: usize) -> usize {
+    return (v >> 1) & 15;
+}
+
+@inline
+pub fun inv_exact(v: usize) -> usize {
+    return v & 1;
+}
+
+// Upper bits carry the site function and leaf operation for call diagnostics.
+pub fun preserve_reason(effect: usize, old: usize) -> usize {
+    return effect | ((old >> 33) << 33);
+}
+
+pub fun effect_reason(effect: usize, function: usize, op: InvalOp) -> usize {
+    code := rowset.inval_code(@cast(u8, op));
+    return effect | (((function + 1) * 16 + code) << 33);
+}
+
+pub fun indirect_optional(param: usize) -> usize {
+    return pack_inv(param, 0, 0, 0) | (7 << 33);
+}
+
+pub fun indirect_closure_call(param: usize) -> usize {
+    return pack_inv(param, 0, 0, 0) | (10 << 33);
+}
+
+pub fun effect_function(effect: usize) -> ?usize {
+    return rowset.effect_function(effect);
+}
+
+@inline
+pub fun effect_operation(effect: usize) -> InvalOp {
+    code := (effect >> 33) & 15;
+    if code == 0 && effect >> 37 != 0 {
+        return InvalOp.SlotMove;
+    }
+    if code == 1 {
+        return InvalOp.HeapFree;
+    }
+    if code == 2 {
+        return InvalOp.HeapGrow;
+    }
+    if code == 3 {
+        return InvalOp.Pop;
+    }
+    if code == 5 {
+        return InvalOp.Clear;
+    }
+    if code == 6 {
+        return InvalOp.ReplaceOptional;
+    }
+    if code == 7 {
+        return InvalOp.IndirectOptional;
+    }
+    if code == 8 {
+        return InvalOp.ReplaceEnum;
+    }
+    if code == 9 {
+        return InvalOp.Move;
+    }
+    if code == 10 {
+        return InvalOp.ClosureCall;
+    }
+    return InvalOp.Call;
+}
+
+pub fun pack_store(dst_p: usize, src_p: usize) -> usize {
+    return (dst_p << 32) + src_p;
+}
+
+pub fun pack_pointee_store(dst_p: usize, src_p: usize) -> usize {
+    return (1 << 62) | pack_store(dst_p, src_p);
+}
+
+pub fun pack_elem_store(dst_p: usize, src_p: usize) -> usize {
+    return 0x8000000000000000 | (dst_p << 32) | src_p;
+}
+
+pub type RowNode struct {
+    val: usize;
+    next: usize;
+}
+
+// Sparse per-row ordered list backed by an arena-friendly `ChunkedBuffer`.
+// Appends never reallocate or copy existing nodes; `row_clear_all` reuses
+// already-allocated node chunks across functions.
+pub type RowTable<s> struct {
+    heads: VecBuffer[u32]<s>;
+    tails: VecBuffer[u32]<s>;
+    lens: VecBuffer[u32]<s>;
+    // How many borrows of a parameter each row of regions lists.
+    param_lens: VecBuffer[u32]<s>;
+    node_vals: VecBuffer[usize]<s>;
+    node_next: VecBuffer[u32]<s>;
+    d_rows: VecBuffer[u32]<s>;
+    d_vals: VecBuffer[usize]<s>;
+    d_gens: VecBuffer[u32]<s>;
+    d_gen: u32;
+    d_count: usize;
+    used: usize;
+    failed: bool;
+}
+
+pub fun new_row_table(rows: usize) -> RowTable<out> ! AllocErr {
+    if rows > 0xffffffff {
+        return AllocErr.OutOfMemory;
+    }
+    heads := vec.alloc[u32](rows)<out>?;
+    tails := vec.alloc[u32](rows)<out> or (err) {
+        Drop.drop(heads);
+        return err;
+    };
+    lens := vec.alloc[u32](rows)<out> or (err) {
+        Drop.drop(tails);
+        Drop.drop(heads);
+        return err;
+    };
+    param_lens := vec.alloc[u32](rows)<out> or (err) {
+        Drop.drop(lens);
+        Drop.drop(tails);
+        Drop.drop(heads);
+        return err;
+    };
+    return RowTable {
+        heads,
+        tails,
+        lens,
+        param_lens,
+        node_vals = vec.new[usize]()<out>,
+        node_next = vec.new[u32]()<out>,
+        d_rows = vec.new[u32]()<out>,
+        d_vals = vec.new[usize]()<out>,
+        d_gens = vec.new[u32]()<out>,
+        d_gen = 1,
+        d_count = 0,
+        used = 0,
+        failed = false,
+    };
+}
+
+@inline
+pub fun row_count(t: &RowTable) -> usize {
+    ls := &t.lens;
+    return ls.len;
+}
+
+@inline
+pub fun row_len(t: &RowTable, row: usize) -> usize {
+    ls := &t.lens;
+    return @cast(usize, ls[row]);
+}
+
+@inline
+pub fun row_head(t: &RowTable, row: usize) -> usize {
+    hs := &t.heads;
+    return @cast(usize, hs[row]);
+}
+
+@inline
+pub fun row_val(t: &RowTable, cur: usize) -> usize {
+    vs := &t.node_vals;
+    return vs[cur - 1];
+}
+
+@inline
+pub fun row_next(t: &RowTable, cur: usize) -> usize {
+    nx := &t.node_next;
+    return @cast(usize, nx[cur - 1]);
+}
+
+@inline
+pub fun row_node(t: &RowTable, cur: usize) -> RowNode {
+    return RowNode {
+        val = row_val(t, cur),
+        next = row_next(t, cur),
+    };
+}
+
+@inline
+pub fun row_first(t: &RowTable, row: usize) -> usize {
+    hs := &t.heads;
+    vs := &t.node_vals;
+    return vs[@cast(usize, hs[row]) - 1];
+}
+
+pub fun row_clear_all(t: &!RowTable, rows: usize) {
+    rowset.clear_rows(
+        &!t.heads,
+        &!t.tails,
+        &!t.lens,
+        &!t.param_lens,
+        &!t.d_gens,
+        &!t.d_gen,
+        &!t.d_count,
+        &!t.used,
+        rows
+    );
+}
+
+pub fun table_failed(t: &RowTable) -> bool {
+    return t.failed;
+}
+
+pub fun no_slot() -> usize {
+    return 0x7fffffff;
+}
+
+// Binary search for the slot in `slots[start..start + len]` containing `off`.
+@inline
+pub fun slot_at(slots: &Slice[SlotCell], start: usize, len: usize, off: usize) -> usize {
+    if len == 0 {
+        return no_slot();
+    }
+    lo: usize = 0;
+    hi := len;
+    for hi - lo > 1 {
+        mid := (lo + hi) / 2;
+        if @cast(usize, slots[start + mid].offset) <= off {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Binary search for the slot of `mf` containing frame offset `off`.
+@inline
+pub fun slot_of(slots: &Slice[SlotCell], mf: MirFun, off: usize) -> usize {
+    return slot_at(slots, mf.slots_start, mf.slots_len, off);
+}
+
+// How many nodes the rows use. It grows with every added value.
+@inline
+pub fun node_count(t: &!RowTable) -> usize {
+    return t.used;
+}
+
+fun dedup_insert(t: &!RowTable, idx: usize, val: usize) -> bool {
+    return rowset.insert(&!t.d_rows, &!t.d_vals, &!t.d_gens, &!t.d_gen, &!t.d_count, idx, val) or {
+        t.failed = true;
+        return false;
+    };
+}
+
+pub fun set_add(t: &!RowTable, idx: usize, val: usize) -> bool {
+    n := row_len(t, idx);
+    if n < rowset.indexed_len() {
+        cur := row_head(t, idx);
+        for cur != 0 {
+            if row_val(t, cur) == val {
+                return false;
+            }
+            cur = row_next(t, cur);
+        }
+        if n + 1 < rowset.indexed_len() {
+            return table_append(t, idx, val);
+        }
+        cur2 := row_head(t, idx);
+        for cur2 != 0 {
+            v2 := row_val(t, cur2);
+            cur2 = row_next(t, cur2);
+            _old := dedup_insert(t, idx, v2);
+            if t.failed {
+                return false;
+            }
+        }
+    }
+    if !dedup_insert(t, idx, val) {
+        return false;
+    }
+    return table_append(t, idx, val);
+}
+
+pub fun new_inv_index() -> Set[usize]<out> ! AllocErr {
+    return set.with_cap[usize](1024)<out>;
+}
+
+// Adds invalidation `val` to function `idx` unless one with the same meaning is already there.
+pub fun inv_add(sums: &!Summaries, idx: usize, val: usize) -> bool {
+    key := ((idx + 1) << 39) | rowset.inv_identity(val);
+    fresh := set.insert[usize](sums.inv_index, key) or (_err) {
+        invs := sums.invs;
+        invs.failed = true;
+        return false;
+    };
+    if !fresh {
+        return false;
+    }
+    return table_append(sums.invs, idx, val);
+}
+
+fun table_append(t: &!RowTable, idx: usize, val: usize) -> bool {
+    node_idx := t.used;
+    if node_idx >= 0xffffffff {
+        t.failed = true;
+        return false;
+    }
+    vs0 := &t.node_vals;
+    if node_idx < vs0.len {
+        vs := &!t.node_vals;
+        nx := &!t.node_next;
+        vs[node_idx] = val;
+        nx[node_idx] = 0;
+    } else {
+        vec.push[usize](&!t.node_vals, val) or (_e) {
+            t.failed = true;
+            return false;
+        };
+        vec.push[u32](&!t.node_next, 0) or (_e) {
+            t.failed = true;
+            return false;
+        };
+    }
+    if is_param(val) {
+        ps := &!t.param_lens;
+        ps[idx] = ps[idx] + 1;
+    }
+    t.used = node_idx + 1;
+    id := @cast(u32, node_idx + 1);
+    ts := &!t.tails;
+    tail := @cast(usize, ts[idx]);
+    if tail == 0 {
+        hs := &!t.heads;
+        hs[idx] = id;
+    } else {
+        nx := &!t.node_next;
+        nx[tail - 1] = id;
+    }
+    ts[idx] = id;
+    ls := &!t.lens;
+    ls[idx] = ls[idx] + 1;
+    return true;
+}
+
+pub fun slot_has_borrow(slots: &Slice[SlotCell], mf: MirFun, s: usize) -> bool {
+    return s < mf.slots_len && (slots[mf.slots_start + s].flags & 0x1) != 0;
+}
+
+pub fun indirect_arg_writes(slots: &Slice[SlotCell], mf: MirFun, call: MirInst, i: usize, s: usize) -> bool {
+    return s < mf.slots_len && (mir.indirect_param_writes(call, i) || (slots[mf.slots_start + s].flags & 0x4) != 0);
+}
+
+// Whether an indirect call may store a borrow from argument `src` into `dst`.
+pub fun indirect_arg_can_store(
+    slots: &Slice[SlotCell],
+    slots_start: usize,
+    slots_len: usize,
+    call: MirInst,
+    src: usize,
+    dst: usize,
+    dst_slot: usize
+) -> bool {
+    if call.args_len <= 2 || dst == 0 || dst >= call.args_len - 1 || src >= call.args_len - 1 {
+        return false;
+    }
+    if dst >= 11 || src >= 11 {
+        return dst_slot < slots_len && (
+            mir.indirect_param_writes(call, dst) || (slots[slots_start + dst_slot].flags & 0x4) != 0
+        );
+    }
+    return mir.indirect_param_can_store(call, src, dst);
+}
+
+pub type ReplacementFacts struct {
+    slots: &!Slice[usize];
+    live: &!Slice[bool];
+    replaced_params: &!Slice[usize];
+}
+
+// What the functions view as text, by function.
+pub type TextFacts<s> struct {
+    // Parameters whose bytes the function views as text.
+    views: VecBuffer[usize]<s>;
+    // Parameters whose bytes it may change, also through borrows its locals hold.
+    reaches: VecBuffer[usize]<s>;
+    // Whether any function turns bytes into text.
+    any: bool;
+}
+
+pub type Summaries struct {
+    loans: &!LoanFacts;
+    // By function: what it passes to the closures it receives (`loans.pack_lend`).
+    lends: &!RowTable;
+    rets: &!RowTable;
+    invs: &!RowTable;
+    stores: &!RowTable;
+    send_masks: &!Slice[usize];
+    work_masks: &!Slice[usize];
+    replacements: ?ReplacementFacts;
+    write_masks: &!Slice[usize];
+    text: &!TextFacts;
+    // Pairs (viewed, changed) of parameters where both may happen at once.
+    view_writes: &!RowTable;
+    spawn_in_scopes: &!Slice[usize];
+    spawn_in_args: &!Slice[usize];
+    spawn_shared_args: &!Slice[usize];
+    spawn_concurrent_args: &!Slice[usize];
+    // Membership by (function, invalidation meaning).
+    inv_index: &!Set[usize];
+}
+
+pub type Changed struct {
+    inv_cursor: usize;
+    local: bool;
+    sum: bool;
+}
+
+pub type BorrowProgram struct {
+    funs: &Slice[MirFun];
+    slots: &Slice[SlotCell];
+    params: &Slice[MirPlace];
+    insts: &Slice[MirCell];
+    call_args: &Slice[MirPlace];
+    spans: &Slice[Span];
+    source: &Slice[u8];
+    fun_names: &Slice[Span];
+    builtins: &Slice[BuiltinRow];
+    pending: &!Pending;
+}
+
+pub type FnRegions struct {
+    table: &!RowTable;
+    spans: &!Slice[Span];
+}
+
+pub fun store_target(store: usize) -> usize {
+    return (store >> 32) & 0xffff;
+}
+
+// Bits 48..59 carry the field of the target parameter the store goes
+// through (`param_field_id`), or zero when unknown.
+pub fun store_field(store: usize) -> usize {
+    return (store >> 48) & 4095;
+}
+
+pub fun store_pointee_only(store: usize) -> bool {
+    return ((store >> 62) & 1) != 0;
+}
+
+pub fun store_elem_only(store: usize) -> bool {
+    return (store >> 63) != 0;
+}
+
+pub fun store_source(store: usize) -> usize {
+    return rowset.store_source(store);
+}
+
+pub fun thread_store_source() -> usize {
+    return 0xffffffff;
+}
+
+@inline
+pub fun is_local(region: usize) -> bool {
+    return reg_kind(region) == 0;
+}
+
+@inline
+pub fun is_param(region: usize) -> bool {
+    return reg_kind(region) == 1;
+}
+
+pub fun param_elements_tagged(scopes: ElementScopes, i: usize) -> bool {
+    return i < 64 && (((scopes.static_params | scopes.named_params) >> i) & 1) != 0;
+}
+
+pub fun element_scope_region(scope: ElementScope) -> usize {
+    if scope.is_static {
+        return with_held(static_region());
+    }
+    return with_held(with_elem(pack_reg(RootKind.Param, scope.param, 0, 0)));
+}
+
+pub fun scope_assumptions(mf: MirFun) -> usize {
+    bound := mf.named_scope or {
+        return 0;
+    };
+    if bound.elements {
+        return 0;
+    }
+    if bound.relation == ScopeRelation.Exact {
+        return (1 << bound.param) | (1 << (32 + bound.param));
+    }
+    if bound.relation == ScopeRelation.InputOutlives {
+        return 1 << (32 + bound.param);
+    }
+    return 0;
+}
+
+pub fun is_out_region(mf: MirFun, r: usize) -> bool {
+    return is_param(r) && reg_id(r) == mf.params_len - 1;
+}
+
+pub fun is_named_region(mf: MirFun, r: usize) -> bool {
+    // Ignore field projections and elem flag, preserving the parameter, depth and held bit.
+    return without_optional_payload(without_elem(without_excl(r))) == named_region(mf) + (reg_field(r) << 4);
+}

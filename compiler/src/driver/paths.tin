@@ -1,0 +1,699 @@
+// The physical program and toolchain roots and the logical paths they expose.
+import bytes "std/bytes"
+import fs "std/fs"
+import env "std/env"
+import diag "diagnostics/diagnostic"
+import vec "std/vec"
+import _module_model "driver/module_model"
+
+pub type SourceRoots struct {
+    program: &Slice[u8];
+    extra_bytes: &Slice[u8];
+    extra: &Slice[Span];
+    // Modules that the caller named, as ranges of `extra_bytes`.
+    named: &Slice[NamedModule];
+    rules: ImportRules;
+    library: &Slice[u8];
+    // Registered external libraries (`--lib`, `tinfold.json`, `$TINFOLD_HOME/config.json`).
+    libs: &Slice[ExternalLib];
+    lib_deps: &Slice[usize];
+    lib_text: &Slice[u8];
+    // See `ImportOptions`.
+    hides_program: bool;
+    // Cached `compiler_sources(program, t)` so import resolution avoids repeated disk probes.
+    program_is_compiler: ?bool;
+}
+
+pub type ResolvedImport struct {
+    origin: ModuleOrigin;
+    // 0 for Program/Standard, 1 + index into `SourceRoots.libs` for External.
+    lib_id: usize;
+    is_compiler: bool;
+    prefix: usize;
+    // The logical path of a named module, in `extra_bytes`.
+    logical: ?Span;
+}
+
+pub fun view(
+    program: &Slice[u8],
+    extra_bytes: &Slice[u8],
+    extra: &Slice[Span],
+    named: &Slice[NamedModule],
+    rules: ImportRules,
+    toolchain: &Slice[u8]
+) -> SourceRoots {
+    return SourceRoots {
+        program,
+        extra_bytes,
+        extra,
+        named,
+        rules,
+        library = toolchain,
+        libs = [],
+        lib_deps = [],
+        lib_text = b"",
+        hides_program = false,
+        program_is_compiler = none,
+    };
+}
+
+pub fun is_dir(path: &Slice[u8]) -> bool {
+    probe := vec.with_cap[u8](capacity()) or (_err) {
+        return false;
+    };
+    join(path, b".", b"", &!probe) or (_err) {
+        return false;
+    };
+    return fs.exists(&probe);
+}
+
+pub fun capacity() -> usize {
+    return 4096;
+}
+
+pub fun parent_end(path: &Slice[u8]) -> usize {
+    end := path.len;
+    for end > 0 {
+        end = end - 1;
+        if path[end] == b'/' {
+            return end;
+        }
+    }
+    return 0;
+}
+
+pub fun relative_start(root: &Slice[u8]) -> usize {
+    if root.len > 0 && root[root.len - 1] == b'/' {
+        return root.len;
+    }
+    return root.len + 1;
+}
+
+pub fun under(path: &Slice[u8], root: &Slice[u8]) -> bool {
+    if root.len == 0 || root.len >= path.len || !bytes.starts_with[u8](path, root) {
+        return false;
+    }
+    return path[relative_start(root) - 1] == b'/';
+}
+
+fun probe_home_lib(home_dir: &Slice[u8], t: Tables, out: &!VecBuffer[u8]) -> bool {
+    probe := vec.with_cap[u8](capacity()) or (err) {
+        return false;
+    };
+    append(&!probe, home_dir) or (err) {
+        return false;
+    };
+    append(&!probe, t.names.lib_suffix) or (err) {
+        return false;
+    };
+    if fs.canonical_path(&probe, out) {
+        reset(&!probe);
+        join(&out, t.names.runtime, b"", &!probe) or (err) {
+            return false;
+        };
+        if fs.exists(&probe) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Finds `TINFOLD_HOME` in spec order: explicit `--home`/`TINFOLD_HOME` -> executable walk-up ->
+// `~/.tinfold`. Writes the canonical paths of the directory and of its `lib`, which can be a link to
+// another place.
+pub fun find_home(t: Tables, explicit_home: &Slice[u8], home: &!VecBuffer[u8], library: &!VecBuffer[u8]) -> bool {
+    if explicit_home.len > 0 {
+        return probe_home_lib(explicit_home, t, library) && fs.canonical_path(explicit_home, home);
+    }
+    exe := vec.with_cap[u8](capacity()) or (err) {
+        return false;
+    };
+    if fs.canonical_path(b"", &!exe) {
+        absolute := &exe;
+        end := parent_end(absolute);
+        for end > 0 {
+            if probe_home_lib(absolute[0..end], t, library) {
+                return fs.canonical_path(absolute[0..end], home);
+            }
+            end = parent_end(absolute[0..end]);
+        }
+    }
+    // Fallback: `~/.tinfold`
+    user := env.get(b"HOME") or (_err) {
+        return false;
+    };
+    if dir := user {
+        if dir.len > 0 {
+            default_home := vec.with_cap[u8](capacity()) or (err) {
+                return false;
+            };
+            join(&dir, b".tinfold", b"", &!default_home) or (err) {
+                return false;
+            };
+            return probe_home_lib(&default_home, t, library) && fs.canonical_path(&default_home, home);
+        }
+    }
+    return false;
+}
+
+pub fun library(t: Tables, out: &!VecBuffer[u8]) -> bool {
+    home := vec.with_cap[u8](capacity()) or (_err) {
+        return false;
+    };
+    return find_home(t, b"", &!home, out);
+}
+
+pub fun select_with_home(
+    path: &Slice[u8],
+    root_index: usize,
+    explicit_home: &Slice[u8],
+    t: Tables,
+    entry: &!VecBuffer[u8],
+    program: &!VecBuffer[u8],
+    home: &!VecBuffer[u8],
+    toolchain: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if !fs.canonical_path(path, entry) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    }
+    if root_index != 0 {
+        root := env.arg(root_index) or (err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        if !fs.canonical_path(&root, program) {
+            return diag.fail(pending, diag.bare(DiagCode.SourceOutsideRoot));
+        }
+    } else {
+        absolute := &entry;
+        parent := parent_end(absolute);
+        append(program, absolute[0..parent]) or (err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    if !under(&entry, &program) {
+        return diag.fail(pending, diag.bare(DiagCode.SourceOutsideRoot));
+    }
+    if !find_home(t, explicit_home, home, toolchain) {
+        return diag.fail(pending, diag.bare(DiagCode.LibraryRootMissing));
+    }
+}
+
+pub fun select(
+    path: &Slice[u8],
+    root_index: usize,
+    t: Tables,
+    entry: &!VecBuffer[u8],
+    program: &!VecBuffer[u8],
+    toolchain: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    home := vec.with_cap[u8](capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    return select_with_home(path, root_index, b"", t, entry, program, &!home, toolchain, pending);
+}
+
+fun invalid_import_root(root: &Slice[u8], arena: &!VecBuffer[u8], pending: &!Pending) -> void ! Fail {
+    d := diag.bare(DiagCode.ImportRootMissing);
+    start := arena.len;
+    append(arena, root) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    d.t = diag.range(start, arena.len);
+    return diag.fail(pending, d);
+}
+
+pub fun select_extra(
+    indices: &Slice[usize],
+    extra_bytes: &!VecBuffer[u8],
+    extra: &!VecBuffer[Span],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    canonical := vec.with_cap[u8](capacity()) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    for i in 0..indices.len {
+        root := env.arg(indices[i]) or (err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        if root.len == 0 || !is_dir(&root) || !fs.canonical_path(&root, &!canonical) {
+            return invalid_import_root(&root, arena, pending);
+        }
+        start := extra_bytes.len;
+        append(extra_bytes, &canonical) or (err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        vec.push[Span](extra, diag.range(start, extra_bytes.len)) or (err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+}
+
+fun reset(out: &!VecBuffer[u8]) {
+    vec.clear[u8](out);
+}
+
+fun append(out: &!VecBuffer[u8], part: &Slice[u8]) -> void ! AllocErr {
+    return vec.extend[u8](out, part);
+}
+
+pub fun join(root: &Slice[u8], rel: &Slice[u8], suffix: &Slice[u8], out: &!VecBuffer[u8]) -> void ! AllocErr {
+    append(out, root)?;
+    append(out, b"/")?;
+    append(out, rel)?;
+    append(out, suffix)?;
+}
+
+pub fun normalize(path: &Slice[u8], suffix: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    if path.len == 0 || path[0] == b'/' {
+        return false;
+    }
+    start: usize = 0;
+    for start < path.len {
+        end := start;
+        for end < path.len && path[end] != b'/' {
+            end = end + 1;
+        }
+        part := path[start..end];
+        start = end + 1;
+        if bytes.same[u8](part, b"..") {
+            return false;
+        }
+        if part.len == 0 || bytes.same[u8](part, b".") {
+            continue;
+        }
+        if out.len > 0 {
+            append(out, b"/") or (err) {
+                return false;
+            };
+        }
+        append(out, part) or (err) {
+            return false;
+        };
+    }
+    normalized := &out;
+    if out.len >= suffix.len && bytes.same[u8](normalized[(out.len - suffix.len)..out.len], suffix) {
+        for _i in 0..suffix.len {
+            _last := vec.pop[u8](out);
+        }
+    }
+    return out.len > 0;
+}
+
+pub fun overlay_has(overlay: ?&SourceOverlay, path: &Slice[u8]) -> bool {
+    ov := overlay or {
+        return false;
+    };
+    for i in 0..ov.entries.len {
+        ep := ov.entries[i].path;
+        if bytes.same[u8](ov.bytes[ep.start..ep.end], path) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun locate_with(
+    root: &Slice[u8],
+    rel: &Slice[u8],
+    suffix: &Slice[u8],
+    overlay: ?&SourceOverlay,
+    path: &!VecBuffer[u8],
+    out: &!VecBuffer[u8]
+) -> bool {
+    reset(path);
+    join(root, rel, suffix, path) or (err) {
+        return false;
+    };
+    if fs.canonical_path(&path, out) && under(&out, root) {
+        return true;
+    }
+    if overlay_has(overlay, &path) && under(&path, root) {
+        reset(out);
+        append(out, &path) or (err) {
+            return false;
+        };
+        return true;
+    }
+    return false;
+}
+
+pub type PathScratch struct {
+    normalized: &!VecBuffer[u8];
+    probe: &!VecBuffer[u8];
+    out: &!VecBuffer[u8];
+}
+
+// Writes the canonical logical path for `found` into `out`.
+// For `External` modules, always preserves the registered `<lib>/` prefix.
+pub fun write_logical_path(roots: SourceRoots, found: ResolvedImport, physical: &Slice[u8], out: &!VecBuffer[u8]) -> void ! AllocErr {
+    reset(out);
+    if named := found.logical {
+        return append(out, roots.extra_bytes[named.start..named.end]);
+    }
+    if found.origin == ModuleOrigin.External && found.lib_id > 0 && found.lib_id <= roots.libs.len {
+        lib := roots.libs[found.lib_id - 1];
+        append(out, roots.lib_text[lib.name.start..lib.name.end])?;
+        append(out, b"/")?;
+    }
+    return append(out, physical[found.prefix..physical.len]);
+}
+
+// The path that identifies a resolved module, whose file is at `physical`.
+pub fun logical_path(roots: SourceRoots, found: ResolvedImport, physical: &Slice[u8]) -> &Slice[u8] {
+    if named := found.logical {
+        return roots.extra_bytes[named.start..named.end];
+    }
+    return physical[found.prefix..physical.len];
+}
+
+// Whether the caller named the module.
+pub fun is_named(found: ResolvedImport) -> bool {
+    if _name := found.logical {
+        return true;
+    }
+    return false;
+}
+
+// The named module whose logical path is `rel` with `suffix`.
+fun find_named(roots: SourceRoots, rel: &Slice[u8], suffix: &Slice[u8]) -> ?NamedModule {
+    for i in 0..roots.named.len {
+        item := roots.named[i];
+        file := roots.extra_bytes[item.name.start..item.name.end];
+        if file.len == rel.len + suffix.len && bytes.starts_with[u8](file, rel) {
+            return item;
+        }
+    }
+    return none;
+}
+
+fun use_named(roots: SourceRoots, item: NamedModule, out: &!VecBuffer[u8]) -> ?ResolvedImport {
+    reset(out);
+    append(out, roots.extra_bytes[item.path.start..item.path.end]) or (_err) {
+        return none;
+    };
+    return ResolvedImport {
+        origin = ModuleOrigin.Program,
+        lib_id = 0,
+        is_compiler = false,
+        prefix = 0,
+        logical = item.name,
+    };
+}
+
+fun resolved_mod(origin: ModuleOrigin, lib_id: usize, is_compiler: bool, prefix: usize) -> ResolvedImport {
+    return ResolvedImport {
+        origin,
+        lib_id,
+        is_compiler,
+        prefix,
+        logical = none,
+    };
+}
+
+fun resolve_extra_with(roots: SourceRoots, rel: &Slice[u8], t: Tables, ov: ?&SourceOverlay, sc: &!PathScratch) -> ?ResolvedImport {
+    out := sc.out;
+    for i in 0..roots.extra.len {
+        sp := roots.extra[i];
+        root := roots.extra_bytes[sp.start..sp.end];
+        if locate_with(root, rel, t.names.source_ext, ov, sc.probe, out) && !under(&out, roots.library) {
+            return resolved_mod(ModuleOrigin.Program, 0, compiler_sources(root, t), relative_start(root));
+        }
+    }
+    return none;
+}
+
+fun resolve_program_with(roots: SourceRoots, rel: &Slice[u8], t: Tables, ov: ?&SourceOverlay, sc: &!PathScratch) -> ?ResolvedImport {
+    out := sc.out;
+    if locate_with(roots.program, rel, t.names.source_ext, ov, sc.probe, out) && !under(&out, roots.library) {
+        is_compiler := roots.program_is_compiler or compiler_sources(roots.program, t);
+        return resolved_mod(ModuleOrigin.Program, 0, is_compiler, relative_start(roots.program));
+    }
+    return resolve_extra_with(roots, rel, t, ov, sc);
+}
+
+pub fun is_std_prefix(rel: &Slice[u8], t: Tables) -> bool {
+    return bytes.starts_with[u8](rel, t.names.std_prefix);
+}
+
+pub fun is_library_prefix(rel: &Slice[u8], t: Tables) -> bool {
+    return bytes.starts_with[u8](rel, t.names.std_prefix);
+}
+
+// Finds a registered external library matching `<name>/...` in `rel`.
+pub fun find_external_lib(roots: SourceRoots, rel: &Slice[u8]) -> ?usize where result < roots.libs.len {
+    slash: usize = 0;
+    for slash < rel.len && rel[slash] != b'/' {
+        slash = slash + 1;
+    }
+    if slash == 0 || slash + 1 >= rel.len {
+        return none;
+    }
+    prefix := rel[0..slash];
+    for i in 0..roots.libs.len {
+        n := roots.libs[i].name;
+        if bytes.same[u8](roots.lib_text[n.start..n.end], prefix) {
+            return i;
+        }
+    }
+    return none;
+}
+
+// Whether external library `importer_idx` is authorized to import `target_idx`.
+pub fun external_allows(roots: SourceRoots, importer_idx: usize, target_idx: usize) -> bool {
+    if importer_idx == target_idx {
+        return true;
+    }
+    if importer_idx >= roots.libs.len {
+        return false;
+    }
+    lib := roots.libs[importer_idx];
+    for i in lib.dep_start..lib.dep_start + lib.dep_count {
+        if i < roots.lib_deps.len && roots.lib_deps[i] == target_idx {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun resolve_external_with(
+    roots: SourceRoots,
+    lib_idx: usize,
+    rel: &Slice[u8],
+    t: Tables,
+    ov: ?&SourceOverlay,
+    sc: &!PathScratch
+) -> ?ResolvedImport where lib_idx < roots.libs.len {
+    lib := roots.libs[lib_idx];
+    name_len := lib.name.end - lib.name.start;
+    if rel.len <= name_len + 1 {
+        return none;
+    }
+    rest := rel[name_len + 1..rel.len];
+    lib_root := roots.lib_text[lib.root.start..lib.root.end];
+    if locate_with(lib_root, rest, t.names.source_ext, ov, sc.probe, sc.out) {
+        return resolved_mod(ModuleOrigin.External, lib_idx + 1, false, relative_start(lib_root));
+    }
+    return none;
+}
+
+fun resolve_with_scratch(
+    roots: SourceRoots,
+    rel: &Slice[u8],
+    origin: ModuleOrigin,
+    lib_id: usize,
+    lib_only: bool,
+    t: Tables,
+    ov: ?&SourceOverlay,
+    sc: &!PathScratch
+) -> ?ResolvedImport {
+    out := sc.out;
+    // 1. Standard library (`std/`) always resolves in toolchain and cannot be shadowed.
+    if is_std_prefix(rel, t) {
+        if locate_with(roots.library, rel, t.names.source_ext, ov, sc.probe, out) {
+            absolute := &out;
+            actual := absolute[relative_start(roots.library)..out.len];
+            if !bytes.starts_with[u8](actual, t.names.std_prefix) {
+                return none;
+            }
+            return resolved_mod(ModuleOrigin.Standard, 0, false, relative_start(roots.library));
+        }
+        return none;
+    }
+    // Standard modules can only import `std/`.
+    if origin == ModuleOrigin.Standard {
+        return none;
+    }
+    // 2. Registered external libraries (`<name>/<rest>`).
+    if lib_idx := find_external_lib(roots, rel) {
+        if origin == ModuleOrigin.External && (lib_id == 0 || !external_allows(roots, lib_id - 1, lib_idx)) {
+            return none;
+        }
+        return resolve_external_with(roots, lib_idx, rel, t, ov, sc);
+    }
+    // External modules from manifests cannot import program modules or undeclared external libraries.
+    if origin == ModuleOrigin.External && lib_id > 0 {
+        return none;
+    }
+    // 3. Program modules (unless `lib:` forced library-only).
+    if !lib_only {
+        if item := find_named(roots, rel, t.names.source_ext) {
+            return use_named(roots, item, out);
+        }
+        if found := resolve_program_with(roots, rel, t, ov, sc) {
+            if item := find_named(roots, logical_path(roots, found, &out), b"") {
+                return use_named(roots, item, out);
+            }
+            return found;
+        }
+    }
+    // 4. Library directory fallback (`lib:` or installed library files in `roots.library`).
+    // Never grants `Standard` privileges unless the resolved path is under `std/`.
+    if locate_with(roots.library, rel, t.names.source_ext, ov, sc.probe, out) {
+        absolute := &out;
+        actual := absolute[relative_start(roots.library)..out.len];
+        out_origin := ModuleOrigin.External;
+        if is_std_prefix(actual, t) {
+            out_origin = ModuleOrigin.Standard;
+        }
+        return resolved_mod(out_origin, 0, false, relative_start(roots.library));
+    }
+    return none;
+}
+
+pub fun resolve_with_overlay_origin(
+    roots: SourceRoots,
+    rel: &Slice[u8],
+    origin: ModuleOrigin,
+    lib_id: usize,
+    lib_only: bool,
+    t: Tables,
+    ov: ?&SourceOverlay,
+    out: &!VecBuffer[u8]
+) -> ?ResolvedImport {
+    norm := vec.new[u8]();
+    probe := vec.new[u8]();
+    sc := PathScratch {
+        normalized = &!norm,
+        probe = &!probe,
+        out,
+    };
+    return resolve_with_scratch(roots, rel, origin, lib_id, lib_only, t, ov, &!sc);
+}
+
+pub fun resolve_with_overlay(
+    roots: SourceRoots,
+    rel: &Slice[u8],
+    lib_only: bool,
+    t: Tables,
+    ov: ?&SourceOverlay,
+    out: &!VecBuffer[u8]
+) -> ?ResolvedImport {
+    return resolve_with_overlay_origin(roots, rel, ModuleOrigin.Program, 0, lib_only, t, ov, out);
+}
+
+pub fun resolve(roots: SourceRoots, rel: &Slice[u8], library_only: bool, t: Tables, out: &!VecBuffer[u8]) -> ?ResolvedImport {
+    return resolve_with_overlay(roots, rel, library_only, t, none, out);
+}
+
+pub fun resolve_import_with_scratch(
+    roots: SourceRoots,
+    source: &Slice[u8],
+    path: Span,
+    origin: ModuleOrigin,
+    lib_id: usize,
+    t: Tables,
+    ov: ?&SourceOverlay,
+    sc: &!PathScratch,
+    pending: &!Pending
+) -> ResolvedImport ! Fail {
+    request := source[path.start..path.end];
+    library_only := origin != ModuleOrigin.Program;
+    if bytes.starts_with[u8](request, t.names.lib_prefix) {
+        request = request[t.names.lib_prefix.len..request.len];
+        library_only = true;
+    }
+    norm := sc.normalized;
+    reset(norm);
+    if !normalize(request, t.names.source_ext, norm) {
+        return diag.fail(pending, diag.named(DiagCode.InvalidImportPath, path));
+    }
+    return resolve_with_scratch(roots, &norm, origin, lib_id, library_only, t, ov, sc) or {
+        return diag.fail(pending, diag.named(DiagCode.UnknownModule, path));
+    };
+}
+
+pub fun resolve_import_with_overlay(
+    roots: SourceRoots,
+    source: &Slice[u8],
+    path: Span,
+    origin: ModuleOrigin,
+    lib_id: usize,
+    t: Tables,
+    ov: ?&SourceOverlay,
+    out: &!VecBuffer[u8],
+    pending: &!Pending
+) -> ResolvedImport ! Fail {
+    normalized := vec.new[u8]();
+    probe := vec.new[u8]();
+    sc := PathScratch {
+        normalized = &!normalized,
+        probe = &!probe,
+        out,
+    };
+    return resolve_import_with_scratch(roots, source, path, origin, lib_id, t, ov, &!sc, pending);
+}
+
+pub fun resolve_import(
+    roots: SourceRoots,
+    source: &Slice[u8],
+    path: Span,
+    origin: ModuleOrigin,
+    lib_id: usize,
+    t: Tables,
+    out: &!VecBuffer[u8],
+    pending: &!Pending
+) -> ResolvedImport ! Fail {
+    return resolve_import_with_overlay(roots, source, path, origin, lib_id, t, none, out, pending);
+}
+
+fun runtime_path(root: &Slice[u8], t: Tables, path: &!VecBuffer[u8]) -> void ! AllocErr {
+    append(path, root)?;
+    append(path, t.names.lib_suffix)?;
+    append(path, b"/")?;
+    return append(path, t.names.runtime);
+}
+
+fun holds_runtime(root: &Slice[u8], t: Tables) -> bool {
+    path := vec.new[u8]();
+    runtime_path(root, t, &!path) or (_err) {
+        return false;
+    };
+    return fs.exists(&path);
+}
+
+// Recognizes a compiler checkout by its layout. Any compiler can build the
+// sources of another checkout, so the running toolchain's own path is no test.
+pub fun compiler_sources(program: &Slice[u8], t: Tables) -> bool {
+    root := program[0..parent_end(program[0..parent_end(program)])];
+    path := vec.new[u8]();
+    join(root, t.names.compiler_source_dir, b"", &!path) or (err) {
+        return false;
+    };
+    return bytes.same[u8](program, &path) && holds_runtime(root, t);
+}
+
+pub fun has_compiler_sources(roots: SourceRoots, t: Tables) -> bool {
+    if compiler_sources(roots.program, t) {
+        return true;
+    }
+    for i in 0..roots.extra.len {
+        sp := roots.extra[i];
+        if compiler_sources(roots.extra_bytes[sp.start..sp.end], t) {
+            return true;
+        }
+    }
+    return false;
+}

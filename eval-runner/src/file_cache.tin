@@ -1,0 +1,397 @@
+// Per-run in-memory cache of file SHA-256 digests and transitive `"..."`-referenced
+// dependency edges for `eval-runner/src/reuse.tin`. Avoids re-reading and re-hashing
+// shared `std/` files thousands of times across cases while keeping end-of-run checks fresh.
+import _drop "std/drop"
+import bytes "std/bytes"
+import dir "std/dir"
+import fs "std/fs"
+import hash "std/hash"
+import sha256 "std/sha256"
+import sort "std/sort"
+import strbuf "std/strbuf"
+import vec "std/vec"
+import proc "proc"
+import ty "types"
+
+const EMPTY_SLOT: usize = 0xffffffffffffffff;
+
+type Entry struct {
+    path: ty.Span;
+    digest: [
+        u8;
+        32
+    ];
+    deps_start: usize;
+    deps_end: usize;
+    miss_start: usize;
+    miss_end: usize;
+}
+
+pub type FileCache<s> struct {
+    pool: VecBuffer[u8]<s>;
+    entries: VecBuffer[Entry]<s>;
+    dep_spans: VecBuffer[ty.Span]<s>;
+    miss_spans: VecBuffer[ty.Span]<s>;
+    // Open-addressed hash table storing 0-based indices into `entries`, or `EMPTY_SLOT`.
+    slots: VecBuffer[usize]<s>;
+    // Cached directory-tree digests (`path -> sha256`) for `toolchain=` and `--import-root`.
+    tree_paths: VecBuffer[ty.Span]<s>;
+    tree_digests: VecBuffer[
+        [
+            u8;
+            32
+        ]
+    ]<s>;
+}
+
+impl Drop for FileCache {
+    fun drop(self: Self) {
+        let FileCache{pool, entries, dep_spans, miss_spans, slots, tree_paths, tree_digests} = self;
+        Drop.drop(tree_digests);
+        Drop.drop(tree_paths);
+        Drop.drop(slots);
+        Drop.drop(miss_spans);
+        Drop.drop(dep_spans);
+        Drop.drop(entries);
+        Drop.drop(pool);
+    }
+}
+
+pub fun new_cache() -> FileCache<out> {
+    slots := vec.alloc[usize](2048)<out>!;
+    for i in 0..slots.len {
+        slots[i] = EMPTY_SLOT;
+    }
+    return FileCache {
+        pool = vec.new[u8]()<out>,
+        entries = vec.new[Entry]()<out>,
+        dep_spans = vec.new[ty.Span]()<out>,
+        miss_spans = vec.new[ty.Span]()<out>,
+        slots,
+        tree_paths = vec.new[ty.Span]()<out>,
+        tree_digests = vec.new[
+            [
+                u8;
+                32
+            ]
+        ]()<out>,
+    };
+}
+
+fun grow_slots(c: &!FileCache) {
+    new_cap := c.slots.len * 2;
+    next := vec.alloc[usize](new_cap)<heap>!;
+    for i in 0..new_cap {
+        next[i] = EMPTY_SLOT;
+    }
+    mask := new_cap - 1;
+    for ei in 0..vec.len(&c.entries) {
+        p := ty.span_slice(&c.pool, c.entries[ei].path);
+        pos := hash.fnv1a(p) & mask;
+        for next[pos] != EMPTY_SLOT {
+            pos = (pos + 1) & mask;
+        }
+        next[pos] = ei;
+    }
+    vec.clear[usize](&!c.slots);
+    vec.extend[usize](&!c.slots, &next)!;
+    Drop.drop(next);
+}
+
+fun find_entry(c: &FileCache, path: &Slice[u8]) -> ?usize {
+    mask := c.slots.len - 1;
+    pos := hash.fnv1a(path) & mask;
+    for true {
+        ei := c.slots[pos];
+        if ei == EMPTY_SLOT {
+            return none;
+        }
+        if bytes.same[u8](ty.span_slice(&c.pool, c.entries[ei].path), path) {
+            return ei;
+        }
+        pos = (pos + 1) & mask;
+    }
+    return none;
+}
+
+fun check_cand(root: &Slice[u8], name: &Slice[u8], pool: &!VecBuffer[u8], deps: &!VecBuffer[ty.Span]) {
+    with arena scratch {
+        p1 := fs.join(root, name)<scratch>;
+        if proc.is_regular_file(strbuf.as_slice(&p1)) {
+            sp := ty.pool_push(pool, strbuf.as_slice(&p1));
+            vec.push[ty.Span](deps, sp)!;
+        }
+        p2 := strbuf.new()<scratch>;
+        strbuf.push(&!p2, strbuf.as_slice(&p1));
+        strbuf.push(&!p2, b".tin");
+        if proc.is_regular_file(strbuf.as_slice(&p2)) {
+            sp := ty.pool_push(pool, strbuf.as_slice(&p2));
+            vec.push[ty.Span](deps, sp)!;
+        }
+    }
+}
+
+fun scan_piece(
+    suite: &Slice[u8],
+    lib_dir: &Slice[u8],
+    libs_dir: &Slice[u8],
+    cur_dir: &Slice[u8],
+    name: &Slice[u8],
+    pool: &!VecBuffer[u8],
+    deps: &!VecBuffer[ty.Span],
+    miss: &!VecBuffer[ty.Span]
+) {
+    if lib_dir.len > 0 && ty.starts_with(name, b"std/") {
+        with arena scratch {
+            lp := fs.join(lib_dir, name)<scratch>;
+            strbuf.push(&!lp, b".tin");
+            if proc.is_regular_file(strbuf.as_slice(&lp)) {
+                sp := ty.pool_push(pool, strbuf.as_slice(&lp));
+                vec.push[ty.Span](deps, sp)!;
+            } else {
+                sp := ty.pool_push(pool, strbuf.as_slice(&lp));
+                vec.push[ty.Span](miss, sp)!;
+            }
+        }
+        return;
+    }
+    if libs_dir.len > 0 {
+        check_cand(libs_dir, name, pool, deps);
+    }
+    rest := name;
+    for rest.len > 0 {
+        check_cand(suite, rest, pool, deps);
+        check_cand(cur_dir, rest, pool, deps);
+        slash := bytes.find_byte(rest, b'/') or {
+            break;
+        };
+        rest = rest[slash + 1..rest.len];
+    }
+}
+
+fun load_entry(c: &!FileCache, suite: &Slice[u8], lib_dir: &Slice[u8], libs_dir: &Slice[u8], path: &Slice[u8]) -> ?usize {
+    if existing := find_entry(c, path) {
+        return existing;
+    }
+    if vec.len(&c.entries) * 2 >= c.slots.len {
+        grow_slots(c);
+    }
+    with arena scratch {
+        data := fs.read_file(path)<scratch> or (_e) {
+            return none;
+        };
+        fh := sha256.new();
+        sha256.update(&!fh, &data);
+        dig := sha256.finish(fh);
+        cur_dir := ty.parent_dir(path);
+        if cur_dir.len == 0 {
+            cur_dir = suite;
+        }
+        deps_start := vec.len(&c.dep_spans);
+        miss_start := vec.len(&c.miss_spans);
+        d: &Slice[u8] = &data;
+        pos: usize = 0;
+        for pos < d.len {
+            end := bytes.find_byte(d[pos..d.len], b'"') or (d.len - pos);
+            piece := d[pos..pos + end];
+            pos = pos + end + 1;
+            if piece.len == 0 || piece.len >= 256 {
+                continue;
+            }
+            if (bytes.find_byte(piece, b'\n') is Some) || (bytes.find_byte(piece, 0) is Some) {
+                continue;
+            }
+            scan_piece(suite, lib_dir, libs_dir, cur_dir, piece, &!c.pool, &!c.dep_spans, &!c.miss_spans);
+        }
+        deps_end := vec.len(&c.dep_spans);
+        miss_end := vec.len(&c.miss_spans);
+        psp := ty.pool_push(&!c.pool, path);
+        ei := vec.len(&c.entries);
+        vec.push[Entry](
+            &!c.entries,
+            Entry {
+                path = psp,
+                digest = dig,
+                deps_start,
+                deps_end,
+                miss_start,
+                miss_end,
+            }
+        )!;
+        mask := c.slots.len - 1;
+        slot := hash.fnv1a(path) & mask;
+        for c.slots[slot] != EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        c.slots[slot] = ei;
+        return ei;
+    }
+}
+
+fun digest_add(h: &!sha256.Hasher, data: &Slice[u8]) {
+    len_buf := [u8; _] { 0; 8 };
+    bytes.write_word_le(&!len_buf[..], 0, data.len);
+    sha256.update(h, len_buf[..]);
+    sha256.update(h, data);
+}
+
+fun bytes_less(a: &Slice[u8], b: &Slice[u8]) -> bool {
+    n := if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    };
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    return a.len < b.len;
+}
+
+fun contains_usize(list: &VecBuffer[usize], val: usize) -> bool {
+    for i in 0..list.len {
+        if list[i] == val {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun hash_reached(
+    c: &!FileCache,
+    suite: &Slice[u8],
+    lib_dir: &Slice[u8],
+    libs_dir: &Slice[u8],
+    source_rel: &Slice[u8],
+    h: &!sha256.Hasher
+) -> bool {
+    reached := vec.new[usize]()<heap>;
+    defer Drop.drop(reached);
+    queue := vec.new[usize]()<heap>;
+    defer Drop.drop(queue);
+    missing := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(missing);
+    with arena scratch {
+        first := fs.join(suite, source_rel)<scratch>;
+        ei := load_entry(c, suite, lib_dir, libs_dir, strbuf.as_slice(&first)) or {
+            return false;
+        };
+        vec.push[usize](&!queue, ei)!;
+    }
+    for vec.len(&queue) > 0 {
+        ei := vec.pop[usize](&!queue) or {
+            break;
+        };
+        if contains_usize(&reached, ei) {
+            continue;
+        }
+        vec.push[usize](&!reached, ei)!;
+        ds := c.entries[ei].deps_start;
+        de := c.entries[ei].deps_end;
+        ms := c.entries[ei].miss_start;
+        me := c.entries[ei].miss_end;
+        for mi in ms..me {
+            vec.push[ty.Span](&!missing, c.miss_spans[mi])!;
+        }
+        for di in ds..de {
+            with arena scratch {
+                dp := strbuf.new()<scratch>;
+                strbuf.push(&!dp, ty.span_slice(&c.pool, c.dep_spans[di]));
+                child := load_entry(c, suite, lib_dir, libs_dir, strbuf.as_slice(&dp)) or {
+                    return false;
+                };
+                if !contains_usize(&reached, child) {
+                    vec.push[usize](&!queue, child)!;
+                }
+            }
+        }
+    }
+    pool_ref := &c.pool;
+    ent_ref := &c.entries;
+    sort.sort_by[usize](&!reached) |a, b| {
+        return bytes_less(ty.span_slice(pool_ref, ent_ref[a].path), ty.span_slice(pool_ref, ent_ref[b].path));
+    };
+    for i in 0..reached.len {
+        ent := c.entries[reached[i]];
+        digest_add(h, ty.span_slice(&c.pool, ent.path));
+        digest_add(h, ent.digest[..]);
+    }
+    if missing.len > 0 {
+        sort.sort_by[ty.Span](&!missing) |a, b| {
+            return bytes_less(ty.span_slice(pool_ref, a), ty.span_slice(pool_ref, b));
+        };
+        for i in 0..missing.len {
+            mp := ty.span_slice(&c.pool, missing[i]);
+            if i == 0 || !bytes.same[u8](mp, ty.span_slice(&c.pool, missing[i - 1])) {
+                digest_add(h, b"MISSING:");
+                digest_add(h, mp);
+            }
+        }
+    }
+    return true;
+}
+
+fun digest_tree_into(directory: &Slice[u8], h: &!sha256.Hasher) -> bool {
+    entries := dir.read_dir(directory)<heap> or (_e) {
+        return false;
+    };
+    defer Drop.drop(entries);
+    n := dir.len(&entries);
+    order := vec.new[usize]()<heap>;
+    defer Drop.drop(order);
+    for i in 0..n {
+        vec.push[usize](&!order, i)!;
+    }
+    er := &entries;
+    sort.sort_by[usize](&!order) |a, b| {
+        return bytes_less(dir.entry_name(er, a), dir.entry_name(er, b));
+    };
+    for k in 0..order.len {
+        idx := order[k];
+        name := dir.entry_name(&entries, idx);
+        kind := dir.entry_kind(&entries, idx);
+        with arena scratch {
+            child := fs.join(directory, name)<scratch>;
+            cpath := strbuf.as_slice(&child);
+            if kind == DirEntryKind.Dir || (kind == DirEntryKind.Symlink && dir.is_directory(cpath)) {
+                if !digest_tree_into(cpath, h) {
+                    return false;
+                }
+            } else {
+                data := fs.read_file(cpath)<scratch> or (_e) {
+                    return false;
+                };
+                digest_add(h, cpath);
+                digest_add(h, &data);
+            }
+        }
+    }
+    return true;
+}
+
+pub fun hash_tree_cached(c: &!FileCache, directory: &Slice[u8], h: &!sha256.Hasher) -> bool {
+    for i in 0..vec.len(&c.tree_paths) {
+        if bytes.same[u8](ty.span_slice(&c.pool, c.tree_paths[i]), directory) {
+            digest_add(h, directory);
+            digest_add(h, c.tree_digests[i][..]);
+            return true;
+        }
+    }
+    th := sha256.new();
+    if !digest_tree_into(directory, &!th) {
+        return false;
+    }
+    dig := sha256.finish(th);
+    sp := ty.pool_push(&!c.pool, directory);
+    vec.push[ty.Span](&!c.tree_paths, sp)!;
+    vec.push[
+        [
+            u8;
+            32
+        ]
+    ](&!c.tree_digests, dig)!;
+    digest_add(h, directory);
+    digest_add(h, dig[..]);
+    return true;
+}

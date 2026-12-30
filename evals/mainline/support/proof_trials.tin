@@ -1,0 +1,1353 @@
+// The rules of `--prove-checks` must agree with what an instruction does. Each
+// trial runs one instruction of the interpreter on a frame of random values. If a
+// rule says that a bound before it is enough, then the bound after it must hold
+// whenever the one before did. What a rule adds must have been true. The search
+// and the checker have their own rules, and both are tried.
+import runtime "std/interpreter"
+import _map "std/map"
+import _memory "interp/memory"
+import _mir "mir"
+import _native "driver/native"
+import view "mir/view"
+import _ops "mir/ops"
+import _panic "interp/problem"
+import _rows "tables/rows"
+import _settings "interp/settings"
+import ptables "mir/prove/tables"
+import bound "mir/prove/bound"
+import check "mir/prove/check"
+import arithmetic "mir/prove/check_arithmetic"
+import search_rules "mir/prove/search"
+import io "std/io"
+import mem "interp/memory"
+import mir "mir"
+import rules "mir/prove/rules"
+import num "std/num"
+import settings "interp/settings"
+import shapes "check/shapes"
+import slow "interp/slow"
+import static_tables "tables/static_data"
+import tables "tables"
+import vec "std/vec"
+
+// The frame: two slices, one wide place, words, two constants, two pointers and
+// two conditions.
+const S: usize = 0;
+
+const T: usize = 24;
+
+const WIDE: usize = 48;
+
+const FLAGS: usize = 80;
+
+const WORDS: usize = 88;
+
+// The last word, which is written through pointers.
+const SHARED: usize = 144;
+
+const SMALL: usize = 152;
+
+const ZERO: usize = 160;
+
+const P: usize = 168;
+
+const Q: usize = 176;
+
+const YES: usize = 184;
+
+const NO: usize = 192;
+
+const FRAME: usize = 200;
+
+const SLOTS: usize = 17;
+
+const WIDE_SLOT: usize = 2;
+
+const SHARED_SLOT: usize = 10;
+
+// The buffer that slices and pointers lead to, and its words.
+const DATA: usize = 4;
+
+const DATA_WORDS: usize = 16;
+
+const KINDS: usize = 30;
+
+// For each kind. The interpreter also runs these evals, so they must stay short.
+const TRIALS: usize = 1000;
+
+// The bounds to try for each trial.
+const STATES: usize = 8;
+
+type Trial struct {
+    m: &!Mem;
+    // The words of the frame and of the data, before the instruction.
+    old: &!Slice[usize];
+    tables: ProofTablesBuilder;
+    program: &Program;
+    names: &Tables;
+    random: &!usize;
+}
+
+fun next_random(state: &!usize, below: usize) -> usize {
+    x := *state;
+    x = x ^ (x >> 12);
+    x = x ^ ((x & 0x7fffffffff) << 25);
+    x = x ^ (x >> 27);
+    *state = x;
+    return (x >> 8) % below;
+}
+
+fun any_value(t: &!Trial) -> usize {
+    most: usize = 0xffffffffffffffff;
+    match next_random(t.random, 12) {
+        0 -> {
+            return most;
+        }
+        1 -> {
+            return most - next_random(t.random, 3);
+        }
+        2 -> {
+            return (1 << 63) + next_random(t.random, 2);
+        }
+        3 -> {
+            return (1 << 48) - next_random(t.random, 3);
+        }
+        4 -> {
+            return (1 << 32) - next_random(t.random, 3);
+        }
+        5 -> {
+            return 257 - next_random(t.random, 3);
+        }
+        _ -> {
+            return next_random(t.random, 8);
+        }
+    }
+}
+
+fun frame() -> usize {
+    return mem.make(mem.main_stack(), 0);
+}
+
+fun data() -> usize {
+    return mem.make(DATA, 0);
+}
+
+// Something that a pointer may lead to.
+fun any_place(t: &!Trial) -> usize {
+    kind := next_random(t.random, 4);
+    if kind == 0 {
+        return frame() + SHARED;
+    }
+    if kind == 1 && t.tables.addressed[WIDE_SLOT] != SlotAddress.Unused {
+        return frame() + WIDE;
+    }
+    return data() + 8 * next_random(t.random, 8);
+}
+
+// The place `off` bytes past `pointer`, or 0 for a number that isn't a pointer.
+fun past(pointer: usize, off: usize) -> usize {
+    if pointer > 1 << 40 {
+        return 0;
+    }
+    return pointer + off;
+}
+
+// Whether `width` bytes at `at` are all in a place that a pointer may lead to.
+fun can_reach(t: &Trial, at: usize, width: usize) -> bool {
+    if at >= data() {
+        return at + width <= data() + 8 * DATA_WORDS;
+    }
+    if at >= frame() + SHARED {
+        return at + width <= frame() + SHARED + 8;
+    }
+    is_wide := at >= frame() + WIDE && at + width <= frame() + WIDE + 40;
+    return is_wide && t.tables.addressed[WIDE_SLOT] != SlotAddress.Unused;
+}
+
+fun fill_slice(t: &!Trial, off: usize) {
+    start := next_random(t.random, 4);
+    mem.put_slice(t.m, frame() + off, data() + 8 * start, next_random(t.random, 8));
+}
+
+fun fill(t: &!Trial) {
+    f := frame();
+    for i in 0..FRAME / 8 {
+        value := any_value(t);
+        mem.store(t.m, f + 8 * i, 8, value);
+    }
+    for i in 0..DATA_WORDS {
+        value := any_value(t);
+        mem.store(t.m, data() + 8 * i, 8, value);
+    }
+    fill_slice(t, S);
+    fill_slice(t, T);
+    t.tables.addressed[WIDE_SLOT] = any_address(t);
+    t.tables.addressed[SHARED_SLOT] = SlotAddress.Written;
+    small := next_random(t.random, 5);
+    if small == 4 {
+        small = (1 << 48) - 1;
+    }
+    mem.store(t.m, f + SMALL, 8, small);
+    mem.store(t.m, f + ZERO, 8, 0);
+    t.tables.constants[SHARED_SLOT + 1] = small + 1;
+    t.tables.constants[SHARED_SLOT + 2] = 1;
+    p := any_place(t);
+    q := any_place(t);
+    mem.store(t.m, f + P, 8, p);
+    mem.store(t.m, f + Q, 8, q);
+    mem.store(t.m, f + WIDE, 8, q);
+    mem.store(t.m, f + WIDE + 8, 8, p);
+    yes := next_random(t.random, 2);
+    no := next_random(t.random, 2);
+    mem.store(t.m, f + YES, 8, yes);
+    mem.store(t.m, f + NO, 8, no);
+    mem.store(t.m, f + FLAGS, 1, no);
+    mem.store(t.m, f + FLAGS + 1, 1, yes);
+}
+
+fun any_address(t: &!Trial) -> SlotAddress {
+    match next_random(t.random, 3) {
+        0 -> {
+            return SlotAddress.Unused;
+        }
+        1 -> {
+            return SlotAddress.Read;
+        }
+        _ -> {
+            return SlotAddress.Written;
+        }
+    }
+}
+
+fun keep_old(t: &!Trial) {
+    for i in 0..FRAME / 8 {
+        t.old[i] = mem.load(t.m, frame() + 8 * i, 8);
+    }
+    for i in 0..DATA_WORDS {
+        t.old[FRAME / 8 + i] = mem.load(t.m, data() + 8 * i, 8);
+    }
+}
+
+// A word that an instruction may read.
+fun any_word(t: &!Trial) -> usize {
+    match next_random(t.random, 10) {
+        0 -> {
+            return S + mir.slice_len_offset();
+        }
+        1 -> {
+            return T + mir.slice_len_offset();
+        }
+        2 | 3 -> {
+            return SMALL;
+        }
+        4 -> {
+            return ZERO;
+        }
+        5 -> {
+            return WIDE + 8 * next_random(t.random, 5);
+        }
+        _ -> {
+            return WORDS + 8 * next_random(t.random, 8);
+        }
+    }
+}
+
+// A word that an instruction may write.
+fun any_result(t: &!Trial) -> usize {
+    if next_random(t.random, 6) == 0 {
+        return WIDE + 8 * next_random(t.random, 5);
+    }
+    return WORDS + 8 * next_random(t.random, 8);
+}
+
+fun any_slice(t: &!Trial) -> usize {
+    return T * next_random(t.random, 2);
+}
+
+// Two of them are next to each other in the wide place.
+fun any_pointer(t: &!Trial) -> usize {
+    if next_random(t.random, 4) == 0 {
+        return WIDE + 8 * next_random(t.random, 2);
+    }
+    return P + 8 * next_random(t.random, 2);
+}
+
+// Two of them are next to each other in the last word of the wide place.
+fun any_condition(t: &!Trial) -> usize {
+    if next_random(t.random, 3) == 0 {
+        return FLAGS + next_random(t.random, 2);
+    }
+    return YES + 8 * next_random(t.random, 2);
+}
+
+fun any_width(t: &!Trial) -> usize {
+    match next_random(t.random, 6) {
+        0 -> {
+            return 1;
+        }
+        1 -> {
+            return 2;
+        }
+        2 -> {
+            return 4;
+        }
+        _ -> {
+            return 8;
+        }
+    }
+}
+
+fun op(what: MirOp, dst: usize, width: usize, lhs: usize, rhs: usize) -> MirInst {
+    return MirInst {
+        op = what,
+        bin_op = BinOp.Add,
+        dst_off = dst,
+        dst_width = width,
+        lhs_off = lhs,
+        rhs_off = rhs,
+        imm = 0,
+        callee = 0,
+        args_start = 0,
+        args_len = 0,
+    };
+}
+
+fun with_imm(inst: MirInst, imm: usize) -> MirInst {
+    inst.imm = imm;
+    return inst;
+}
+
+// Signed, narrow or floating-point numbers, for which few rules hold.
+fun make_unusual(t: &!Trial, inst: &!MirInst) {
+    kind := next_random(t.random, 3);
+    if kind == 2 && inst.op != MirOp.CheckedBinary && !(inst.bin_op is Rem | BitAnd | BitOr | Shr) {
+        inst.callee = 2;
+        return;
+    }
+    if kind != 0 {
+        inst.callee = 1;
+    }
+    if kind != 1 {
+        inst.dst_width = any_width(t);
+    }
+}
+
+fun any_operation(t: &!Trial) -> BinOp {
+    match next_random(t.random, 8) {
+        0 -> {
+            return BinOp.Mul;
+        }
+        1 -> {
+            return BinOp.Div;
+        }
+        2 -> {
+            return BinOp.Rem;
+        }
+        3 -> {
+            return BinOp.BitAnd;
+        }
+        4 -> {
+            return BinOp.BitOr;
+        }
+        5 -> {
+            return BinOp.Shr;
+        }
+        6 -> {
+            return BinOp.Sub;
+        }
+        _ -> {
+            return BinOp.Add;
+        }
+    }
+}
+
+fun any_arithmetic(t: &!Trial, what: MirOp, bin_op: BinOp) -> MirInst {
+    inst := op(what, any_result(t), 8, any_word(t), any_word(t));
+    inst.bin_op = bin_op;
+    if next_random(t.random, 3) == 0 {
+        make_unusual(t, &!inst);
+    }
+    // 2 is arithmetic without a check, which may wrap.
+    if inst.callee != 2 && inst.bin_op is Add | Sub && next_random(t.random, 4) == 0 {
+        inst.imm = 2;
+    }
+    return inst;
+}
+
+fun any_comparison(t: &!Trial) -> MirInst {
+    inst := op(MirOp.Cmp, any_condition(t), 8, any_word(t), any_word(t));
+    match next_random(t.random, 6) {
+        0 -> {
+            inst.bin_op = BinOp.Lt;
+        }
+        1 -> {
+            inst.bin_op = BinOp.Le;
+        }
+        2 -> {
+            inst.bin_op = BinOp.Gt;
+        }
+        3 -> {
+            inst.bin_op = BinOp.Ge;
+        }
+        4 -> {
+            inst.bin_op = BinOp.Eq;
+        }
+        _ -> {
+            inst.bin_op = BinOp.Ne;
+        }
+    }
+    if next_random(t.random, 3) == 0 {
+        make_unusual(t, &!inst);
+    }
+    return inst;
+}
+
+fun any_copy(t: &!Trial) -> MirInst {
+    match next_random(t.random, 7) {
+        0 -> {
+            return op(MirOp.Copy, S, mir.slice_width(), T, 0);
+        }
+        1 -> {
+            return op(MirOp.Copy, any_condition(t), 1, any_condition(t), 0);
+        }
+        2 -> {
+            return op(MirOp.Copy, any_pointer(t), 8, any_pointer(t), 0);
+        }
+        3 -> {
+            return op(MirOp.Copy, WIDE + 8 * next_random(t.random, 3), mir.slice_width(), any_slice(t), 0);
+        }
+        4 -> {
+            return op(MirOp.Copy, any_result(t), any_width(t), any_word(t), 0);
+        }
+        _ -> {
+            return op(MirOp.Copy, any_result(t), 8, any_word(t), 0);
+        }
+    }
+}
+
+fun any_constant(t: &!Trial) -> MirInst {
+    if next_random(t.random, 3) == 0 {
+        return with_imm(op(MirOp.StoreConst, any_condition(t), 1, 0, 0), next_random(t.random, 2));
+    }
+    width := any_width(t);
+    if next_random(t.random, 4) == 0 {
+        // Over a condition, which is only the lowest byte of the number.
+        return with_imm(op(MirOp.StoreConst, FLAGS, width, 0, 0), any_value(t) & mem.mask(width));
+    }
+    return with_imm(op(MirOp.StoreConst, any_result(t), width, 0, 0), any_value(t) & mem.mask(width));
+}
+
+fun any_cast(t: &!Trial) -> MirInst {
+    inst := op(MirOp.Cast, any_result(t), any_width(t), any_word(t), any_width(t));
+    match next_random(t.random, 8) {
+        0 | 1 -> {
+            inst.callee = next_random(t.random, 4);
+        }
+        2 -> {
+            // From a floating-point number.
+            inst.callee = 4;
+            inst.rhs_off = 8;
+        }
+        3 -> {
+            // To one.
+            inst.callee = 8;
+            inst.dst_width = 8;
+        }
+        _ -> {}
+    }
+    return inst;
+}
+
+fun any_part(t: &!Trial) -> MirInst {
+    inst := op(MirOp.SubSlice, any_slice(t), 8, any_slice(t), any_word(t));
+    inst.callee = any_word(t);
+    return inst;
+}
+
+fun any_address_of(t: &!Trial) -> MirInst {
+    if t.tables.addressed[WIDE_SLOT] != SlotAddress.Unused && next_random(t.random, 2) == 0 {
+        return op(MirOp.AddrOf, any_pointer(t), 8, WIDE + 8 * next_random(t.random, 5), 0);
+    }
+    return with_imm(op(MirOp.AddrOf, any_pointer(t), 8, SHARED, 0), 1);
+}
+
+fun any_call(t: &!Trial) -> MirInst {
+    inst := op(MirOp.Call, any_result(t), 8 * next_random(t.random, 2), 0, 0);
+    inst.callee = 1 + next_random(t.random, 2);
+    return inst;
+}
+
+fun any_slice_view(t: &!Trial) -> MirInst {
+    if next_random(t.random, 2) == 0 {
+        return with_imm(op(MirOp.BufferAsSlice, T, 16, S, 0), 1);
+    }
+    return op(MirOp.BufferAsSlice, any_slice(t), 16, WIDE, 0);
+}
+
+fun name_of(kind: usize) -> &str {
+    match kind {
+        0 -> {
+            return "sum";
+        }
+        1 -> {
+            return "difference";
+        }
+        2 -> {
+            return "quotient";
+        }
+        3 -> {
+            return "remainder";
+        }
+        4 -> {
+            return "shift";
+        }
+        5 -> {
+            return "bitwise and";
+        }
+        6 -> {
+            return "arithmetic without a rule";
+        }
+        7 -> {
+            return "arithmetic with an optional result";
+        }
+        8 -> {
+            return "constant";
+        }
+        9 -> {
+            return "copy";
+        }
+        10 -> {
+            return "comparison";
+        }
+        11 -> {
+            return "cast";
+        }
+        12 -> {
+            return "not";
+        }
+        13 -> {
+            return "slice length";
+        }
+        14 -> {
+            return "slice of a buffer";
+        }
+        15 -> {
+            return "part of a slice";
+        }
+        16 -> {
+            return "element read";
+        }
+        17 -> {
+            return "element written";
+        }
+        18 -> {
+            return "element address";
+        }
+        19 -> {
+            return "static slice";
+        }
+        20 -> {
+            return "slice of data";
+        }
+        21 -> {
+            return "read through a pointer";
+        }
+        22 -> {
+            return "write through a pointer";
+        }
+        23 -> {
+            return "optional made";
+        }
+        24 -> {
+            return "optional opened";
+        }
+        25 -> {
+            return "none";
+        }
+        26 -> {
+            return "address";
+        }
+        27 -> {
+            return "pointer moved";
+        }
+        28 -> {
+            return "buffer cleared";
+        }
+        _ -> {
+            return "call";
+        }
+    }
+}
+
+fun any_number_op(t: &!Trial, kind: usize) -> MirInst {
+    match kind {
+        0 -> {
+            return any_arithmetic(t, MirOp.Binary, BinOp.Add);
+        }
+        1 -> {
+            return any_arithmetic(t, MirOp.Binary, BinOp.Sub);
+        }
+        2 -> {
+            return any_arithmetic(t, MirOp.Binary, BinOp.Div);
+        }
+        3 -> {
+            return any_arithmetic(t, MirOp.Binary, BinOp.Rem);
+        }
+        4 -> {
+            return any_arithmetic(t, MirOp.Binary, BinOp.Shr);
+        }
+        5 -> {
+            return any_arithmetic(t, MirOp.Binary, BinOp.BitAnd);
+        }
+        6 -> {
+            r := next_random(t.random, 3);
+            if r == 0 {
+                return any_arithmetic(t, MirOp.Binary, BinOp.Mul);
+            }
+            if r == 1 {
+                return any_arithmetic(t, MirOp.Binary, BinOp.Shl);
+            }
+            return any_arithmetic(t, MirOp.Binary, BinOp.BitOr);
+        }
+        _ -> {
+            what := any_operation(t);
+            inst := any_arithmetic(t, MirOp.CheckedBinary, what);
+            inst.dst_off = WIDE;
+            inst.dst_width = 8;
+            return with_imm(inst, 8);
+        }
+    }
+}
+
+fun any_value_op(t: &!Trial, kind: usize) -> MirInst {
+    match kind {
+        8 -> {
+            return any_constant(t);
+        }
+        9 -> {
+            return any_copy(t);
+        }
+        10 -> {
+            return any_comparison(t);
+        }
+        11 -> {
+            return any_cast(t);
+        }
+        12 -> {
+            return op(MirOp.Not, any_condition(t), 1, any_condition(t), 0);
+        }
+        _ -> {
+            return op(MirOp.SliceLen, any_result(t), 8, any_slice(t), 0);
+        }
+    }
+}
+
+fun any_slice_op(t: &!Trial, kind: usize) -> MirInst {
+    match kind {
+        14 -> {
+            return any_slice_view(t);
+        }
+        15 -> {
+            return any_part(t);
+        }
+        16 -> {
+            return op(MirOp.SliceIndex, any_result(t), 8 * next_random(t.random, 2), any_slice(t), any_word(t));
+        }
+        17 -> {
+            inst := op(MirOp.SliceStore, 0, 8, any_slice(t), any_word(t));
+            inst.callee = any_word(t);
+            return inst;
+        }
+        18 -> {
+            return with_imm(op(MirOp.SliceElemAddr, any_pointer(t), 8, any_slice(t), any_word(t)), 8);
+        }
+        19 -> {
+            return with_imm(op(MirOp.StoreStaticSlice, any_slice(t), 16, 0, 0), any_value(t));
+        }
+        _ -> {
+            return with_imm(op(MirOp.StoreSlice, any_slice(t), 16, 0, 0), any_value(t));
+        }
+    }
+}
+
+fun any_place_op(t: &!Trial, kind: usize) -> MirInst {
+    match kind {
+        21 -> {
+            if next_random(t.random, 3) == 0 {
+                return with_imm(op(MirOp.LoadPtr, WIDE, 24, any_pointer(t), 0), 8 * next_random(t.random, 3));
+            }
+            return with_imm(op(MirOp.LoadPtr, any_result(t), 8, any_pointer(t), 0), 8 * next_random(t.random, 3));
+        }
+        22 -> {
+            return with_imm(op(MirOp.StorePtr, any_pointer(t), 8, any_word(t), 0), 8 * next_random(t.random, 3));
+        }
+        23 -> {
+            if next_random(t.random, 2) == 0 {
+                return with_imm(op(MirOp.WrapSome, WIDE, 24, any_slice(t), 0), 8);
+            }
+            return with_imm(op(MirOp.WrapSome, WIDE, 8, any_word(t), 0), 8 * next_random(t.random, 2));
+        }
+        24 -> {
+            if next_random(t.random, 3) == 0 {
+                return with_imm(op(MirOp.UnwrapSome, any_slice(t), 24, WIDE, 0), 8 * next_random(t.random, 3));
+            }
+            return with_imm(
+                op(MirOp.UnwrapSome, WORDS + 8 * next_random(t.random, 8), 8, WIDE, 0),
+                8 * next_random(t.random, 2)
+            );
+        }
+        25 -> {
+            return op(MirOp.StoreNone, WIDE, 40, 0, 0);
+        }
+        26 -> {
+            return any_address_of(t);
+        }
+        27 -> {
+            return with_imm(op(MirOp.PtrOffset, any_pointer(t), 8, any_pointer(t), 0), 8 * next_random(t.random, 3));
+        }
+        28 -> {
+            return op(MirOp.BufClear, 0, 0, any_pointer(t), 0);
+        }
+        _ -> {
+            return any_call(t);
+        }
+    }
+}
+
+fun any_instruction(t: &!Trial, kind: usize) -> MirInst {
+    if kind < 8 {
+        return any_number_op(t, kind);
+    }
+    if kind < 14 {
+        return any_value_op(t, kind);
+    }
+    if kind < 21 {
+        return any_slice_op(t, kind);
+    }
+    return any_place_op(t, kind);
+}
+
+// Whether a program could have this instruction here: no pointer leads outside of
+// a place, and nothing writes through one that is only for reading.
+fun is_possible(t: &Trial, inst: MirInst) -> bool {
+    f := frame();
+    if inst.op == MirOp.LoadPtr {
+        return can_reach(t, past(mem.load(t.m, f + inst.lhs_off, 8), inst.imm), inst.dst_width);
+    }
+    if inst.op == MirOp.PtrOffset {
+        return can_reach(t, past(mem.load(t.m, f + inst.lhs_off, 8), inst.imm), 8);
+    }
+    if inst.op == MirOp.WrapSome {
+        // An optional is always made in a new place.
+        return inst.lhs_off < WIDE || inst.lhs_off >= WORDS;
+    }
+    at: usize = 0;
+    if inst.op == MirOp.StorePtr {
+        at = past(mem.load(t.m, f + inst.dst_off, 8), inst.imm);
+    } else if inst.op == MirOp.BufClear {
+        at = past(mem.load(t.m, f + inst.lhs_off, 8), 8);
+    } else {
+        return true;
+    }
+    is_wide := at < f + SHARED;
+    return can_reach(t, at, 8) && (!is_wide || t.tables.addressed[WIDE_SLOT] == SlotAddress.Written);
+}
+
+// Any function may be called, so anything it can reach may change.
+fun run_call(t: &!Trial, inst: MirInst) {
+    if inst.callee == 1 {
+        for i in 0..DATA_WORDS {
+            value := any_value(t);
+            mem.store(t.m, data() + 8 * i, 8, value);
+        }
+        shared := any_value(t);
+        mem.store(t.m, frame() + SHARED, 8, shared);
+        if t.tables.addressed[WIDE_SLOT] == SlotAddress.Written {
+            for i in 0..5 {
+                value := any_value(t);
+                mem.store(t.m, frame() + WIDE + 8 * i, 8, value);
+            }
+        }
+    }
+    if inst.dst_width != 0 {
+        value := any_value(t);
+        mem.store(t.m, frame() + inst.dst_off, 8, value);
+    }
+}
+
+// These operations normally run inside the interpreter loop. Arithmetic is checked.
+fun run_simple(t: &!Trial, inst: MirInst) -> bool {
+    f := frame();
+    if inst.op == MirOp.AddrOf {
+        mem.store(t.m, f + inst.dst_off, 8, f + inst.lhs_off);
+        return true;
+    }
+    if inst.op == MirOp.PtrOffset {
+        at := mem.load(t.m, f + inst.lhs_off, 8) + inst.imm;
+        mem.store(t.m, f + inst.dst_off, 8, at);
+        return true;
+    }
+    if inst.op == MirOp.SliceLen {
+        len := mem.load(t.m, f + inst.lhs_off + mir.slice_len_offset(), 8);
+        mem.store(t.m, f + inst.dst_off, 8, len);
+        return true;
+    }
+    if inst.op == MirOp.Binary && inst.imm == 2 {
+        a := mem.load(t.m, f + inst.lhs_off, inst.dst_width);
+        b := mem.load(t.m, f + inst.rhs_off, inst.dst_width);
+        if inst.bin_op == BinOp.Sub {
+            b = num.wrapping_sub(0, b);
+        }
+        sum := num.wrapping_add(a, b);
+        mem.store(t.m, f + inst.dst_off, inst.dst_width, sum);
+        return true;
+    }
+    return false;
+}
+
+// Returns whether the instruction completed.
+fun run(t: &!Trial, inst: MirInst) -> bool {
+    if inst.op == MirOp.Call {
+        run_call(t, inst);
+        return true;
+    }
+    if run_simple(t, inst) {
+        return true;
+    }
+    if problem := slow.step(t.m, t.program, t.names, inst, frame(), 0) {
+        expect(problem.why == Why.Panics, "the interpreter can't run it");
+        return false;
+    }
+    return true;
+}
+
+fun word_at(t: &Trial, at: usize, is_old: bool) -> usize {
+    if !is_old {
+        return mem.load(t.m, at, 8);
+    }
+    if at >= data() {
+        return t.old[FRAME / 8 + (at - data()) / 8];
+    }
+    return t.old[(at - frame()) / 8];
+}
+
+fun value_of(t: &Trial, term: BoundTerm, is_old: bool) -> ?usize {
+    match term.kind {
+        Zero -> {
+            return 0;
+        }
+        Max -> {
+            return 0xffffffffffffffff;
+        }
+        Word -> {
+            return word_at(t, frame() + term.off, is_old);
+        }
+        Mem -> {
+            at := past(word_at(t, frame() + term.off, is_old), term.disp);
+            if !can_reach(t, at, 8) {
+                return none;
+            }
+            return word_at(t, at, is_old);
+        }
+        Unused -> {
+            return none;
+        }
+        Shr -> {
+            return word_at(t, frame() + term.off, is_old) >> term.disp;
+        }
+    }
+}
+
+// `a + c <= b`, without a limit on the numbers.
+fun is_at_most(a: usize, c: usize, b: usize) -> bool {
+    if c >= bound.bias() {
+        more := c - bound.bias();
+        return b >= more && a <= b - more;
+    }
+    return a <= b || a - b <= bound.bias() - c;
+}
+
+fun holds(t: &Trial, g: Bound, is_old: bool) -> ?bool {
+    a := value_of(t, g.a, is_old)?;
+    b := value_of(t, g.b, is_old)?;
+    return is_at_most(a, g.c, b);
+}
+
+fun any_term(t: &!Trial) -> BoundTerm {
+    match next_random(t.random, 13) {
+        0 -> {
+            return bound.zero();
+        }
+        1 -> {
+            return bound.largest();
+        }
+        2 | 3 | 4 -> {
+            term := bound.word(any_pointer(t));
+            term.kind = BoundTermKind.Mem;
+            term.disp = 8 * next_random(t.random, 5);
+            return term;
+        }
+        5 -> {
+            return bound.word(any_pointer(t));
+        }
+        6 -> {
+            return bound.shr(any_word(t), 1 + next_random(t.random, 6));
+        }
+        _ -> {
+            return bound.word(any_word(t));
+        }
+    }
+}
+
+// The word that `inst` wrote, half of the time.
+fun result_term(t: &!Trial, inst: MirInst) -> BoundTerm {
+    if next_random(t.random, 2) == 0 || inst.op is SliceStore | StorePtr | BufClear {
+        return any_term(t);
+    }
+    if inst.op is AddrOf | SliceElemAddr | PtrOffset || inst.dst_off == P || inst.dst_off == Q {
+        term := bound.word(inst.dst_off);
+        if inst.dst_off <= WIDE + 8 && next_random(t.random, 3) == 0 {
+            // The pointer next to it, which stays as it was.
+            term.off = 2 * WIDE + 8 - inst.dst_off;
+        }
+        term.kind = BoundTermKind.Mem;
+        term.disp = 8 * next_random(t.random, 3);
+        return term;
+    }
+    if inst.dst_off < WIDE {
+        // Most rules are about the length, which is the last word.
+        return bound.word(inst.dst_off + mir.slice_len_offset() - 8 * (next_random(t.random, 6) / 4));
+    }
+    if inst.dst_off == WIDE {
+        return bound.word(WIDE + 8 * next_random(t.random, 5));
+    }
+    if inst.dst_off >= YES {
+        return any_term(t);
+    }
+    return bound.word(inst.dst_off);
+}
+
+// A bound after the instruction that is just true, or false by one.
+fun any_bound(t: &!Trial, inst: MirInst, is_fact: bool) -> ?Bound {
+    a := result_term(t, inst);
+    b := result_term(t, inst);
+    x := value_of(t, a, false)?;
+    y := value_of(t, b, false)?;
+    c := bound.bias();
+    near: usize = 1 << 50;
+    if y >= x && y - x < near {
+        c = c + (y - x);
+    } else if x > y && x - y < near {
+        c = c - (x - y);
+    }
+    if !is_fact && next_random(t.random, 2) == 0 {
+        c = c + 1;
+    }
+    g := bound.le(a, c, b);
+    if is_fact && !holds(t, g, false)? {
+        return none;
+    }
+    return g;
+}
+
+fun any_state(t: &!Trial, inst: MirInst) -> ?GoalState {
+    s := bound.start(any_bound(t, inst, false)?);
+    for _i in 0..next_random(t.random, bound.fact_count() + 1) {
+        if f := any_bound(t, inst, true) {
+            s = bound.with_fact(s, f);
+        }
+    }
+    if next_random(t.random, 2) == 0 {
+        off := any_condition(t);
+        if (inst.dst_width == 1 || inst.dst_off == FLAGS || inst.op == MirOp.Cmp) && next_random(t.random, 2) == 0 {
+            off = inst.dst_off;
+        }
+        return bound.with_condition(s, off, mem.load(t.m, frame() + off, 1) != 0);
+    }
+    return s;
+}
+
+fun expect(ok: bool, what: &str) {
+    if !ok {
+        io.println(what)!;
+        @panic("a rule is wrong");
+    }
+}
+
+fun was_true(t: &Trial, f: Bound) -> bool {
+    if !bound.is_live(f) {
+        return true;
+    }
+    if known := holds(t, f, true) {
+        return known;
+    }
+    return false;
+}
+
+// `before` is what a rule says must hold before the instruction, for `after`.
+fun is_right(t: &Trial, before: GoalState, after: GoalState) -> bool {
+    if !was_true(t, before.f0) || !was_true(t, before.f1) || !was_true(t, before.f2) {
+        return false;
+    }
+    if before.flagged {
+        shift := (before.flag_off % 8) * 8;
+        byte := (word_at(t, frame() + before.flag_off, true) >> shift) & 255;
+        if (byte != 0) != before.flag_true {
+            return false;
+        }
+    }
+    enough := holds(t, before.goal, true) or {
+        return false;
+    };
+    result := holds(t, after.goal, false) or {
+        return false;
+    };
+    return !enough || result;
+}
+
+fun is_same(x: Bound, y: Bound) -> bool {
+    return bound.same(x.a, y.a) && x.c == y.c && bound.same(x.b, y.b);
+}
+
+fun is_new_fact(f: Bound, s: GoalState) -> bool {
+    return bound.is_live(f) && !is_same(f, s.f0) && !is_same(f, s.f1) && !is_same(f, s.f2);
+}
+
+// Whether `before` has more than `idle`, which the same rules say about an
+// instruction that does nothing.
+fun says_more(before: GoalState, idle: GoalState) -> bool {
+    if !is_same(before.goal, idle.goal) {
+        return true;
+    }
+    if before.flagged && (before.flag_off != idle.flag_off || before.flag_true != idle.flag_true) {
+        return true;
+    }
+    return is_new_fact(before.f0, idle) || is_new_fact(before.f1, idle) || is_new_fact(before.f2, idle);
+}
+
+// Instructions about whose result nothing is known.
+fun only_leaves_alone(kind: usize) -> bool {
+    return kind is 6 | 7 | 22 | 25 | 28 | 29;
+}
+
+fun does_nothing() -> MirInst {
+    return op(MirOp.CheckEmpty, 0, 0, 0, 0);
+}
+
+fun search_says_more(t: &Trial, before: GoalState, s: GoalState) -> bool {
+    pt := ptables.view(&t.tables);
+    match rules.step_back(&pt, 0, does_nothing(), s) {
+        Goal(idle) -> {
+            return says_more(before, idle);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun checker_says_more(t: &Trial, before: GoalState, s: GoalState) -> bool {
+    pt := ptables.view(&t.tables);
+    match check.over_instruction(&pt, 0, does_nothing(), s) {
+        Before(idle) -> {
+            return says_more(before, idle);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Returns whether the search's rules used what this instruction does.
+fun try_search(t: &Trial, inst: MirInst, s: GoalState, kind: usize) -> bool {
+    pt := ptables.view(&t.tables);
+    match rules.step_back(&pt, 0, inst, s) {
+        Goal(before) -> {
+            expect(is_right(t, before, s), name_of(kind));
+            return only_leaves_alone(kind) || search_says_more(t, before, s);
+        }
+        Impossible -> {
+            expect(false, name_of(kind));
+            return true;
+        }
+        Unknown -> {
+            return false;
+        }
+    }
+}
+
+fun try_checker(t: &Trial, inst: MirInst, s: GoalState, kind: usize) -> bool {
+    pt := ptables.view(&t.tables);
+    match check.over_instruction(&pt, 0, inst, s) {
+        Before(before) -> {
+            expect(is_right(t, before, s), name_of(kind));
+            return only_leaves_alone(kind) || checker_says_more(t, before, s);
+        }
+        Never -> {
+            expect(false, name_of(kind));
+            return true;
+        }
+        Unknown -> {
+            return false;
+        }
+    }
+}
+
+// Makes the numbers that `inst` compares differ by at most one, where a rule for
+// the wrong comparison shows.
+fun bring_closer(t: &!Trial, inst: MirInst) {
+    if inst.op != MirOp.Cmp || inst.rhs_off < WORDS || inst.rhs_off >= SMALL || next_random(t.random, 2) == 0 {
+        return;
+    }
+    left := mem.load(t.m, frame() + inst.lhs_off, 8);
+    more := next_random(t.random, 3);
+    near := num.wrapping_sub[usize](num.wrapping_add[usize](left, more), 1);
+    mem.store(t.m, frame() + inst.rhs_off, 8, near);
+}
+
+// Check a proposed range split against the actual pre- and post-state,
+// including overlapping destinations and values close to overflow.
+fun try_split(t: &Trial, inst: MirInst, g: Bound) {
+    if limit := search_rules.operand_limit(inst, g) {
+        expect(arithmetic.bounded_result(inst, g, limit, limit), "invalid range split");
+        left := word_at(t, frame() + inst.lhs_off, true);
+        right := word_at(t, frame() + inst.rhs_off, true);
+        result := holds(t, g, false) or false;
+        if left <= limit && right <= limit {
+            expect(result, "range split contradicts result");
+        }
+        expect(arithmetic.bounded_result(inst, g, left, right) == result, "checker range mismatch");
+    }
+}
+
+// Counts how often each set of rules used what the instruction does.
+fun try_one(t: &!Trial, kind: usize, search: &!Slice[usize], checker: &!Slice[usize]) {
+    fill(t);
+    inst := any_instruction(t, kind);
+    bring_closer(t, inst);
+    if !is_possible(t, inst) {
+        return;
+    }
+    keep_old(t);
+    if !run(t, inst) {
+        return;
+    }
+    if inst.op == MirOp.Binary && inst.bin_op is Add | Mul {
+        dst := bound.word(inst.dst_off);
+        try_split(t, inst, bound.le(dst, bound.bias() - 255, bound.zero()));
+        try_split(t, inst, bound.le(dst, bound.bias() + 1, bound.largest()));
+    }
+    for _i in 0..STATES {
+        if s := any_state(t, inst) {
+            if try_search(t, inst, s, kind) {
+                search[kind] = search[kind] + 1;
+            }
+            if try_checker(t, inst, s, kind) {
+                checker[kind] = checker[kind] + 1;
+            }
+        }
+    }
+}
+
+fun set_slot(slots: &!Slice[SlotCell], i: usize, off: u32, width: u32) {
+    slots[i].offset = off;
+    slots[i].width = width;
+    slots[i].ty_kind = TypeKind.Usize;
+}
+
+fun build_slots(slots: &!Slice[SlotCell]) {
+    set_slot(slots, 0, 0, 24);
+    set_slot(slots, 1, 24, 24);
+    set_slot(slots, WIDE_SLOT, 48, 40);
+    off: u32 = 88;
+    for i in 3..SLOTS {
+        set_slot(slots, i, off, 8);
+        off = off + 8;
+    }
+    slots[SLOTS - 2].width = 1;
+    slots[SLOTS - 1].width = 1;
+}
+
+fun set_slot_count(funs: &!Slice[MirFun]) {
+    funs[0].slots_len = SLOTS;
+}
+
+fun try_all(t: &!Trial, first: usize, end: usize) {
+    search := vec.alloc[usize](KINDS)!;
+    checker := vec.alloc[usize](KINDS)!;
+    for kind in first..end {
+        for _i in 0..TRIALS {
+            try_one(t, kind, &!search, &!checker);
+        }
+        expect(search[kind] > 200 && checker[kind] > 200, name_of(kind));
+        io.print("agrees: ")!;
+        io.println(name_of(kind))!;
+    }
+}
+
+fun with_program(m: &!Mem, names: &Tables, first: usize, end: usize) {
+    funs := vec.alloc[MirFun](3)!;
+    set_slot_count(&!funs);
+    slots := vec.alloc[SlotCell](SLOTS)!;
+    build_slots(&!slots);
+    layouts := vec.alloc[MirOptLayout](1)!;
+    no_shapes := shapes.none_shown();
+    no_flags := vec.new[bool]();
+    no_words := vec.new[usize]();
+    no_blobs := vec.new[StaticBlob]();
+    no_relocs := vec.new[StaticReloc]();
+    no_places := vec.new[MirPlace]();
+    no_insts := vec.new[MirCell]();
+    no_spans := vec.new[Span]();
+    names_table := vec.alloc[Span](funs.len)!;
+    views := view.program(&no_insts, &no_spans, &funs, &names_table)!;
+    program := Program {
+        audited = &no_flags,
+        live = &no_words,
+        opt_layouts = &layouts,
+        rodata = b"",
+        asm_text = b"",
+        static_bytes = b"",
+        static_blobs = &no_blobs,
+        static_relocs = &no_relocs,
+        functions = views.functions,
+        params = &no_places,
+        code = views.code,
+        call_args = &no_places,
+        slots = &slots,
+        entry = 0,
+        shapes = &no_shapes,
+    };
+    writes := vec.alloc[bool](3)!;
+    writes[1] = true;
+    addressed := vec.alloc[SlotAddress](SLOTS)!;
+    constants := vec.alloc[usize](SLOTS)!;
+    head := vec.new[u32]();
+    next := vec.new[u32]();
+    old := vec.alloc[usize](FRAME / 8 + DATA_WORDS)!;
+    random: usize = 88172645463325252;
+    t := Trial {
+        m,
+        old = &!old,
+        tables = ProofTablesBuilder {
+            funs = &funs,
+            slots = &slots,
+            params = program.params,
+            insts = program.code.insts,
+            jump_head = &!head,
+            jump_next = &!next,
+            writes_memory = &!writes,
+            addressed = &!addressed,
+            constants = &!constants,
+        },
+        program = &program,
+        names,
+        random = &!random,
+    };
+    try_all(&!t, first, end);
+}
+
+fun with_memory(names: &Tables, first: usize, end: usize) {
+    bufs := vec.new[VecBuffer[usize]]()<heap>;
+    arenas := vec.new[VecBuffer[usize]]()<heap>;
+    free := vec.new[VecBuffer[usize]]()<heap>;
+    idle := vec.new[usize]()<heap>;
+    kinds := vec.new[usize]()<heap>;
+    live := vec.new[usize]()<heap>;
+    charges := vec.new[usize]()<heap>;
+    blocks := Heap {
+        charges = &!charges,
+        charged = 0,
+        budget = none,
+        track_chunks = false,
+        kinds = &!kinds,
+        live = &!live,
+        free = &!free,
+        arenas = &!arenas,
+        idle = &!idle,
+        used = 0,
+        peak = 0,
+        limit = 0,
+        refused = 0,
+    };
+    given := vec.new[u8]()<heap>;
+    out := vec.new[u8]()<heap>;
+    err := vec.new[u8]()<heap>;
+    answer := vec.new[u8]()<heap>;
+    opened := vec.new[usize]()<heap>;
+    listings := vec.new[VecBuffer[u8]]()<heap>;
+    next_entry := vec.new[usize]()<heap>;
+    children := runtime.children();
+    world := World {
+        children = &!children,
+        sandbox = true,
+        grants = settings.no_grants(),
+        first_argument = 0,
+        input = &!given,
+        read = 0,
+        waiting = false,
+        broken = false,
+        out = &!out,
+        err = &!err,
+        answer = &!answer,
+        room = 0,
+        full = false,
+        files = &!opened,
+        listings = &!listings,
+        next_entry = &!next_entry,
+        steps = 0,
+        trapped = false,
+        simd_tier = 0,
+        tensor_used = false,
+        random_bytes = 0,
+        random_word = 0,
+        end = End.Panicked,
+    };
+    m := Mem {
+        own = mem.main_stack(),
+        bufs = &!bufs,
+        heap = &!blocks,
+        world = &!world,
+    };
+    for i in 0..DATA + 1 {
+        id := mem.add_buffer(&!m, FRAME / 8) or 0;
+        expect(id == i, "memory");
+    }
+    with_program(&!m, names, first, end);
+}
+
+fun try_kinds(first: usize, end: usize) {
+    names := tables.names();
+    limits := tables.limits();
+    all := Tables {
+        keywords = static_tables.keywords(),
+        builtins = static_tables.builtins(),
+        keyword_index = static_tables.keyword_index(),
+        builtin_index = static_tables.builtin_index(),
+        prims = static_tables.prims(),
+        errors = static_tables.errors(),
+        panics = static_tables.panics(),
+        commands = static_tables.commands(),
+        flags = static_tables.flags(),
+        search = static_tables.search(),
+        names = &names,
+        limits = &limits,
+    };
+    with_memory(&all, first, end);
+}
+
+pub fun numbers() {
+    try_kinds(0, 8);
+}
+
+pub fun values() {
+    try_kinds(8, 14);
+}
+
+pub fun slices() {
+    try_kinds(14, 21);
+}
+
+pub fun places() {
+    try_kinds(21, KINDS);
+}

@@ -1,0 +1,538 @@
+import avail "check/availability"
+import checkcache "check/cache"
+// Ownership moves and consuming unpack.
+import asttype "syntax/asttype"
+import chunked "std/chunked"
+import bytes "std/bytes"
+import ctype "check/properties"
+import diag "diagnostics/diagnostic"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import checkdiag "check/diagnostics"
+import checkemit "check/emit"
+import mir "mir"
+import vec "std/vec"
+import panics "mir/panics"
+
+pub fun set_drop_flag(c: &!Checker, flag: MirPlace, live: bool) {
+    value: usize = 0;
+    if live {
+        value = 1;
+    }
+    inst := checkslots.bare_inst(MirOp.StoreConst, value, mir.drop_flag_write());
+    inst.dst_off = flag.offset;
+    inst.dst_width = flag.width;
+    _store := checkslots.emit_inst(c, inst);
+}
+
+// Records a move of local `idx` at `span`.
+pub fun mark_moved(c: &!Checker, idx: usize, span: Span) {
+    slot := c.locals[idx];
+    saved_span := c.cur_span;
+    c.cur_span = span;
+    if flag := slot.drop_flag {
+        set_drop_flag(c, flag, false);
+    }
+    fact := checkslots.bare_inst(MirOp.BorrowMove, 0, 0);
+    fact.lhs_off = slot.place.offset;
+    _move := checkslots.emit_inst(c, fact);
+    c.cur_span = saved_span;
+    slot.avail = avail.MOVED;
+    slot.moved_at = span;
+    slot.is_arena = false;
+    slot.fallback_linear = none;
+    c.locals[idx] = slot;
+}
+
+pub fun emit_drop(c: &!Checker, cleanup: DropCleanup) {
+    if c.no_emit {
+        if binding := cleanup.binding {
+            mark_moved(c, binding, cleanup.span);
+        }
+        return;
+    }
+    saved_span := c.cur_span;
+    c.cur_span = cleanup.span;
+    guard: ?usize = none;
+    if flag := cleanup.flag {
+        branch := checkslots.dst_inst(MirOp.BranchFalse, 0, 0, flag.offset);
+        guard = checkslots.emit_inst(c, branch);
+    }
+    if binding := cleanup.binding {
+        mark_moved(c, binding, cleanup.span);
+    } else {
+        if flag := cleanup.flag {
+            set_drop_flag(c, flag, false);
+        }
+        fact := checkslots.bare_inst(MirOp.BorrowMove, 0, 0);
+        fact.lhs_off = cleanup.place.offset;
+        _move := checkslots.emit_inst(c, fact);
+    }
+    args := c.out_call_args.len;
+    checkslots.grow_push[MirPlace](c, c.out_call_args, cleanup.place);
+    checkslots.grow_push[MirPlace](c, c.out_call_args, cleanup.arena);
+    inst := checkslots.bare_inst(MirOp.Call, mir.call_scope_kind(cleanup.on_heap), cleanup.target);
+    inst.args_start = args;
+    inst.args_len = 2;
+    _call := checkslots.emit_inst(c, inst);
+    if !c.alloc_failed {
+        if skip := guard {
+            checkemit.patch_target(c, skip, mir.unpack(c.fn_insts[skip]));
+        }
+    }
+    c.cur_span = saved_span;
+}
+
+pub fun check_consumed(c: &!Checker, first: usize, exit: ?Span) -> void ! Fail {
+    for i in first..c.local_count {
+        slot := checkcache.at[LocalSlot](c.locals, i);
+        if !slot.is_arena && avail.is_live(slot) && ctype.is_linear(c, slot.ty) {
+            d := diag.named(DiagCode.Unconsumed, slot.name);
+            if at := exit {
+                return diag.fail(c.pending, diag.with_sec(d, at));
+            }
+            return diag.fail(c.pending, d);
+        }
+    }
+}
+
+pub fun emit_borrow_move(c: &!Checker, offset: usize, span: Span) {
+    saved := c.cur_span;
+    c.cur_span = span;
+    fact := checkslots.bare_inst(MirOp.BorrowMove, 0, 0);
+    fact.lhs_off = offset;
+    _move := checkslots.emit_inst(c, fact);
+    c.cur_span = saved;
+}
+
+pub fun restore_cleanup(c: &!Checker, base: usize, top: usize) {
+    c.defer_count = base;
+    c.unwind_top = top;
+}
+
+// Records a move of one field `fi` out of struct local `idx` at `span`.
+// Marks the whole local moved once all its linear fields have been moved.
+pub fun mark_field_moved(c: &!Checker, idx: usize, fi: usize, span: Span) {
+    slot := c.locals[idx];
+    saved_span := c.cur_span;
+    c.cur_span = span;
+    fact := checkslots.bare_inst(MirOp.BorrowMove, 0, 0);
+    fact.lhs_off = slot.place.offset;
+    _move := checkslots.emit_inst(c, fact);
+    c.cur_span = saved_span;
+    one: usize = 1;
+    nf := slot.moved_fields | (one << fi);
+    lmask := ctype.linear_field_mask(c, slot.ty);
+    all_done := lmask != 0 && (nf & lmask) == lmask;
+    now_moved := !avail.is_live(&slot) || all_done;
+    if now_moved {
+        nf = 0;
+        if flag := slot.drop_flag {
+            set_drop_flag(c, flag, false);
+        }
+        slot.avail = avail.MOVED;
+    }
+    slot.moved_fields = nf;
+    slot.moved_at = span;
+    slot.is_arena = false;
+    slot.fallback_linear = none;
+    c.locals[idx] = slot;
+}
+
+fun unpack_binding(c: &!Checker, owner: LocalSlot, field: FieldInit, def: StructFieldDef) -> void ! Fail {
+    match chunked.at[Expr](c.exprs, field.value) {
+        Var(name) -> {
+            if existing := checklookup.find_local(c, name) {
+                return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, name, c.locals[existing].name));
+            }
+            dst := checkslots.alloc_slot(c, def.ty);
+            src := MirPlace {
+                offset = owner.place.offset + def.offset,
+                width = dst.width,
+                is_ptr = dst.is_ptr,
+            };
+            c.cur_span = name;
+            if src.width > 0 {
+                _copy := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Copy, dst.offset, src.width, src.offset));
+            }
+            checklookup.push_local(c, avail.live_slot(name, def.ty, dst));
+        }
+        NoneVal(span) -> {
+            if ctype.is_linear(c, def.ty) {
+                return diag.fail(c.pending, checkdiag.typed(c, DiagCode.UnpackLinearHole, span, def.ty));
+            }
+        }
+        _ -> {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        }
+    }
+}
+
+fun unpack_field_index(c: &!Checker, stmt: UnpackStmt, owner: TypeId, field: FieldInit, position: usize) -> usize ! Fail {
+    if field.name.end == 0 {
+        if position < c.struct_defs[owner.id].fields_len {
+            return position;
+        }
+        return diag.fail(c.pending, diag.at(DiagCode.UnpackOrder, stmt.type_name));
+    }
+    name := checkslots.span_text(c, field.name);
+    index := checklookup.find_field(c, owner.id, name) or {
+        return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.UnknownField, field.name, owner));
+    };
+    if stmt.positional && index != position {
+        return diag.fail(c.pending, diag.at(DiagCode.UnpackOrder, field.name));
+    }
+    return index;
+}
+
+pub fun unpack_stmt(c: &!Checker, stmt: UnpackStmt) -> void ! Fail {
+    idx := checklookup.find_local(c, stmt.owner) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, stmt.owner));
+    };
+    owner := c.locals[idx];
+    avail.check_whole_value(c, &owner, stmt.owner)?;
+    if owner.ty.kind != TypeKind.Struct {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.UnpackOwner, stmt.owner, owner.ty));
+    }
+    def := c.struct_defs[owner.ty.id];
+    if def.bit_word is Some {
+        return diag.fail(c.pending, diag.at(DiagCode.BitOperation, stmt.type_name));
+    }
+    if !bytes.same[u8](checkslots.span_text(c, stmt.type_name), checkslots.span_text(c, def.name)) {
+        return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.UnpackType, stmt.type_name, owner.ty));
+    }
+    if c.struct_decls[def.decl].module_id != c.current_mod {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.UnpackModule, stmt.owner, owner.ty));
+    }
+    seen := vec.alloc[usize](def.fields_len) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    for j in 0..stmt.fields_len {
+        field := c.field_inits[stmt.fields_start + j];
+        fi := unpack_field_index(c, stmt, owner.ty, field, j)?;
+        if seen[fi] != 0 {
+            first := c.field_inits[stmt.fields_start + seen[fi] - 1];
+            return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateFieldInit, field.name, first.name));
+        }
+        seen[fi] = j + 1;
+    }
+    for i in 0..def.fields_len {
+        if seen[i] == 0 {
+            missing := c.struct_fdefs[def.fields_start + i].name;
+            return diag.fail(c.pending, checkdiag.pair(DiagCode.UnpackMissing, stmt.owner, def.name, missing));
+        }
+        field := c.field_inits[stmt.fields_start + seen[i] - 1];
+        unpack_binding(c, owner, field, c.struct_fdefs[def.fields_start + i])?;
+    }
+    mark_moved(c, idx, stmt.owner);
+}
+
+// Move state across branches: each branch starts from the state before it,
+// a branch that diverges leaves no trace, and fall-through branches join
+// (a value is moved if any fall-through path moved it).
+pub fun snapshot_moves(c: &!Checker, out: &!VecBuffer[LocalSlot]) {
+    for i in 0..c.local_count {
+        vec.push[LocalSlot](out, c.locals[i]) or (err) {
+            c.alloc_failed = true;
+            return;
+        };
+    }
+}
+
+pub fun restore_moves(c: &!Checker, saved: &Slice[LocalSlot]) {
+    for i in 0..saved.len {
+        c.locals[i] = saved[i];
+    }
+}
+
+// Ends one branch and returns whether any branch so far falls through.
+// Branches that fall through must agree on which owned locals they moved:
+// one moved on some paths only is dropped on the others.
+pub fun push_moves(c: &!Checker) -> usize {
+    base := c.move_stack.len;
+    for i in 0..c.local_count {
+        vec.push[LocalSlot](c.move_stack, c.locals[i]) or (_err) {
+            c.alloc_failed = true;
+            return base;
+        };
+    }
+    return base;
+}
+
+pub fun restore_moves_at(c: &!Checker, base: usize, count: usize) {
+    for i in 0..count {
+        c.locals[i] = c.move_stack[base + i];
+    }
+}
+
+pub fun pop_moves(c: &!Checker, base: usize) {
+    vec.truncate[LocalSlot](c.move_stack, base);
+}
+
+pub fun end_branch_at(c: &!Checker, base: usize, count: usize, fell: bool, returned: bool) -> bool ! Fail {
+    if returned {
+        return fell;
+    }
+    if !fell {
+        for i in 0..count {
+            vec.push[LocalSlot](c.move_stack, c.locals[i]) or (_err) {
+                c.alloc_failed = true;
+                return true;
+            };
+        }
+        return true;
+    }
+    for i in 0..count {
+        a := checkcache.at[LocalSlot](c.move_stack, base + i);
+        c.move_stack[base + i] = avail.join_slot(c, a, checkcache.at[LocalSlot](c.locals, i))?;
+    }
+    return true;
+}
+
+pub fun end_branch(c: &!Checker, joined: &!VecBuffer[LocalSlot], fell: bool, returned: bool) -> bool ! Fail {
+    if returned {
+        return fell;
+    }
+    if !fell {
+        snapshot_moves(c, joined);
+        return true;
+    }
+    for i in 0..joined.len {
+        a := checkcache.at[LocalSlot](joined, i);
+        joined[i] = avail.join_slot(c, a, checkcache.at[LocalSlot](c.locals, i))?;
+    }
+    return true;
+}
+
+// The current move state must match `other` for the owned locals both
+// know about.
+pub fun check_same_moves(c: &!Checker, other: &Slice[LocalSlot]) -> void ! Fail {
+    for i in 0..other.len {
+        _joined := avail.join_slot(c, &other[i], checkcache.at[LocalSlot](c.locals, i))?;
+    }
+}
+
+pub fun standard_drop_trait(c: &Checker) -> ?usize {
+    if c.cache.traits_cached {
+        return c.cache.drop_trait;
+    }
+    for i in 0..c.traits.trait_decls.len {
+        decl := c.traits.trait_decls[i];
+        if bytes.same[u8](checkslots.span_text(c, decl.name), c.t.names.drop_trait) && checklookup.module_has_path(
+            c,
+            decl.module_id,
+            c.t.names.mem_module
+        ) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun standard_iter_trait(c: &Checker) -> ?usize {
+    if c.cache.traits_cached {
+        return c.cache.iter_trait;
+    }
+    for i in 0..c.traits.trait_decls.len {
+        decl := c.traits.trait_decls[i];
+        if bytes.same[u8](checkslots.span_text(c, decl.name), c.t.names.iter_trait) && checklookup.module_has_path(
+            c,
+            decl.module_id,
+            c.t.names.iter_module
+        ) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun standard_iterable_trait(c: &Checker) -> ?usize {
+    if c.cache.traits_cached {
+        return c.cache.iterable_trait;
+    }
+    for i in 0..c.traits.trait_decls.len {
+        decl := c.traits.trait_decls[i];
+        if bytes.same[u8](checkslots.span_text(c, decl.name), c.t.names.iterable_trait) && checklookup.module_has_path(
+            c,
+            decl.module_id,
+            c.t.names.iter_module
+        ) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun is_drop_method(c: &!Checker, trait_id: usize, member: Span) -> bool {
+    if !bytes.same[u8](checkslots.span_text(c, member), c.t.names.drop_method) {
+        return false;
+    }
+    standard := standard_drop_trait(c) or {
+        return false;
+    };
+    return trait_id == standard;
+}
+
+pub fun impl_signature_mismatch(c: &!Checker, trait_name: Span, member: Span) -> Diagnostic {
+    if trait_id := checklookup.find_trait(c, checkslots.span_text(c, trait_name)) {
+        if is_drop_method(c, trait_id, member) {
+            return diag.at(DiagCode.InvalidDrop, member);
+        }
+    }
+    return checkdiag.pair(DiagCode.TraitSigMismatch, member, member, trait_name);
+}
+
+pub fun is_copy_bound(c: &!Checker, name: Span) -> bool {
+    return bytes.same[u8](checkslots.span_text(c, name), c.t.names.copy_bound);
+}
+
+pub fun forbid_copy_declaration(c: &!Checker, name: Span) -> void ! Fail {
+    if is_copy_bound(c, name) {
+        return diag.fail(c.pending, diag.at(DiagCode.DeclaredCopy, name));
+    }
+}
+
+pub fun is_invalid_impl_target(c: &!Checker, imp: ImplDecl) -> bool {
+    tref := imp.target_ty;
+    if tref is Opt | Result | Function {
+        return true;
+    }
+    if tref is TypeRef.Container(t) {
+        return t.kind is Ref | MutRef;
+    }
+    name := checkslots.span_text(c, asttype.name(tref));
+    if ty := checklookup.find_named_type(c, name) {
+        if ty.kind == TypeKind.Any {
+            return true;
+        }
+    }
+    for i in 0..imp.tparams_len {
+        if bytes.same[u8](name, checkslots.span_text(c, c.decl_param_names[imp.tparams_start + i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun fieldless_decl(c: &!Checker, head: &Slice[u8]) -> ?usize {
+    if id := checklookup.find_nominal(c, SymKind.Enum, head) {
+        return id;
+    }
+    return checklookup.find_nominal(c, SymKind.EnumTemplate, head);
+}
+
+pub fun target_type_module(c: &!Checker, head: &Slice[u8]) -> ?usize {
+    if id := checklookup.find_nominal(c, SymKind.Struct, head) {
+        return c.struct_decls[id].module_id;
+    }
+    if id := checklookup.find_nominal(c, SymKind.StructTemplate, head) {
+        return c.struct_decls[id].module_id;
+    }
+    if id := fieldless_decl(c, head) {
+        return c.enum_decls[id].module_id;
+    }
+    if id := checklookup.find_nominal(c, SymKind.PayloadEnum, head) {
+        return c.enum_decls[id].module_id;
+    }
+    if id := checklookup.find_nominal(c, SymKind.PayloadEnumTemplate, head) {
+        return c.enum_decls[id].module_id;
+    }
+    if id := checklookup.find_nominal(c, SymKind.Error, head) {
+        if id >= c.t.errors.len {
+            return c.error_decls[id - c.t.errors.len].module_id;
+        }
+    }
+    return none;
+}
+
+fun drop_receiver_expr(c: &!Checker, expr: usize, name: &Slice[u8]) -> bool {
+    match chunked.at[Expr](c.exprs, expr) {
+        Var(span) -> {
+            return bytes.same[u8](checkslots.span_text(c, span), name);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Only a method of the standard Drop declaration owns an exempt receiver.
+pub fun has_manual_receiver(c: &!Checker, f: &FunDecl) -> bool {
+    impl_id := c.active_impl or {
+        return false;
+    };
+    imp := c.traits.impl_decls[impl_id];
+    trait_id := checklookup.find_trait_at(c, imp.module_id, checkslots.span_text(c, imp.trait_name)) or {
+        return false;
+    };
+    return is_drop_method(c, trait_id, f.name);
+}
+
+pub fun check_receiver_opening(c: &!Checker, f: &FunDecl, ty: TypeId) -> void ! Fail {
+    if f.stmts_len == 0 {
+        return diag.fail(c.pending, diag.at(DiagCode.DropReceiver, f.name));
+    }
+    receiver := checkslots.span_text(c, c.params[f.params_start].name);
+    match chunked.at[Stmt](c.stmts, f.stmts_start) {
+        Unpack(stmt) -> {
+            if ty.kind == TypeKind.Struct && bytes.same[u8](checkslots.span_text(c, stmt.owner), receiver) {
+                return;
+            }
+        }
+        Match(stmt) -> {
+            if (ty.kind is Result | Optional | PayloadEnum) && drop_receiver_expr(c, stmt.scrutinee, receiver) {
+                return;
+            }
+        }
+        _ -> {}
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.DropReceiver, f.name));
+}
+
+pub fun linearity_condition(c: &!Checker, expr: usize) -> ?bool {
+    match chunked.at[Expr](c.exprs, expr) {
+        Field(field) -> {
+            if !bytes.same[u8](checkslots.span_text(c, field.field), c.t.names.is_linear_field) {
+                return none;
+            }
+            match chunked.at[Expr](c.exprs, field.target) {
+                Var(name) -> {
+                    if _local := checklookup.find_local(c, name) {
+                        return none;
+                    }
+                    ty := checklookup.find_type_param(c, checkslots.span_text(c, name))?;
+                    return ctype.is_linear(c, ty);
+                }
+                _ -> {
+                    return none;
+                }
+            }
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+// A manual value waiting for transfer cannot survive an abandoned expression.
+pub fun check_pending_exit(c: &!Checker, first: usize, pending: ?TypeId, span: Span) -> void ! Fail {
+    owner := pending or {
+        return;
+    };
+    if c.no_emit {
+        return;
+    }
+    i := first;
+    for i < c.fn_inst_count {
+        inst := mir.unpack(c.fn_insts[i]);
+        // A defer registration jumps over its own detached cleanup blocks.
+        if inst.op == MirOp.Jump && inst.imm > i && i + 1 < c.fn_inst_count && c.fn_insts[i + 1].op == MirOp.UnwindEnter {
+            i = inst.imm;
+            continue;
+        }
+        if panics.may_unwind(inst) || inst.op is BorrowReturn | Return {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.StagedNeedsDrop, span, owner));
+        }
+        i = i + 1;
+    }
+}

@@ -1,0 +1,198 @@
+// Name a sequence by its binding and complete field path. The root in the
+// declaration is replaced with the caller's actual parameter at a call.
+import operands "check/operand_order"
+import bytes "std/bytes"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import fields "check/fields"
+import lookup "check/lookup"
+import slots "check/slots"
+import intern "check/intern"
+
+pub fun bound(c: &!Checker, id: usize) -> ?ResultBound {
+    if id == 0 { return none; }
+    if chunked.at[Expr](c.exprs, id - 1) is Binary(b) {
+        if chunked.at[Expr](c.exprs, b.left) is Var(subject) && chunked.at[Expr](c.exprs, b.right) is Field(len) {
+            source := fields.field_root(c, len.target) or { return none; };
+            return ResultBound { subject, path = len.target, source, strict = b.op == BinOp.Lt };
+        }
+    }
+    return none;
+}
+
+pub fun same(c: &!Checker, a: Span, b: Span) -> bool {
+    return bytes.same[u8](slots.span_text(c, a), slots.span_text(c, b));
+}
+
+pub fun parameter(c: &!Checker, f: &FunDecl, name: Span) -> ?usize {
+    for i in 0..f.params_len {
+        if same(c, c.params[f.params_start + i].name, name) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun matches(c: &!Checker, path: usize, actual: usize, root: Span) -> bool {
+    match chunked.at[Expr](c.exprs, path) {
+        Var -> {
+            if chunked.at[Expr](c.exprs, actual) is Var(v) {
+                return same(c, v, root);
+            }
+        }
+        Field(f) -> {
+            if chunked.at[Expr](c.exprs, actual) is Field(g) {
+                return same(c, f.field, g.field) && matches(c, f.target, g.target, root);
+            }
+        }
+        _ -> {}
+    }
+    return false;
+}
+
+pub fun shape(c: &!Checker, a: usize, b: usize) -> bool {
+    root := fields.field_root(c, b) or { return false; };
+    return matches(c, a, b, root);
+}
+
+pub fun length(c: &!Checker, path: usize, id: usize, root: Span) -> bool {
+    if chunked.at[Expr](c.exprs, id) is Field(f) {
+        return bytes.same[u8](slots.span_text(c, f.field), c.t.names.len_field) && matches(c, path, f.target, root);
+    }
+    return false;
+}
+
+pub fun stable(c: &!Checker, name: Span) -> bool {
+    if _write := lookup.find_sym(c, SymKind.Writable, c.fn_scope, slots.span_text(c, name)) {
+        return false;
+    }
+    if i := lookup.find_local(c, name) {
+        slot := c.locals[i];
+        return slot.shadowed == 0 && !(slot.ty.kind is MutRef | Buffer | MutSlice);
+    }
+    return false;
+}
+
+// Resolve from the actual root. Its spelling can differ from the formal.
+fun shared_type(c: &!Checker, path: usize, root: TypeId) -> ?TypeId {
+    if chunked.at[Expr](c.exprs, path) is Field(f) {
+        parent := shared_type(c, f.target, root)?;
+        if parent.kind != TypeKind.Struct { return none; }
+        field := lookup.field_def(c, parent.id, slots.span_text(c, f.field))?;
+        return field.ty;
+    }
+    return root;
+}
+
+pub fun shared(c: &!Checker, path: usize, root: Span) -> bool {
+    if !stable(c, root) { return false; }
+    i := lookup.find_local(c, root) or { return false; };
+    ty := c.locals[i].ty;
+    if ty.kind == TypeKind.Ref { return true; }
+    leaf := shared_type(c, path, ty) or { return false; };
+    return !(leaf.kind is MutRef | Buffer | MutSlice);
+}
+
+pub fun valid(c: &!Checker, bound: ResultBound) -> void ! Fail {
+    chain := fields.field_chain(c, bound.path) or {
+        return diag.fail(c.pending, diag.at(DiagCode.IndexResult, bound.source));
+    };
+    ty := chain.ty;
+    if intern.is_ref(ty) {
+        ty = intern.ref_inner(c, ty);
+    }
+    if ty.kind is SliceU8 | MutSlice | Buffer | Array {
+        return;
+    }
+    if ty.kind == TypeKind.Struct {
+        if field := lookup.field_def(c, ty.id, c.t.names.len_field) {
+            if field.ty.kind == TypeKind.Usize {
+                return;
+            }
+        }
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.IndexResult, bound.source));
+}
+
+pub fun guard(c: &!Checker, bound: ResultBound, root: Span, index: Span) -> bool {
+    g := c.value_guard or {
+        return false;
+    };
+    if g.pc != c.fn_inst_count || g.locals != c.local_count || c.no_emit {
+        return false;
+    }
+    if chunked.at[Expr](c.exprs, g.expr) is Binary(test) {
+        if test.op != BinOp.Lt && (bound.strict || test.op != BinOp.Le) {
+            return false;
+        }
+        if chunked.at[Expr](c.exprs, test.left) is Var(v) {
+            return same(c, v, index) && length(c, bound.path, test.right, root);
+        }
+    }
+    return false;
+}
+
+fun disjoint(c: &!Checker, path: usize, field: Span) -> bool {
+    if chunked.at[Expr](c.exprs, path) is Field(f) {
+        if chunked.at[Expr](c.exprs, f.target) is Var {
+            return !same(c, f.field, field);
+        }
+        return disjoint(c, f.target, field);
+    }
+    return false;
+}
+
+// A plain element store changes neither the sequence nor its length.
+// Reject other writes, loans and calls even on another iteration.
+pub fun preserves(c: &!Checker, start: usize, len: usize, path: usize, root: Span) -> bool {
+    for i in start..start + len {
+        match chunked.at[Stmt](c.stmts, i) {
+            FieldAssign(a) -> {
+                if !same(c, root, a.target) || !disjoint(c, path, a.field) || operands.may_assign(c, a.expr) {
+                    return false;
+                }
+            }
+            IndexAssign(a) -> {
+                if !matches(c, path, a.target, root) { return false; }
+                if operands.may_assign(c, a.index) || operands.may_assign(c, a.expr) {
+                    return false;
+                }
+            }
+            If(branch) -> {
+                if operands.may_assign(c, branch.cond) { return false; }
+                if !preserves(c, branch.then_start, branch.then_len, path, root) {
+                    return false;
+                }
+                if !preserves(c, branch.else_start, branch.else_len, path, root) { return false; }
+            }
+            Return(r) -> {
+                if r.has_value && operands.may_assign(c, r.expr) { return false; }
+            }
+            Break | Continue -> {}
+            _ -> { return false; }
+        }
+    }
+    return true;
+}
+
+// Locals are appended in declaration order. The owner must already have
+// been visible before the induction variable was pushed.
+pub fun range(c: &!Checker, bound: ResultBound, root: Span, index: Span) -> bool {
+    if !stable(c, index) { return false; }
+    local := lookup.find_local(c, index) or { return false; };
+    owner := lookup.find_local(c, root) or { return false; };
+    if owner >= local { return false; }
+    for j in c.fn_loop_base..c.loop_count {
+        ctx := c.loops[j];
+        if ctx.outer_count != local + 1 { continue; }
+        id := ctx.range_stmt or { continue; };
+        if chunked.at[Stmt](c.stmts, id) is ForRange(fr) {
+            if bound.strict && fr.inclusive { return false; }
+            if !length(c, bound.path, fr.end, root) { return false; }
+            if shared(c, bound.path, root) { return true; }
+            return c.locals[owner].ty.kind == TypeKind.MutRef && c.locals[owner].shadowed == 0 &&
+                preserves(c, fr.body_start, fr.body_len, bound.path, root);
+        }
+    }
+    return false;
+}

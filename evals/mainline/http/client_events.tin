@@ -1,0 +1,544 @@
+// `std/http/client` with a loop's events, next to a small server on the same loop.
+import bytes "std/bytes"
+import fmt "std/fmt"
+import http "std/http/client"
+import io "std/io"
+import net "std/net/loop"
+import process "std/process"
+import vec "std/vec"
+
+const SLOTS: usize = 32;
+
+// What the server knows. A request's path says what it does.
+type Server struct {
+    ports: [
+        usize;
+        2
+    ];
+    // Connections so far, and requests on the one in each slot.
+    opened: usize;
+    open: usize;
+    served: [
+        usize;
+        SLOTS
+    ];
+    got: [
+        usize;
+        SLOTS
+    ];
+    gens: [
+        usize;
+        SLOTS
+    ];
+}
+
+fun address(s: &Server, which: usize, path: &Slice[u8]) -> VecBuffer[u8]<out> ! AllocErr {
+    text := vec.new[u8]()<out>;
+    fmt.push_slice[u8](&!text, b"http://127.0.0.1:");
+    fmt.push_dec(&!text, s.ports[which]);
+    fmt.push_slice[u8](&!text, path);
+    return text;
+}
+
+fun contains(text: &Slice[u8], part: &Slice[u8]) -> bool {
+    for i in 0..text.len {
+        if bytes.starts_with[u8](text[i..], part) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// `/n`: says how many requests the connection had. `/close`: the same, and closes.
+// `/once`: closes without a reply unless the connection is new. `/early`: the same, after
+// an interim reply. `/silent`: no reply.
+fun answer(s: &!Server, l: &!net.Loop, conn: net.Conn, text: &Slice[u8]) {
+    if contains(text, b" /silent ") {
+        return;
+    }
+    if contains(text, b" /early ") && s.served[conn.slot] > 0 {
+        net.send(l, conn, b"HTTP/1.1 103 Early Hints\r\n\r\n")!;
+        net.finish(l, conn);
+        return;
+    }
+    if contains(text, b" /once ") && s.served[conn.slot] > 0 {
+        net.abort(l, conn);
+        return;
+    }
+    set(&!s.served, conn.slot, s.served[conn.slot] + 1);
+    with arena work {
+        reply := vec.new[u8]();
+        n := s.served[conn.slot];
+        fmt.format(&!reply, b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Served: {}\r\n\r\n{}", [n, n % 10])!;
+        net.send(l, conn, &reply) or (_e) {
+            return;
+        };
+    }
+    if contains(text, b" /close ") {
+        net.finish(l, conn);
+        // The end can arrive after the reply. Here the client must see both at once.
+        wait_ms(20);
+    }
+}
+
+fun wait_ms(ms: usize) {
+    until := process.clock_ms() + ms;
+    for process.clock_ms() < until {}
+}
+
+fun set(
+    numbers: &![
+        usize;
+        SLOTS
+    ],
+    at: usize,
+    n: usize
+) {
+    numbers[at] = n;
+}
+
+// A large request counts as complete after its body of 600,000 bytes.
+fun receive(s: &!Server, l: &!net.Loop, got: net.Received) {
+    text := net.received(l, got);
+    before := s.got[got.conn.slot];
+    set(&!s.got, got.conn.slot, before + text.len);
+    if before == 0 && !contains(text, b" /large ") {
+        set(&!s.got, got.conn.slot, 0);
+        answer(s, l, got.conn, text);
+    } else if s.got[got.conn.slot] > 600000 {
+        set(&!s.got, got.conn.slot, 0);
+        answer(s, l, got.conn, b"");
+    }
+}
+
+fun serve(s: &!Server, l: &!net.Loop, ev: net.Event) {
+    match ev {
+        net.Event.Opened(conn) -> {
+            s.opened = s.opened + 1;
+            s.open = s.open + 1;
+            set(&!s.served, conn.slot, 0);
+            set(&!s.got, conn.slot, 0);
+            set(&!s.gens, conn.slot, conn.gen + 1);
+        }
+        net.Event.Received(got) -> {
+            receive(s, l, got);
+        }
+        net.Event.Ended(conn) -> {
+            net.finish(l, conn);
+        }
+        net.Event.Closed(c) -> {
+            // A client that was closed before leaves events that nobody takes.
+            if s.gens[c.conn.slot] == c.conn.gen + 1 {
+                s.open = s.open - 1;
+            }
+        }
+        _ -> {}
+    }
+}
+
+fun turn(s: &!Server, l: &!net.Loop, c: &!http.Client) {
+    net.wait(l)!;
+    for true {
+        ev := net.next(l) or {
+            return;
+        };
+        if !http.take(c, l, ev) {
+            serve(s, l, ev);
+        }
+    }
+}
+
+fun name(err: http.ClientErr) -> &<static>str {
+    match err {
+        http.ClientErr.Connect -> {
+            return "connect";
+        }
+        http.ClientErr.Closed -> {
+            return "closed";
+        }
+        http.ClientErr.TimedOut -> {
+            return "timed out";
+        }
+        http.ClientErr.Full -> {
+            return "full";
+        }
+        _ -> {
+            return "another error";
+        }
+    }
+}
+
+// Runs until `count` requests are finished, and prints them in that order.
+fun finish(s: &!Server, l: &!net.Loop, c: &!http.Client, count: usize) {
+    left := count;
+    for left > 0 {
+        ev := http.next(c, l) or {
+            turn(s, l, c);
+            continue;
+        };
+        left = left - 1;
+        match ev {
+            http.Event.Done(call) -> {
+                r := http.reply(c, call)!;
+                io.printf(" {}:", [call.slot])!;
+                io.write_stdout(r.body)!;
+            }
+            http.Event.Failed(f) -> {
+                io.printf(" {}:", [f.call.slot])!;
+                io.print(name(f.err))!;
+            }
+        }
+    }
+    io.println("")!;
+}
+
+// Like `finish`, but asks after each event, when the loop may know more than it reported.
+fun each_event(s: &!Server, l: &!net.Loop, c: &!http.Client, count: usize) {
+    done: usize = 0;
+    failed: usize = 0;
+    for done + failed < count {
+        if ended := http.next(c, l) {
+            if ended is Done {
+                done = done + 1;
+            } else {
+                failed = failed + 1;
+            }
+            continue;
+        }
+        if ev := net.next(l) {
+            if !http.take(c, l, ev) {
+                serve(s, l, ev);
+            }
+        } else {
+            net.wait(l)!;
+        }
+    }
+    io.printlnf(" {} replies, {} failed", [done, failed])!;
+}
+
+fun start(c: &!http.Client, l: &!net.Loop, s: &Server, path: &Slice[u8]) -> ?http.Call {
+    with arena work {
+        to := address(s, 0, path)!;
+        r := http.request(http.Method.Get, &to);
+        return http.start(c, l, &r) or (err) {
+            io.print(" ")!;
+            io.print(name(err))!;
+            return none;
+        };
+    }
+}
+
+fun small(connections: usize, waiting: usize) -> http.Config {
+    cfg := http.default_config();
+    cfg.connections = connections;
+    cfg.waiting = waiting;
+    cfg.max_reply = 1000;
+    return cfg;
+}
+
+fun reuse(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(1, 2))!;
+    defer http.close(c, l);
+    io.print("one after another:")!;
+    for _i in 0..3 {
+        _c := start(&!c, l, s, b"/n");
+        finish(s, l, &!c, 1);
+    }
+    io.print("the server closes, and the next request waits:")!;
+    _c := start(&!c, l, s, b"/close");
+    // It can't be repeated, so it must not go to the connection that has just ended.
+    with arena work {
+        to := address(s, 0, b"/n")!;
+        r := http.request(http.Method.Post, &to);
+        _d := http.start(&!c, l, &r)!;
+    }
+    each_event(s, l, &!c, 2);
+}
+
+// A connection that was unused for too long, before the loop could say so.
+fun stale(s: &!Server, l: &!net.Loop) {
+    cfg := small(1, 1);
+    cfg.idle_ms = 0;
+    c := http.open(cfg)!;
+    defer http.close(c, l);
+    io.print("never kept:")!;
+    for _i in 0..2 {
+        _c := start(&!c, l, s, b"/n");
+        finish(s, l, &!c, 1);
+    }
+}
+
+// The request's time is over when its connection opens.
+fun late(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(1, 1))!;
+    defer http.close(c, l);
+    with arena work {
+        to := address(s, 0, b"/n")!;
+        r := http.request(http.Method.Get, &to);
+        r.timeout_ms = 2;
+        _c := http.start(&!c, l, &r)!;
+    }
+    wait_ms(5);
+    io.print("opened too late:")!;
+    finish(s, l, &!c, 1);
+}
+
+fun many(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(2, 4))!;
+    defer http.close(c, l);
+    before := s.opened;
+    io.print("at once:")!;
+    for _i in 0..7 {
+        _c := start(&!c, l, s, b"/n");
+    }
+    io.println("")!;
+    done: usize = 0;
+    for done < 6 {
+        if ev := http.next(&!c, l) {
+            if ev is Done {
+                done = done + 1;
+            }
+        } else {
+            turn(s, l, &!c);
+        }
+    }
+    io.printlnf("{} replies over {} connections", [done, s.opened - before])!;
+}
+
+fun slow(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(2, 4))!;
+    defer http.close(c, l);
+    io.print("next to a silent server:")!;
+    with arena work {
+        to := address(s, 0, b"/silent")!;
+        r := http.request(http.Method.Get, &to);
+        r.timeout_ms = 60;
+        _c := http.start(&!c, l, &r)!;
+        for _i in 0..3 {
+            _d := start(&!c, l, s, b"/n");
+        }
+        finish(s, l, &!c, 4);
+        // Both connections are busy, so the third request never gets one.
+        io.print("without a connection:")!;
+        r.timeout_ms = 120;
+        _e := http.start(&!c, l, &r)!;
+        _f := http.start(&!c, l, &r)!;
+        r.timeout_ms = 20;
+        _g := http.start(&!c, l, &r)!;
+        began := process.clock_ms();
+        finish(s, l, &!c, 1);
+        if process.clock_ms() - began > 100 {
+            io.println("too late")!;
+        }
+        finish(s, l, &!c, 2);
+    }
+}
+
+fun repeats(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(1, 1))!;
+    defer http.close(c, l);
+    io.print("an old connection closes:")!;
+    _a := start(&!c, l, s, b"/once");
+    finish(s, l, &!c, 1);
+    _b := start(&!c, l, s, b"/once");
+    finish(s, l, &!c, 1);
+    _d := start(&!c, l, s, b"/early");
+    finish(s, l, &!c, 1);
+    _e := start(&!c, l, s, b"/n");
+    finish(s, l, &!c, 1);
+    with arena work {
+        to := address(s, 0, b"/once")!;
+        r := http.request(http.Method.Post, &to);
+        _c := http.start(&!c, l, &r)!;
+        finish(s, l, &!c, 1);
+    }
+}
+
+fun cancels(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(1, 2))!;
+    defer http.close(c, l);
+    io.print("cancelled:")!;
+    running := start(&!c, l, s, b"/silent")!;
+    waiting := start(&!c, l, s, b"/n")!;
+    _last := start(&!c, l, s, b"/n");
+    http.cancel(&!c, l, waiting);
+    http.cancel(&!c, l, running);
+    finish(s, l, &!c, 1);
+    done := start(&!c, l, s, b"/n")!;
+    for _i in 0..100 {
+        http.cancel(&!c, l, done);
+        done = start(&!c, l, s, b"/n")!;
+        if !(http.reply(&c, waiting) is None) {
+            io.println("an old call has a reply")!;
+        }
+    }
+    finish(s, l, &!c, 1);
+}
+
+// The program keeps the only connection by reading a reply, while another request is
+// cancelled or runs out of time. Neither may reach the server afterwards.
+fun never_sent(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(1, 2))!;
+    defer http.close(c, l);
+    first := start(&!c, l, s, b"/n")!;
+    for http.reply(&c, first) is None {
+        if http.next(&!c, l) is None {
+            turn(s, l, &!c);
+        }
+    }
+    cancelled := start(&!c, l, s, b"/n")!;
+    with arena work {
+        to := address(s, 0, b"/n")!;
+        r := http.request(http.Method.Post, &to);
+        r.timeout_ms = 1;
+        _late := http.start(&!c, l, &r)!;
+    }
+    wait_ms(5);
+    http.cancel(&!c, l, cancelled);
+    io.print("too late to send:")!;
+    finish(s, l, &!c, 1);
+    _last := start(&!c, l, s, b"/n");
+    finish(s, l, &!c, 1);
+}
+
+// Cancels a request when the loop has already reported its new connection.
+fun cancel_opened(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(1, 1))!;
+    defer http.close(c, l);
+    io.print("cancelled while it connects:")!;
+    call := start(&!c, l, s, b"/n")!;
+    cancelled := false;
+    for !cancelled {
+        net.wait(l)!;
+        for true {
+            ev := net.next(l) or {
+                break;
+            };
+            if ev is Opened(_conn) && !cancelled {
+                http.cancel(&!c, l, call);
+                _next := start(&!c, l, s, b"/n");
+                cancelled = true;
+            }
+            if !http.take(&!c, l, ev) {
+                serve(s, l, ev);
+            }
+        }
+    }
+    finish(s, l, &!c, 1);
+}
+
+// A limit counts exactly what is sent.
+fun limits(s: &!Server, l: &!net.Loop) {
+    with arena work {
+        to := address(s, 0, b"/n#a-fragment-is-not-sent")!;
+        r := http.request(http.Method.Get, &to);
+        size := b"GET /n HTTP/1.1\r\nHost: 127.0.0.1:65535\r\nAccept-Encoding: identity\r\n\r\n".len;
+        // Ports of tests have five digits.
+        for i in 0..2 {
+            cfg := small(1, 0);
+            cfg.max_request = size - i;
+            c := http.open(cfg)!;
+            defer http.close(c, l);
+            call := http.start(&!c, l, &r) or (err) {
+                io.printlnf("{} bytes less: {}", [i, err == http.ClientErr.TooLarge])!;
+                continue;
+            };
+            _same := call;
+            io.print("a request at its limit:")!;
+            finish(s, l, &!c, 1);
+        }
+    }
+}
+
+fun servers(s: &!Server, l: &!net.Loop) {
+    c := http.open(small(1, 1))!;
+    defer http.close(c, l);
+    io.print("two servers, one connection:")!;
+    with arena work {
+        for i in 0..4 {
+            to := address(s, i % 2, b"/n")!;
+            r := http.request(http.Method.Get, &to);
+            _c := http.start(&!c, l, &r)!;
+            finish(s, l, &!c, 1);
+        }
+        io.print("nobody listens:")!;
+        r := http.request(http.Method.Get, b"http://127.0.0.1:1/");
+        _c := http.start(&!c, l, &r)!;
+        finish(s, l, &!c, 1);
+        r.url = b"http://999.1.1.1/";
+        _d := http.start(&!c, l, &r)!;
+        finish(s, l, &!c, 1);
+    }
+}
+
+fun large(s: &!Server, l: &!net.Loop) {
+    cfg := small(1, 0);
+    cfg.max_request = 700000;
+    cfg.idle_ms = 40;
+    c := http.open(cfg)!;
+    defer http.close(c, l);
+    io.print("a large request:")!;
+    with arena work {
+        body := vec.new[u8]();
+        vec.fill[u8](&!body, b'x', 600000)!;
+        to := address(s, 0, b"/large")!;
+        r := http.request(http.Method.Put, &to);
+        r.body = &body;
+        r.headers = [
+            http.Header {
+                name = b"Content-Type",
+                value = b"text/plain",
+            }
+        ];
+        _c := http.start(&!c, l, &r)!;
+        finish(s, l, &!c, 1);
+    }
+    // Lets go of the last reply. Then the unused connection closes after `idle_ms`.
+    _n := http.next(&!c, l);
+    for s.open > 0 {
+        turn(s, l, &!c);
+    }
+    io.println("unused connections are closed")!;
+}
+
+fun main() {
+    l := net.open(
+        net.Config {
+            connections = SLOTS,
+            receive = 65536,
+            send = 4096,
+        }
+    )!;
+    defer net.close(l);
+    a := net.listen(&!l, b"127.0.0.1", 0)!;
+    b := net.listen(&!l, b"127.0.0.1", 0)!;
+    s := Server {
+        ports = [net.local_port(&l, a)!, net.local_port(&l, b)!],
+        opened = 0,
+        open = 0,
+        served = [
+            0;
+            SLOTS
+        ],
+        got = [
+            0;
+            SLOTS
+        ],
+        gens = [
+            0;
+            SLOTS
+        ],
+    };
+    reuse(&!s, &!l);
+    stale(&!s, &!l);
+    late(&!s, &!l);
+    many(&!s, &!l);
+    slow(&!s, &!l);
+    repeats(&!s, &!l);
+    cancels(&!s, &!l);
+    never_sent(&!s, &!l);
+    cancel_opened(&!s, &!l);
+    limits(&!s, &!l);
+    servers(&!s, &!l);
+    large(&!s, &!l);
+}

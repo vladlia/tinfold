@@ -1,0 +1,290 @@
+// Nominal type registration and layout state.
+import bytes "std/bytes"
+import checkcache "check/cache"
+import _lowering "check/lowering"
+import enums "check/enums"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import vec "std/vec"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import barenames "check/bare_names"
+import ownership "check/ownership"
+import ct_query "check/comptime_query"
+import typeargs "check/typeargs"
+
+fun layout_todo() -> u8 {
+    return 0;
+}
+
+fun layout_busy() -> u8 {
+    return 1;
+}
+
+pub fun layout_done() -> u8 {
+    return 2;
+}
+
+fun enum_kind(ed: EnumDecl) -> SymKind {
+    if ed.has_payloads {
+        if ed.tparams_len > 0 {
+            return SymKind.PayloadEnumTemplate;
+        }
+        return SymKind.PayloadEnum;
+    }
+    if ed.tparams_len > 0 {
+        return SymKind.EnumTemplate;
+    }
+    return SymKind.Enum;
+}
+
+// Registers every type name first, then resolves struct and payload enum layouts on
+// demand, so a type may use any type declared in any module.
+// Error ids follow the built-in errors.
+pub fun register_type_names(c: &!Checker) -> void ! Fail {
+    for i in 0..c.enum_decls.len {
+        ed := c.enum_decls[i];
+        enums.check_repr_params(c, ed)?;
+        kind := enum_kind(ed);
+        checklookup.add_nominal(c, kind, ed.module_id, ed.name, i)?;
+    }
+    for i in 0..c.struct_decls.len {
+        sd := c.struct_decls[i];
+        if sd.is_inline {
+            continue;
+        }
+        if sd.tparams_len == 0 {
+            checklookup.add_nominal(c, SymKind.Struct, sd.module_id, sd.name, i)?;
+        } else {
+            checklookup.add_nominal(c, SymKind.StructTemplate, sd.module_id, sd.name, i)?;
+        }
+    }
+    for i in 0..c.error_decls.len {
+        checklookup.add_nominal(
+            c,
+            SymKind.Error,
+            c.error_decls[i].module_id,
+            c.error_decls[i].name,
+            c.t.errors.len + i
+        )?;
+    }
+    for i in 0..c.traits.trait_decls.len {
+        name := c.traits.trait_decls[i].name;
+        ownership.forbid_copy_declaration(c, name)?;
+        checklookup.add_nominal(c, SymKind.Trait, c.traits.trait_decls[i].module_id, name, i)?;
+    }
+    for i in 0..c.traits.type_aliases.len {
+        ta := c.traits.type_aliases[i];
+        checklookup.add_nominal(c, SymKind.TypeAlias, ta.module_id, ta.name, i)?;
+    }
+    for i in 0..c.traits.const_decls.len {
+        cd := c.traits.const_decls[i];
+        checklookup.add_nominal(c, SymKind.Const, cd.module_id, cd.name, i)?;
+    }
+    barenames.index_imports(c)?;
+    cache_standard_traits(c);
+    index_impls(c)?;
+}
+
+fun cache_standard_traits(c: &!Checker) {
+    decls := c.traits.trait_decls;
+    cache := c.cache;
+    for i in 0..decls.len {
+        decl := &decls[i];
+        if checkcache.is_mod(cache.mod_mem, decl.module_id) && bytes.same[u8](
+            checkslots.span_text(c, decl.name),
+            c.t.names.drop_trait
+        ) {
+            cache.drop_trait = i;
+        } else if checkcache.is_mod(cache.mod_iter, decl.module_id) {
+            nm := checkslots.span_text(c, decl.name);
+            if bytes.same[u8](nm, c.t.names.iter_trait) {
+                cache.iter_trait = i;
+            } else if bytes.same[u8](nm, c.t.names.iterable_trait) {
+                cache.iterable_trait = i;
+            }
+        }
+    }
+    cache.traits_cached = true;
+}
+
+fun index_impls(c: &!Checker) -> void ! Fail {
+    impls := c.traits.impl_decls;
+    traits_n := c.traits.trait_decls.len;
+    cache := c.cache;
+    vec.clear[usize](&!cache.impl_trait_id);
+    vec.clear[usize](&!cache.trait_impl_head);
+    vec.clear[usize](&!cache.trait_impl_next);
+    vec.fill[usize](&!cache.impl_trait_id, 0, impls.len) or (_e) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    vec.fill[usize](&!cache.trait_impl_head, 0, traits_n) or (_e) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    vec.fill[usize](&!cache.trait_impl_next, 0, impls.len) or (_e) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    // Insert in reverse order so each bucket iterates in ascending declaration order.
+    i := impls.len;
+    for i > 0 {
+        i = i - 1;
+        decl := &impls[i];
+        if tidx := checklookup.find_trait_at(c, decl.module_id, checkslots.span_text(c, decl.trait_name)) {
+            if tidx < traits_n {
+                it := &!cache.impl_trait_id;
+                nxt := &!cache.trait_impl_next;
+                hd := &!cache.trait_impl_head;
+                it[i] = tidx + 1;
+                nxt[i] = hd[tidx];
+                hd[tidx] = i + 1;
+            }
+        }
+    }
+    cache.impl_indexed = true;
+}
+
+// Representations are declaration properties, even on uninstantiated generics.
+// Resolve the entire chain before validating each link so cycles win over a
+// misleading invalid-representation diagnostic.
+pub fun enum_repr[L: Lowering](c: &!Checker, decl: usize) -> TypeId ! Fail {
+    ed := c.enum_decls[decl];
+    // Void marks an unresolved declaration. Cache only a validated representation.
+    def := c.enum_defs[decl];
+    if def.repr.kind != TypeKind.Void {
+        return def.repr;
+    }
+    if !ed.has_repr {
+        def.repr = mir.prim(TypeKind.U8);
+        c.enum_defs[decl] = def;
+        return def.repr;
+    }
+    enums.reject_cycle(c, QueryKind.EnumRepr, decl, ed.name)?;
+    checkslots.grow_push[QueryEntry](
+        c,
+        c.query_stack,
+        QueryEntry {
+            kind = QueryKind.EnumRepr,
+            id = decl,
+            name = ed.name,
+        }
+    );
+    owner := c.current_mod;
+    c.current_mod = ed.module_id;
+    repr := Lowering.value_type[L](c, ed.repr)?;
+    if repr.kind is Enum | PayloadEnum {
+        _base := enum_repr[L](c, c.enum_defs[repr.id].decl)?;
+    }
+    enums.check_repr(c, ed, repr)?;
+    def.repr = repr;
+    c.enum_defs[decl] = def;
+    c.current_mod = owner;
+    _p := vec.pop[QueryEntry](c.query_stack);
+    return repr;
+}
+
+fun enum_tag_value[L: Lowering](c: &!Checker, vd: EnumVariantDecl, repr: TypeId, defs: &Slice[EnumVariantDef]) -> usize ! Fail {
+    if repr.kind == TypeKind.Enum {
+        return enums.inherited_tag(c, vd, repr);
+    }
+    if d := vd.discriminant {
+        return typeargs.eval_enum_discriminant[L](c, d.expr, repr, d.span);
+    }
+    if defs.len == 0 {
+        return 0;
+    }
+    return enums.successor(c, vd.name, repr, defs[defs.len - 1]);
+}
+
+// Resolve discriminants before appending a contiguous block to the global
+// table. A comptime expression may recursively instantiate other enums.
+pub fun number_variants[L: Lowering](c: &!Checker, ed: EnumDecl, repr: TypeId, id: usize) -> usize ! Fail {
+    defs := vec.with_cap[EnumVariantDef](ed.variants_len) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    for j in 0..ed.variants_len {
+        vd := c.enum_variants[ed.variants_start + j];
+        value := enum_tag_value[L](c, vd, repr, &defs)?;
+        enums.check_unique(c, &defs, vd.name, value)?;
+        checklookup.add_sym(c, SymKind.EnumVariant, id, vd.name, j)?;
+        checkslots.grow_push[EnumVariantDef](
+            c,
+            &!defs,
+            EnumVariantDef {
+                name = vd.name,
+                value,
+                has_payload = !(vd.payload is VariantPayload.Unit),
+                is_struct = vd.payload is VariantPayload.Inline,
+                payload = mir.prim(TypeKind.Void),
+            }
+        );
+    }
+    table := c.enum_vdefs;
+    start := table.len;
+    for j in 0..defs.len {
+        checkslots.grow_push[EnumVariantDef](c, table, defs[j]);
+    }
+    return start;
+}
+
+pub fun register_enum[L: Lowering](c: &!Checker, i: usize) -> void ! Fail {
+    def := c.enum_defs[i];
+    if def.variants_len > 0 {
+        return;
+    }
+    ed := c.enum_decls[def.decl];
+    owner := c.current_mod;
+    saved := c.tp;
+    c.current_mod = ed.module_id;
+    c.tp = TpFrame {
+        start = ed.tparams_start,
+        count = ed.tparams_len,
+        args = def.args_start,
+    };
+    checkslots.grow_push[QueryEntry](
+        c,
+        c.query_stack,
+        QueryEntry {
+            kind = QueryKind.EnumDecl,
+            id = i,
+            name = ed.name,
+        }
+    );
+    repr := c.enum_defs[def.decl].repr;
+    def.repr = repr;
+    def.variants_start = number_variants[L](c, ed, repr, i)?;
+    def.variants_len = ed.variants_len;
+    c.enum_defs[i] = def;
+    c.current_mod = owner;
+    c.tp = saved;
+    _p := vec.pop[QueryEntry](c.query_stack);
+}
+
+// `layout_state` interleaves structs (2*i) and payload enums (2*i + 1) so either
+// can grow dynamically without a fixed offset.
+pub fun struct_state_index(i: usize) -> usize {
+    return i * 2;
+}
+
+pub fun payload_enum_state_index(i: usize) -> usize {
+    return i * 2 + 1;
+}
+
+// Marks layout `index` busy, or reports a type that contains itself.
+pub fun enter_layout(c: &!Checker, index: usize, qkind: QueryKind, qid: usize, name: Span) -> bool ! Fail {
+    for c.layout_state.len <= index {
+        vec.push[u8](c.layout_state, 0) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    if c.layout_state[index] == layout_done() {
+        return false;
+    }
+    if c.layout_state[index] == layout_busy() {
+        if ct_query.has_const_in_cycle(c, qkind, qid) {
+            ct_query.report_cycle(c, qkind, qid, name)?;
+        }
+        return diag.fail(c.pending, diag.named(DiagCode.RecursiveType, name));
+    }
+    c.layout_state[index] = layout_busy();
+    return true;
+}

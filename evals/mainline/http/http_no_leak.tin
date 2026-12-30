@@ -1,0 +1,448 @@
+import bytes "std/bytes"
+import fmt "std/fmt"
+import http "std/http"
+import io "std/io"
+import mem "std/mem"
+import net "std/net"
+import num "std/num"
+import panic "std/panic"
+import thread "std/thread"
+import vec "std/vec"
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv: srv, router: router} = args;
+    http.serve(srv, router) or (e) {
+        return false;
+    };
+    return true;
+}
+
+fun quiet_reporter(_report: PanicReport) {}
+
+fun steady_hook(ev: MemEvent) {
+    match ev.op {
+        MemOp.HeapAlloc -> {
+            io.println("UNEXPECTED_HEAP_ALLOC") or (e) {
+                return;
+            };
+        }
+        MemOp.ArenaAlloc -> {
+            io.println("UNEXPECTED_ARENA_ALLOC") or (e) {
+                return;
+            };
+        }
+        _ -> {}
+    }
+}
+
+fun assert_true(label: &Slice[u8], ok: bool) -> bool {
+    if !ok {
+        io.print("FAIL: ") or (e) {
+            return false;
+        };
+        io.write_stdout(label)!; io.write_stdout(b"\n") or (e) {
+            return false;
+        };
+        return false;
+    }
+    return true;
+}
+
+fun contains(haystack: &VecBuffer[u8], needle: &Slice[u8]) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if haystack.len < needle.len {
+        return false;
+    }
+    limit := haystack.len - needle.len + 1;
+    for i in 0..limit {
+        matched := true;
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun find_head_end(data: &VecBuffer[u8]) -> ?usize {
+    if data.len < 4 {
+        return none;
+    }
+    limit := data.len - 3;
+    for i in 0..limit {
+        if data[i] == b'\r' && data[i + 1] == b'\n' && data[i + 2] == b'\r' && data[i + 3] == b'\n' {
+            return i + 4;
+        }
+    }
+    return none;
+}
+
+fun eq_ci_buf(data: &VecBuffer[u8], start: usize, end: usize, target: &Slice[u8]) -> bool {
+    if end - start != target.len {
+        return false;
+    }
+    for i in 0..target.len {
+        a := bytes.to_lower_ascii(data[start + i]);
+        b := bytes.to_lower_ascii(target[i]);
+        if a != b {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun parse_cl(data: &VecBuffer[u8], head_end: usize) -> usize {
+    i: usize = 0;
+    for i < head_end {
+        line_start := i;
+        for i < head_end && data[i] != b'\r' {
+            i = i + 1;
+        }
+        line_end := i;
+        if i + 1 < head_end && data[i] == b'\r' && data[i + 1] == b'\n' {
+            i = i + 2;
+        } else {
+            i = head_end;
+        }
+        colon: ?usize = none;
+        for j in line_start..line_end {
+            if data[j] == b':' {
+                colon = j;
+                break;
+            }
+        }
+        c := colon or {
+            continue;
+        };
+        if eq_ci_buf(data, line_start, c, b"content-length") {
+            v_start := c + 1;
+            for v_start < line_end && (data[v_start] == b' ' || data[v_start] == b'\t') {
+                v_start = v_start + 1;
+            }
+            val: usize = 0;
+            for k in v_start..line_end {
+                d := num.digit_value(data[k]) or {
+                    return 0;
+                };
+                val = val * 10 + @cast(usize, d);
+            }
+            return val;
+        }
+    }
+    return 0;
+}
+
+fun send_req_ka(conn: &TcpStream, req: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    vec.clear(out);
+    net.write_all(conn, req) or (e) {
+        return false;
+    };
+    head_end: usize = 0;
+    for true {
+        if found := find_head_end(out) {
+            head_end = found;
+            break;
+        }
+        vec.reserve[u8](out, 1024) or (e) {
+            return false;
+        };
+        n := net.read(conn, out) or (e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    body_len := parse_cl(out, head_end);
+    need := head_end + body_len;
+    for out.len < need {
+        vec.reserve[u8](out, need - out.len) or (e) {
+            return false;
+        };
+        n := net.read(conn, out) or (e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Zero-alloc keep-alive roundtrip using pre-allocated buffer.
+fun send_req_ka_noalloc(conn: &TcpStream, req: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    vec.clear(out);
+    net.write_all(conn, req) or (e) {
+        return false;
+    };
+    head_end: usize = 0;
+    for true {
+        if found := find_head_end(out) {
+            head_end = found;
+            break;
+        }
+        n := net.read(conn, out) or (e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    body_len := parse_cl(out, head_end);
+    need := head_end + body_len;
+    for out.len < need {
+        n := net.read(conn, out) or (e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    return out.len == need;
+}
+
+fun roundtrip_close(port: usize, raw_req: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    vec.clear(out);
+    conn := net.connect(b"127.0.0.1", port) or (e) {
+        return false;
+    };
+    defer net.close_stream(conn);
+    net.write_all(&conn, raw_req) or (e) {
+        return false;
+    };
+    for true {
+        vec.reserve[u8](out, 1024) or (e) {
+            return false;
+        };
+        n := net.read(&conn, out) or (e) {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+    }
+    return out.len > 0;
+}
+
+fun trigger_div_zero(den: usize) -> usize {
+    return 1 / den;
+}
+
+fun run_full_round(port: usize, large_post: &Slice[u8], resp: &!VecBuffer[u8]) -> bool {
+    // Conn 1: keep-alive GET /, GET /users/:id, GET /alloc (arena), 36 KiB POST /echo,
+    // small GET / after shrink, 404, 405, and final Connection: close GET /.
+    conn := net.connect(b"127.0.0.1", port) or (e) {
+        return assert_true(b"connect round", false);
+    };
+    defer net.close_stream(conn);
+    if !send_req_ka(&conn, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+        return assert_true(b"ka /", false);
+    }
+    if !assert_true(b"ka / 200", contains(resp, b"200 OK\r\n") && contains(resp, b"\r\n\r\nroot")) {
+        return false;
+    }
+    if !send_req_ka(&conn, b"GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+        return assert_true(b"ka /users/42", false);
+    }
+    if !assert_true(b"ka /users/42 200", contains(resp, b"200 OK\r\n") && contains(resp, b"\r\n\r\nuser:42")) {
+        return false;
+    }
+    if !send_req_ka(&conn, b"GET /alloc HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+        return assert_true(b"ka /alloc", false);
+    }
+    if !assert_true(b"ka /alloc 200", contains(resp, b"200 OK\r\n") && contains(resp, b"\r\n\r\nalloc:128")) {
+        return false;
+    }
+    // Large 36 KiB POST /echo (> 4 * 8192 = 32768) triggers buffer growth + per-request shrink.
+    if !send_req_ka(&conn, large_post, resp) {
+        return assert_true(b"ka large post", false);
+    }
+    if !assert_true(b"ka large post 200", contains(resp, b"200 OK\r\n") && contains(resp, b"Content-Length: 36864\r\n")) {
+        return false;
+    }
+    // Small request on same keep-alive connection after large-body shrink.
+    if !send_req_ka(&conn, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+        return assert_true(b"ka post-shrink /", false);
+    }
+    if !assert_true(b"ka post-shrink 200", contains(resp, b"200 OK\r\n") && contains(resp, b"\r\n\r\nroot")) {
+        return false;
+    }
+    if !send_req_ka(&conn, b"GET /missing HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+        return assert_true(b"ka 404", false);
+    }
+    if !assert_true(b"ka 404 status", contains(resp, b"404 Not Found\r\n")) {
+        return false;
+    }
+    if !send_req_ka(&conn, b"DELETE / HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+        return assert_true(b"ka 405", false);
+    }
+    if !assert_true(b"ka 405 status", contains(resp, b"405 Method Not Allowed\r\n")) {
+        return false;
+    }
+    if !send_req_ka(&conn, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", resp) {
+        return assert_true(b"ka close", false);
+    }
+    if !assert_true(b"ka close 200", contains(resp, b"200 OK\r\n") && contains(resp, b"Connection: close\r\n")) {
+        return false;
+    }
+    // Conn 2: malformed request -> 400 Bad Request.
+    if !roundtrip_close(port, b"GARBAGE\r\n\r\n", resp) {
+        return assert_true(b"400 roundtrip", false);
+    }
+    if !assert_true(b"400 status", contains(resp, b"400 Bad Request\r\n")) {
+        return false;
+    }
+    // Conn 3: panicking handler -> 500 Internal Server Error.
+    if !roundtrip_close(port, b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+        return assert_true(b"500 roundtrip", false);
+    }
+    if !assert_true(b"500 status", contains(resp, b"500 Internal Server Error\r\n")) {
+        return false;
+    }
+    return true;
+}
+
+fun run_steady_check(port: usize, resp: &!VecBuffer[u8]) -> bool {
+    conn := net.connect(b"127.0.0.1", port) or (e) {
+        return assert_true(b"connect steady", false);
+    };
+    defer net.close_stream(conn);
+    // Warmup one request on this connection.
+    if !send_req_ka_noalloc(&conn, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+        return assert_true(b"steady warmup", false);
+    }
+    // Verify steady-state GET / and GET /users/:id do 0 heap and 0 arena allocations.
+    mem.set_hook(steady_hook);
+    for _i in 0..5 {
+        if !send_req_ka_noalloc(&conn, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+            mem.clear_hook();
+            return assert_true(b"steady /", false);
+        }
+        if !send_req_ka_noalloc(&conn, b"GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n", resp) {
+            mem.clear_hook();
+            return assert_true(b"steady /users/42", false);
+        }
+    }
+    mem.clear_hook();
+    return true;
+}
+
+fun main() {
+    panic.set_reporter(quiet_reporter);
+    defer panic.clear_reporter();
+    r := http.router_new();
+    http.get(&!r, b"/") |_req, res| {
+        http.res_text(res, b"root")?;
+    }
+    or (e) {
+        return;
+    };
+    http.get(&!r, b"/users/:id") |req, res| {
+        id := http.req_param(req, b"id") or {
+            return http.HttpErr.BadRequest;
+        };
+        fmt.format(http.res_body(res), b"user:{}", [id]) or (fe) {
+            return http.HttpErr.InternalError;
+        };
+    }
+    or (e) {
+        return;
+    };
+    http.get(&!r, b"/alloc") |_req, res| {
+        // Allocates dynamically inside the per-request arena.
+        scratch := vec.with_cap[u8](128) or (ae) {
+            return http.HttpErr.OutOfMemory;
+        };
+        for _i in 0..128 {
+            vec.push(&!scratch, b'a') or (ae) {
+                return http.HttpErr.OutOfMemory;
+            };
+        }
+        fmt.format(http.res_body(res), b"alloc:{}", [scratch.len]) or (fe) {
+            return http.HttpErr.InternalError;
+        };
+    }
+    or (e) {
+        return;
+    };
+    http.post(&!r, b"/echo") |req, res| {
+        http.res_text(res, req.body)?;
+    }
+    or (e) {
+        return;
+    };
+    http.get(&!r, b"/boom") |_req, res| {
+        http.res_text(res, b"partial")?;
+        _z := trigger_div_zero(0);
+    }
+    or (e) {
+        return;
+    };
+    // Build a 36 KiB POST /echo request once on the client.
+    large_post := vec.with_cap[u8](37120) or (e) {
+        return;
+    };
+    vec.extend[u8](&!large_post, b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 36864\r\n\r\n") or (e) {
+        return;
+    };
+    for _i in 0..36864 {
+        vec.push(&!large_post, b'Z') or (e) {
+            return;
+        };
+    }
+    resp := vec.with_cap[u8](40960) or (e) {
+        return;
+    };
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.max_requests = 7;
+    cfg.max_keepalive_requests = 50;
+    srv := http.bind(cfg) or (e) {
+        _a := assert_true(b"bind", false);
+        return;
+    };
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    sh := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv = srv,
+            router = &r,
+        },
+        run_server
+    ) or (e) {
+        _a := assert_true(b"spawn", false);
+        return;
+    };
+    ok := run_full_round(port, &large_post, &!resp);
+    if ok {
+        ok = run_full_round(port, &large_post, &!resp);
+    }
+    if ok {
+        ok = run_steady_check(port, &!resp);
+    }
+    srv_ok := thread.join_scoped(sh) or (p) {
+        _a := assert_true(b"join panic", false);
+        return;
+    };
+    if !ok || !assert_true(b"srv ok", srv_ok) {
+        return;
+    }
+    io.println("ok") or (e) {
+        return;
+    };
+}

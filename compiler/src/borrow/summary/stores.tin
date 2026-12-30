@@ -1,0 +1,765 @@
+// Summary effects of stores, invalidations, and calls.
+import invs "borrow/summary/invalidations"
+import bslots "borrow/slots"
+import landing "borrow/landing"
+import holders "borrow/summary/holders"
+import facts "borrow/facts"
+import capregions "borrow/capture_regions"
+import returnorigins "borrow/return_origins"
+import backing "borrow/backing"
+import mir "mir"
+import origins "borrow/regions"
+import send "borrow/summary/send"
+import words "borrow/words"
+
+// Records a store of `src` into memory reachable from `dst`.
+pub fun record_store(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    sums: &!Summaries,
+    fi: usize,
+    slots_len: usize,
+    dst: usize,
+    src: usize,
+    to: Landing,
+    span: Span,
+    ch: &!Changed
+) {
+    if dst >= mf.slots_len || src >= mf.slots_len || !bslots.has_borrow(slots[mf.slots_start + src]) {
+        return;
+    }
+    rem := facts.row_len(regs, dst);
+    cur := facts.row_head(regs, dst);
+    for rem > 0 {
+        rem = rem - 1;
+        dr := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        if facts.reg_held(dr) != 0 {
+            continue;
+        }
+        if facts.reg_kind(dr) == 0 && facts.reg_id(dr) < slots_len {
+            h := facts.reg_id(dr);
+            if origins.union_held_regs(slots, mf, regs, h, src) {
+                ch.local = true;
+            }
+            if !to.beyond && holders.hold(slots, mf, regs, h, src, to.read) {
+                ch.local = true;
+            }
+            origins.copy_span(bspans, h, src, span);
+            h_through := rebase_through(dr, to.through);
+            holders.hold_through_fields(slots, mf, regs, bspans, h, src, none, h_through, to.read, span, ch);
+            store_through_held_params(mf, regs, sums, fi, h, src, none, h_through, ch);
+        }
+        if facts.reg_kind(dr) == 1 {
+            record_param_store(mf, regs, sums, fi, dr, src, to, ch);
+        }
+    }
+}
+
+fun add_store(mf: &!MirFun, sums: &!Summaries, fi: usize, store: usize, ch: &!Changed) {
+    was_empty := mf.has_env && facts.row_len(sums.stores, fi) == 0;
+    if !facts.set_add(sums.stores, fi, store) {
+        return;
+    }
+    if was_empty {
+        bslots.note_env_store_body(sums.loans, fi);
+    }
+    ch.sum = true;
+    if mf.has_env && facts.store_source(store) == 0 && facts.store_target(store) != 0 {
+        found := sums.loans;
+        found.gives = true;
+    }
+}
+
+// Records in the summary that a store into parameter region `dr` keeps the
+// parameter and thread origins of `src`.
+fun record_param_store(
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    dr: usize,
+    src: usize,
+    to: Landing,
+    ch: &!Changed
+) {
+    cur := facts.row_head(regs, src);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        sr := node.val;
+        cur = node.next;
+        if facts.reg_kind(sr) == 1 {
+            if facts.reg_id(dr) == facts.reg_id(sr) {
+                holders.note_move(sums, fi, facts.reg_id(dr), ch);
+            }
+            // Moving a value extracted from param i (`held != 0` or `elem != 0`) into param i
+            // only preserves borrows param i already holds; direct borrows are still recorded.
+            if (facts.reg_held(sr) != 0 || facts.reg_elem(sr) != 0) && capregions.same_holder(mf, dr, sr) {
+                continue;
+            }
+            add_store(mf, sums, fi, landing.with_source(pack_origin_store(mf, facts.reg_id(dr), sr), dr, sr, to), ch);
+        }
+        if facts.reg_kind(sr) == 3 {
+            packed := facts.pack_store(facts.reg_id(dr), facts.thread_store_source());
+            add_store(mf, sums, fi, packed, ch);
+        }
+    }
+}
+
+// A local holder may carry a parameter's pointer in a field. A callee store
+// through a holder field may land in that parameter's target.
+fun store_through_held_params(
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    holder: usize,
+    src: usize,
+    elem_r: ?usize,
+    through: ?usize,
+    ch: &!Changed
+) {
+    field := through or {
+        return;
+    };
+    cur := facts.row_head(regs, holder);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        q := node.val;
+        cur = node.next;
+        if facts.reg_held(q) != 0 || !facts.is_param(q) {
+            continue;
+        }
+        if !holders.is_at_field(q, field) || holders.is_closed(sums, q) {
+            continue;
+        }
+        if r := elem_r {
+            record_param_elem_store(mf, sums, fi, q, r, landing.direct(false), ch);
+        } else {
+            record_param_store(mf, regs, sums, fi, q, src, landing.direct(false), ch);
+        }
+    }
+}
+
+// A buffer this function allocated in the caller's arena: one that came in
+// through a parameter has that parameter's region. Freeing it leaves the
+// caller's other values in the arena alone.
+fun frees_own_buffer(mf: MirFun, r: usize, op: InvalOp) -> bool {
+    return op == InvalOp.HeapFree && facts.is_out_region(mf, r);
+}
+
+pub fun record_param_invalidation(
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    slot: usize,
+    exact: usize,
+    op: InvalOp
+) -> bool {
+    return record_param_invalidation_at(mf, regs, sums, fi, slot, 0, 1, exact, op);
+}
+
+pub fun record_param_invalidation_at(
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    slot: usize,
+    field: usize,
+    depth: usize,
+    exact: usize,
+    op: InvalOp
+) -> bool {
+    if slot >= mf.slots_len {
+        return false;
+    }
+    changed := false;
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 || facts.reg_kind(r) != 1 || frees_own_buffer(*mf, r, op) {
+            continue;
+        }
+        target := facts.reg_field(r);
+        if target == 0 {
+            target = field;
+        }
+        if target == 0 && facts.reg_elem(r) != 0 {
+            target = facts.element_field();
+        }
+        key := facts.pack_inv(facts.reg_id(r), target, facts.reg_depth(r) + depth, exact);
+        effect := backing.through(r, op, facts.effect_reason(key, fi, op));
+        if facts.inv_add(sums, fi, effect) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+pub fun record_indirect_invalidations(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    src: usize,
+    changed: &!Changed
+) {
+    if record_param_invalidation(mf, regs, sums, fi, src, 0, InvalOp.Call) {
+        changed.sum = true;
+    }
+    if record_param_invalidation_at(mf, regs, sums, fi, src, facts.element_field(), 1, 0, InvalOp.Call) {
+        changed.sum = true;
+    }
+    if record_param_invalidation_at(mf, regs, sums, fi, src, 0, 0, 0, InvalOp.IndirectOptional) {
+        changed.sum = true;
+    }
+    any := facts.effect_reason(facts.pack_inv(0, facts.element_field(), 1, 0), fi, InvalOp.Call);
+    invs.record_holder_param_invs(slots, mf, regs, sums, fi, src, any, changed);
+}
+
+// Argument `i` of an indirect call, in slot `src`: a writable parameter
+// type or slot lets the callee write and invalidate through it.
+fun record_indirect_arg_writes(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    inst: MirInst,
+    i: usize,
+    src: usize,
+    ch: &!Changed
+) {
+    if src >= mf.slots_len {
+        return;
+    }
+    writes := mir.indirect_param_writes(inst, i) || mir.unpack_slot(slots[mf.slots_start + src]).writable;
+    if writes || mir.unpack_slot(slots[mf.slots_start + src]).is_mut_borrow {
+        send.record_param_write(regs, sums, fi, src, ch);
+    }
+    if !writes {
+        return;
+    }
+    record_indirect_invalidations(slots, mf, regs, sums, fi, src, ch);
+}
+
+fun record_captured_param_invs(sums: &!Summaries, fi: usize, r: usize, ch: &!Changed) {
+    pid := facts.reg_id(r);
+    pf := facts.reg_field(r);
+    pd := facts.reg_depth(r);
+    opt_key := facts.pack_inv(pid, pf, pd, 0);
+    if facts.inv_add(sums, fi, facts.effect_reason(opt_key, fi, InvalOp.IndirectOptional)) {
+        ch.sum = true;
+    }
+    buf_f := pf;
+    if buf_f == 0 {
+        buf_f = facts.element_field();
+    }
+    buf_key := facts.pack_inv(pid, buf_f, pd + 1, 0);
+    if facts.inv_add(sums, fi, facts.effect_reason(buf_key, fi, InvalOp.Call)) {
+        ch.sum = true;
+    }
+}
+
+fun record_closure_slot_regions(
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    slot: usize,
+    follow_holder: bool,
+    ch: &!Changed
+) {
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_kind(r) == 1 {
+            if facts.reg_held(r) != 0 {
+                if facts.reg_excl(r) != 0 {
+                    record_captured_param_invs(sums, fi, r, ch);
+                }
+                continue;
+            }
+            key := facts.pack_inv(facts.reg_id(r), facts.reg_field(r), facts.reg_depth(r), 0);
+            if facts.inv_add(sums, fi, facts.effect_reason(key, fi, InvalOp.ClosureCall)) {
+                ch.sum = true;
+            }
+        } else if follow_holder && facts.is_local(r) && facts.reg_held(r) == 0 && facts.reg_depth(r) == 0 {
+            holder := facts.reg_id(r);
+            if holder < mf.slots_len && holder != slot {
+                record_closure_slot_regions(mf, regs, sums, fi, holder, false, ch);
+            }
+        }
+    }
+}
+
+fun record_closure_param_call(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    src: usize,
+    ch: &!Changed
+) {
+    if src >= mf.slots_len || !mir.unpack_slot(slots[mf.slots_start + src]).has_closure {
+        return;
+    }
+    record_closure_slot_regions(mf, regs, sums, fi, src, true, ch);
+}
+
+// A function pointer has no known borrow summary. Its result can depend
+// on any argument, and it can store a borrow through another argument.
+pub fun propagate_indirect(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    sums: &!Summaries,
+    fi: usize,
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    span: Span,
+    ch: &!Changed
+) {
+    dst := facts.no_slot();
+    if inst.dst_width > 0 {
+        f0 := sums.loans;
+        o0 := &f0.slot_offsets;
+        dst = bslots.at_fast(slots, o0[0..o0.len], mf.slots_start, mf.slots_len, inst.dst_off);
+    }
+    arena := call_args[inst.args_start + inst.args_len - 1];
+    f1 := sums.loans;
+    o1 := &f1.slot_offsets;
+    arena_slot := bslots.at_fast(slots, o1[0..o1.len], mf.slots_start, mf.slots_len, arena.offset);
+    if facts.slot_has_borrow(slots, *mf, dst) && arena_slot < mf.slots_len && facts.row_len(regs, arena_slot) > 0 {
+        if origins.borrow_from(regs, bspans, dst, arena_slot, 1, span) {
+            ch.local = true;
+        }
+    }
+    if inst.args_len > 1 {
+        callee_arg := call_args[inst.args_start];
+        if callee_arg.width > 0 {
+            f2 := sums.loans;
+            o2 := &f2.slot_offsets;
+            callee_slot := bslots.at_fast(slots, o2[0..o2.len], mf.slots_start, mf.slots_len, callee_arg.offset);
+            record_closure_param_call(slots, mf, regs, sums, fi, callee_slot, ch);
+        }
+    }
+    for i in 1..(inst.args_len - 1) {
+        arg := call_args[inst.args_start + i];
+        if arg.width == 0 {
+            continue;
+        }
+        f3 := sums.loans;
+        o3 := &f3.slot_offsets;
+        src := bslots.at_fast(slots, o3[0..o3.len], mf.slots_start, mf.slots_len, arg.offset);
+        record_closure_param_call(slots, mf, regs, sums, fi, src, ch);
+        record_indirect_arg_writes(slots, mf, regs, sums, fi, inst, i, src, ch);
+        if origins.union_regs(slots, mf, regs, dst, src) {
+            ch.local = true;
+        }
+        origins.copy_span(bspans, dst, src, span);
+        for j in 1..(inst.args_len - 1) {
+            other := call_args[inst.args_start + j];
+            if other.width == 0 {
+                continue;
+            }
+            f4 := sums.loans;
+            o4 := &f4.slot_offsets;
+            holder := bslots.at_fast(slots, o4[0..o4.len], mf.slots_start, mf.slots_len, other.offset);
+            if holder >= mf.slots_len {
+                continue;
+            }
+            if !facts.indirect_arg_can_store(slots, mf.slots_start, mf.slots_len, inst, i, j, holder) {
+                continue;
+            }
+            record_store(slots, mf, regs, bspans, sums, fi, mf.slots_len, holder, src, landing.some_field(), span, ch);
+        }
+    }
+}
+
+fun propagate_direct_returns(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    sp: Span,
+    callee: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    ch: &!Changed
+) {
+    ns := mf.slots_len;
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    ds := bslots.at_fast(slots, offs[0..offs.len], mf.slots_start, ns, inst.dst_off);
+    cur := facts.row_head(sums.rets, callee);
+    for cur != 0 {
+        rr := facts.row_val(sums.rets, cur);
+        cur = facts.row_next(sums.rets, cur);
+        aslot := facts.no_slot();
+        if facts.reg_kind(rr) == 1 && facts.reg_id(rr) < inst.args_len {
+            ap := call_args[inst.args_start + facts.reg_id(rr)];
+            if ap.width > 0 {
+                aslot = bslots.at_fast(slots, offs[0..offs.len], mf.slots_start, ns, ap.offset);
+            }
+        }
+        if returnorigins.map_ret_region(slots[mf.slots_start..(mf.slots_start + ns)], regs, ds, aslot, rr) {
+            ch.local = true;
+        }
+        if ds < mf.slots_len && bslots.is_scoped_handle(slots[mf.slots_start + ds]) {
+            bspans[ds] = sp;
+        } else {
+            origins.copy_span(bspans, ds, aslot, sp);
+        }
+    }
+    if origins.forget_fields(slots, mf, regs, ds) {
+        ch.local = true;
+    }
+}
+
+fun record_thread_store(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    sums: &!Summaries,
+    fi: usize,
+    slots_len: usize,
+    dst: usize,
+    span: Span,
+    ch: &!Changed
+) {
+    if dst == facts.no_slot() {
+        return;
+    }
+    held_thread := facts.with_held(facts.pack_reg(RootKind.Thread, 0, 0, 1));
+    rem := facts.row_len(regs, dst);
+    cur := facts.row_head(regs, dst);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        dr := node.val;
+        cur = node.next;
+        if facts.reg_held(dr) != 0 {
+            continue;
+        }
+        if facts.reg_kind(dr) == 0 && facts.reg_id(dr) < slots_len {
+            h := facts.reg_id(dr);
+            if mir.unpack_slot(slots[mf.slots_start + h]).has_borrow {
+                if facts.set_add(regs, h, held_thread) {
+                    ch.local = true;
+                }
+                origins.copy_span(bspans, h, dst, span);
+            }
+        }
+        if facts.reg_kind(dr) == 1 {
+            packed := facts.pack_store(facts.reg_id(dr), facts.thread_store_source());
+            add_store(mf, sums, fi, packed, ch);
+        }
+    }
+}
+
+fun propagate_direct_stores(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    sp: Span,
+    fi: usize,
+    callee: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    ch: &!Changed
+) {
+    ns := mf.slots_len;
+    rem := facts.row_len(sums.stores, callee);
+    cur := facts.row_head(sums.stores, callee);
+    for rem > 0 {
+        rem = rem - 1;
+        st := facts.row_val(sums.stores, cur);
+        cur = facts.row_next(sums.stores, cur);
+        dp := facts.store_target(st);
+        sp_i := facts.store_source(st);
+        if dp >= inst.args_len {
+            continue;
+        }
+        found := sums.loans;
+        offs := &found.slot_offsets;
+        dslot := bslots.at_fast(slots, offs[0..offs.len], mf.slots_start, ns, call_args[inst.args_start + dp].offset);
+        if sp_i == facts.thread_store_source() {
+            record_thread_store(slots, mf, regs, bspans, sums, fi, ns, dslot, sp, ch);
+            continue;
+        }
+        if sp_i >= inst.args_len {
+            continue;
+        }
+        sslot := bslots.at_fast(slots, offs[0..offs.len], mf.slots_start, ns, call_args[inst.args_start + sp_i].offset);
+        to := landing.of_row(st);
+        if facts.store_pointee_only(st) {
+            record_pointee_store(slots, mf, regs, bspans, sums, fi, dslot, sslot, to, sp, ch);
+            continue;
+        }
+        if facts.store_elem_only(st) {
+            record_elem_store(slots, mf, regs, bspans, sums, fi, dslot, sslot, to, sp, ch);
+            continue;
+        }
+        record_store(slots, mf, regs, bspans, sums, fi, ns, dslot, sslot, to, sp, ch);
+    }
+}
+
+// Direct-call propagation affecting local regions and store summaries (Phase 1).
+pub fun propagate_direct_local(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    sp: Span,
+    fi: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    ch: &!Changed
+) {
+    callee := inst.callee;
+    if callee >= funs.len {
+        return;
+    }
+    rn := facts.row_len(sums.rets, callee);
+    stn := facts.row_len(sums.stores, callee);
+    if inst.dst_width > 0 && rn > 0 {
+        propagate_direct_returns(slots, mf, call_args, inst, sp, callee, sums, regs, bspans, ch);
+    }
+    if stn > 0 {
+        propagate_direct_stores(slots, mf, call_args, inst, sp, fi, callee, sums, regs, bspans, ch);
+    }
+    found := sums.loans;
+    moves := &found.moves;
+    if moves[callee] != 0 || inst.args_len > 64 {
+        for i in 0..inst.args_len {
+            arg := call_args[inst.args_start + i];
+            if arg.width > 0 && holders.moves(sums, callee, i) {
+                f2 := sums.loans;
+                offs := &f2.slot_offsets;
+                slot := bslots.at_fast(slots, offs[0..offs.len], mf.slots_start, mf.slots_len, arg.offset);
+                holders.forget_reached(regs, sums, mf, fi, slot, ch);
+            }
+        }
+    }
+}
+
+pub fun propagate_direct(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    sp: Span,
+    fi: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    ch: &!Changed
+) {
+    propagate_direct_local(funs, slots, mf, call_args, inst, sp, fi, sums, regs, bspans, ch);
+    if inst.callee < funs.len {
+        invs.propagate_direct_invs(slots, mf, call_args, inst, fi, inst.callee, sums, regs, ch);
+    }
+}
+
+pub fun record_elem_store(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    sums: &!Summaries,
+    fi: usize,
+    dst: usize,
+    src: usize,
+    to: Landing,
+    span: Span,
+    ch: &!Changed
+) {
+    if dst >= mf.slots_len || src >= mf.slots_len {
+        return;
+    }
+    rem := facts.row_len(regs, src);
+    cur := facts.row_head(regs, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_kind(r) == 1 && facts.reg_held(r) == 0 {
+            record_extend_origin(slots, mf, regs, bspans, sums, fi, dst, src, facts.with_elem(r), to, span, ch);
+            continue;
+        }
+        if facts.reg_held(r) != 0 {
+            record_extend_origin(slots, mf, regs, bspans, sums, fi, dst, src, facts.without_held(r), to, span, ch);
+        } else {
+            owner := facts.reg_id(r);
+            if facts.reg_kind(r) != 0 || owner >= mf.slots_len {
+                continue;
+            }
+            orem := facts.row_len(regs, owner);
+            ocur := facts.row_head(regs, owner);
+            for orem > 0 {
+                orem = orem - 1;
+                onode := facts.row_node(regs, ocur);
+                held := onode.val;
+                ocur = onode.next;
+                if facts.reg_held(held) != 0 {
+                    record_extend_origin(
+                        slots,
+                        mf,
+                        regs,
+                        bspans,
+                        sums,
+                        fi,
+                        dst,
+                        owner,
+                        facts.without_held(held),
+                        to,
+                        span,
+                        ch
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fun record_extend_origin(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    sums: &!Summaries,
+    fi: usize,
+    dst: usize,
+    src: usize,
+    elem_r: usize,
+    to: Landing,
+    span: Span,
+    ch: &!Changed
+) {
+    rem := facts.row_len(regs, dst);
+    cur := facts.row_head(regs, dst);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        dr := node.val;
+        cur = node.next;
+        if facts.reg_held(dr) != 0 {
+            continue;
+        }
+        if facts.reg_kind(dr) == 0 && facts.reg_id(dr) < mf.slots_len {
+            h := facts.reg_id(dr);
+            if mir.unpack_slot(slots[mf.slots_start + h]).has_borrow {
+                if facts.set_add(regs, h, facts.with_held(elem_r)) {
+                    ch.local = true;
+                }
+                origins.copy_span(bspans, h, src, span);
+                h_through := rebase_through(dr, to.through);
+                if !to.beyond && facts.is_param(elem_r) && !backing.is_backing_region(slots, mf, elem_r) {
+                    if facts.set_add(regs, h, words.forget(elem_r)) {
+                        ch.local = true;
+                    }
+                }
+                holders.hold_through_fields(slots, mf, regs, bspans, h, src, elem_r, h_through, false, span, ch);
+                store_through_held_params(mf, regs, sums, fi, h, src, elem_r, h_through, ch);
+            }
+        }
+        if facts.reg_kind(dr) == 1 {
+            record_param_elem_store(mf, sums, fi, dr, elem_r, to, ch);
+        }
+    }
+}
+
+fun record_param_elem_store(
+    mf: &!MirFun,
+    sums: &!Summaries,
+    fi: usize,
+    dr: usize,
+    elem_r: usize,
+    to: Landing,
+    ch: &!Changed
+) {
+    if facts.reg_kind(elem_r) != 1 {
+        return;
+    }
+    target := facts.reg_id(dr);
+    source := capregions.param_source(mf, elem_r);
+    packed := facts.pack_store(target, source);
+    if facts.reg_pointee(elem_r) {
+        packed = facts.pack_pointee_store(target, source);
+    }
+    add_store(mf, sums, fi, landing.with_landing(packed, dr, to), ch);
+}
+
+// When `dr` addresses a nested field place (`reg_field(dr) != 0`), the callee's
+// `through` field id counts from the nested type, so widen it to any field.
+fun rebase_through(dr: usize, through: ?usize) -> ?usize {
+    field := through?;
+    if facts.reg_field(dr) != 0 {
+        return 0;
+    }
+    return field;
+}
+
+fun pack_origin_store(mf: &!MirFun, dst: usize, source: usize) -> usize {
+    src := capregions.param_source(mf, source);
+    if facts.reg_pointee(source) {
+        return facts.pack_pointee_store(dst, src);
+    }
+    if facts.reg_elem(source) != 0 {
+        return facts.pack_elem_store(dst, src);
+    }
+    return facts.pack_store(dst, src);
+}
+
+// The pending slot has its own address. Only the pointee's origins travel.
+pub fun record_pointee_store(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    sums: &!Summaries,
+    fi: usize,
+    dst: usize,
+    src: usize,
+    to: Landing,
+    span: Span,
+    ch: &!Changed
+) {
+    if dst >= mf.slots_len || src >= mf.slots_len {
+        return;
+    }
+    rem := facts.row_len(regs, src);
+    cur := facts.row_head(regs, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            record_extend_origin(slots, mf, regs, bspans, sums, fi, dst, src, facts.without_held(r), to, span, ch);
+            continue;
+        }
+        if facts.is_param(r) {
+            record_extend_origin(slots, mf, regs, bspans, sums, fi, dst, src, facts.with_pointee(r), to, span, ch);
+        }
+    }
+}

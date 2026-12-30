@@ -1,0 +1,472 @@
+import bytes "std/bytes"
+import deflate "std/deflate"
+import io "std/io"
+import vec "std/vec"
+
+type BitWriter<s> struct {
+    out: VecBuffer[u8]<s>;
+    bits: u64;
+    nbits: u8;
+}
+
+fun bw_new() -> BitWriter<out> {
+    return BitWriter {
+        out = vec.new[u8]()<out>,
+        bits = 0,
+        nbits = 0,
+    };
+}
+
+fun bw_put<s>(w: &!BitWriter<s>, val: u64, n: u8) {
+    w.bits = w.bits | (val << @cast(u64, w.nbits));
+    w.nbits = w.nbits + n;
+    for w.nbits >= 8 {
+        vec.push[u8](&!w.out, @cast(u8, w.bits & 0xff))!;
+        w.bits = w.bits >> 8;
+        w.nbits = w.nbits - 8;
+    }
+}
+
+fun bit_rev(code: u64, bits: u8) -> u64 {
+    r: u64 = 0;
+    c := code;
+    for _i in 0..bits {
+        r = (r << 1) | (c & 1);
+        c = c >> 1;
+    }
+    return r;
+}
+
+fun bw_put_lit<s>(w: &!BitWriter<s>, b: u8) {
+    v := @cast(u64, b);
+    if v < 144 {
+        bw_put(w, bit_rev(0x30 + v, 8), 8);
+    } else {
+        bw_put(w, bit_rev(0x190 + (v - 144), 9), 9);
+    }
+}
+
+fun bw_put_sym<s>(w: &!BitWriter<s>, sym: usize) {
+    if sym < 280 {
+        bw_put(w, bit_rev(@cast(u64, sym - 256), 7), 7);
+    } else {
+        bw_put(w, bit_rev(@cast(u64, 0xc0 + (sym - 280)), 8), 8);
+    }
+}
+
+fun bw_put_len<s>(w: &!BitWriter<s>, mlen: usize) {
+    // Emit length code + extra bits (RFC 1951 §3.2.5).
+    len_base: [
+        usize;
+        29
+    ] = [
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        13,
+        15,
+        17,
+        19,
+        23,
+        27,
+        31,
+        35,
+        43,
+        51,
+        59,
+        67,
+        83,
+        99,
+        115,
+        131,
+        163,
+        195,
+        227,
+        258
+    ];
+    len_extra: [
+        u8;
+        29
+    ] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    li: usize = 0;
+    for i in 0..29 {
+        if len_base[i] <= mlen {
+            li = i;
+        }
+    }
+    bw_put_sym(w, 257 + li);
+    if len_extra[li] > 0 {
+        bw_put(w, @cast(u64, mlen - len_base[li]), len_extra[li]);
+    }
+}
+
+fun bw_put_dist<s>(w: &!BitWriter<s>, mdist: usize) {
+    // Emit distance code + extra bits (RFC 1951 §3.2.5).
+    dist_base: [
+        usize;
+        30
+    ] = [
+        1,
+        2,
+        3,
+        4,
+        5,
+        7,
+        9,
+        13,
+        17,
+        25,
+        33,
+        49,
+        65,
+        97,
+        129,
+        193,
+        257,
+        385,
+        513,
+        769,
+        1025,
+        1537,
+        2049,
+        3073,
+        4097,
+        6145,
+        8193,
+        12289,
+        16385,
+        24577,
+    ];
+    dist_extra: [
+        u8;
+        30
+    ] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    di: usize = 0;
+    for i in 0..30 {
+        if dist_base[i] <= mdist {
+            di = i;
+        }
+    }
+    bw_put(w, bit_rev(@cast(u64, di), 5), 5);
+    if dist_extra[di] > 0 {
+        bw_put(w, @cast(u64, mdist - dist_base[di]), dist_extra[di]);
+    }
+}
+
+fun bw_put_match<s>(w: &!BitWriter<s>, mlen: usize, mdist: usize) {
+    bw_put_len(w, mlen);
+    bw_put_dist(w, mdist);
+}
+
+fun bw_finish<s>(w: &!BitWriter<s>) {
+    bw_put_sym(w, 256);
+    if w.nbits > 0 {
+        vec.push[u8](&!w.out, @cast(u8, w.bits & 0xff))!;
+        w.bits = 0;
+        w.nbits = 0;
+    }
+}
+
+fun ref_append_match(ref_buf: &!VecBuffer[u8], mlen: usize, mdist: usize) {
+    for _i in 0..mlen {
+        idx := ref_buf.len - mdist;
+        b := ref_buf[idx];
+        vec.push[u8](ref_buf, b)!;
+    }
+}
+
+fun emit_case<s>(w: &!BitWriter<s>, ref_buf: &!VecBuffer[u8], mdist: usize, mlen: usize, seed: u8) {
+    // Emit one distinct marker literal before each match to vary destination alignment.
+    bw_put_lit(w, seed);
+    vec.push[u8](ref_buf, seed)!;
+    bw_put_match(w, mlen, mdist);
+    ref_append_match(ref_buf, mlen, mdist);
+}
+
+fun test_all_distances_and_lengths() {
+    with arena a {
+        w := bw_new();
+        ref_buf := vec.new[u8]()<a>;
+        // Fixed Huffman, BFINAL=1, BTYPE=1 (0b011 = 3).
+        bw_put(&!w, 3, 3);
+        // Seed 256 distinct bytes so every distance up to 228 has unique bytes.
+        for i in 0..256 {
+            b := @cast(u8, (i * 37 + 13) & 0xff);
+            bw_put_lit(&!w, b);
+            vec.push[u8](&!ref_buf, b)!;
+        }
+        dists: [
+            usize;
+            26
+        ] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 17, 20, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 228];
+        lens: [
+            usize;
+            17
+        ] = [3, 4, 7, 8, 9, 15, 16, 17, 18, 31, 32, 33, 48, 63, 64, 257, 258];
+        seed: usize = 0;
+        for di in 0..26 {
+            for li in 0..17 {
+                emit_case(&!w, &!ref_buf, dists[di], lens[li], @cast(u8, (seed * 7 + 3) & 0xff));
+                seed = seed + 1;
+            }
+        }
+        // Explicitly exercise every destination alignment 0..15 for dist=16, 20, 32, 33, 64.
+        align_dists: [
+            usize;
+            5
+        ] = [16, 20, 32, 33, 64];
+        align_lens: [
+            usize;
+            5
+        ] = [33, 65, 65, 258, 97];
+        for di in 0..5 {
+            for target_mod in 0..16 {
+                for (ref_buf.len & 15) != target_mod {
+                    bw_put_lit(&!w, @cast(u8, 0xa0 + target_mod));
+                    vec.push[u8](&!ref_buf, @cast(u8, 0xa0 + target_mod))!;
+                }
+                bw_put_match(&!w, align_lens[di], align_dists[di]);
+                ref_append_match(&!ref_buf, align_lens[di], align_dists[di]);
+            }
+        }
+        bw_finish(&!w);
+        got := deflate.decompress(w.out[..], ref_buf.len + 1024)!;
+        if got.len != ref_buf.len || !bytes.same[u8](got[..], ref_buf[..]) {
+            @panic("match copy mismatch (one-shot)");
+        }
+        // Also verify streaming `step` with small output buffer (forces window flush boundaries).
+        dec := deflate.open(ref_buf.len + 1024)!;
+        streamed := vec.new[u8]()<a>;
+        chunk: [
+            u8;
+            4096
+        ] = [
+            0;
+            4096
+        ];
+        src_pos: usize = 0;
+        w_len := w.out[..].len;
+        for true {
+            st := deflate.step(&!dec, w.out[src_pos..w_len], &!chunk[..], true)!;
+            src_pos = src_pos + st.read;
+            if st.written > 0 {
+                vec.extend[u8](&!streamed, chunk[0..st.written])!;
+            }
+            if st.status == deflate.Status.Done {
+                break;
+            }
+        }
+        if streamed.len != ref_buf.len || !bytes.same[u8](streamed[..], ref_buf[..]) {
+            @panic("match copy mismatch (streaming)");
+        }
+    }
+}
+
+fun test_ring_wraparound_paths() {
+    with arena a {
+        w := bw_new();
+        ref_buf := vec.new[u8]()<a>;
+        bw_put(&!w, 3, 3);
+        // Fill 256 unique bytes, then grow past 65536 bytes to cross ring-buffer offset 0.
+        for i in 0..256 {
+            b := @cast(u8, (i * 53 + 7) & 0xff);
+            bw_put_lit(&!w, b);
+            vec.push[u8](&!ref_buf, b)!;
+        }
+        for ref_buf.len < 65500 {
+            take := if 65500 - ref_buf.len < 258 {
+                65500 - ref_buf.len
+            } else {
+                258
+            };
+            if take < 3 {
+                bw_put_lit(&!w, 0x5a);
+                vec.push[u8](&!ref_buf, 0x5a)!;
+            } else {
+                bw_put_match(&!w, take, 256);
+                ref_append_match(&!ref_buf, take, 256);
+            }
+        }
+        // Now win_pos is right near 65536 (wraps back to 0 during the next 32 KiB window chunk).
+        emit_case(&!w, &!ref_buf, 200, 32, 0x01);
+        emit_case(&!w, &!ref_buf, 100, 128, 0x02);
+        // After wraparound (`wp < 32768`), exercise `copy_match_wrap`'s non-overlapping `copy16` path.
+        emit_case(&!w, &!ref_buf, 32768, 258, 0x03);
+        // Exercise `copy_match_wrap`'s byte-by-byte fallback where `wp < mdist` and `first < mlen`.
+        wp := ref_buf.len & 65535;
+        if wp >= 32000 {
+            @panic("expected wrapped win_pos");
+        }
+        emit_case(&!w, &!ref_buf, wp + 80, 200, 0x09);
+        emit_case(&!w, &!ref_buf, 16, 40, 0x04);
+        emit_case(&!w, &!ref_buf, 32, 64, 0x05);
+        emit_case(&!w, &!ref_buf, 33, 100, 0x06);
+        emit_case(&!w, &!ref_buf, 1, 20, 0x07);
+        emit_case(&!w, &!ref_buf, 3, 25, 0x08);
+        // Pad >= 16 bytes after the wraparound cases so `decode_fast` (`src.len - pos >= 8`) executes them.
+        for i in 0..24 {
+            bw_put_lit(&!w, @cast(u8, 0xc0 + i));
+            vec.push[u8](&!ref_buf, @cast(u8, 0xc0 + i))!;
+        }
+        bw_finish(&!w);
+        got := deflate.decompress(w.out[..], ref_buf.len + 1024)!;
+        if got.len != ref_buf.len || !bytes.same[u8](got[..], ref_buf[..]) {
+            @panic("wraparound mismatch");
+        }
+        // Keep the streaming 64 KiB ring wraparound path covered independently of direct output.
+        verify_streaming(w.out[..], ref_buf[..], "wraparound mismatch (streaming)");
+    }
+}
+
+fun verify_streaming(src: &Slice[u8], want: &Slice[u8], label: &str) {
+    with arena a {
+        dec := deflate.open(want.len + 1024)!;
+        streamed := vec.new[u8]()<a>;
+        chunk: [
+            u8;
+            4096
+        ] = [
+            0;
+            4096
+        ];
+        src_pos: usize = 0;
+        for true {
+            st := deflate.step(&!dec, src[src_pos..], &!chunk[..], true)!;
+            src_pos = src_pos + st.read;
+            if st.written > 0 {
+                vec.extend[u8](&!streamed, chunk[0..st.written])!;
+            }
+            if st.status == deflate.Status.Done {
+                break;
+            }
+        }
+        if streamed.len != want.len || !bytes.same[u8](streamed[..], want) {
+            @panic(label);
+        }
+    }
+}
+
+fun emit_canon<s>(w: &!BitWriter<s>, lens: &Slice[u8], sym: usize) {
+    counts: [
+        usize;
+        16
+    ] = [
+        0;
+        16
+    ];
+    for i in 0..lens.len {
+        l := @cast(usize, lens[i]);
+        if l > 0 {
+            counts[l] = counts[l] + 1;
+        }
+    }
+    next_code: [
+        u64;
+        16
+    ] = [
+        0;
+        16
+    ];
+    code: u64 = 0;
+    for b in 1..16 {
+        code = (code + @cast(u64, counts[b - 1])) << 1;
+        next_code[b] = code;
+    }
+    target_len := @cast(usize, lens[sym]);
+    c := next_code[target_len];
+    for i in 0..sym {
+        if @cast(usize, lens[i]) == target_len {
+            c = c + 1;
+        }
+    }
+    bw_put(w, bit_rev(c, @cast(u8, target_len)), @cast(u8, target_len));
+}
+
+fun test_dynamic_dist_subtable() {
+    // Dynamic Huffman block whose distance tree has 7-bit codes (`sym 6, 7`), forcing both
+    // `decode_fast` and `decode_fast_direct` through `dist_root` -> `resolve_subtable(dist_tbl)`.
+    with arena a {
+        w := bw_new();
+        ref_buf := vec.new[u8]()<a>;
+        bw_put(&!w, 5, 3); // BFINAL=1, BTYPE=2 (dynamic)
+        bw_put(&!w, 29, 5); // HLIT = 286
+        bw_put(&!w, 7, 5); // HDIST = 8
+        bw_put(&!w, 15, 4); // HCLEN = 19
+        pre_lens: [
+            u8;
+            19
+        ] = [3, 3, 3, 3, 3, 3, 3, 4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        pre_ord: [
+            usize;
+            19
+        ] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+        for i in 0..19 {
+            bw_put(&!w, @cast(u64, pre_lens[pre_ord[i]]), 3);
+        }
+        lit_lens: [
+            u8;
+            286
+        ] = [
+            0;
+            286
+        ];
+        for i in 0..256 {
+            lit_lens[i] = 9;
+        }
+        lit_lens[256] = 2; // EOB
+        lit_lens[257] = 3; // len 3
+        lit_lens[258] = 4; // len 4
+        lit_lens[285] = 4; // len 258
+        dist_lens: [
+            u8;
+            8
+        ] = [1, 2, 3, 4, 5, 6, 7, 7];
+        for i in 0..286 {
+            emit_canon(&!w, pre_lens[..], @cast(usize, lit_lens[i]));
+        }
+        for i in 0..8 {
+            emit_canon(&!w, pre_lens[..], @cast(usize, dist_lens[i]));
+        }
+        for i in 0..256 {
+            b := @cast(u8, (i * 29 + 5) & 0xff);
+            emit_canon(&!w, lit_lens[..], @cast(usize, b));
+            vec.push[u8](&!ref_buf, b)!;
+        }
+        // Distance sym 6 (base 9, 2 extra bits -> dist 12) and sym 7 (base 13, 2 extra bits -> dist 15).
+        emit_canon(&!w, lit_lens[..], 285);
+        emit_canon(&!w, dist_lens[..], 6);
+        bw_put(&!w, 3, 2);
+        ref_append_match(&!ref_buf, 258, 12);
+        emit_canon(&!w, lit_lens[..], 285);
+        emit_canon(&!w, dist_lens[..], 7);
+        bw_put(&!w, 2, 2);
+        ref_append_match(&!ref_buf, 258, 15);
+        // Trailing literals ensure `src.len - pos >= 8` inside fast loop for both matches.
+        for i in 0..16 {
+            emit_canon(&!w, lit_lens[..], @cast(usize, 0x30 + i));
+            vec.push[u8](&!ref_buf, @cast(u8, 0x30 + i))!;
+        }
+        emit_canon(&!w, lit_lens[..], 256);
+        if w.nbits > 0 {
+            vec.push[u8](&!w.out, @cast(u8, w.bits & 0xff))!;
+        }
+        got := deflate.decompress(w.out[..], ref_buf.len + 1024)!;
+        if got.len != ref_buf.len || !bytes.same[u8](got[..], ref_buf[..]) {
+            @panic("dynamic dist subtable mismatch (one-shot)");
+        }
+        verify_streaming(w.out[..], ref_buf[..], "dynamic dist subtable mismatch (streaming)");
+    }
+}
+
+pub fun main() {
+    test_all_distances_and_lengths();
+    test_ring_wraparound_paths();
+    test_dynamic_dist_subtable();
+    io.println("ok")!;
+}

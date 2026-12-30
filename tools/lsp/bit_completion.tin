@@ -1,0 +1,245 @@
+import aliases "unsigned_aliases"
+// Completion while editing a declaration. A missing width or type often means
+// the enclosing declaration isn't available in the checked index yet.
+import bytes "std/bytes"
+import fmt "std/fmt"
+import json "std/json"
+import num "std/num"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import ide "ide/index"
+import layout "check/layout"
+import lexer "syntax/lexer"
+import _token "syntax/token"
+import tables "tables"
+import scan "context_scan"
+import dot "dot_completion"
+import enums "enum_completion"
+import vfs "vfs"
+
+fun width(kind: TypeKind) -> ?usize {
+    if kind == TypeKind.Bool {
+        return 1;
+    }
+    if kind is U8 | U16 | U32 | U64 | Usize {
+        return (layout.scalar_width(kind) or 8) * 8;
+    }
+    return none;
+}
+
+fun remaining(t: Tables, text: &Slice[u8], capacity_bits: usize, ix: ?&IdeIndex, fid: usize, ids: &Slice[usize]) -> ?usize {
+    tok := vec.new[Token]();
+    pending := diag.new_pending();
+    lexer.lex(text, &!tok, t, &!pending) or (_err) {
+        return none;
+    };
+    count: usize = 0;
+    for k in 0..tok.len {
+        i := k;
+        if tok[i].kind != TokenKind.Colon {
+            continue;
+        }
+        if i + 2 >= tok.len {
+            return none;
+        }
+        sp := tok[i + 1].span;
+        n := width(aliases.resolve(t, ix, ids, fid, text[sp.start..])?)?;
+        if tok[i + 2].kind == TokenKind.Dot {
+            i += 2;
+            if i + 2 >= tok.len {
+                return none;
+            }
+        }
+        if tok[i + 2].kind == TokenKind.LParen {
+            if i + 4 >= tok.len || tok[i + 4].kind != TokenKind.RParen {
+                return none;
+            }
+            digits := tok[i + 3].span;
+            value := num.parse_uint[usize](text[digits.start..digits.end], 10)?;
+            if value == 0 || value > n {
+                return none;
+            }
+            n = value;
+        }
+        count += n;
+        if count >= capacity_bits {
+            return none;
+        }
+    }
+    return capacity_bits - count;
+}
+
+fun available(t: Tables, text: &Slice[u8], brace: usize, end: usize, ix: ?&IdeIndex, fid: usize, ids: &Slice[usize]) -> ?usize {
+    close := scan.skip_spaces_back(text, brace);
+    open := scan.skip_brackets_back(text, close);
+    if close <= open + 2 {
+        return none;
+    }
+    total := width(aliases.resolve(t, ix, ids, fid, text[open + 1..close - 1])?)?;
+    return remaining(t, text[brace + 1..end], total, ix, fid, ids);
+}
+
+fun widths(t: Tables, text: &Slice[u8], brace: usize, end: usize, ix: ?&IdeIndex, fid: usize) -> ?usize {
+    ids := aliases.collect(ix);
+    stop := scan.skip_spaces_back(text, end);
+    start := scan.ident_start(text, stop);
+    if start > 0 && text[start - 1] == b'.' {
+        start = scan.ident_start(text, start - 1);
+    }
+    limit := width(aliases.resolve(t, ix, &ids, fid, text[start..stop])?)?;
+    colon := scan.skip_spaces_back(text, start);
+    if colon == 0 || text[colon - 1] != b':' || limit == 1 {
+        return none;
+    }
+    left := available(t, text, brace, colon - 1, ix, fid, &ids)?;
+    if left < limit {
+        return left;
+    }
+    return limit;
+}
+
+fun field_item(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    start: usize,
+    prefix: &Slice[u8],
+    name: &Slice[u8],
+    kind: TypeKind,
+    left: ?usize,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> void ! JsonErr {
+    if !bytes.starts_with[u8](name, prefix) {
+        return;
+    }
+    size := width(kind) or {
+        return;
+    };
+    detail := vec.new[u8]();
+    insert := vec.new[u8]();
+    fmt.push_slice[u8](&!insert, name);
+    end := scan.ident_end(&doc.text, start);
+    if n := left {
+        fmt.push_dec[usize](&!detail, n);
+        fmt.push_slice[u8](&!detail, b" bits remaining");
+        if size > n {
+            fmt.push_slice[u8](&!detail, b", width required");
+            if store.snippets && (end == doc.text.len || doc.text[end] != b'(') {
+                fmt.push_slice[u8](&!insert, b"(${1:");
+                fmt.push_dec[usize](&!insert, n);
+                fmt.push_slice[u8](&!insert, b"})");
+            }
+        }
+    }
+    enums.edit_item(w, doc, store, dedup, name, &detail, &insert, start, end, 25)?;
+}
+
+fun keyword(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    start: usize,
+    prefix: &Slice[u8],
+    t: Tables,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> void ! JsonErr {
+    if !bytes.starts_with[u8](t.names.bit_info.keyword, prefix) {
+        return;
+    }
+    text: &Slice[u8] = &doc.text;
+    insert := vec.new[u8]();
+    fmt.push_slice[u8](&!insert, t.names.bit_info.keyword);
+    if store.snippets {
+        fmt.push_slice[u8](&!insert, b"[${1:u8}] {\n    $0\n}");
+    }
+    enums.edit_item(
+        w,
+        doc,
+        store,
+        dedup,
+        t.names.bit_info.keyword,
+        b"packed unsigned word",
+        &insert,
+        start,
+        scan.ident_end(text, start),
+        14
+    )?;
+}
+
+pub fun emit(
+    ix: ?&IdeIndex,
+    fid: usize,
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    start: usize,
+    prefix: &Slice[u8],
+    t: Tables,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> bool ! JsonErr {
+    text: &Slice[u8] = &doc.text;
+    before := scan.skip_spaces_back(text, start);
+    if before == 0 {
+        return false;
+    }
+    if before < start && aliases.after_name(t, text, before) {
+        keyword(doc, store, start, prefix, t, dedup, w)?;
+        return false;
+    }
+    if !(text[before - 1] is b':' | b'(') {
+        return false;
+    }
+    brace := before - 1;
+    for brace > 0 && text[brace] != b'{' && text[brace] != b'}' {
+        brace -= 1;
+    }
+    bracket := scan.skip_brackets_back(text, scan.skip_spaces_back(text, brace));
+    if text[brace] != b'{' || !aliases.bit_header(t, text, bracket) {
+        if text[before - 1] == b':' && prefix.len > 0 {
+            keyword(doc, store, start, prefix, t, dedup, w)?;
+        }
+        return false;
+    }
+    if text[before - 1] == b':' {
+        ids := aliases.collect(ix);
+        left := available(t, text, brace, before - 1, ix, fid, &ids);
+        for i in 0..t.prims.len {
+            p := t.prims[i];
+            field_item(doc, store, start, prefix, p.name, p.kind, left, dedup, w)?;
+        }
+        if idx := ix {
+            for i in 0..ids.len {
+                d := idx.defs[ids[i]];
+                if d.kind == DefKind.TypeAlias && d.file_id == fid {
+                    name := ide.str_of(idx, d.name);
+                    if k := aliases.resolve(t, ix, &ids, fid, name) {
+                        field_item(doc, store, start, prefix, name, k, left, dedup, w)?;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if limit := widths(t, text, brace, before - 1, ix, fid) {
+        label := vec.new[u8]();
+        for i in 1..=limit {
+            vec.clear[u8](&!label);
+            fmt.push_dec[usize](&!label, i);
+            if bytes.starts_with[u8](&label, prefix) {
+                enums.edit_item(
+                    w,
+                    doc,
+                    store,
+                    dedup,
+                    &label,
+                    b"bit width",
+                    &label,
+                    start,
+                    scan.ident_end(text, start),
+                    12
+                )?;
+            }
+        }
+    }
+    return true;
+}

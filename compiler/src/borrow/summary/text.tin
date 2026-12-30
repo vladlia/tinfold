@@ -1,0 +1,475 @@
+// Which parameters a function views as text, and whose bytes it may change
+// while it does.
+import bitset "std/bitset"
+import bslots "borrow/slots"
+import facts "borrow/facts"
+import mir "mir"
+import num "std/num"
+import cells "mir/cells"
+import pointers "borrow/pointers"
+import vec "std/vec"
+
+pub fun new_facts(functions: usize) -> TextFacts<out> ! AllocErr {
+    views := vec.alloc[usize](functions)<out>?;
+    reaches := vec.alloc[usize](functions)<out> or (err) {
+        Drop.drop(views);
+        return err;
+    };
+    return TextFacts {
+        views,
+        reaches,
+        any = false,
+    };
+}
+
+pub fun viewed_params(text: &!TextFacts, fi: usize) -> usize {
+    masks := &text.views;
+    return masks[fi];
+}
+
+pub fun reached_params(text: &!TextFacts, fi: usize) -> usize {
+    masks := &text.reaches;
+    return masks[fi];
+}
+
+pub fun reaches_bytes(sums: &!Summaries, fi: usize, i: usize) -> bool {
+    return ((reached_params(sums.text, fi) >> i) & 1) != 0;
+}
+
+fun add_param(masks: &!VecBuffer[usize], fi: usize, param: usize, changed: &!Changed) {
+    if param >= 64 {
+        return;
+    }
+    one: usize = 1;
+    bit := one << param;
+    if (masks[fi] & bit) == 0 {
+        masks[fi] = masks[fi] | bit;
+        changed.sum = true;
+    }
+}
+
+// Records the parameters whose bytes reach slot `slot`, now viewed as text.
+pub fun record_view(regs: &!RowTable, sums: &!Summaries, fi: usize, slot: usize, changed: &!Changed) {
+    if slot == facts.no_slot() {
+        return;
+    }
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        r := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        if facts.is_param(r) {
+            found := sums.text;
+            add_param(&!found.views, fi, facts.reg_id(r), changed);
+        }
+    }
+}
+
+// Whether a write through a slot with region `r` reaches a parameter's bytes.
+// With `through`, it may go through a `&!` that the slot's target holds.
+fun reaches_param(r: usize, through: bool) -> bool {
+    if !facts.is_param(r) {
+        return false;
+    }
+    if facts.reg_held(r) == 0 && facts.reg_unwrap(r) == 0 {
+        return true;
+    }
+    return through && facts.reg_excl(r) != 0;
+}
+
+fun reach_mask(regs: &!RowTable, slot: usize, through: bool) -> usize {
+    if slot == facts.no_slot() {
+        return 0;
+    }
+    mask: usize = 0;
+    one: usize = 1;
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        r := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        if reaches_param(r, through) && facts.reg_id(r) < 64 {
+            mask = mask | (one << facts.reg_id(r));
+        }
+    }
+    return mask;
+}
+
+// The parameters whose bytes a store may change.
+fun stored_params(program: &!BorrowProgram, mf: &!MirFun, regs: &!RowTable, sums: &!Summaries, inst: MirInst) -> usize {
+    offset := pointers.written_pointer(inst) or {
+        return 0;
+    };
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    slot := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, offset);
+    if holds_exclusive(regs, slot) && pointers.stores_through(program, *mf, inst) {
+        return reach_mask(regs, slot, true);
+    }
+    return reach_mask(regs, slot, false);
+}
+
+@inline
+fun fn_has_closure(sums: &!Summaries, fi: usize) -> bool {
+    found := sums.loans;
+    flags := &found.fn_flags;
+    if fi >= flags.len {
+        return true;
+    }
+    return (flags[fi] & bslots.fn_has_closure()) != 0;
+}
+
+// The arguments of a call that its callee sees. The last argument of an
+// indirect call is the arena.
+@inline
+pub fun seen_args(inst: MirInst) -> usize {
+    if inst.op == MirOp.CallIndirect {
+        return inst.args_len - 1;
+    }
+    return inst.args_len;
+}
+
+// Whether `op` can change parameter bytes through a call or memory write.
+@inline
+pub fun is_write_op(op: MirOp, imm: usize) -> bool {
+    return op is Call | CallIndirect | StorePtr | SliceStore || (op == MirOp.Sys && imm == 1);
+}
+
+// The parameters whose bytes `ins` may change.
+pub fun written_params(p: &!BorrowProgram, mf: &!MirFun, regs: &!RowTable, sums: &!Summaries, ins: MirInst) -> usize {
+    if !(ins.op is Call | CallIndirect) {
+        return stored_params(p, mf, regs, sums, ins);
+    }
+    mask: usize = 0;
+    for i in 0..seen_args(ins) {
+        mask = mask | arg_writes(p, mf, regs, sums, ins, i);
+    }
+    return mask;
+}
+
+fun written_params_for(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regs: &!RowTable,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst
+) -> usize {
+    if inst.op == MirOp.Call && inst.args_len <= 64 && !fn_has_closure(sums, fi) {
+        rmask := reached_params(sums.text, inst.callee);
+        if rmask == 0 {
+            return 0;
+        }
+        mask: usize = 0;
+        pending := rmask;
+        for pending != 0 {
+            i := bitset.ctz(pending);
+            pending = pending & (pending - 1);
+            if i < inst.args_len {
+                slot := arg_slot_fast(program, mf, sums, inst, i);
+                mask = mask | reach_mask(regs, slot, true);
+            }
+        }
+        return mask;
+    }
+    return written_params(program, mf, regs, sums, inst);
+}
+
+// The parameters whose bytes a call may change through its argument `i`.
+@inline
+pub fun arg_writes(p: &!BorrowProgram, mf: &!MirFun, r: &!RowTable, s: &!Summaries, ins: MirInst, i: usize) -> usize {
+    slot := arg_slot_fast(p, mf, s, ins, i);
+    if is_changed(p, mf, s, ins, i, slot) {
+        return reach_mask(r, slot, true);
+    }
+    return 0;
+}
+
+// A mutable lookup into a nested map may carry origins from its keys.
+// A shared text parameter can never be the path used to write those bytes.
+fun writable_origins(program: &!BorrowProgram, mf: &!MirFun, sums: &!Summaries, mask: usize) -> usize {
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    pending := mask;
+    for pending != 0 {
+        i := num.ctz(pending);
+        pending = pending & (pending - 1);
+        if i >= mf.params_len {
+            continue;
+        }
+        offset := program.params[mf.params_start + i].offset;
+        root := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, offset);
+        if root < mf.slots_len {
+            cell := program.slots[mf.slots_start + root];
+            if cell.ty_kind == TypeKind.SliceU8 && bslots.text_only(cell) {
+                mask = mask ^ (1 << i);
+            }
+        }
+    }
+    return mask;
+}
+
+pub fun propagate_write(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regs: &!RowTable,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    changed: &!Changed
+) {
+    raw := written_params_for(program, mf, regs, fi, sums, inst);
+    if raw == 0 {
+        return;
+    }
+    mask := writable_origins(program, mf, sums, raw);
+    if mask == 0 {
+        return;
+    }
+    found := sums.text;
+    masks := &!found.reaches;
+    if (masks[fi] | mask) != masks[fi] {
+        masks[fi] = masks[fi] | mask;
+        changed.sum = true;
+    }
+}
+
+fun holds_exclusive(regs: &!RowTable, slot: usize) -> bool {
+    if slot == facts.no_slot() {
+        return false;
+    }
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        r := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        if facts.reg_held(r) != 0 && reaches_param(r, true) {
+            return true;
+        }
+    }
+    return false;
+}
+
+@inline
+fun arg_slot_fast(program: &!BorrowProgram, mf: &!MirFun, sums: &!Summaries, inst: MirInst, i: usize) -> usize {
+    arg := program.call_args[inst.args_start + i];
+    if arg.width == 0 {
+        return facts.no_slot();
+    }
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    return bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, arg.offset);
+}
+
+@inline
+pub fun arg_slot(program: &!BorrowProgram, mf: &!MirFun, inst: MirInst, i: usize) -> usize {
+    arg := program.call_args[inst.args_start + i];
+    if arg.width == 0 {
+        return facts.no_slot();
+    }
+    return facts.slot_at(program.slots, mf.slots_start, mf.slots_len, arg.offset);
+}
+
+// Any function may be behind an indirect call, and the masks cover the first
+// 64 parameters. Such an argument counts as viewed.
+pub fun is_viewed(sums: &!Summaries, inst: MirInst, i: usize) -> bool {
+    if inst.op == MirOp.CallIndirect || i >= 64 {
+        return true;
+    }
+    return ((viewed_params(sums.text, inst.callee) >> i) & 1) != 0;
+}
+
+@inline
+fun is_closure(program: &!BorrowProgram, mf: &!MirFun, slot: usize) -> bool {
+    return slot != facts.no_slot() && cells.slot_has_closure(program.slots[mf.slots_start + slot]);
+}
+
+// A callee may call a closure it is given, which writes through the `&!` borrows
+// that the closure captured.
+fun is_changed(prog: &!BorrowProgram, mf: &!MirFun, sums: &!Summaries, inst: MirInst, i: usize, slot: usize) -> bool {
+    if is_closure(prog, mf, slot) {
+        return true;
+    }
+    if inst.op == MirOp.Call && i < 64 {
+        return reaches_bytes(sums, inst.callee, i);
+    }
+    if slot == facts.no_slot() || i == 0 {
+        return false;
+    }
+    if cells.slot_is_mut_borrow(prog.slots[mf.slots_start + slot]) {
+        return true;
+    }
+    return inst.op == MirOp.CallIndirect && facts.indirect_arg_writes(prog.slots, *mf, inst, i, slot);
+}
+
+// Records that text viewed from what slot `viewed` borrows may be in use while
+// the bytes that slot `written` reaches change.
+fun pair_slots(regs: &!RowTable, sums: &!Summaries, fi: usize, viewed: usize, written: usize, changed: &!Changed) {
+    if viewed == facts.no_slot() || written == facts.no_slot() {
+        return;
+    }
+    cur := facts.row_head(regs, viewed);
+    for cur != 0 {
+        rv := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        if !facts.is_param(rv) {
+            continue;
+        }
+        target := facts.row_head(regs, written);
+        for target != 0 {
+            rw := facts.row_val(regs, target);
+            target = facts.row_next(regs, target);
+            if reaches_param(rw, true) {
+                add_pair(sums, fi, facts.reg_id(rv), facts.reg_id(rw), changed);
+            }
+        }
+    }
+}
+
+// Whether the callee may read text from argument `i`, which holds a string or a
+// callable, while it changes what argument `written` reaches.
+pub fun reads_while_writing(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    sums: &!Summaries,
+    inst: MirInst,
+    i: usize,
+    written: usize
+) -> bool {
+    return is_closure(program, mf, arg_slot(program, mf, inst, written)) || views_while_writing(sums, inst, i, written);
+}
+
+fun pack_pair(viewed: usize, written: usize) -> usize {
+    return viewed * 64 + written;
+}
+
+// Whether the callee may use the text it views from argument `viewed` while the
+// bytes that argument `written` reaches change.
+pub fun views_while_writing(sums: &!Summaries, inst: MirInst, viewed: usize, written: usize) -> bool {
+    if inst.op != MirOp.Call || viewed >= 64 || written >= 64 {
+        return true;
+    }
+    fi := inst.callee;
+    cur := facts.row_head(sums.view_writes, fi);
+    for cur != 0 {
+        node := facts.row_node(sums.view_writes, cur);
+        if node.val == pack_pair(viewed, written) {
+            return true;
+        }
+        cur = node.next;
+    }
+    return false;
+}
+
+// The parameters in `viewed` not yet paired with every parameter in `written`.
+pub fun unpaired_views(sums: &!Summaries, fi: usize, viewed: usize, written: usize) -> usize {
+    missing: usize = 0;
+    one: usize = 1;
+    rest := written;
+    for rest != 0 {
+        target := bitset.ctz(rest);
+        rest = rest & (rest - 1);
+        paired: usize = 0;
+        cur := facts.row_head(sums.view_writes, fi);
+        for cur != 0 {
+            node := facts.row_node(sums.view_writes, cur);
+            cur = node.next;
+            if node.val % 64 == target {
+                paired = paired | (one << (node.val / 64));
+            }
+        }
+        missing = missing | (viewed & (viewed ^ paired));
+    }
+    return missing;
+}
+
+pub fun add_pair(sums: &!Summaries, fi: usize, viewed: usize, written: usize, changed: &!Changed) {
+    if viewed >= 64 || written >= 64 {
+        return;
+    }
+    if facts.set_add(sums.view_writes, fi, pack_pair(viewed, written)) {
+        changed.sum = true;
+    }
+}
+
+pub fun propagate_call(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regs: &!RowTable,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    changed: &!Changed
+) {
+    known := inst.op == MirOp.Call && inst.args_len <= 64;
+    if known && !fn_has_closure(sums, fi) {
+        vparams := viewed_params(sums.text, inst.callee);
+        vw_len := facts.row_len(sums.view_writes, inst.callee);
+        if vparams == 0 && vw_len == 0 {
+            return;
+        }
+        pending := vparams;
+        for pending != 0 {
+            i := bitset.ctz(pending);
+            pending = pending & (pending - 1);
+            if i < inst.args_len {
+                record_view(regs, sums, fi, arg_slot_fast(program, mf, sums, inst, i), changed);
+            }
+        }
+        if vw_len != 0 {
+            pair_known(program, mf, regs, fi, sums, inst, changed);
+        }
+        return;
+    }
+    end := seen_args(inst);
+    has_closure := false;
+    for i in 0..end {
+        slot := arg_slot_fast(program, mf, sums, inst, i);
+        if is_closure(program, mf, slot) {
+            has_closure = true;
+        }
+        if is_viewed(sums, inst, i) {
+            record_view(regs, sums, fi, slot, changed);
+        }
+    }
+    if known {
+        pair_known(program, mf, regs, fi, sums, inst, changed);
+        if !has_closure {
+            return;
+        }
+    }
+    for i in 0..end {
+        if !is_viewed(sums, inst, i) {
+            continue;
+        }
+        viewed := arg_slot_fast(program, mf, sums, inst, i);
+        for j in 0..end {
+            written := arg_slot_fast(program, mf, sums, inst, j);
+            if known && !is_closure(program, mf, written) {
+                continue;
+            }
+            if is_changed(program, mf, sums, inst, j, written) {
+                pair_slots(regs, sums, fi, viewed, written, changed);
+            }
+        }
+    }
+}
+
+fun pair_known(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regs: &!RowTable,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    changed: &!Changed
+) {
+    // A recursive call may add to the row that is read, so its length is fixed.
+    rem := facts.row_len(sums.view_writes, inst.callee);
+    cur := facts.row_head(sums.view_writes, inst.callee);
+    for rem > 0 {
+        rem = rem - 1;
+        val := facts.row_val(sums.view_writes, cur);
+        cur = facts.row_next(sums.view_writes, cur);
+        viewed := arg_slot_fast(program, mf, sums, inst, val / 64);
+        written := arg_slot_fast(program, mf, sums, inst, val % 64);
+        pair_slots(regs, sums, fi, viewed, written, changed);
+    }
+}

@@ -1,0 +1,183 @@
+// Comptime static data publication (`meta.publish_slice` / `meta.publish_value`)
+// with deterministic zeroed padding and typed static-reference relocations.
+import _mir "mir"
+import _state "check/state"
+import vmem "comptime/mem"
+import meta "std/meta"
+import vec "std/vec"
+
+pub type PubStepResult struct {
+    kind: u8; // 0 = ok, 1 = mem_exceeded, 2 = non_static_borrow, 3 = trap, 4 = internal
+    msg: &Slice[u8];
+}
+
+fun ok_pub() -> PubStepResult {
+    return PubStepResult {
+        kind = 0,
+        msg = b"",
+    };
+}
+
+fun mem_pub() -> PubStepResult {
+    return PubStepResult {
+        kind = 1,
+        msg = b"",
+    };
+}
+
+fun non_static_pub() -> PubStepResult {
+    return PubStepResult {
+        kind = 2,
+        msg = b"",
+    };
+}
+
+fun trap_pub(msg: &Slice[u8]) -> PubStepResult {
+    return PubStepResult {
+        kind = 3,
+        msg,
+    };
+}
+
+fun int_pub() -> PubStepResult {
+    return PubStepResult {
+        kind = 4,
+        msg = b"",
+    };
+}
+
+// Count only active relocations. Some enum payloads never contribute a pointer.
+fun fits(limit: usize, bytes: usize, relocs: usize) -> bool {
+    return bytes <= limit && relocs <= (limit - bytes) / meta.size_of[StaticReloc]();
+}
+
+fun record_pointer(m: &!VmMem, p: usize, off: usize, blob_start: usize, relocs_start: usize) -> bool {
+    tk: u8 = 0;
+    tid: usize = 0;
+    if vmem.ptr_tag(p) == vmem.tag_static() {
+        tk = 1;
+        tid = vmem.ptr_id(p);
+    }
+    next := m.static_relocs.len + 1;
+    if !fits(m.pub_item_max, m.static_bytes.len - blob_start, next - relocs_start) || !fits(
+        m.pub_total_max,
+        m.static_bytes.len,
+        next
+    ) {
+        return false;
+    }
+    vec.push[StaticReloc](
+        m.static_relocs,
+        StaticReloc {
+            blob_off = off,
+            target_kind = tk,
+            target_id = tid,
+            target_off = vmem.ptr_off(p),
+        }
+    ) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun copy_element(
+    m: &!VmMem,
+    src_base: usize,
+    blob_start: usize,
+    relocs_start: usize,
+    elem_off: usize,
+    plan: PublishPlan,
+    spans: &Slice[PublishSpan]
+) -> PubStepResult {
+    k := plan.spans_start;
+    for k < plan.spans_start + plan.spans_len {
+        sp := spans[k];
+        k = k + 1;
+        if sp.skip != 0 {
+            sb := m.static_bytes;
+            if vmem.read_u64(&sb, blob_start + elem_off + sp.off, sp.len) != sp.tag {
+                k = k + sp.skip;
+            }
+            continue;
+        }
+        if !sp.is_ptr {
+            if !vmem.copy_ptr_to_static(m, blob_start + elem_off + sp.off, vmem.ptr_add(src_base, sp.off), sp.len) {
+                return trap_pub(b"invalid pointer in static publication");
+            }
+            continue;
+        }
+        p := vmem.read_ptr_u64(m, vmem.ptr_add(src_base, sp.off), 8) or {
+            return trap_pub(b"invalid pointer in static publication");
+        };
+        if p == 0 {
+            continue;
+        }
+        tag := vmem.ptr_tag(p);
+        if tag != vmem.tag_rodata() && tag != vmem.tag_static() {
+            return non_static_pub();
+        }
+        // Keep virtual pointer bits in static_bytes so nested comptime reads work too!
+        vmem.write_u64(m.static_bytes, blob_start + elem_off + sp.off, 8, p);
+        if !record_pointer(m, p, elem_off + sp.off, blob_start, relocs_start) {
+            return mem_pub();
+        }
+    }
+    return ok_pub();
+}
+
+pub fun step_publish(m: &!VmMem, base: usize, inst: MirInst, plans: &Slice[PublishPlan], spans: &Slice[PublishSpan]) -> PubStepResult {
+    plan_id := inst.imm;
+    if plan_id >= plans.len {
+        return int_pub();
+    }
+    plan := plans[plan_id];
+    src_ptr: usize = 0;
+    count: usize = 1;
+    if plan.is_value {
+        src_ptr = vmem.read_frame_u64(m, base + inst.lhs_off, 8);
+    } else {
+        src_ptr = vmem.read_frame_u64(m, base + inst.lhs_off, 8);
+        count = vmem.read_frame_u64(m, base + inst.lhs_off + 8, 8);
+    }
+    ew := plan.elem_width;
+    if ew != 0 && count > m.pub_item_max / ew {
+        return mem_pub();
+    }
+    total_bytes := count * ew;
+    if total_bytes > m.pub_total_max || !fits(m.pub_total_max - total_bytes, m.static_bytes.len, m.static_relocs.len) {
+        return mem_pub();
+    }
+    blob_start := m.static_bytes.len;
+    relocs_start := m.static_relocs.len;
+    if !vmem.push_zeros(m.static_bytes, total_bytes) {
+        return int_pub();
+    }
+    for idx in 0..count {
+        ep := vmem.ptr_add(src_ptr, idx * ew);
+        r := copy_element(m, ep, blob_start, relocs_start, idx * ew, plan, spans);
+        if r.kind != 0 {
+            return r;
+        }
+    }
+    blob_id := m.static_blobs.len;
+    vec.push[StaticBlob](
+        m.static_blobs,
+        StaticBlob {
+            bytes_start = blob_start,
+            bytes_len = total_bytes,
+            align = plan.elem_align,
+            relocs_start,
+            relocs_len = m.static_relocs.len - relocs_start,
+        }
+    ) or (_e) {
+        return int_pub();
+    };
+    out_ptr := vmem.make_ptr(vmem.tag_static(), blob_id, 0);
+    if plan.is_value {
+        vmem.write_u64(m.frames_bytes, base + inst.dst_off, 8, out_ptr);
+    } else {
+        vmem.write_u64(m.frames_bytes, base + inst.dst_off, 8, out_ptr);
+        vmem.write_u64(m.frames_bytes, base + inst.dst_off + 8, 8, count);
+    }
+    return ok_pub();
+}

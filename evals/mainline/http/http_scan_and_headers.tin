@@ -1,0 +1,239 @@
+// Covers request-head boundary framing, CTL/obs-text scanning, fixed-literal
+// header matching, and header-workspace count boundaries (4, 5, 8, 9, 64, 65).
+import ascii "std/http/ascii"
+import bytes "std/bytes"
+import http "std/http"
+import ht "std/http/types"
+import io "std/io"
+import proto "std/http/proto"
+import request "std/http/request"
+import vec "std/vec"
+
+fun ref_has_ctl(data: &Slice[u8], allow_tab: bool) -> bool {
+    for i in 0..data.len {
+        b := data[i];
+        if b == 0x7f || (b < 0x20 && !(allow_tab && b == b'\t')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun test_ctl_all_bytes() -> bool {
+    buf := vec.alloc[u8](48)<heap>!;
+    for i in 0..buf.len {
+        buf[i] = b'a';
+    }
+    for off in 0..17 {
+        for v in 0..256 {
+            b := @cast(u8, v);
+            buf[off] = b;
+            slice := buf[0..buf.len];
+            if ascii.has_ctl(slice, false) != ref_has_ctl(slice, false) {
+                return false;
+            }
+            if ascii.has_ctl(slice, true) != ref_has_ctl(slice, true) {
+                return false;
+            }
+        }
+        buf[off] = b'a';
+    }
+    // Check slices of every short length 0..33 with a single bad byte at start/end.
+    for n in 1..34 {
+        sub := buf[0..n];
+        for p in [0, n - 1] {
+            buf[p] = 0x7f;
+            if !ascii.has_ctl(sub, true) {
+                return false;
+            }
+            buf[p] = 0x0b;
+            if !ascii.has_ctl(sub, true) {
+                return false;
+            }
+            buf[p] = b'\t';
+            if ascii.has_ctl(sub, true) || !ascii.has_ctl(sub, false) {
+                return false;
+            }
+            buf[p] = 0x80;
+            if ascii.has_ctl(sub, false) || ascii.has_ctl(sub, true) {
+                return false;
+            }
+            buf[p] = b'z';
+        }
+    }
+    return !ascii.has_ctl(b"", false) && !ascii.has_ctl(b"", true);
+}
+
+fun make_req_of_len(target_len: usize) -> VecBuffer[u8] {
+    buf := vec.with_cap[u8](target_len + 8)<heap>!;
+    vec.extend[u8](&!buf, b"GET /a HTTP/1.1\r\nHost: x\r\nX-Pad: ")!;
+    for buf.len + 4 < target_len {
+        vec.push[u8](&!buf, b'p')!;
+    }
+    vec.extend[u8](&!buf, b"\r\n\r\n")!;
+    return buf;
+}
+
+fun test_framing_boundaries() -> bool {
+    // Exercise CRLFCRLF landing across 8-, 16-, and 32-byte offsets.
+    for pad in 0..40 {
+        hdrs := [
+            proto.Header {
+                name = b"",
+                value = b"",
+            };
+            8
+        ];
+        req := make_req_of_len(37 + pad);
+        slice: &Slice[u8] = &req;
+        p := proto.parse_request_head_expect(slice, slice.len, &!hdrs[0..8]) or (_e) {
+            return false;
+        };
+        if p.head.body_offset != slice.len {
+            return false;
+        }
+        // Truncate by 1, 2, 3 bytes -> must report Incomplete.
+        for cut in 1..4 {
+            _err := proto.parse_request_head_expect(slice[0..(slice.len - cut)], slice.len, &!hdrs[0..8]) or (err) {
+                if err != proto.ProtoErr.Incomplete {
+                    return false;
+                }
+                continue;
+            };
+            return false;
+        }
+        // max_bytes = len - 1 -> HeadersTooLarge.
+        _err2 := proto.parse_request_head_expect(slice, slice.len - 1, &!hdrs[0..8]) or (err) {
+            if err != proto.ProtoErr.HeadersTooLarge {
+                return false;
+            }
+            continue;
+        };
+        return false;
+    }
+    hdrs2 := [
+        proto.Header {
+            name = b"",
+            value = b"",
+        };
+        8
+    ];
+    // Incomplete framing must take precedence over malformed content before CRLFCRLF.
+    bad_inc := b"BAD\x01LINE\r\nHost: x\r\n";
+    _inc := proto.parse_request_head_expect(bad_inc, 1024, &!hdrs2[0..8]) or (err) {
+        return err == proto.ProtoErr.Incomplete;
+    };
+    return false;
+}
+
+fun test_special_headers() -> bool {
+    hdrs := [
+        proto.Header {
+            name = b"",
+            value = b"",
+        };
+        8
+    ];
+    // Mixed case + obs-text value + valid keep-alive + first Expect wins.
+    req1_buf := vec.with_cap[u8](128)<heap>!;
+    vec.extend[u8](&!req1_buf, b"GET /ok HTTP/1.1\r\nhOsT: h\r\ncOnNeCtIoN: kEeP-aLiVe\r\n")!;
+    vec.extend[u8](&!req1_buf, b"X-Obs: \x80\xff\t!\r\neXpEcT: 100-CoNtInUe\r\nExpect: bogus\r\n\r\n")!;
+    req1: &Slice[u8] = &req1_buf;
+    p1 := proto.parse_request_head_expect(req1, 1024, &!hdrs[0..8]) or (_e) {
+        return false;
+    };
+    if !p1.head.keep_alive || p1.expect != 1 {
+        return false;
+    }
+    // Punctuation/digit mutations must not alias special headers or tokens.
+    req2_buf := vec.with_cap[u8](128)<heap>!;
+    vec.extend[u8](&!req2_buf, b"GET /ok HTTP/1.1\r\nHost: h\r\n`ost: x\r\nContent_Length: 9\r\n")!;
+    vec.extend[u8](&!req2_buf, b"Connection: xclose, keep\r\nExpect: 101-continue\r\n\r\n")!;
+    req2: &Slice[u8] = &req2_buf;
+    p2 := proto.parse_request_head_expect(req2, 1024, &!hdrs[0..8]) or (_e) {
+        return false;
+    };
+    if !p2.head.keep_alive || p2.head.content_length != 0 || p2.expect != 2 {
+        return false;
+    }
+    // HTTP/1.0 with mixed-case keep-alive vs Connection: ClOsE.
+    req3 := b"GET /ok HTTP/1.0\r\nConnection: kEeP-aLiVe\r\n\r\n";
+    p3 := proto.parse_request_head_expect(req3, 1024, &!hdrs[0..8]) or (_e) {
+        return false;
+    };
+    if !p3.head.keep_alive {
+        return false;
+    }
+    req4 := b"GET /ok HTTP/1.1\r\nHost: h\r\nConnection: ClOsE\r\n\r\n";
+    p4 := proto.parse_request_head_expect(req4, 1024, &!hdrs[0..8]) or (_e) {
+        return false;
+    };
+    if p4.head.keep_alive {
+        return false;
+    }
+    // Bit-5 mutation on hyphen must not match keep-alive, and unsupported HTTP/1.2 must fail.
+    bad_ver := b"GET /ok HTTP/1.2\r\nHost: h\r\n\r\n";
+    _v := proto.parse_request_head_expect(bad_ver, 1024, &!hdrs[0..8]) or (err) {
+        if err != proto.ProtoErr.UnsupportedVersion {
+            return false;
+        }
+        return true;
+    };
+    return false;
+}
+
+fun test_header_workspace_counts() -> bool {
+    r := http.router_new();
+    http.get(&!r, b"/h") |req, res| {
+        if req.headers.len == 65 {
+            return http.HttpErr.BadRequest;
+        }
+        http.res_text(res, b"ok")?;
+    }!;
+    cfg := http.default_config();
+    limits := ht.limits_of(&cfg);
+    reply_buf := ht.Reply {
+        head = vec.with_cap[u8](limits.write_buf_bytes)<heap>!,
+        headers = vec.with_cap[u8](1024)<heap>!,
+        body = vec.with_cap[u8](512)<heap>!,
+        rest_at = 0,
+        head_limit = limits.write_buf_bytes,
+        body_limit = limits.max_reply_bytes,
+    };
+    out := &!reply_buf;
+    turn := request.Turn {
+        served = 0,
+        can_start = true,
+        owned = false,
+        others = none,
+    };
+    counts := [4, 5, 8, 9, 64, 65];
+    for idx in 0..counts.len {
+        n := counts[idx];
+        req := vec.with_cap[u8](2048)<heap>!;
+        vec.extend[u8](&!req, b"GET /h HTTP/1.1\r\nHost: h\r\n")!;
+        for _h in 1..n {
+            vec.extend[u8](&!req, b"X-A: v\r\n")!;
+        }
+        vec.extend[u8](&!req, b"\r\n")!;
+        st := request.take_step(&r, &limits, out, &req, turn);
+        head: &Slice[u8] = &out.head;
+        ok := if n <= 64 {
+            st.kind == request.StepKind.Keep && bytes.starts_with[u8](head, b"HTTP/1.1 200 OK")
+        } else {
+            st.kind == request.StepKind.Close && bytes.starts_with[u8](head, b"HTTP/1.1 431 ")
+        };
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun main() {
+    ok := test_ctl_all_bytes() && test_framing_boundaries() && test_special_headers() && test_header_workspace_counts();
+    if !ok {
+        return;
+    }
+    _w := io.write_stdout(b"ok\n");
+}

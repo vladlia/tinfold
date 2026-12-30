@@ -1,0 +1,220 @@
+// Covers default http.serve `res_later` + pipelining (`again_cap = 1`),
+// `cfg.requests` bitmap boundary capacities (1, 63, 64, 65), and lazy `rests` slot reuse.
+import bytes "std/bytes"
+import http "std/http"
+import ht "std/http/types"
+import input "std/http/input"
+import io "std/io"
+import net "std/net"
+import thread "std/thread"
+import vec "std/vec"
+
+type SrvArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun run_server(args: SrvArgs) -> bool {
+    let SrvArgs{srv, router} = args;
+    http.serve(srv, router) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun contains(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if hay.len < needle.len {
+        return false;
+    }
+    limit := hay.len - needle.len + 1;
+    for i in 0..limit {
+        if bytes.same[u8](hay[i..(i + needle.len)], needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun read_all(conn: &TcpStream, out: &!VecBuffer[u8]) -> bool {
+    vec.clear[u8](out);
+    for true {
+        vec.reserve[u8](out, 4096) or (_e) {
+            return false;
+        };
+        n := net.read(conn, out) or (_e) {
+            return false;
+        };
+        if n == 0 {
+            return true;
+        }
+    }
+    return true;
+}
+
+fun test_default_later_pipeline() -> bool {
+    r := http.router_new();
+    http.get(&!r, b"/later") |_req, res| {
+        http.res_later(res, 1);
+    }!;
+    http.get(&!r, b"/ok") |_req, res| {
+        http.res_text(res, b"after")?;
+    }!;
+    http.get(&!r, b"/big") |_req, res| {
+        big := vec.alloc[u8](9000)<heap>!;
+        http.res_bytes(res, b"application/octet-stream", &big)?;
+    }!;
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.connections = 4;
+    cfg.max_requests = 2;
+    cfg.max_keepalive_requests = 10;
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    sh := thread.spawn_in(
+        &!s,
+        SrvArgs {
+            srv,
+            router = &r,
+        },
+        run_server
+    )!;
+    c1 := net.connect(b"127.0.0.1", port)!;
+    // Pipeline a normal request right behind `res_later` on default http.serve.
+    net.write_all(
+        &c1,
+        b"GET /later HTTP/1.1\r\nHost: x\r\n\r\nGET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )!;
+    resp := vec.with_cap[u8](16384)<heap>!;
+    ok1 := read_all(&c1, &!resp);
+    net.close_stream(c1);
+    has_500 := contains(&resp, b"HTTP/1.1 500 ");
+    has_after := contains(&resp, b"HTTP/1.1 200 OK") && contains(&resp, b"\r\n\r\nafter");
+    // Reuse a slot after a reply larger than `write_buf_bytes` (exercises lazy `rests` + Drop).
+    c2 := net.connect(b"127.0.0.1", port)!;
+    net.write_all(
+        &c2,
+        b"GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )!;
+    ok2 := read_all(&c2, &!resp);
+    net.close_stream(c2);
+    has_big := contains(&resp, b"Content-Length: 9000") && contains(&resp, b"after");
+    srv_ok := thread.join_scoped(sh) or (_p) {
+        return false;
+    };
+    return ok1 && has_500 && has_after && ok2 && has_big && srv_ok;
+}
+
+fun payload_matches(data: &Slice[u8], id: usize) -> bool {
+    return data.len == 2 && data[0] == @cast(u8, id & 255) && data[1] == @cast(u8, (id ^ 90) & 255);
+}
+
+fun append_tag(inp: &!input.Input, slot: usize, id: usize) {
+    tag := vec.with_cap[u8](2)<heap>!;
+    vec.push[u8](&!tag, @cast(u8, id & 255))!;
+    vec.push[u8](&!tag, @cast(u8, (id ^ 90) & 255))!;
+    input.append(inp, slot, &tag);
+}
+
+fun test_bitmap_boundary(cap: usize) -> bool {
+    limits := ht.Limits {
+        connections = cap + 1,
+        requests = cap,
+        wait_ms = 0,
+        max_header_bytes = 64,
+        max_body_bytes = 64,
+        max_reply_bytes = 64,
+        max_keepalive_requests = 1,
+        read_buf_bytes = 4096,
+        write_buf_bytes = 4096,
+        idle_ms = 0,
+        head_ms = 0,
+        stall_ms = 0,
+        transfer_ms = 0,
+        own_connections = 0,
+    };
+    inp := input.open(&limits, cap + 1)<heap>!;
+    for i in 0..(cap + 1) {
+        input.ensure(&!inp, i);
+    }
+    // Claim all `cap` bitmap places (spanning word boundaries at 64/65) with distinct payloads.
+    for i in 0..cap {
+        if !input.has_free_place(&inp) {
+            return false;
+        }
+        append_tag(&!inp, i, i);
+        input.take_place(&!inp, i);
+        if !input.has_place(&inp, i) || !payload_matches(input.data(&inp, i), i) {
+            return false;
+        }
+    }
+    for i in 0..cap {
+        if !payload_matches(input.data(&inp, i), i) {
+            return false;
+        }
+    }
+    if input.has_free_place(&inp) {
+        return false;
+    }
+    append_tag(&!inp, cap, cap);
+    input.take_place(&!inp, cap);
+    if input.has_place(&inp, cap) || !payload_matches(input.data(&inp, cap), cap) {
+        return false;
+    }
+    // Release across word boundaries (0, plus 63/64 when present) and reclaim into `cap`.
+    input.clear(&!inp, 0);
+    if !input.has_free_place(&inp) || input.has_place(&inp, 0) {
+        return false;
+    }
+    input.take_place(&!inp, cap);
+    if !input.has_place(&inp, cap) || input.has_free_place(&inp) || !payload_matches(input.data(&inp, cap), cap) {
+        return false;
+    }
+    if cap >= 65 {
+        input.clear(&!inp, 63);
+        input.clear(&!inp, 64);
+        append_tag(&!inp, 0, cap + 1);
+        input.take_place(&!inp, 0);
+        if !input.has_place(&inp, 0) || !input.has_free_place(&inp) || !payload_matches(input.data(&inp, 0), cap + 1) {
+            return false;
+        }
+        append_tag(&!inp, 63, cap + 2);
+        input.take_place(&!inp, 63);
+        if !input.has_place(&inp, 63) || input.has_free_place(&inp) || !payload_matches(input.data(&inp, 63), cap + 2) {
+            return false;
+        }
+        if !payload_matches(input.data(&inp, cap), cap) || !payload_matches(input.data(&inp, 1), 1) {
+            return false;
+        }
+        input.clear(&!inp, 0);
+        input.clear(&!inp, 63);
+    }
+    for i in 1..(cap + 1) {
+        input.clear(&!inp, i);
+    }
+    if !input.has_free_place(&inp) {
+        return false;
+    }
+    for i in 0..(cap + 1) {
+        if input.has_place(&inp, i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun main() {
+    ok := test_default_later_pipeline();
+    for cap in [1, 63, 64, 65] {
+        if !test_bitmap_boundary(cap) {
+            ok = false;
+        }
+    }
+    if ok {
+        io.println("ok")!;
+    } else {
+        io.println("fail")!;
+    }
+}

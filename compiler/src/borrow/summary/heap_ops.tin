@@ -1,0 +1,266 @@
+// Heap, store, and extend propagation split into local-region vs summary-emission passes.
+import bslots "borrow/slots"
+import facts "borrow/facts"
+import landing "borrow/landing"
+import mir "mir"
+import send "borrow/summary/send"
+import stores "borrow/summary/stores"
+import values "borrow/summary/values"
+
+pub fun propagate_heap_local(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    offsets: &Slice[u32],
+    inst: MirInst,
+    span: Span,
+    changed: &!Changed
+) {
+    if inst.op != MirOp.HeapPop {
+        return;
+    }
+    src := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.lhs_off);
+    dst := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.dst_off);
+    if values.transfer_elements(program, mf, regions, dst, src, 0, span) {
+        changed.local = true;
+    }
+}
+
+pub fun propagate_heap_summary(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    changed: &!Changed
+) {
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    src := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+    exact: usize = 0;
+    op := InvalOp.HeapFree;
+    if inst.op == MirOp.HeapGrow {
+        exact = 1;
+        op = InvalOp.HeapGrow;
+    }
+    if inst.op == MirOp.BufClear {
+        exact = 1;
+        op = InvalOp.Clear;
+    }
+    if inst.op == MirOp.HeapPop {
+        op = InvalOp.Pop;
+    }
+    send.record_param_write(regions.table, sums, fi, src, changed);
+    if stores.record_param_invalidation(mf, regions.table, sums, fi, src, exact, op) {
+        changed.sum = true;
+    }
+}
+
+pub fun propagate_store_local(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    span: Span,
+    changed: &!Changed
+) {
+    if !mir.stores_borrows(inst) {
+        return;
+    }
+    dst_off := inst.lhs_off;
+    src_off := inst.rhs_off;
+    if inst.op == MirOp.SliceStore {
+        src_off = inst.callee;
+    }
+    if inst.op == MirOp.StorePtr {
+        dst_off = inst.dst_off;
+        src_off = inst.lhs_off;
+    }
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    dst := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, dst_off);
+    src := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, src_off);
+    stores.record_store(
+        program.slots,
+        mf,
+        regions.table,
+        regions.spans,
+        sums,
+        fi,
+        mf.slots_len,
+        dst,
+        src,
+        landing.direct(inst.op != MirOp.StorePtr),
+        span,
+        changed
+    );
+}
+
+pub fun propagate_store_summary(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    changed: &!Changed
+) {
+    dst_off := inst.lhs_off;
+    if inst.op == MirOp.StorePtr {
+        dst_off = inst.dst_off;
+    }
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    dst := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, dst_off);
+    send.record_param_write(regions.table, sums, fi, dst, changed);
+    if mir.replaces_payload(inst) {
+        if stores.record_param_invalidation_at(
+            mf,
+            regions.table,
+            sums,
+            fi,
+            dst,
+            facts.replaced_optional_field(inst),
+            0,
+            0,
+            facts.replacement_kind(inst)
+        ) {
+            changed.sum = true;
+        }
+    }
+}
+
+// Records a store of elements extracted from `src` into `dst` (not `src`'s own container borrow).
+pub fun propagate_extend(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    span: Span,
+    changed: &!Changed
+) {
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    dst := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+    src := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.rhs_off);
+    if dst >= mf.slots_len || src >= mf.slots_len {
+        return;
+    }
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        r := facts.row_val(regions.table, cur);
+        cur = facts.row_next(regions.table, cur);
+        if facts.reg_held(r) != 0 || facts.reg_kind(r) == 1 {
+            stores.record_extend_origin(
+                program.slots,
+                mf,
+                regions.table,
+                regions.spans,
+                sums,
+                fi,
+                dst,
+                src,
+                facts.without_held(r),
+                landing.direct(true),
+                span,
+                changed
+            );
+            continue;
+        }
+        owner := facts.reg_id(r);
+        if facts.reg_kind(r) != 0 || owner >= mf.slots_len {
+            continue;
+        }
+        orem := facts.row_len(regions.table, owner);
+        ocur := facts.row_head(regions.table, owner);
+        for orem > 0 {
+            orem = orem - 1;
+            held := facts.row_val(regions.table, ocur);
+            ocur = facts.row_next(regions.table, ocur);
+            if facts.reg_held(held) != 0 {
+                stores.record_extend_origin(
+                    program.slots,
+                    mf,
+                    regions.table,
+                    regions.spans,
+                    sums,
+                    fi,
+                    dst,
+                    owner,
+                    facts.without_held(held),
+                    landing.direct(true),
+                    span,
+                    changed
+                );
+            }
+        }
+    }
+}
+
+// A scoped child runs `work(arg)` with no known summary before its join, so
+// a writable `arg` gets the effects of an indirect call.
+pub fun propagate_spawn_in_writes(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    changed: &!Changed
+) {
+    if inst.args_start == 0 {
+        return;
+    }
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    arg := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+    if arg >= mf.slots_len || !bslots.is_writable(program.slots[mf.slots_start + arg]) {
+        return;
+    }
+    stores.record_indirect_invalidations(program.slots, mf, regions.table, sums, fi, arg, changed);
+}
+
+pub fun emit_load_summary(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    changed: &!Changed
+) {
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    if inst.callee == mir.load_slot_move() {
+        src := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+        if stores.record_param_invalidation_at(mf, regions.table, sums, fi, src, 0, 0, 0, InvalOp.SlotMove) {
+            changed.sum = true;
+        }
+        return;
+    }
+    if mir.is_owner_replacement_load(inst.callee) {
+        src := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+        field := facts.replaced_load_field(inst);
+        if stores.record_param_invalidation_at(mf, regions.table, sums, fi, src, field, 1, 0, InvalOp.Move) {
+            changed.sum = true;
+        }
+        return;
+    }
+    if inst.callee == mir.load_replaced() {
+        src := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+        exact: usize = 0;
+        if inst.args_len == mir.reserve_like_flag() {
+            exact = 1;
+        }
+        if stores.record_param_invalidation(mf, regions.table, sums, fi, src, exact, InvalOp.Move) {
+            changed.sum = true;
+        }
+    }
+}

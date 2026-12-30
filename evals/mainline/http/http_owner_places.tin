@@ -1,0 +1,170 @@
+// When a place for a request comes free, it goes to the owner who holds the fewest places,
+// however many of its requests wait, and among those to the request that waited longest.
+import atomic "std/atomic"
+import http "std/http"
+import io "std/io"
+import loop "std/net/loop"
+import net "std/net"
+import owners "support/owners"
+import process "std/process"
+import thread "std/thread"
+import vec "std/vec"
+
+type State struct {
+    // The two requests that hold the places at first: owner 9's, then owner 2's.
+    holders: VecBuffer[http.Ticket];
+    released: bool;
+    // How many of the waiting requests were answered.
+    answered: usize;
+}
+
+// The six requests that the server gives an owner to.
+const ALL: usize = 6;
+
+// The waiting requests: three of owner 1 and one of owner 2.
+const WAITING: usize = 4;
+
+fun answer_number(h: &!http.Http, st: &!State, t: http.Ticket) {
+    body := http.later_reply(h, t) or {
+        return;
+    };
+    vec.push[u8](body, b'0' + @cast(u8, st.answered))!;
+    st.answered = st.answered + 1;
+    _sent := http.answer(h, t, http.Status.Ok, b"text/plain");
+    if st.answered == WAITING {
+        // Owner 2's first request ends last, so that it holds its place all along.
+        _last := http.answer(h, st.holders[1], http.Status.Ok, b"text/plain");
+    }
+}
+
+// Looks again soon whether the server has seen all requests.
+fun look_again(h: &!http.Http) {
+    _timer := loop.start_timer(http.own_loop(h), process.clock_ms() + 5)!;
+}
+
+// The first two requests keep both places. The waiting ones are answered at once, numbered in
+// the order in which they got a place.
+fun begin(h: &!http.Http, st: &!State, later: http.LaterRequest) {
+    if st.holders.len < 2 {
+        vec.push[http.Ticket](&!st.holders, later.ticket)!;
+        look_again(h);
+        return;
+    }
+    answer_number(h, st, later.ticket);
+}
+
+// Frees owner 9's place once all requests have their owners, so that the others wait for it.
+fun release_when_seen(h: &!http.Http, st: &!State, seen: &Atomic[usize]) {
+    if st.released {
+        return;
+    }
+    if atomic.load[usize](seen) < ALL {
+        look_again(h);
+        return;
+    }
+    st.released = true;
+    _freed := http.answer(h, st.holders[0], http.Status.Ok, b"text/plain");
+}
+
+fun program(seat: loop.Seat[http.Site[Atomic[usize]]]) -> usize {
+    site := http.site[Atomic[usize]](&seat);
+    h := http.join[Atomic[usize]](seat)!;
+    defer http.close_thread(h);
+    st := State {
+        holders = vec.new[http.Ticket]()<heap>,
+        released = false,
+        answered = 0,
+    };
+    for !http.is_done(&h) {
+        http.wait(&!h) or (_e) {
+            return 1;
+        };
+        for true {
+            ev := http.next(&!h, site.router) or {
+                break;
+            };
+            if ev is Later(later) {
+                begin(&!h, &!st, later);
+            } else if ev is Own(_own) {
+                release_when_seen(&!h, &!st, site.app);
+            }
+        }
+    }
+    return 0;
+}
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+    app: &Atomic[usize];
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv, router, app} = args;
+    http.serve_with[Atomic[usize]](srv, router, app, program) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+// Reads the whole reply and returns its last byte, the order in which it was answered.
+fun order(c: &net.TcpStream) -> u8 {
+    out := vec.with_cap[u8](4096)<heap>!;
+    for true {
+        got := net.read(c, &!out) or (_e) {
+            break;
+        };
+        if got == 0 {
+            break;
+        }
+    }
+    if out.len == 0 {
+        return b'?';
+    }
+    return out[out.len - 1];
+}
+
+fun main() {
+    r := http.router_new();
+    http.get(&!r, b"/work") |_req, res| {
+        http.res_later(res, 1);
+    }!;
+    seen := atomic.new[usize](0);
+    counter := &seen;
+    http.use_owner(&!r, |req| owners.count_owner(counter, req))!;
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.requests = 2;
+    cfg.max_requests = 6;
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    running := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv,
+            router = &r,
+            app = &seen,
+        },
+        run_server
+    )!;
+    // Owners 9 and 2 hold both places. Then owner 2 has one more request waiting, and after it
+    // owner 1 has three and holds no place. By waiting time, or by requests in progress, owner 2
+    // would come first.
+    first := owners.ask(port, b"9", b"/work");
+    for atomic.load[usize](&seen) < 1 {}
+    holder := owners.ask(port, b"2", b"/work");
+    for atomic.load[usize](&seen) < 2 {}
+    other := owners.ask(port, b"2", b"/work");
+    for atomic.load[usize](&seen) < 3 {}
+    a := owners.ask(port, b"1", b"/work");
+    b := owners.ask(port, b"1", b"/work");
+    c := owners.ask(port, b"1", b"/work");
+    got := [order(&a), order(&b), order(&c)];
+    io.printlnf("owner 1 gets the free place first: {}", [got[0] + got[1] + got[2] == b'0' + b'1' + b'2'])!;
+    io.printlnf("then owner 2: {}", [order(&other) == b'3'])!;
+    _done := [order(&first), order(&holder)];
+    _ended := thread.join_scoped(running)!;
+}

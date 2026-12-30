@@ -1,0 +1,292 @@
+// Borrow origins of values read out of memory: a field, a descriptor or a
+// reference behind a pointer.
+import backing "borrow/backing"
+import bslots "borrow/slots"
+import facts "borrow/facts"
+import capregions "borrow/capture_regions"
+import origins "borrow/regions"
+import mir "mir"
+import words "borrow/words"
+import cells "mir/cells"
+
+// Whether `inst` turns checked bytes into a `&str`: nothing else copies a
+// value that holds no text into one that holds only text.
+@inline
+pub fun makes_text(slots: &Slice[SlotCell], offsets: &Slice[u32], mf: &!MirFun, inst: MirInst) -> bool {
+    if inst.op != MirOp.Copy {
+        return false;
+    }
+    dst := bslots.at_fast(slots, offsets, mf.slots_start, mf.slots_len, inst.dst_off);
+    src := bslots.at_fast(slots, offsets, mf.slots_start, mf.slots_len, inst.lhs_off);
+    if dst >= mf.slots_len || src >= mf.slots_len {
+        return false;
+    }
+    return cells.slot_text_only(slots[mf.slots_start + dst]) && !cells.slot_holds_text(slots[mf.slots_start + src]);
+}
+
+// Whether slot `dst` takes a stored `&str`. A value loaded with one may hold
+// other borrows, which the caller checks against the storage it lends.
+@inline
+pub fun loads_view(slots: &Slice[SlotCell], mf: &!MirFun, dst: usize) -> bool {
+    return dst < mf.slots_len && bslots.text_direct(slots[mf.slots_start + dst]);
+}
+
+// Whether slot `src` points to storage whose own borrows are known. A view
+// loaded from there takes those and not the address it was read through.
+fun has_held(regs: &!RowTable, src: usize) -> bool {
+    cur := facts.row_head(regs, src);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        if facts.reg_held(node.val) != 0 {
+            return true;
+        }
+        cur = node.next;
+    }
+    return false;
+}
+
+fun is_local_address(r: usize) -> bool {
+    return facts.is_local(r) && facts.reg_held(r) == 0;
+}
+
+// The region a field at `fid` takes from the region `r` of what holds it.
+fun field_region(r: usize, fid: usize, inst: MirInst, stored: usize, text: bool, view: bool) -> usize {
+    loaded := facts.with_local_field(r, stored);
+    if facts.reg_kind(r) == 1 && facts.reg_field(r) == 0 {
+        loaded = facts.pack_reg(RootKind.Param, facts.reg_id(r), fid, facts.reg_depth(r));
+        if facts.reg_excl(r) != 0 {
+            loaded = facts.with_excl(loaded);
+        }
+        loaded = carry_marks(loaded, r);
+        if view {
+            loaded = facts.with_elem(loaded);
+        }
+        if facts.reg_held(r) != 0 {
+            loaded = words.mark(loaded, words.of(r));
+        } else if inst.op == MirOp.PtrOffset {
+            loaded = words.mark(loaded, words.address());
+        } else if inst.op == MirOp.LoadPtr && inst.dst_width == 8 {
+            loaded = words.mark(loaded, words.loaded());
+        } else if inst.op == MirOp.Copy {
+            loaded = words.mark(loaded, words.of(r));
+        }
+    }
+    if inst.op != MirOp.Copy && facts.reg_kind(r) == 1 && facts.reg_field(r) != 0 && facts.reg_held(r) == 0 {
+        // Past the field that the region names.
+        loaded = words.forget(loaded);
+    }
+    if text {
+        loaded = facts.with_text(loaded);
+    }
+    return loaded;
+}
+
+// Marks that say how a parameter's region is reached, which its fields keep.
+fun carry_marks(loaded: usize, r: usize) -> usize {
+    loaded = backing.keep_owner(loaded, r);
+    if facts.reg_held(r) != 0 {
+        loaded = facts.with_held(loaded);
+    }
+    if facts.reg_elem(r) != 0 {
+        loaded = facts.with_elem(loaded);
+    }
+    if facts.reg_pointee(r) {
+        loaded = facts.with_pointee(loaded);
+    }
+    if facts.reg_slice_value(r) {
+        loaded = facts.with_slice_value(loaded);
+    }
+    if facts.is_optional_payload(r) {
+        loaded = facts.with_optional_payload(loaded);
+    }
+    if facts.reg_text(r) {
+        loaded = facts.with_text(loaded);
+    }
+    return loaded;
+}
+
+// A value read through a pointer to a local is what the local holds there, as if
+// it was read from the local itself.
+fun take_pointee(regs: &!RowTable, dst: usize, r: usize, off: usize, width: usize) -> bool {
+    if !words.covers(words.of(r), off, width) {
+        return false;
+    }
+    word := words.of(words.rebase(r, off));
+    return facts.set_add(regs, dst, words.at(facts.without_held(r), word, 0));
+}
+
+// Region `r` of what `inst` reads at `off`, with its word counted from there, or
+// none when `r` lies elsewhere. A value `stored` in a field can move it anywhere.
+fun move_word(r: usize, inst: MirInst, off: usize, stored: usize) -> ?usize {
+    held := facts.reg_held(r) != 0;
+    if inst.op == MirOp.LoadPtr && held {
+        return words.forget(r);
+    }
+    if inst.op == MirOp.PtrOffset && held {
+        return words.rebase(r, off);
+    }
+    if inst.op != MirOp.Copy || held {
+        return r;
+    }
+    if !words.covers(words.of(r), off, inst.dst_width) {
+        return none;
+    }
+    if stored != 0 {
+        return words.forget(r);
+    }
+    return words.rebase(r, off);
+}
+
+// Copies regions from `src` to `dst`, refining `(Param, p, 0, d)` to
+// `(Param, p, field_id, d)` when reading a struct field at byte offset `field_off`.
+// `stored` is the field id of `dst` the value lands in, or zero for all of `dst`.
+// `text` says the value is a view loaded through a pointer.
+pub fun copy_field(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    dst: usize,
+    src: usize,
+    field_off: usize,
+    inst: MirInst,
+    stored: usize,
+    text: bool,
+    span: Span
+) -> bool {
+    if dst >= mf.slots_len || src >= mf.slots_len || !mir.unpack_slot(slots[mf.slots_start + dst]).has_borrow {
+        return false;
+    }
+    dst_sl := mir.unpack_slot(slots[mf.slots_start + dst]);
+    from := mir.unpack_slot(slots[mf.slots_start + src]);
+    skip_excl := origins.reads_view(dst_sl, from);
+    // An optional view is loaded whole, like a reference field: it borrows
+    // what the field names and not the field.
+    loaded_view := text && dst_sl.text.only;
+    skip_address := loaded_view && has_held(regs, src);
+    rem := facts.row_len(regs, src);
+    cur := facts.row_head(regs, src);
+    changed := false;
+    fid := facts.param_field_id(field_off);
+    // Through a pointer, `field_off` counts from what it points to.
+    read_at := field_off;
+    if inst.op != MirOp.Copy {
+        read_at = inst.lhs_off - from.offset;
+    }
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if (skip_excl && facts.reg_excl(r) != 0) || (skip_address && is_local_address(r)) {
+            continue;
+        }
+        if origins.in_sibling_field(from, read_at, r) {
+            continue;
+        }
+        // A closure keeps its captures as held regions.
+        if inst.op == MirOp.LoadPtr && facts.reg_held(r) != 0 && words.of(r) != 0 && !dst_sl.has_closure {
+            if take_pointee(regs, dst, r, field_off, inst.dst_width) {
+                changed = true;
+            }
+        }
+        r = move_word(r, inst, field_off, stored) or {
+            continue;
+        };
+        if facts.set_add(regs, dst, field_region(r, fid, inst, stored, text, loaded_view)) {
+            changed = true;
+        }
+    }
+    origins.copy_span(bspans, dst, src, span);
+    return changed;
+}
+
+pub fun load_descriptor(regions: &!FnRegions, dst: usize, src: usize, text: bool, span: Span) -> bool {
+    if dst >= regions.spans.len || src >= regions.spans.len {
+        return false;
+    }
+    changed := false;
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_slice_address(r) {
+            continue;
+        }
+        if facts.is_param(r) && facts.reg_held(r) == 0 {
+            r = facts.with_slice_value(r);
+        }
+        if text {
+            r = facts.with_text(r);
+        }
+        if facts.set_add(regions.table, dst, r) {
+            changed = true;
+        }
+    }
+    origins.copy_span(regions.spans, dst, src, span);
+    return changed;
+}
+
+// Reads a reference stored in a field. The field's address is only a path
+// to the stored reference and is not carried by the result.
+pub fun load_borrowed_field(
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    dst: usize,
+    src: usize,
+    off: usize,
+    width: usize,
+    text: bool,
+    span: Span
+) -> bool {
+    if dst == facts.no_slot() || src == facts.no_slot() {
+        return false;
+    }
+    skip_address := text && has_held(regions.table, src);
+    changed := false;
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if skip_address && is_local_address(r) {
+            continue;
+        }
+        if facts.reg_held(r) != 0 {
+            if take_pointee(regions.table, dst, r, off, width) {
+                changed = true;
+            }
+            continue;
+        }
+        if facts.is_param(r) {
+            field := facts.reg_field(r);
+            if field == 0 {
+                field = off / 8 + 1;
+            }
+            origin := facts.with_elem(facts.pack_reg(RootKind.Param, facts.reg_id(r), field, facts.reg_depth(r)));
+            if facts.reg_pointee(capregions.read_through(mf, r)) {
+                origin = facts.with_pointee(origin);
+            }
+            if text || facts.reg_text(r) {
+                origin = facts.with_text(origin);
+            }
+            if width == 8 && facts.reg_field(r) == 0 {
+                origin = words.mark(origin, words.loaded());
+            }
+            if facts.set_add(regions.table, dst, origin) {
+                changed = true;
+            }
+            continue;
+        }
+        if facts.set_add(regions.table, dst, r) {
+            changed = true;
+        }
+    }
+    origins.copy_span(regions.spans, dst, src, span);
+    return changed;
+}

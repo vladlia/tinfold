@@ -1,0 +1,540 @@
+import punctuation "syntax/punctuation"
+import relaxed "syntax/lexemes"
+import quoted "syntax/quoted"
+import tensorwords "tables/tensor"
+import bytes "std/bytes"
+import meta "std/meta"
+import utf8 "std/utf8"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import token "syntax/token"
+import tables "tables"
+
+const CC_SPACE: u8 = 1;
+
+const CC_DIGIT: u8 = 2;
+
+const CC_HEX: u8 = 4;
+
+const CC_IDENT_START: u8 = 8;
+
+const CC_IDENT_CONT: u8 = 16;
+
+const CC_PRINT_ASCII: u8 = 32;
+
+fun build_char_class() -> &<static>Slice[u8] {
+    tbl := [u8; _] { 0; 256 };
+    for i in 0..256 {
+        b := @cast(u8, i);
+        flags: u8 = 0;
+        if bytes.is_space(b) {
+            flags = flags | CC_SPACE;
+        }
+        if bytes.is_digit(b) {
+            flags = flags | CC_DIGIT;
+        }
+        if bytes.is_hex_digit(b) {
+            flags = flags | CC_HEX;
+        }
+        if bytes.is_ident_start(b) {
+            flags = flags | CC_IDENT_START;
+        }
+        if bytes.is_ident_continue(b) {
+            flags = flags | CC_IDENT_CONT;
+        }
+        if bytes.is_printable_ascii(b) {
+            flags = flags | CC_PRINT_ASCII;
+        }
+        tbl[i] = flags;
+    }
+    return meta.publish_slice[u8](tbl[0..256]);
+}
+
+const CHAR_CLASS: &<static>Slice[u8] = build_char_class();
+
+@inline
+fun has_class(b: u8, mask: u8) -> bool {
+    return (CHAR_CLASS[@cast(usize, b)] & mask) != 0;
+}
+
+pub type CommentKind enum[u8] {
+    Line = 0;
+    Block = 1;
+}
+
+pub type SourceComment struct {
+    kind: CommentKind;
+    span: Span;
+}
+
+pub type AsmLexState enum[u8] {
+    Outside = 0;
+    Header = 1;
+    Body = 2;
+}
+
+pub type Lexer struct {
+    source: &Slice[u8];
+    pos: usize;
+    base_offset: usize;
+    out: &!VecBuffer[Token];
+    t: &Tables;
+    pending: &!Pending;
+    alloc_failed: bool;
+    has_tensor_word: bool;
+    comments: ?&!VecBuffer[SourceComment];
+    asm_state: AsmLexState;
+}
+
+pub fun emit_tok(lx: &!Lexer, kind: TokenKind, start: usize, end: usize) {
+    if kind == TokenKind.KwAsm && lx.asm_state == AsmLexState.Outside {
+        lx.asm_state = AsmLexState.Header;
+    } else if kind == TokenKind.LBrace && lx.asm_state == AsmLexState.Header {
+        lx.asm_state = AsmLexState.Body;
+    } else if kind == TokenKind.RBrace && lx.asm_state == AsmLexState.Body {
+        lx.asm_state = AsmLexState.Outside;
+    } else if kind == TokenKind.Semi && lx.asm_state == AsmLexState.Header {
+        lx.asm_state = AsmLexState.Outside;
+    }
+    off := lx.base_offset;
+    vec.push[Token](
+        lx.out,
+        Token {
+            kind,
+            span = Span {
+                start = start + off,
+                end = end + off,
+            },
+        }
+    ) or (err) {
+        lx.alloc_failed = true;
+        return;
+    };
+}
+
+pub fun skip_block_comment(lx: &!Lexer) -> void ! Fail {
+    start := lx.pos;
+    lx.pos = lx.pos + 2;
+    depth: usize = 1;
+    for lx.pos < lx.source.len && depth > 0 {
+        if lx.pos + 1 < lx.source.len && lx.source[lx.pos] == b'/' && lx.source[lx.pos + 1] == b'*' {
+            depth = depth + 1;
+            lx.pos = lx.pos + 2;
+            continue;
+        }
+        if lx.pos + 1 < lx.source.len && lx.source[lx.pos] == b'*' && lx.source[lx.pos + 1] == b'/' {
+            depth = depth - 1;
+            lx.pos = lx.pos + 2;
+            continue;
+        }
+        lx.pos = lx.pos + 1;
+    }
+    if depth > 0 {
+        return diag.fail(lx.pending, diag.make(DiagCode.LexUnterminatedBlockComment, start, start + 2));
+    }
+}
+
+fun record_comment(lx: &!Lexer, kind: CommentKind, start: usize, end: usize) -> void ! Fail {
+    if comments := lx.comments {
+        vec.push[SourceComment](
+            comments,
+            SourceComment {
+                kind,
+                span = Span {
+                    start,
+                    end,
+                },
+            }
+        ) or (err) {
+            return diag.fail(lx.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+}
+
+pub fun skip_trivia(lx: &!Lexer, record: bool) -> void ! Fail {
+    for lx.pos < lx.source.len {
+        b := lx.source[lx.pos];
+        if has_class(b, CC_SPACE) {
+            lx.pos = lx.pos + 1;
+            continue;
+        }
+        if b == b'/' && lx.pos + 1 < lx.source.len && lx.source[lx.pos + 1] == b'/' {
+            start := lx.pos;
+            lx.pos = lx.pos + 2;
+            if rel := bytes.find_byte(lx.source[lx.pos..lx.source.len], b'\n') {
+                lx.pos = lx.pos + rel;
+            } else {
+                lx.pos = lx.source.len;
+            }
+            end := lx.pos;
+            for end > start && lx.source[end - 1] == b'\r' {
+                end = end - 1;
+            }
+            if record {
+                record_comment(lx, CommentKind.Line, start, end)?;
+            }
+            continue;
+        }
+        if b == b'/' && lx.pos + 1 < lx.source.len && lx.source[lx.pos + 1] == b'*' {
+            start := lx.pos;
+            skip_block_comment(lx)?;
+            if record {
+                record_comment(lx, CommentKind.Block, start, lx.pos)?;
+            }
+            continue;
+        }
+        return;
+    }
+}
+
+fun scan_word_end(source: &Slice[u8], start: usize) -> usize {
+    pos := start;
+    for pos < source.len && has_class(source[pos], CC_IDENT_CONT) {
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+fun scan_ident(lx: &!Lexer) {
+    start := lx.pos;
+    end := scan_word_end(lx.source, start + 1);
+    word := lx.source[start..end];
+    kind := tables.find_keyword_ref(lx.t, word) or TokenKind.Ident;
+    if kind == TokenKind.Ident && word.len == 6 && word[0] == b't' && bytes.same[u8](word, tensorwords.keyword()) {
+        lx.has_tensor_word = true;
+    }
+    emit_tok(lx, kind, start, end);
+    lx.pos = end;
+}
+
+// `@name`: a directive from the keyword table, or a built-in intrinsic.
+fun scan_directive(lx: &!Lexer) -> void ! Fail {
+    start := lx.pos;
+    end := scan_word_end(lx.source, start + 1);
+    word := lx.source[start..end];
+    kind := TokenKind.AtIntrinsic;
+    if found := tables.find_keyword_ref(lx.t, word) {
+        kind = found;
+    } else {
+        _idx := tables.find_builtin_ref(lx.t, word) or {
+            return diag.fail(lx.pending, diag.named(DiagCode.LexUnknownDirective, diag.range(start, end)));
+        };
+    }
+    emit_tok(lx, kind, start, end);
+    lx.pos = end;
+}
+
+fun scan_number(lx: &!Lexer) -> void ! Fail {
+    start := lx.pos;
+    end := scan_word_end(lx.source, start + 1);
+    word := lx.source[start..end];
+    valid := false;
+    hex_prefix := lx.t.names.hex_prefix;
+    bin_prefix := lx.t.names.bin_prefix;
+    is_prefixed := false;
+    if bytes.starts_with[u8](word, hex_prefix) {
+        is_prefixed = true;
+        valid = relaxed.is_valid_digits(word[hex_prefix.len..word.len], 16);
+    } else if bytes.starts_with[u8](word, bin_prefix) {
+        is_prefixed = true;
+        valid = relaxed.is_valid_digits(word[bin_prefix.len..word.len], 2);
+    } else {
+        valid = relaxed.is_valid_digits(word, 10);
+    }
+    if !valid {
+        // Inside `asm { ... }`, vector lane arrangements follow `.` (`v2.4s`, `v16.16b`, `v0.2d`).
+        if lx.asm_state == AsmLexState.Body && lx.out.len > 0 {
+            prev := lx.out[lx.out.len - 1];
+            if prev.kind == TokenKind.Dot && prev.span.end == start + lx.base_offset {
+                emit_tok(lx, TokenKind.Ident, start, end);
+                lx.pos = end;
+                return;
+            }
+        }
+        return diag.fail(lx.pending, diag.named(DiagCode.LexInvalidInteger, diag.range(start, end)));
+    }
+    if !is_prefixed && !relaxed.has_underscore(word) && end + 1 < lx.source.len && lx.source[end] == b'.' && has_class(
+        lx.source[end + 1],
+        CC_DIGIT
+    ) {
+        fend := end + 2;
+        for fend < lx.source.len && has_class(lx.source[fend], CC_DIGIT) {
+            fend = fend + 1;
+        }
+        if fend < lx.source.len && lx.source[fend] is b'e' | b'E' {
+            ep := fend + 1;
+            if ep < lx.source.len && lx.source[ep] is b'+' | b'-' {
+                ep = ep + 1;
+            }
+            if ep < lx.source.len && has_class(lx.source[ep], CC_DIGIT) {
+                for ep < lx.source.len && has_class(lx.source[ep], CC_DIGIT) {
+                    ep = ep + 1;
+                }
+                fend = ep;
+            }
+        }
+        emit_tok(lx, TokenKind.Float, start, fend);
+        lx.pos = fend;
+        return;
+    }
+    emit_tok(lx, TokenKind.Integer, start, end);
+    lx.pos = end;
+}
+
+pub fun joins_punctuation(left: u8, right: u8) -> bool {
+    return punctuation.joins_punctuation(left, right);
+}
+
+fun scan_quoted_name(lx: &!Lexer) -> void ! Fail {
+    start := lx.pos;
+    end := start + 1;
+    for end < lx.source.len && !(lx.source[end] is b'`' | b'\n') {
+        end = end + 1;
+    }
+    if end == start + 1 || end == lx.source.len || lx.source[end] != b'`' {
+        return diag.fail(lx.pending, diag.named(DiagCode.LexQuotedName, diag.range(start, end)));
+    }
+    lx.pos = end + 1;
+    emit_tok(lx, TokenKind.Ident, start, lx.pos);
+}
+
+fun scan_piece(lx: &!Lexer, outer: usize, stack: &!VecBuffer[usize]) -> LexemeKind ! Fail {
+    start := lx.pos;
+    b := lx.source[start];
+    if has_class(b, CC_IDENT_START) {
+        lx.pos = scan_word_end(lx.source, start + 1);
+        return LexemeKind.Word;
+    }
+    if has_class(b, CC_DIGIT) {
+        number := relaxed.number(lx.source, start, lx.t.names.hex_prefix, lx.t.names.bin_prefix);
+        lx.pos = number.end;
+        return number.kind;
+    }
+    if b == b'"' {
+        lx.pos = quoted.string_end(lx.source, start, quoted.text_style(b'"'), lx.pending)?;
+        return LexemeKind.String;
+    }
+    if !has_class(b, CC_PRINT_ASCII) {
+        width := utf8.sequence_width(lx.source, start);
+        return diag.fail(lx.pending, diag.named(DiagCode.LexUnexpectedChar, diag.range(start, start + width)));
+    }
+    lx.pos = start + 1;
+    return relaxed.punctuation(lx.source, start, outer, stack, lx.t.limits.lexeme_depth, lx.pending);
+}
+
+pub fun scan_literal(lx: &!Lexer, pieces: ?&!VecBuffer[ScannedLexeme]) -> void ! Fail {
+    start := lx.pos;
+    lx.pos = start + 2;
+    stack := vec.new[usize]();
+    for true {
+        prev := lx.pos;
+        skip_trivia(lx, false)?;
+        pos := lx.pos;
+        if pos == lx.source.len {
+            return diag.fail(lx.pending, diag.make(DiagCode.LexUnterminatedLiteral, start, start + 2));
+        }
+        if stack.len == 0 && lx.source[pos] == b']' {
+            lx.pos = pos + 1;
+            return;
+        }
+        kind := scan_piece(lx, start + 1, &!stack)?;
+        if out := pieces {
+            piece := ScannedLexeme {
+                kind,
+                span = diag.range(pos, lx.pos),
+                joint = prev == pos && pos > start + 2,
+            };
+            vec.push[ScannedLexeme](out, piece) or (err) {
+                return diag.fail(lx.pending, diag.bare(DiagCode.Internal));
+            };
+        }
+    }
+}
+
+pub fun lexemes(source: &Slice[u8], literal: Span, out: &!VecBuffer[ScannedLexeme], t: Tables, pending: &!Pending) -> void ! Fail {
+    tokens := vec.new[Token]();
+    lx := Lexer {
+        source = source[0..literal.end],
+        pos = literal.start,
+        base_offset = 0,
+        out = &!tokens,
+        t = &t,
+        pending,
+        alloc_failed = false,
+        has_tensor_word = false,
+        comments = none,
+        asm_state = AsmLexState.Outside,
+    };
+    return scan_literal(&!lx, out);
+}
+
+// `b'...'` and `b"..."`. Both tokens span the whole literal.
+fun scan_byte_quote(lx: &!Lexer) -> void ! Fail {
+    start := lx.pos;
+    kind := TokenKind.ByteLiteral;
+    if lx.source[start + 1] == b'"' {
+        kind = TokenKind.ByteString;
+        lx.pos = quoted.string_end(lx.source, start + 1, quoted.byte_style(b'"'), lx.pending)?;
+    } else {
+        lx.pos = quoted.byte_end(lx.source, start, lx.pending)?;
+    }
+    emit_tok(lx, kind, start, lx.pos);
+}
+
+fun scan_char_or_label(lx: &!Lexer) -> void ! Fail {
+    start := lx.pos;
+    scan := quoted.char_or_label(lx.source, start, lx.pending)?;
+    kind := TokenKind.CharLiteral;
+    if scan.is_label {
+        kind = TokenKind.Label;
+    }
+    emit_tok(lx, kind, start, scan.end);
+    lx.pos = scan.end;
+}
+
+@inline
+fun scan_punct(lx: &!Lexer, start: usize, b: u8) -> bool {
+    mf := punctuation.multi_flags(b);
+    if mf != 0 {
+        if (mf & 2) != 0 && start + 2 < lx.source.len {
+            if kind := punctuation.three_char_punct(b, lx.source[start + 1], lx.source[start + 2]) {
+                emit_tok(lx, kind, start, start + 3);
+                lx.pos = start + 3;
+                return true;
+            }
+        }
+        if start + 1 < lx.source.len {
+            if kind := punctuation.two_char_punct(b, lx.source[start + 1]) {
+                emit_tok(lx, kind, start, start + 2);
+                lx.pos = start + 2;
+                return true;
+            }
+        }
+    }
+    pk := punctuation.single_fast(b);
+    if pk != TokenKind.Eof {
+        emit_tok(lx, pk, start, start + 1);
+        lx.pos = start + 1;
+        return true;
+    }
+    return false;
+}
+
+pub fun scan_one(lx: &!Lexer) -> void ! Fail {
+    start := lx.pos;
+    b := lx.source[start];
+    if b == b'b' && start + 1 < lx.source.len && lx.source[start + 1] is b'\'' | b'"' {
+        return scan_byte_quote(lx);
+    }
+    if b == b'r' {
+        if open := quoted.raw_open(lx.source, start) {
+            lx.pos = quoted.raw_end(lx.source, start, open, lx.pending)?;
+            emit_tok(lx, TokenKind.RawString, start, lx.pos);
+            return;
+        }
+    }
+    if has_class(b, CC_IDENT_START) {
+        scan_ident(lx);
+        return;
+    }
+    if has_class(b, CC_DIGIT) {
+        return scan_number(lx);
+    }
+    if b == b'`' {
+        return scan_quoted_name(lx);
+    }
+    if b == b'@' {
+        if start + 1 < lx.source.len && lx.source[start + 1] == b'[' {
+            scan_literal(lx, none)?;
+            emit_tok(lx, TokenKind.LexemeLiteral, start, lx.pos);
+            return;
+        }
+        return scan_directive(lx);
+    }
+    if b == b'"' {
+        lx.pos = quoted.string_end(lx.source, start, quoted.text_style(b'"'), lx.pending)?;
+        emit_tok(lx, TokenKind.String, start + 1, lx.pos - 1);
+        return;
+    }
+    if b == b'\'' {
+        return scan_char_or_label(lx);
+    }
+    if scan_punct(lx, start, b) {
+        return;
+    }
+    width := utf8.sequence_width(lx.source, start);
+    if width == 0 {
+        width = 1;
+    }
+    return diag.fail(lx.pending, diag.named(DiagCode.LexUnexpectedChar, diag.range(start, start + width)));
+}
+
+pub fun lex_at_checked(source: &Slice[u8], base: usize, out: &!VecBuffer[Token], t: &Tables, pending: &!Pending) -> bool ! Fail {
+    return lex_into(source, base, out, none, t, pending) or (_err) {
+        return diag.fail(pending, diag.shifted(pending.diag, base));
+    };
+}
+
+pub fun lex_at(source: &Slice[u8], base_offset: usize, out: &!VecBuffer[Token], t: Tables, pending: &!Pending) -> void ! Fail {
+    _has_tensor := lex_at_checked(source, base_offset, out, &t, pending)?;
+}
+
+pub fun lex(source: &Slice[u8], out: &!VecBuffer[Token], t: Tables, pending: &!Pending) -> void ! Fail {
+    _has_tensor := lex_into(source, 0, out, none, &t, pending)?;
+}
+
+pub fun lex_source(
+    source: &Slice[u8],
+    out: &!VecBuffer[Token],
+    comments: ?&!VecBuffer[SourceComment],
+    t: Tables,
+    pending: &!Pending
+) -> void ! Fail {
+    _has_tensor := lex_into(source, 0, out, comments, &t, pending)?;
+}
+
+fun lex_into(
+    source: &Slice[u8],
+    base_offset: usize,
+    out: &!VecBuffer[Token],
+    comments: ?&!VecBuffer[SourceComment],
+    t: &Tables,
+    pending: &!Pending
+) -> bool ! Fail {
+    if bad := utf8.first_invalid(source) {
+        d := diag.make(DiagCode.LexInvalidUtf8, bad, bad + 1);
+        d.n = @cast(usize, source[bad]);
+        return diag.fail(pending, d);
+    }
+    lx := Lexer {
+        source,
+        pos = 0,
+        base_offset,
+        out,
+        t,
+        pending,
+        alloc_failed = false,
+        has_tensor_word = false,
+        comments,
+        asm_state = AsmLexState.Outside,
+    };
+    for lx.pos < lx.source.len {
+        skip_trivia(&!lx, true)?;
+        if lx.pos >= lx.source.len {
+            emit_tok(&!lx, TokenKind.Eof, lx.source.len, lx.source.len);
+            if lx.alloc_failed {
+                return diag.fail(lx.pending, diag.bare(DiagCode.Internal));
+            }
+            return lx.has_tensor_word;
+        }
+        scan_one(&!lx)?;
+        if lx.alloc_failed {
+            return diag.fail(lx.pending, diag.bare(DiagCode.Internal));
+        }
+    }
+    emit_tok(&!lx, TokenKind.Eof, lx.source.len, lx.source.len);
+    if lx.alloc_failed {
+        return diag.fail(lx.pending, diag.bare(DiagCode.Internal));
+    }
+    return lx.has_tensor_word;
+}

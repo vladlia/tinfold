@@ -1,0 +1,181 @@
+// Each group or (group, value) is journalled once per transaction.
+// Zero multiplicities stay searchable until commit so rollback never allocates.
+import tree "data/flow/tree"
+import vec "std/vec"
+import num "std/num"
+import meta "std/meta"
+
+pub type Entry[R: Copy] struct {
+    row: R;
+    support: u64;
+    support_high: i64;
+    high: i64;
+    low: u64;
+    dirty: bool;
+}
+
+pub type Table[R: Copy]<s> struct {
+    priv rows: tree.Tree[Entry[R]]<s>;
+    priv before: VecBuffer[Entry[R]]<s>;
+}
+
+pub fun new[R: Copy]() -> Table[R]<out> {
+    return Table[R] {
+        rows = tree.new[Entry[R]]()<out>,
+        before = vec.new[Entry[R]]()<out>,
+    };
+}
+
+pub fun changes[R: Copy](t: &Table[R]) -> usize {
+    return vec.len(&t.before);
+}
+
+pub fun old[R: Copy](t: &Table[R], i: usize) -> Entry[R] {
+    before := &t.before;
+    return before[i];
+}
+
+fun locate[R: Copy](t: &Table[R], row: R, cmp: &fun(R, R) -> i8) -> usize {
+    return tree.partition[Entry[R]](&t.rows, |e| cmp(e.row, row) < 0);
+}
+
+pub fun current[R: Copy](t: &Table[R], row: R, cmp: &fun(R, R) -> i8) -> Entry[R] {
+    pos := locate(t, row, cmp);
+    return tree.get(&t.rows, pos);
+}
+
+// Witness differentiation produces unit weights. The high word permits
+// transient negative counts and avoids narrowing before all joins finish.
+fun weighted[R: Copy](entry: Entry[R], weight: i64) -> Entry[R] {
+    e := entry;
+    if weight < 0 {
+        if e.support == 0 {
+            e.support_high = e.support_high - 1;
+        }
+        e.support = num.wrapping_sub[u64](e.support, 1);
+    } else {
+        e.support = num.wrapping_add[u64](e.support, 1);
+        if e.support == 0 {
+            e.support_high = e.support_high + 1;
+        }
+    }
+    return e;
+}
+
+pub fun present[R: Copy](e: Entry[R]) -> bool {
+    return e.support_high > 0 || e.support_high == 0 && e.support > 0;
+}
+
+pub fun change[R: Copy]<s>(t: &!Table[R]<s>, row: R, weight: i64, cmp: &fun(R, R) -> i8) -> usize ! AllocErr {
+    pos := locate(t, row, cmp);
+    if pos < tree.len(&t.rows) {
+        e := tree.get(&t.rows, pos);
+        if cmp(e.row, row) == 0 {
+            if !e.dirty {
+                vec.push(&!t.before, e)?;
+            }
+            e.dirty = true;
+            e = weighted(e, weight);
+            tree.replace(&!t.rows, pos, e);
+            return pos;
+        }
+    }
+    vec.reserve(&!t.before, 1)?;
+    entry := Entry[R] {
+        row,
+        support = 0,
+        support_high = 0,
+        dirty = true,
+        high = 0,
+        low = 0,
+    };
+    next := weighted(entry, weight);
+    _added := tree.insert_by[Entry[R]](&!t.rows, next, |a, b| cmp(a.row, b.row))?;
+    vec.push(&!t.before, entry)!;
+    return pos;
+}
+
+pub fun save[R: Copy]<s>(t: &!Table[R]<s>, e: Entry[R], cmp: &fun(R, R) -> i8) {
+    pos := locate(t, e.row, cmp);
+    tree.replace(&!t.rows, pos, e);
+}
+
+pub fun end[R: Copy]<s>(t: &!Table[R]<s>, commit: bool, cmp: &fun(R, R) -> i8) {
+    for i in 0..changes(t) {
+        e := old(t, i);
+        pos := locate(t, e.row, cmp);
+        if commit {
+            e = tree.get(&t.rows, pos);
+        }
+        if !present(e) {
+            tree.remove_at(&!t.rows, pos);
+        } else {
+            e.dirty = false;
+            tree.replace(&!t.rows, pos, e);
+        }
+    }
+    vec.clear(&!t.before);
+}
+
+// One seek per changed group. A skipped zero is a retracted distinct value,
+// visited at most once before the commit pass physically removes it.
+pub fun extreme[R: Copy](t: &Table[R], row: R, high: bool, group: &fun(R, R) -> i8) -> R {
+    pos := tree.partition[Entry[R]](&t.rows, |e| group(e.row, row) < 0 || high && group(e.row, row) == 0);
+    for true {
+        if high {
+            pos = pos - 1;
+        }
+        e := tree.get(&t.rows, pos);
+        if present(e) {
+            return e.row;
+        }
+        if !high {
+            pos = pos + 1;
+        }
+    }
+    return row;
+}
+
+// A signed two-word accumulator. Taking one's complement before negation
+// supports the most negative signed input, even when retracting it.
+pub fun accumulate[R: Copy, T: Copy]<s>(t: &!Table[R]<s>, pos: usize, value: T, weight: i64) {
+    e := tree.get(&t.rows, pos);
+    delta: u64 = 0;
+    if value < 0 {
+        delta = @cast(u64, num.wrapping_sub[T](0, value + 1)) + 1;
+    } else {
+        delta = @cast(u64, value);
+    }
+    if (value < 0) != (weight < 0) {
+        if e.low < delta {
+            e.high = e.high - 1;
+        }
+        e.low = num.wrapping_sub(e.low, delta);
+    } else {
+        e.low = num.wrapping_add(e.low, delta);
+        if e.low < delta {
+            e.high = e.high + 1;
+        }
+    }
+    tree.replace(&!t.rows, pos, e);
+}
+
+// Narrow only once all signed witnesses are folded, checking the final
+// addition against the result column's range, including the signed minimum.
+pub fun narrow[T: Copy](high: i64, low: u64, _column: T) -> T {
+    signed := num.wrapping_sub[T](0, 1) < 0;
+    bits := meta.type_info[T]().size * 8;
+    if signed {
+        bits = bits - 1;
+    }
+    mask: u64 = 18446744073709551615;
+    width: usize = 64;
+    mask = mask >> @cast(u64, width - bits);
+    if high == 0 && low <= mask {
+        return @cast(T, low);
+    }
+    if signed && high == -1 && ~low <= mask {
+        return num.wrapping_sub[T](0, @cast(T, ~low)) - 1;
+    }
+    return @cast(T, mask) + 1;
+}

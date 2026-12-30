@@ -1,0 +1,336 @@
+// What the proofs of `mir/prove` look up about the program.
+import bound "mir/prove/bound"
+import cells "mir/cells"
+import facts "borrow/facts"
+import mir "mir"
+import vec "std/vec"
+import _ops "mir/ops"
+
+pub type FnBounds struct {
+    fi: u32;
+    slots_start: u32;
+    slots_len: u32;
+    insts_start: u32;
+    insts_len: u32;
+}
+
+pub type ProofTables struct {
+    funs: &Slice[MirFun];
+    slots: &Slice[SlotCell];
+    params: &Slice[MirPlace];
+    insts: &Slice[MirCell];
+    // Jumps to each instruction, as lists of instruction indices plus one.
+    jump_head: &Slice[u32];
+    jump_next: &Slice[u32];
+    writes_memory: &Slice[bool];
+    addressed: &Slice[SlotAddress];
+    // 1 plus the value of a slot that only ever holds one constant.
+    constants: &Slice[usize];
+}
+
+pub type ProofTablesBuilder struct {
+    funs: &Slice[MirFun];
+    slots: &Slice[SlotCell];
+    params: &Slice[MirPlace];
+    insts: &Slice[MirCell];
+    jump_head: &!Slice[u32];
+    jump_next: &!Slice[u32];
+    writes_memory: &!Slice[bool];
+    addressed: &!Slice[SlotAddress];
+    constants: &!Slice[usize];
+}
+
+// How the address of a slot is used.
+pub type SlotAddress enum[u8] {
+    Unused = 0;
+    Read = 1;
+    Written = 2;
+}
+
+pub fun view(b: &ProofTablesBuilder) -> ProofTables {
+    return ProofTables {
+        funs = b.funs,
+        slots = b.slots,
+        params = b.params,
+        insts = b.insts,
+        jump_head = b.jump_head,
+        jump_next = b.jump_next,
+        writes_memory = b.writes_memory,
+        addressed = b.addressed,
+        constants = b.constants,
+    };
+}
+
+pub fun fn_bounds(p: &ProofTables, fi: usize) -> FnBounds {
+    mf := p.funs[fi];
+    return FnBounds {
+        fi = @cast(u32, fi),
+        slots_start = @cast(u32, mf.slots_start),
+        slots_len = @cast(u32, mf.slots_len),
+        insts_start = @cast(u32, mf.insts_start),
+        insts_len = @cast(u32, mf.insts_len),
+    };
+}
+
+@inline
+pub fun slot_index(p: &ProofTables, fb: &FnBounds, off: usize) -> usize {
+    start := @cast(usize, fb.slots_start);
+    return start + facts.slot_at(p.slots, start, @cast(usize, fb.slots_len), off);
+}
+
+@inline
+pub fun in_slots(fb: &FnBounds, s: usize) -> bool {
+    return s < @cast(usize, fb.slots_start) + @cast(usize, fb.slots_len);
+}
+
+// Whether `slot_index` of `off` is `s`, a slot of the function. The search asks
+// this for every instruction that it goes back over, so it only looks at `s` and
+// the slot after it.
+@inline
+fun is_slot_of(p: &ProofTables, fb: &FnBounds, s: usize, off: usize) -> bool {
+    start := @cast(usize, fb.slots_start);
+    if s != start && cells.slot_offset(p.slots[s]) > off {
+        return false;
+    }
+    return s + 1 == start + @cast(usize, fb.slots_len) || cells.slot_offset(p.slots[s + 1]) > off;
+}
+
+@inline
+pub fun resolve_slot(p: &ProofTables, fb: &FnBounds, off: usize, hint: u32) -> usize {
+    s := @cast(usize, hint);
+    start := @cast(usize, fb.slots_start);
+    end := start + @cast(usize, fb.slots_len);
+    if s >= start && s < end && is_slot_of(p, fb, s, off) {
+        return s;
+    }
+    return slot_index(p, fb, off);
+}
+
+pub fun constant(p: &ProofTables, fb: &FnBounds, off: usize) -> ?usize {
+    return constant_in(p, fb, slot_index(p, fb, off), off);
+}
+
+// The constant at `off`, whose `slot_index` is `s`.
+@inline
+pub fun constant_in(p: &ProofTables, fb: &FnBounds, s: usize, off: usize) -> ?usize {
+    if !in_slots(fb, s) || cells.slot_offset(p.slots[s]) != off || p.constants[s] == 0 {
+        return none;
+    }
+    return p.constants[s] - 1;
+}
+
+// Operations that change nothing but the place at `dst_off`.
+pub fun is_pure(op: MirOp) -> bool {
+    if op is StoreConst | Copy | Binary | CheckedBinary | Cmp | Cast | Not | Jump | BranchFalse | UnwindCheck {
+        return true;
+    }
+    if op is SliceLen | SubSlice | SliceIndex | SliceElemAddr | StoreSlice | BufferAsSlice | LoadPtr | AddrOf {
+        return true;
+    }
+    if op is PtrOffset | IsSome | WrapSome | UnwrapSome | StoreNone | StoreStaticSlice | StoreStaticPtr {
+        return true;
+    }
+    if op is BorrowEnd | BorrowMove | BorrowReturn {
+        return true;
+    }
+    return op is StoreFloat | StoreRodata | FunAddr | Return | CheckEmpty | Panic;
+}
+
+@inline
+pub fun may_write_memory(p: &ProofTables, inst: MirInst) -> bool {
+    if is_pure(inst.op) {
+        return false;
+    }
+    return inst.op != MirOp.Call || p.writes_memory[inst.callee];
+}
+
+// Whether `inst` may write slot `s` through its address.
+@inline
+pub fun may_change_through_pointer(p: &ProofTables, fb: &FnBounds, inst: MirInst, s: usize) -> bool {
+    return !in_slots(fb, s) || (p.addressed[s] == SlotAddress.Written && may_write_memory(p, inst));
+}
+
+// Whether `dst_off` names a place that `inst` writes. `dst_width` is the width of
+// that place only for operations that move a value. For the others it can be the
+// size of an element, which may be zero.
+@inline
+pub fun has_frame_result(inst: MirInst) -> bool {
+    if inst.op is Return | SliceStore | StorePtr | Jump | BranchFalse | UnwindCheck | Panic | CheckEmpty {
+        return false;
+    }
+    if inst.op is BorrowEnd | BorrowMove | BorrowReturn {
+        return false;
+    }
+    moves_value := inst.op is Call | CallIndirect | Copy | LoadPtr | SliceIndex;
+    return !moves_value || inst.dst_width != 0;
+}
+
+// Whether `inst` may change `s`, a slot of the function, other than through a pointer.
+@inline
+pub fun touches(p: &ProofTables, fb: &FnBounds, inst: MirInst, s: usize) -> bool {
+    if has_frame_result(inst) && is_slot_of(p, fb, s, inst.dst_off) {
+        return true;
+    }
+    // Operations such as `HeapFree` and `ArenaOpen` change their operand.
+    return !is_pure(inst.op) && !(inst.op is Call | CallIndirect | SliceStore | StorePtr) && (
+        is_slot_of(p, fb, s, inst.lhs_off) || is_slot_of(p, fb, s, inst.rhs_off)
+    );
+}
+
+fun builder_fn_bounds(p: &ProofTablesBuilder, fi: usize) -> FnBounds {
+    mf := p.funs[fi];
+    return FnBounds {
+        fi = @cast(u32, fi),
+        slots_start = @cast(u32, mf.slots_start),
+        slots_len = @cast(u32, mf.slots_len),
+        insts_start = @cast(u32, mf.insts_start),
+        insts_len = @cast(u32, mf.insts_len),
+    };
+}
+
+@inline
+fun builder_slot_index(p: &ProofTablesBuilder, fb: &FnBounds, off: usize) -> usize {
+    start := @cast(usize, fb.slots_start);
+    return start + facts.slot_at(p.slots, start, @cast(usize, fb.slots_len), off);
+}
+
+fun note_address(p: &!ProofTablesBuilder, fb: &FnBounds, cell: MirCell) {
+    if cell.op != MirOp.AddrOf {
+        return;
+    }
+    s := builder_slot_index(p, fb, @cast(usize, cell.lhs_off));
+    if !in_slots(fb, s) {
+        return;
+    }
+    if cell.imm != 0 || p.slots[s].ty_kind is Array | Atomic | Mutex {
+        p.addressed[s] = SlotAddress.Written;
+    } else if p.addressed[s] == SlotAddress.Unused {
+        p.addressed[s] = SlotAddress.Read;
+    }
+}
+
+fun note_constant(p: &!ProofTablesBuilder, fb: &FnBounds, inst: MirInst, seen: &!Slice[bool]) {
+    if !has_frame_result(inst) {
+        return;
+    }
+    s := builder_slot_index(p, fb, inst.dst_off);
+    if !in_slots(fb, s) {
+        return;
+    }
+    cell := p.slots[s];
+    whole := inst.dst_off == cells.slot_offset(cell) && cells.slot_width(cell) == 8 && inst.dst_width == 8;
+    if inst.op == MirOp.StoreConst && whole && !seen[s] && bound.small(inst.imm) {
+        p.constants[s] = inst.imm + 1;
+    } else {
+        p.constants[s] = 0;
+    }
+    seen[s] = true;
+}
+
+fun note_jump(p: &!ProofTablesBuilder, fb: &FnBounds, at: usize, cell: MirCell) {
+    if target := cells.cell_explicit_target(cell) {
+        // A jump to the end leaves the function.
+        if target >= @cast(usize, fb.insts_len) {
+            return;
+        }
+        t := @cast(usize, fb.insts_start) + target;
+        p.jump_next[at] = p.jump_head[t];
+        p.jump_head[t] = @cast(u32, at + 1);
+    }
+}
+
+// `seen` marks slots that something has written.
+pub fun fill(p: &!ProofTablesBuilder, seen: &!Slice[bool]) -> void ! AllocErr {
+    empty := vec.new[usize]();
+    return fill_live(p, &empty, seen);
+}
+
+// Like `fill`, skipping functions with `live[fi] == 0` when `live` is non-empty.
+pub fun fill_live(p: &!ProofTablesBuilder, live: &Slice[usize], seen: &!Slice[bool]) -> void ! AllocErr {
+    if p.insts.len > 0xffffffff || p.funs.len > 0xffffffff {
+        return AllocErr.OutOfMemory;
+    }
+    for fi in 0..p.funs.len {
+        if live.len > 0 && live[fi] == 0 {
+            continue;
+        }
+        mf := p.funs[fi];
+        fb := builder_fn_bounds(p, fi);
+        for i in 0..mf.params_len {
+            s := builder_slot_index(p, &fb, p.params[mf.params_start + i].offset);
+            if in_slots(&fb, s) {
+                seen[s] = true;
+            }
+        }
+        for at in mf.insts_start..mf.insts_start + mf.insts_len {
+            cell := p.insts[at];
+            note_jump(p, &fb, at, cell);
+            note_address(p, &fb, cell);
+            note_constant(p, &fb, mir.unpack(cell), seen);
+        }
+    }
+    for s in 0..p.slots.len {
+        if p.addressed[s] != SlotAddress.Unused {
+            p.constants[s] = 0;
+        }
+    }
+    find_memory_writers(p, live)?;
+}
+
+// A call of a function, in the list of its callers.
+type CallerNode struct {
+    caller: u32;
+    // The next node plus one.
+    next: u32;
+}
+
+// A function writes memory if it does so itself or calls one that does.
+fun find_memory_writers(p: &!ProofTablesBuilder, live: &Slice[usize]) -> void ! AllocErr {
+    with arena scratch {
+        callers := vec.alloc[u32](p.funs.len)?;
+        nodes := vec.new[CallerNode]();
+        queue := vec.alloc[u32](p.funs.len)?;
+        found: usize = 0;
+        for fi in 0..p.funs.len {
+            if live.len > 0 && live[fi] == 0 {
+                continue;
+            }
+            mf := p.funs[fi];
+            for at in mf.insts_start..mf.insts_start + mf.insts_len {
+                cell := p.insts[at];
+                if cell.op == MirOp.Call {
+                    callee := @cast(usize, cell.callee);
+                    vec.push[CallerNode](
+                        &!nodes,
+                        CallerNode {
+                            caller = @cast(u32, fi),
+                            next = callers[callee],
+                        }
+                    )?;
+                    callers[callee] = @cast(u32, nodes.len);
+                } else if !is_pure(cell.op) {
+                    found = add_writer(p, fi, &!queue, found);
+                }
+            }
+        }
+        read: usize = 0;
+        for read < found {
+            node := @cast(usize, callers[@cast(usize, queue[read])]);
+            read = read + 1;
+            for node != 0 {
+                found = add_writer(p, @cast(usize, nodes[node - 1].caller), &!queue, found);
+                node = @cast(usize, nodes[node - 1].next);
+            }
+        }
+    }
+}
+
+// Queues `fi` the first time that it is found; returns the queue's new length.
+fun add_writer(p: &!ProofTablesBuilder, fi: usize, queue: &!Slice[u32], found: usize) -> usize {
+    if p.writes_memory[fi] {
+        return found;
+    }
+    p.writes_memory[fi] = true;
+    queue[found] = @cast(u32, fi);
+    return found + 1;
+}

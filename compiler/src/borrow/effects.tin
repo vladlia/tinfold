@@ -1,0 +1,498 @@
+// Owner invalidation and stability across an arena lifetime.
+import diag "diagnostics/diagnostic"
+import vec "std/vec"
+import mir "mir"
+import projection "borrow/projection"
+import facts "borrow/facts"
+import backing "borrow/backing"
+import flow "borrow/flow"
+import borrowcontext "borrow/context"
+import bslots "borrow/slots"
+import borrowlifetime "borrow/lifetimes"
+
+// The operation behind `effect`: a call stands for what its callee does.
+@inline
+fun leaf_operation(effect: &Invalidated) -> InvalOp {
+    if effect.kind == InvalOp.Call {
+        return facts.effect_operation(effect.reason);
+    }
+    return effect.kind;
+}
+
+@inline
+pub fun intersects(r: usize, effect: &Invalidated) -> bool {
+    if param := effect.param {
+        if !facts.is_param(r) || facts.reg_id(r) != param {
+            return false;
+        }
+        field := facts.reg_field(r);
+        if effect.field != 0 && effect.field != facts.element_field() && field != 0 && effect.field != field {
+            return false;
+        }
+    } else {
+        if !facts.is_local(r) || facts.reg_id(r) != effect.root {
+            return false;
+        }
+        part := projection.relation(r);
+        if part != 0 && effect.relation != 0 && part != effect.relation {
+            return false;
+        }
+    }
+    depth := facts.reg_depth(r);
+    if effect.exact {
+        if depth != effect.depth {
+            return false;
+        }
+    } else if depth < effect.depth {
+        return false;
+    }
+    return !(
+        backing.is_payload_effect(leaf_operation(effect)) && (
+            !facts.is_optional_payload(r) || backing.spares(r, effect.reason)
+        )
+    );
+}
+
+pub fun map_pointer_effect(f: &!BorrowFn, effect: &Invalidated, origin: usize) -> ?Invalidated {
+    if facts.reg_held(origin) != 0 {
+        return none;
+    }
+    mapped := *effect;
+    mapped.reason = backing.through(origin, leaf_operation(effect), effect.reason);
+    mapped.depth = mapped.depth + facts.reg_depth(origin);
+    if facts.is_local(origin) {
+        mapped.root = facts.reg_id(origin);
+        mapped.relation = projection.relation(origin);
+        return mapped;
+    }
+    if !facts.is_param(origin) {
+        return none;
+    }
+    param := facts.reg_id(origin);
+    mf := &f.function;
+    if param >= mf.params_len {
+        return none;
+    }
+    param_place := f.program.params[mf.params_start + param];
+    mapped.root = borrowcontext.point_slot(f, param_place.offset);
+    mapped.param = param;
+    if mapped.root >= mf.slots_len {
+        return none;
+    }
+    field := facts.reg_field(origin);
+    if field != 0 {
+        mapped.field = field;
+    }
+    return mapped;
+}
+
+fun pointer_hits_origin(f: &!BorrowFn, effect: &Invalidated, origin: usize) -> bool {
+    if intersects(origin, effect) {
+        return true;
+    }
+    if effect.root >= f.function.slots_len {
+        return false;
+    }
+    cur := facts.row_head(f.regions.table, effect.root);
+    for cur != 0 {
+        r := facts.row_val(f.regions.table, cur);
+        cur = facts.row_next(f.regions.table, cur);
+        if mapped := map_pointer_effect(f, effect, r) {
+            if intersects(origin, &mapped) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub type CallEffectIter struct {
+    indirect: bool;
+    idx: usize;
+    limit: usize;
+    cur: usize;
+}
+
+pub fun call_effects(f: &!BorrowFn, call: MirInst) -> CallEffectIter {
+    if call.op == MirOp.CallIndirect {
+        return CallEffectIter {
+            indirect = true,
+            idx = 0,
+            limit = 3 * call.args_len,
+            cur = 0,
+        };
+    }
+    return CallEffectIter {
+        indirect = false,
+        idx = 0,
+        limit = 0,
+        cur = facts.row_head(f.summaries.invs, call.callee),
+    };
+}
+
+pub fun next_call_effect(f: &!BorrowFn, call: MirInst, it: &!CallEffectIter) -> ?usize {
+    if it.indirect {
+        mf := &f.function;
+        for it.idx < it.limit {
+            i := it.idx;
+            it.idx = i + 1;
+            phase := i / call.args_len;
+            operand := i % call.args_len;
+            root := borrowcontext.arg_slot(f, call, operand);
+            if phase == 2 {
+                if operand + 1 < call.args_len && root < mf.slots_len {
+                    if bslots.has_closure(f.program.slots[mf.slots_start + root]) {
+                        return facts.indirect_closure_call(operand);
+                    }
+                }
+                continue;
+            }
+            if !facts.indirect_arg_writes(f.program.slots, *mf, call, operand, root) {
+                continue;
+            }
+            if phase == 1 {
+                return facts.indirect_optional(operand);
+            }
+            return facts.pack_inv(operand, facts.element_field(), 1, 0);
+        }
+        return none;
+    }
+    if it.cur == 0 {
+        return none;
+    }
+    node := facts.row_node(f.summaries.invs, it.cur);
+    it.cur = node.next;
+    return node.val;
+}
+
+fun closure_slot_hits_origin(
+    f: &!BorrowFn,
+    slot: usize,
+    opt_eff: &Invalidated,
+    buf_eff: &Invalidated,
+    origin: usize,
+    follow_holder: bool
+) -> bool {
+    has_cl := (f.program.slots[f.function.slots_start + slot].flags & 0x200) != 0;
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        r := facts.row_val(f.regions.table, cur);
+        cur = facts.row_next(f.regions.table, cur);
+        if has_cl && facts.reg_excl(r) != 0 {
+            target := facts.with_local_field(facts.without_held(r), 0);
+            if mapped := map_pointer_effect(f, opt_eff, target) {
+                if intersects(origin, &mapped) {
+                    return true;
+                }
+            }
+            if mapped := map_pointer_effect(f, buf_eff, target) {
+                if intersects(origin, &mapped) {
+                    return true;
+                }
+            }
+        } else if follow_holder && facts.is_local(r) && facts.reg_held(r) == 0 && facts.reg_depth(r) == 0 {
+            holder := facts.reg_id(r);
+            if holder < f.function.slots_len && holder != slot {
+                if closure_slot_hits_origin(f, holder, opt_eff, buf_eff, origin, false) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fun call_effect(root: usize, field: usize, depth: usize, exact: bool, reason: usize) -> Invalidated {
+    return Invalidated {
+        relation = 0,
+        root,
+        param = none,
+        field,
+        depth,
+        exact,
+        skip = facts.no_slot(),
+        kind = InvalOp.Call,
+        reason,
+    };
+}
+
+fun call_hits_origin(f: &!BorrowFn, call: MirInst, origin: usize) -> bool {
+    it := call_effects(f, call);
+    for true {
+        inv := next_call_effect(f, call, &!it) or {
+            break;
+        };
+        operand := facts.inv_param(inv);
+        root := borrowcontext.arg_slot(f, call, operand);
+        if facts.effect_operation(inv) == InvalOp.ClosureCall {
+            if root < f.function.slots_len {
+                opt_eff := call_effect(root, 0, 0, false, facts.indirect_optional(operand));
+                buf_eff := call_effect(root, facts.element_field(), 1, false, inv);
+                if closure_slot_hits_origin(f, root, &opt_eff, &buf_eff, origin, true) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        effect := call_effect(root, facts.inv_field(inv), facts.inv_depth(inv), facts.inv_exact(inv) != 0, inv);
+        if pointer_hits_origin(f, &effect, origin) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun inst_hits_origin(f: &!BorrowFn, inst: MirInst, origin: usize) -> bool {
+    if inst.op is Call | CallIndirect {
+        return call_hits_origin(f, inst, origin);
+    }
+    effect := local_invalidation(f, inst) or {
+        return false;
+    };
+    if effect.kind is Move | ScopeEnd || inst.op == MirOp.Copy {
+        if inst.op != MirOp.LoadPtr {
+            return intersects(origin, &effect);
+        }
+    }
+    return pointer_hits_origin(f, &effect, origin);
+}
+
+fun enqueue_point(work: &!VecBuffer[usize], visited: &!VecBuffer[bool], pc: usize, err_slot: &!Pending) -> void ! Fail {
+    if pc >= visited.len || visited[pc] {
+        return;
+    }
+    visited[pc] = true;
+    vec.push[usize](work, pc) or (err) {
+        return diag.fail(err_slot, diag.bare(DiagCode.Internal));
+    };
+}
+
+fun arena_opening(f: &!BorrowFn, arena: usize) -> ?usize {
+    for pc in 0..f.function.insts_len {
+        inst := mir.unpack(f.program.insts[f.function.insts_start + pc]);
+        if inst.op == MirOp.ArenaOpen && borrowcontext.point_slot(f, inst.lhs_off) == arena {
+            return pc;
+        }
+    }
+    return none;
+}
+
+fun heap_owner_stable(f: &!BorrowFn, arena: usize, origin: usize) -> bool ! Fail {
+    owner := facts.reg_id(origin);
+    if owner >= arena || facts.reg_depth(origin) == 0 {
+        return false;
+    }
+    if !bslots.is_buffer_owner(f.program.slots[f.function.slots_start + owner]) {
+        return false;
+    }
+    cur := facts.row_head(f.regions.table, owner);
+    for cur != 0 {
+        r := facts.row_val(f.regions.table, cur);
+        cur = facts.row_next(f.regions.table, cur);
+        if facts.reg_held(r) == 0 {
+            return false;
+        }
+    }
+    opening := arena_opening(f, arena) or {
+        return false;
+    };
+    with arena scratch {
+        count := f.function.insts_len;
+        visited := vec.alloc[bool](count) or (err) {
+            return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+        };
+        pending := vec.with_cap[usize](count) or (err) {
+            return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+        };
+        enqueue_point(&!pending, &!visited, opening + 1, f.program.pending)?;
+        for pending.len != 0 {
+            pc := vec.pop[usize](&!pending) or {
+                break;
+            };
+            inst := mir.unpack(f.program.insts[f.function.insts_start + pc]);
+            if inst.op == MirOp.ArenaClose && borrowcontext.point_slot(f, inst.lhs_off) == arena {
+                continue;
+            }
+            if inst_hits_origin(f, inst, origin) {
+                return false;
+            }
+            edges := flow.successors(inst, pc, count);
+            enqueue_point(&!pending, &!visited, edges.first, f.program.pending)?;
+            enqueue_point(&!pending, &!visited, edges.second, f.program.pending)?;
+        }
+    }
+    return true;
+}
+
+pub fun copy_element_outlives(f: &!BorrowFn, dest: usize, source: usize, proven_mask: usize) -> bool ! Fail {
+    if dest == facts.static_region() {
+        return facts.reg_kind(source) == 2;
+    }
+    if facts.is_local(source) && !bslots.is_arena(f.program.slots[f.function.slots_start + facts.reg_id(source)]) {
+        if !facts.is_local(dest) {
+            return false;
+        }
+        return heap_owner_stable(f, facts.reg_id(dest), source);
+    }
+    if facts.is_param(source) && facts.is_out_region(f.function, dest) {
+        if facts.is_out_region(f.function, source) {
+            return true;
+        }
+        return borrowlifetime.has_element_bound(f.function, source);
+    }
+    return borrowlifetime.outlives_arena_dest(f, dest, source, proven_mask);
+}
+
+fun same_scope_origin(f: &!BorrowFn, source: usize, dest: usize, mask: usize) -> bool {
+    if facts.is_out_region(f.function, source) && facts.is_out_region(f.function, dest) {
+        return true;
+    }
+    if facts.is_local(source) && facts.is_local(dest) {
+        return facts.reg_id(source) == facts.reg_id(dest) && facts.reg_depth(source) == 1;
+    }
+    if facts.is_out_region(f.function, dest) && facts.is_param(source) && facts.reg_depth(source) == 0 {
+        pid := facts.reg_id(source);
+        if facts.reg_elem(source) != 0 {
+            bound := f.function.named_scope or {
+                return false;
+            };
+            return bound.elements && bound.param == pid && bound.relation == ScopeRelation.Exact;
+        }
+        return pid < 32 && ((mask >> pid) & 1) != 0;
+    }
+    return false;
+}
+
+pub fun scope_origin_compatible(f: &!BorrowFn, relation: ScopeRelation, source: usize, dest: usize, mask: usize) -> bool ! Fail {
+    if same_scope_origin(f, source, dest, mask) {
+        return true;
+    }
+    if relation == ScopeRelation.Exact {
+        return false;
+    }
+    if relation == ScopeRelation.InputOutlives {
+        if facts.is_local(source) && !borrowlifetime.is_arena_dest_region(f, source) {
+            if !facts.is_local(dest) {
+                return false;
+            }
+            return heap_owner_stable(f, facts.reg_id(dest), source);
+        }
+        return borrowlifetime.outlives_arena_dest(f, dest, source, mask);
+    }
+    if facts.is_local(source) {
+        if facts.is_out_region(f.function, dest) {
+            return true;
+        }
+        return facts.is_local(dest) && borrowlifetime.is_arena_dest_region(f, source) && facts.reg_id(dest) <= facts.reg_id(
+            source
+        );
+    }
+    if facts.is_out_region(f.function, dest) && facts.is_param(source) {
+        if bound := f.function.named_scope {
+            return bound.param == facts.reg_id(source) && bound.relation == ScopeRelation.OutputOutlives && bound.elements == (
+                facts.reg_elem(source) != 0
+            );
+        }
+    }
+    return false;
+}
+
+fun load_invalidation(f: &!BorrowFn, inst: MirInst, base: Invalidated) -> ?Invalidated {
+    effect := base;
+    if mir.is_owner_replacement_load(inst.callee) {
+        effect.kind = InvalOp.Move;
+        effect.depth = 1;
+        effect.field = facts.replaced_load_field(inst);
+        effect.skip = borrowcontext.point_slot(f, inst.dst_off);
+        return effect;
+    }
+    if inst.callee == mir.load_replaced() || inst.callee == mir.load_slot_move() {
+        effect.kind = InvalOp.Move;
+        effect.depth = 1;
+        effect.exact = inst.callee == mir.load_replaced() && inst.args_len == mir.reserve_like_flag();
+        effect.skip = borrowcontext.point_slot(f, inst.dst_off);
+        return effect;
+    }
+    return none;
+}
+
+fun replace_invalidation(f: &!BorrowFn, inst: MirInst, base: Invalidated) -> ?Invalidated {
+    if !mir.replaces_payload(inst) {
+        return none;
+    }
+    effect := base;
+    effect.kind = facts.replacement_kind(inst);
+    if inst.op == MirOp.Copy {
+        effect.root = borrowcontext.point_slot(f, inst.dst_off);
+    } else if inst.op == MirOp.StorePtr {
+        effect.field = facts.replaced_optional_field(inst);
+        effect.root = borrowcontext.point_slot(f, inst.dst_off);
+        effect.skip = effect.root;
+    }
+    if effect.root >= f.function.slots_len {
+        return none;
+    }
+    return effect;
+}
+
+pub fun local_invalidation(f: &!BorrowFn, inst: MirInst) -> ?Invalidated {
+    if !bslots.may_locally_invalidate(inst.op) {
+        return none;
+    }
+    mf := &f.function;
+    effect := Invalidated {
+        relation = 0,
+        root = borrowcontext.point_slot(f, inst.lhs_off),
+        param = none,
+        field = 0,
+        depth = 0,
+        exact = false,
+        skip = facts.no_slot(),
+        kind = InvalOp.ScopeEnd,
+        reason = 0,
+    };
+    if inst.op is Copy | StorePtr | SliceStore {
+        return replace_invalidation(f, inst, effect);
+    }
+    match inst.op {
+        BorrowMove -> {
+            effect.kind = InvalOp.Move;
+        }
+        BorrowEnd -> {}
+        ArenaClose -> {
+            effect.kind = InvalOp.ArenaExit;
+            effect.depth = 1;
+        }
+        HeapFree -> {
+            effect.kind = InvalOp.HeapFree;
+            effect.depth = 1;
+        }
+        HeapGrow -> {
+            effect.kind = InvalOp.HeapGrow;
+            effect.depth = 1;
+            effect.exact = true;
+        }
+        BufClear -> {
+            effect.kind = InvalOp.Clear;
+            effect.depth = 1;
+            effect.exact = true;
+        }
+        HeapPop -> {
+            effect.kind = InvalOp.Pop;
+            effect.depth = 1;
+            effect.skip = borrowcontext.point_slot(f, inst.dst_off);
+        }
+        LoadPtr -> {
+            effect = load_invalidation(f, inst, effect) or {
+                return none;
+            };
+        }
+        _ -> {
+            return none;
+        }
+    }
+    if effect.root >= mf.slots_len {
+        return none;
+    }
+    return effect;
+}

@@ -1,0 +1,254 @@
+// On-demand argument classification and temporary source for the type checker.
+import _list "ide/arg_list"
+import _span "span"
+import _tables "tables"
+import bytes "std/bytes"
+import vec "std/vec"
+
+fun valid_digits(text: &Slice[u8], hex: bool) -> bool {
+    found := false;
+    for i in 0..text.len {
+        b := text[i];
+        if b == b'_' {
+            continue;
+        }
+        valid := if hex {
+            bytes.is_hex_digit(b)
+        } else {
+            b is b'0' | b'1'
+        };
+        if !valid {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+// Zero-allocation check for a standalone decimal, hex, or binary integer literal (with optional leading `-`).
+pub fun is_integer_literal(text: &Slice[u8], t: Tables) -> bool {
+    i: usize = 0;
+    if i < text.len && text[i] == b'-' {
+        i = i + 1;
+        for i < text.len && (text[i] is b' ' | b'\t') {
+            i = i + 1;
+        }
+    }
+    if i >= text.len || !bytes.is_digit(text[i]) {
+        return false;
+    }
+    rest := text[i..text.len];
+    is_hex := bytes.starts_with[u8](rest, t.names.hex_prefix);
+    is_bin := !is_hex && bytes.starts_with[u8](rest, t.names.bin_prefix);
+    if is_hex || is_bin {
+        i = i + (
+            if is_hex {
+                t.names.hex_prefix.len
+            } else {
+                t.names.bin_prefix.len
+            }
+        );
+        return valid_digits(text[i..text.len], is_hex);
+    }
+    for i < text.len {
+        b := text[i];
+        if bytes.is_digit(b) || b == b'_' {
+            i = i + 1;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+pub fun is_bracketed(text: &Slice[u8]) -> bool {
+    return text.len >= 2 && text[0] == b'[' && text[text.len - 1] == b']';
+}
+
+fun place_spelling(text: &Slice[u8]) -> ?&Slice[u8] {
+    lo := next_place_byte(text, 0);
+    hi := text.len;
+    if lo < hi && text[lo] == b'&' {
+        lo = lo + 1;
+        if lo < hi && text[lo] == b'!' {
+            lo = lo + 1;
+        }
+        lo = next_place_byte(text, lo);
+    }
+    for hi > lo && (text[hi - 1] is b' ' | b'\t') {
+        hi = hi - 1;
+    }
+    if lo >= hi || !bytes.is_ident_start(text[lo]) {
+        return none;
+    }
+    return backing_place(text[lo..hi]);
+}
+
+// The spelling has already been trimmed and starts with an identifier.
+fun backing_place(text: &Slice[u8]) -> ?&Slice[u8] {
+    hi := text.len;
+    // Truncate at the first `[` so `a[0]` and `a[1]` share their backing place `a`
+    // (matching Tinfold's region aliasing rule in docs/MEMORY.md).
+    backing_end := hi;
+    brackets: usize = 0;
+    for i in 0..hi {
+        b := text[i];
+        if b == b'[' {
+            if brackets == 0 && backing_end == hi {
+                backing_end = i;
+            }
+            brackets = brackets + 1;
+        } else if b == b']' {
+            if brackets == 0 {
+                return none;
+            }
+            brackets = brackets - 1;
+        } else if brackets == 0 && !(bytes.is_ident_continue(b) || b is b'.' | b' ' | b'\t') {
+            return none;
+        }
+    }
+    if brackets != 0 {
+        return none;
+    }
+    for backing_end > 0 && (text[backing_end - 1] is b' ' | b'\t') {
+        backing_end = backing_end - 1;
+    }
+    return text[0..backing_end];
+}
+
+fun next_place_byte(s: &Slice[u8], i: usize) -> usize {
+    p := i;
+    for p < s.len && (s[p] is b' ' | b'\t') {
+        p = p + 1;
+    }
+    return p;
+}
+
+fun places_overlap(a: &Slice[u8], b: &Slice[u8]) -> bool {
+    ia := next_place_byte(a, 0);
+    ib := next_place_byte(b, 0);
+    for ia < a.len && ib < b.len {
+        if a[ia] != b[ib] {
+            return false;
+        }
+        ia = next_place_byte(a, ia + 1);
+        ib = next_place_byte(b, ib + 1);
+    }
+    if ia >= a.len && ib >= b.len {
+        return true;
+    }
+    if ia >= a.len {
+        return b[ib] == b'.';
+    }
+    return a[ia] == b'.';
+}
+
+// Precomputes a per-argument bitmask of other arguments whose place overlaps it.
+pub fun place_overlaps(source: &Slice[u8], list: ArgList) -> [
+    u8;
+    8
+] {
+    masks := [u8; _] { 0; 8 };
+    if list.count < 2 {
+        return masks;
+    }
+    // Empty slots represent arguments without a place. Borrow spellings from the source once.
+    places := [
+        source[0..0];
+        8
+    ];
+    one: u8 = 1;
+    for i in 0..list.count {
+        sp := list.spans[i];
+        place := place_spelling(source[sp.start..sp.end]) or {
+            continue;
+        };
+        places[i] = place;
+        for j in 0..i {
+            if places[j].len > 0 && places_overlap(places[j], place) {
+                masks[i] = masks[i] | (one << @cast(u8, j));
+                masks[j] = masks[j] | (one << @cast(u8, i));
+            }
+        }
+    }
+    return masks;
+}
+
+// Preserve byte offsets and line breaks in the temporary source.
+fun blank_import(out: &!VecBuffer[u8], list: ArgList, bad: Span, suffix: usize) {
+    start := bad.start;
+    if bad.start >= list.stmt_end {
+        start = suffix + (bad.start - list.stmt_end);
+    } else if bad.end > list.stmt_start {
+        return;
+    }
+    for i in start..start + (bad.end - bad.start) {
+        if out[i] != b'\n' && out[i] != b'\r' {
+            out[i] = b' ';
+        }
+    }
+}
+
+pub fun build_probe(
+    source: &Slice[u8],
+    list: ArgList,
+    any_slice_mask: u8,
+    out: &!VecBuffer[u8],
+    probe_spans: &!Slice[Span]
+) -> bool {
+    if list.stmt_start > source.len || list.stmt_end > source.len || list.stmt_start > list.stmt_end {
+        return false;
+    }
+    vec.extend[u8](out, source[0..list.stmt_start]) or (_err) {
+        return false;
+    };
+    if list.in_match_arm {
+        vec.extend[u8](out, b"{ ") or (_err) {
+            return false;
+        };
+    }
+    one: u8 = 1;
+    for i in 0..list.count {
+        vec.extend[u8](out, b"__tf_arg") or (_err) {
+            return false;
+        };
+        vec.push[u8](out, b'0' + @cast(u8, i)) or (_err) {
+            return false;
+        };
+        if (any_slice_mask & (one << @cast(u8, i))) != 0 {
+            vec.extend[u8](out, b": &Slice[any] = ") or (_err) {
+                return false;
+            };
+        } else {
+            vec.extend[u8](out, b" := ") or (_err) {
+                return false;
+            };
+        }
+        pstart := out.len;
+        sp := list.spans[i];
+        vec.extend[u8](out, source[sp.start..sp.end]) or (_err) {
+            return false;
+        };
+        pend := out.len;
+        probe_spans[i] = Span {
+            start = pstart,
+            end = pend,
+        };
+        vec.extend[u8](out, b"; ") or (_err) {
+            return false;
+        };
+    }
+    if list.in_match_arm {
+        vec.push[u8](out, b'}') or (_err) {
+            return false;
+        };
+    }
+    suffix := out.len;
+    vec.extend[u8](out, source[list.stmt_end..source.len]) or (_err) {
+        return false;
+    };
+    if bad := list.failed_import {
+        blank_import(out, list, bad, suffix);
+    }
+    return true;
+}

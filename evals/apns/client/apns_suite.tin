@@ -1,0 +1,131 @@
+import _drop "std/drop"
+import apns "apns/apns"
+import bytes "std/bytes"
+import ecdsa "std/crypto/ecdsa"
+import env "std/env"
+import h2c "std/http/h2/client"
+import io "std/io"
+import jwt "std/jwt"
+import vec "std/vec"
+
+const EC_PEM: &Slice[u8] =
+    b"-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg/xPcflD0lfXxhMLF\nZRI7MsBrMvpJF9dlSLdDE0VQRHOhRANCAAQNsmpc+URFxkY7TPBHH2m5n10rgc/m\nlHJnT0ncLkVD7hrMe/+elkuplQm6grNNe0R+X77mIik7zitXABm460Og\n-----END PRIVATE KEY-----\n";
+
+fun assert(ok: bool) {
+    if !ok {
+        io.eprintln("assertion failed")!;
+        env.exit(1);
+    }
+}
+
+fun test_credentials_and_jwt() {
+    creds := apns.from_pem(b"TEAM123456", b"KEYID78901", b"com.example.app", EC_PEM)!;
+    defer Drop.drop(creds);
+
+    assert(bytes.same[u8](apns.host(apns.Env.Production), b"api.push.apple.com"));
+    assert(bytes.same[u8](apns.host(apns.Env.Sandbox), b"api.sandbox.push.apple.com"));
+    assert(apns.is_token_fresh(1000, 1000));
+    assert(apns.is_token_fresh(1000, 1000 + apns.TOKEN_REFRESH_SECS - 1));
+    assert(!apns.is_token_fresh(1000, 1000 + apns.TOKEN_REFRESH_SECS));
+    assert(!apns.is_token_fresh(1000, 999));
+
+    tok := vec.new[u8]();
+    defer Drop.drop(tok);
+    apns.mint_token(&creds, 1700000000, &!tok)!;
+
+    kid_buf := [u8; _] { 0; 32 };
+    kid_len := jwt.peek_kid(&tok, &!kid_buf[..])!;
+    assert(bytes.same[u8](kid_buf[..kid_len], b"KEYID78901"));
+
+    pub_raw := apns.public_key_bytes(&creds);
+    pub_key := ecdsa.key(ecdsa.Curve.P256, pub_raw[..])!;
+    vkey := jwt.VerifyKey.Es256(&pub_key);
+    pol := jwt.VerifyPolicy {
+        issuer = b"TEAM123456",
+        audience = none,
+        require_exp = false,
+        require_sub = false,
+        leeway_s = 60,
+    };
+    payload := vec.new[u8]();
+    defer Drop.drop(payload);
+    jwt.verify(&vkey, &tok, &pol, 1700000010, &!payload)!;
+    assert(bytes.same[u8](&payload, b"{\"iss\":\"TEAM123456\",\"iat\":1700000000}"));
+
+    // Invalid credentials rejected
+    bad1 := apns.from_pem(b"TEAM\"BAD", b"KEY1", b"com.a", EC_PEM) or (_e) {
+        return;
+    };
+    Drop.drop(bad1);
+    assert(false);
+}
+
+fun path_fails(tok: &Slice[u8]) -> bool {
+    out := vec.new[u8]();
+    defer Drop.drop(out);
+    apns.build_path(tok, &!out) or (_e) { return true; };
+    return false;
+}
+
+fun test_build_path() {
+    out := vec.new[u8]();
+    defer Drop.drop(out);
+    apns.build_path(b"deadbeef0123456789ABCDEF", &!out)!;
+    assert(bytes.same[u8](&out, b"/3/device/deadbeef0123456789ABCDEF"));
+    assert(path_fails(b""));
+    assert(path_fails(b"deadbeef/../../evil"));
+}
+
+fun test_parse_response_and_headers() {
+    hdrs := b"APNS-ID: 1234-5678-90AB\r\ncontent-type: application/json\r\n";
+    assert(bytes.same[u8](h2c.header_in(hdrs, b"apns-id")!, b"1234-5678-90AB"));
+    assert(h2c.header_in(hdrs, b"missing") is None);
+
+    ok_res := apns.parse_response(200, hdrs, b"")!;
+    defer Drop.drop(ok_res);
+    assert(ok_res.status == 200);
+    assert(bytes.same[u8](&ok_res.apns_id, b"1234-5678-90AB"));
+    assert(!ok_res.is_dead_token && !ok_res.is_retryable);
+
+    dead_410 := apns.parse_response(410, hdrs, b"{\"reason\":\"Unregistered\",\"timestamp\":1700000000}")!;
+    defer Drop.drop(dead_410);
+    assert(dead_410.is_dead_token && !dead_410.is_retryable);
+    assert(bytes.same[u8](&dead_410.reason, b"Unregistered"));
+
+    dead_400 := apns.parse_response(400, hdrs, b"{\"reason\":\"BadDeviceToken\"}")!;
+    defer Drop.drop(dead_400);
+    assert(dead_400.is_dead_token && !dead_400.is_retryable);
+
+    retry_429 := apns.parse_response(429, hdrs, b"{\"reason\":\"TooManyRequests\"}")!;
+    defer Drop.drop(retry_429);
+    assert(!retry_429.is_dead_token && retry_429.is_retryable);
+
+    retry_503 := apns.parse_response(503, hdrs, b"{\"reason\":\"ServiceUnavailable\"}")!;
+    defer Drop.drop(retry_503);
+    assert(!retry_503.is_dead_token && retry_503.is_retryable);
+}
+
+fun test_dns_and_priority() {
+    ip_buf := [u8; _] { 0; 16 };
+    dns_ok := [u8; 6] { 0, 1, 17, 188, 138, 19 };
+    n := h2c.decode_dns_ipv4(dns_ok[..], &!ip_buf[..])!;
+    assert(bytes.same[u8](ip_buf[..n], b"17.188.138.19"));
+
+    dns_err := [u8; 2] { 2, 0 };
+    assert(h2c.decode_dns_ipv4(dns_err[..], &!ip_buf[..]) is None);
+    dns_bad_len := [u8; 4] { 0, 1, 17, 188 };
+    assert(h2c.decode_dns_ipv4(dns_bad_len[..], &!ip_buf[..]) is None);
+
+    assert(apns.effective_priority(b"alert", 0) == 10);
+    assert(apns.effective_priority(b"background", 0) == 5);
+    assert(apns.effective_priority(b"background", 5) == 5);
+    assert(apns.effective_priority(b"alert", 5) == 5);
+}
+
+fun main() {
+    test_credentials_and_jwt();
+    test_build_path();
+    test_parse_response_and_headers();
+    test_dns_and_priority();
+    io.println("ok")!;
+}

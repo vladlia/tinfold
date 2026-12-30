@@ -1,0 +1,450 @@
+// Splits web addresses and encodes text for them (docs/HTTP-CLIENT.md).
+import bytes "std/bytes"
+import meta "std/meta"
+import num "std/num"
+import vec "std/vec"
+
+// Why an address can't be parsed.
+pub type UrlErr error {
+    // Not `http://` or `https://`.
+    UnknownScheme;
+    // No server, a name and password, or a character that an address can't have.
+    BadHost;
+    BadPort;
+    // Spaces, control characters and other bytes that need `encode`.
+    BadTarget;
+}
+
+// The protocol of an address.
+pub type Scheme enum[u8] {
+    Http = 0;
+    Https = 1;
+}
+
+// The parts of an address, borrowed from its text.
+pub type Url struct {
+    scheme: Scheme;
+    host: &Slice[u8];
+    port: usize;
+    // Path and query, without the part after `#`. It may be empty or start with `?`.
+    target: &Slice[u8];
+}
+
+// The port of an address that names none.
+@inline
+pub fun default_port(scheme: Scheme) -> usize {
+    if scheme == Scheme.Https {
+        return 443;
+    }
+    return 80;
+}
+
+fun build_host_bytes() -> &<static>Slice[u8] {
+    tbl := [u8; _] { 0; 256 };
+    for i in 0..256 {
+        b := @cast(u8, i);
+        if bytes.is_alpha(b) || bytes.is_digit(b) || b is b'.' | b'-' | b'_' {
+            tbl[i] = 1;
+        }
+    }
+    return meta.publish_slice[u8](tbl[0..256]);
+}
+
+const HOST_BYTES: &<static>Slice[u8] = build_host_bytes();
+
+fun starts_ignoring_case(text: &Slice[u8], prefix: &Slice[u8]) -> bool {
+    if text.len < prefix.len {
+        return false;
+    }
+    for i in 0..prefix.len {
+        if bytes.to_lower_ascii(text[i]) != prefix[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Distinguish `user:pass@host` (BadHost) from an invalid port on the cold error path.
+@cold
+fun port_or_at_err(text: &Slice[u8], from: usize) -> UrlErr {
+    for i in from..text.len {
+        b := text[i];
+        if b is b'/' | b'?' | b'#' {
+            return UrlErr.BadPort;
+        }
+        if b == b'@' {
+            return UrlErr.BadHost;
+        }
+    }
+    return UrlErr.BadPort;
+}
+
+@inline
+fun parse_scheme(text: &Slice[u8]) -> usize ! UrlErr {
+    // Fast path for lowercase `https://` and `http://` via one 8-byte load.
+    if text.len >= 8 {
+        w := bytes.read_word_le(text, 0);
+        if w == 0x2f2f3a7370747468 {
+            return 8;
+        }
+        if (w & 0x00ffffffffffffff) == 0x002f2f3a70747468 {
+            return 7;
+        }
+    }
+    if starts_ignoring_case(text, b"https://") {
+        return 8;
+    }
+    if starts_ignoring_case(text, b"http://") {
+        return 7;
+    }
+    return UrlErr.UnknownScheme;
+}
+
+@inline
+fun scan_target(text: &Slice[u8], start: usize) -> usize ! UrlErr {
+    i := start;
+    n := text.len;
+    // 8-byte SWAR scan: valid target bytes are 0x21..=0x7e excluding '#' (0x23).
+    // `wrapping_add` avoids per-iteration overflow traps because `i <= limit`.
+    if n >= 8 {
+        limit := n - 8;
+        for i <= limit {
+            w := bytes.read_word_le(text, i);
+            high := (num.wrapping_add[usize](w, 0x0101010101010101) | w) & 0x8080808080808080;
+            low := num.wrapping_sub[usize](w, 0x2121212121212121) & 0x8080808080808080;
+            hash := bytes.swar_eq_mask(w, 0x2323232323232323);
+            if (high | low | hash) != 0 {
+                break;
+            }
+            i = num.wrapping_add[usize](i, 8);
+        }
+    }
+    for i < n {
+        b := text[i];
+        if b == b'#' {
+            break;
+        }
+        if b <= b' ' || b >= 0x7f {
+            return UrlErr.BadTarget;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+// Splits an address. The result borrows from `text`.
+pub fun parse(text: &Slice[u8]) -> Url ! UrlErr {
+    at := parse_scheme(text)?;
+    scheme := Scheme.Http;
+    if at == 8 {
+        scheme = Scheme.Https;
+    }
+    n := text.len;
+    i := at;
+    for i < n && HOST_BYTES[@cast(usize, text[i])] != 0 {
+        i = i + 1;
+    }
+    host_len := i - at;
+    if host_len == 0 || host_len > 253 {
+        return UrlErr.BadHost;
+    }
+    host := text[at..i];
+    port := default_port(scheme);
+    if i < n {
+        b := text[i];
+        if b == b':' {
+            i = i + 1;
+            port_start := i;
+            p: usize = 0;
+            for i < n {
+                c := text[i];
+                if c is b'0'..=b'9' {
+                    p = p * 10 + @cast(usize, c - b'0');
+                    if p > 65535 {
+                        return port_or_at_err(text, i);
+                    }
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+            if i < n && !(text[i] is b'/' | b'?' | b'#') {
+                return port_or_at_err(text, i);
+            }
+            if i == port_start || p == 0 {
+                return UrlErr.BadPort;
+            }
+            port = p;
+        } else if !(b is b'/' | b'?' | b'#') {
+            return UrlErr.BadHost;
+        }
+    }
+    target_end := scan_target(text, i)?;
+    return Url {
+        scheme,
+        host,
+        port,
+        target = text[i..target_end],
+    };
+}
+
+fun build_unreserved_bytes() -> [
+    u8;
+    256
+] {
+    tbl := [u8; _] { 0; 256 };
+    for i in 0..256 {
+        b := @cast(u8, i);
+        if bytes.is_alpha(b) || bytes.is_digit(b) || b is b'-' | b'.' | b'_' | b'~' {
+            tbl[i] = 1;
+        }
+    }
+    return tbl;
+}
+
+const UNRESERVED: [
+    u8;
+    256
+] = build_unreserved_bytes();
+
+// Appends `text` so that it can be a part of a path, a query or a form.
+pub fun encode(out: &!VecBuffer[u8], text: &Slice[u8]) -> void ! AllocErr {
+    vec.reserve[u8](out, text.len)?;
+    digits := b"0123456789ABCDEF";
+    for b in text {
+        if UNRESERVED[@cast(usize, b)] != 0 {
+            vec.push[u8](out, b)?;
+        } else {
+            vec.push[u8](out, b'%')?;
+            vec.push[u8](out, digits[@cast(usize, b >> 4)])?;
+            vec.push[u8](out, digits[@cast(usize, b & 15)])?;
+        }
+    }
+}
+
+// Appends `name=value` to a form, or to an address that already ends with `?`.
+pub fun add_field(out: &!VecBuffer[u8], name: &Slice[u8], value: &Slice[u8]) -> void ! AllocErr {
+    if out.len > 0 && !(out[out.len - 1] is b'?' | b'&') {
+        vec.push[u8](out, b'&')?;
+    }
+    encode(out, name)?;
+    vec.push[u8](out, b'=')?;
+    encode(out, value)?;
+}
+
+// --- RFC 3986 §5 URI-reference resolution (docs/TLS13-SPEC.md §7.3) ---
+type Buf struct {
+    out: &!Slice[u8];
+    len: usize;
+    full: bool;
+}
+
+fun buf_put(b: &!Buf, s: &Slice[u8]) {
+    if s.len > b.out.len - b.len {
+        b.full = true;
+        return;
+    }
+    bytes.copy[u8](&!b.out[b.len..b.len + s.len], s);
+    b.len = b.len + s.len;
+}
+
+fun buf_put_u(b: &!Buf, n: usize) {
+    if n >= 10 {
+        buf_put_u(b, n / 10);
+    }
+    ch := &Slice[u8] { b'0' + @cast(u8, n % 10) };
+    buf_put(b, ch);
+}
+
+fun put_origin(b: &!Buf, base: &Url) {
+    if base.scheme == Scheme.Https {
+        buf_put(b, b"https://");
+    } else {
+        buf_put(b, b"http://");
+    }
+    buf_put(b, base.host);
+    if base.port != default_port(base.scheme) {
+        buf_put(b, b":");
+        buf_put_u(b, base.port);
+    }
+}
+
+// Normalizes dot segments (`.` and `..`) of `raw`, appending onto `b` starting from `path_start`.
+// `more` is true when additional path segments will follow immediately after `raw`.
+fun put_normalized_segments(b: &!Buf, path_start: usize, raw: &Slice[u8], more: bool) {
+    pos: usize = 0;
+    for pos < raw.len {
+        if raw[pos] == b'/' {
+            pos = pos + 1;
+        }
+        seg_start := pos;
+        for pos < raw.len && raw[pos] != b'/' {
+            pos = pos + 1;
+        }
+        seg := raw[seg_start..pos];
+        has_slash := pos < raw.len || more;
+        if bytes.same[u8](seg, b".") {
+            if !has_slash {
+                buf_put(b, b"/");
+            }
+        } else if bytes.same[u8](seg, b"..") {
+            // Pop last segment from `b.out[path_start..b.len]`.
+            if b.len > path_start {
+                cut := b.len;
+                for cut > path_start && b.out[cut - 1] != b'/' {
+                    cut = cut - 1;
+                }
+                if cut > path_start {
+                    b.len = cut - 1;
+                } else {
+                    b.len = path_start;
+                }
+            }
+            if !has_slash {
+                buf_put(b, b"/");
+            }
+        } else {
+            buf_put(b, b"/");
+            buf_put(b, seg);
+        }
+    }
+}
+
+fun put_normalized_path(b: &!Buf, raw: &Slice[u8]) {
+    path_start := b.len;
+    put_normalized_segments(b, path_start, raw, false);
+    if b.len == path_start {
+        buf_put(b, b"/");
+    }
+}
+
+fun has_unknown_scheme(loc: &Slice[u8]) -> bool {
+    colon := bytes.find_byte(loc, b':') or {
+        return false;
+    };
+    slash := bytes.find_byte(loc, b'/') or loc.len;
+    q := bytes.find_byte(loc, b'?') or loc.len;
+    return colon < slash && colon < q;
+}
+
+fun put_merged_path(b: &!Buf, base_path: &Slice[u8], loc: &Slice[u8]) -> bool {
+    q := bytes.find_byte(loc, b'?') or loc.len;
+    rel_path := loc[..q];
+    dir_end: usize = 0;
+    if last := bytes.rfind_byte(base_path, b'/') {
+        dir_end = last;
+    }
+    path_start := b.len;
+    if dir_end > 0 {
+        put_normalized_segments(b, path_start, base_path[..dir_end], rel_path.len > 0);
+    }
+    if rel_path.len > 0 {
+        put_normalized_segments(b, path_start, rel_path, false);
+    }
+    if b.len == path_start {
+        buf_put(b, b"/");
+    }
+    if q < loc.len {
+        buf_put(b, loc[q..]);
+    }
+    return true;
+}
+
+fun resolve_relative(b: &!Buf, base: &Url, loc: &Slice[u8]) -> bool {
+    put_origin(b, base);
+    base_q := bytes.find_byte(base.target, b'?') or base.target.len;
+    base_path := base.target[..base_q];
+    if loc.len == 0 {
+        if base.target.len == 0 {
+            buf_put(b, b"/");
+        } else {
+            buf_put(b, base.target);
+        }
+        return true;
+    }
+    if loc[0] == b'?' {
+        if base_path.len == 0 {
+            buf_put(b, b"/");
+        } else {
+            buf_put(b, base_path);
+        }
+        buf_put(b, loc);
+        return true;
+    }
+    if loc[0] == b'/' {
+        q := bytes.find_byte(loc, b'?') or loc.len;
+        put_normalized_path(b, loc[..q]);
+        if q < loc.len {
+            buf_put(b, loc[q..]);
+        }
+        return true;
+    }
+    return put_merged_path(b, base_path, loc);
+}
+
+fun put_authority_and_normalized(b: &!Buf, after_slashes: &Slice[u8]) {
+    slash := bytes.find_byte(after_slashes, b'/');
+    q := bytes.find_byte(after_slashes, b'?');
+    auth_end := after_slashes.len;
+    if s := slash {
+        if s < auth_end {
+            auth_end = s;
+        }
+    }
+    if qi := q {
+        if qi < auth_end {
+            auth_end = qi;
+        }
+    }
+    buf_put(b, after_slashes[..auth_end]);
+    rest := after_slashes[auth_end..];
+    if rest.len == 0 {
+        return;
+    }
+    rq := bytes.find_byte(rest, b'?') or rest.len;
+    if rq > 0 {
+        put_normalized_path(b, rest[..rq]);
+    }
+    if rq < rest.len {
+        buf_put(b, rest[rq..]);
+    }
+}
+
+// Resolves a URI reference `location` against `base` into `out` (zero heap allocation).
+// Returns `none` if the resolved URL does not fit `out`. Preserves query strings verbatim.
+pub fun resolve(base: &Url, location: &Slice[u8], out: &!Slice[u8]) -> ?Url ! UrlErr {
+    frag := bytes.find_byte(location, b'#') or location.len;
+    loc := location[..frag];
+    for ch in loc {
+        if ch <= b' ' || ch >= 0x7f {
+            return UrlErr.BadTarget;
+        }
+    }
+    b := Buf {
+        out,
+        len = 0,
+        full = false,
+    };
+    if starts_ignoring_case(loc, b"http://") {
+        buf_put(&!b, loc[..7]);
+        put_authority_and_normalized(&!b, loc[7..]);
+    } else if starts_ignoring_case(loc, b"https://") {
+        buf_put(&!b, loc[..8]);
+        put_authority_and_normalized(&!b, loc[8..]);
+    } else if loc.len >= 2 && loc[0] == b'/' && loc[1] == b'/' {
+        if base.scheme == Scheme.Https {
+            buf_put(&!b, b"https://");
+        } else {
+            buf_put(&!b, b"http://");
+        }
+        put_authority_and_normalized(&!b, loc[2..]);
+    } else if has_unknown_scheme(loc) {
+        return UrlErr.UnknownScheme;
+    } else if !resolve_relative(&!b, base, loc) {
+        return none;
+    }
+    if b.full {
+        return none;
+    }
+    return parse(b.out[..b.len])?;
+}

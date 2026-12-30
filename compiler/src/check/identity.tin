@@ -1,0 +1,235 @@
+// Sparse backing facts for the current function. Zero means unknown, one
+// identifies the heap. Arena slots have unique offsets within a frame.
+import _state "check/state"
+import diag "diagnostics/diagnostic"
+import checkcache "check/cache"
+import mir "mir"
+import vec "std/vec"
+
+pub fun reset(c: &!Checker) {
+    vec.clear[BackingFact](c.frame.identities);
+}
+
+// Symbolic identities are distinct from concrete heap and frame offsets.
+pub fun symbolic(index: usize) -> usize {
+    return (1 << 61) + index;
+}
+
+pub fun allocator(heap: bool, offset: usize) -> usize {
+    if heap {
+        return 1;
+    }
+    return offset + 2;
+}
+
+pub fun find(c: &!Checker, off: usize, param: usize) -> ?BackingFact {
+    i := c.frame.identities.len;
+    for i > 0 {
+        i = i - 1;
+        fact := c.frame.identities[i];
+        if fact.offset == off && fact.parameter == param {
+            return fact;
+        }
+    }
+    return none;
+}
+
+pub fun get(c: &!Checker, off: usize, param: usize) -> usize {
+    if fact := find(c, off, param) {
+        return fact.identity;
+    }
+    return 0;
+}
+
+pub fun record(c: &!Checker, off: usize, param: usize, id: usize, origin: Span) {
+    if c.no_emit {
+        return;
+    }
+    ids := c.frame.identities;
+    i := ids.len;
+    for i > 0 {
+        i = i - 1;
+        prior := checkcache.at[BackingFact](ids, i);
+        if prior.offset == off && prior.parameter == param {
+            if prior.identity == id || prior.identity == 0 {
+                return;
+            }
+            // A join proves only identities shared by every incoming value.
+            ids[i] = BackingFact {
+                offset = off,
+                parameter = param,
+                identity = 0,
+                origin,
+            };
+            return;
+        }
+    }
+    fact := BackingFact {
+        offset = off,
+        parameter = param,
+        identity = id,
+        origin,
+    };
+    vec.push[BackingFact](c.frame.identities, fact) or (err) {
+        c.alloc_failed = true;
+        return;
+    };
+}
+
+pub fun transfer(c: &!Checker, inst: MirInst) {
+    if c.frame.identities.len == 0 || inst.dst_width == 0 || c.no_emit {
+        return;
+    }
+    if !(inst.op is Copy | AddrOf | LoadPtr | PtrOffset | WrapSome | UnwrapSome) {
+        return;
+    }
+    src := inst.lhs_off;
+    end := c.frame.identities.len;
+    for i in 0..end {
+        fact := c.frame.identities[i];
+        if fact.offset < src || fact.offset - src >= inst.dst_width {
+            continue;
+        }
+        if fact.offset != src && inst.op != MirOp.Copy {
+            continue;
+        }
+        off := inst.dst_off + (fact.offset - src);
+        if off != fact.offset {
+            record(c, off, fact.parameter, fact.identity, fact.origin);
+        }
+    }
+}
+
+// A projection names a particular descriptor, even for a hidden allocator.
+// Reserve-like returns fresh storage through that descriptor. No other
+// allocation inherits this witness and it does not identify a loan.
+fun witness_key() -> usize {
+    return 1 << 62;
+}
+
+pub fun project(c: &!Checker, ptr: usize, base: usize, field: usize, span: Span) {
+    record(c, ptr, witness_key(), (base + 1) * (1 << 32) + field, span);
+}
+
+pub fun reserve_like(c: &!Checker, dst: usize, src: usize, span: Span) {
+    record(c, dst, 0, get(c, src, 0), span);
+    record(c, dst, witness_key(), get(c, src, witness_key()), span);
+}
+
+pub fun replacement_flag(c: &!Checker, ptr: TypedPlace, val: TypedPlace) -> usize {
+    if val.ty.kind == TypeKind.Buffer {
+        witness := get(c, val.place.offset, witness_key());
+        if witness != 0 && witness == get(c, ptr.place.offset, witness_key()) {
+            return mir.reserve_like_flag();
+        }
+    }
+    return 0;
+}
+
+// The high bit separates vector element arguments from the descriptor.
+pub fun element_key() -> usize {
+    return 1 << 63;
+}
+
+// Marks a Result slot statically constructed as an Err variant.
+pub fun error_result_key() -> usize {
+    return (1 << 62) + 1;
+}
+
+// Marks a freshly created empty buffer that vacuously satisfies any element contract.
+pub fun empty_buffer_key() -> usize {
+    return (1 << 62) + 2;
+}
+
+// Per-field identity keys for undeclared or untied struct fields.
+pub fun field_key(fi: usize) -> usize {
+    return (1 << 60) + fi;
+}
+
+pub fun element_field_key(fi: usize) -> usize {
+    return element_key() + field_key(fi);
+}
+
+pub fun has_element_constraint(c: &!Checker, off: usize) -> bool {
+    i := c.frame.identities.len;
+    for i > 0 {
+        i = i - 1;
+        fact := c.frame.identities[i];
+        if fact.offset == off && fact.parameter >= element_key() {
+            if latest := find(c, off, fact.parameter) {
+                if latest.identity != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+pub fun transfer_elements_to_opt(c: &!Checker, src_off: usize, dst_payload_off: usize) {
+    if c.no_emit || c.frame.identities.len == 0 {
+        return;
+    }
+    seen := vec.new[usize]();
+    i := c.frame.identities.len;
+    for i > 0 {
+        i = i - 1;
+        fact := c.frame.identities[i];
+        if fact.offset != src_off || fact.parameter < element_key() {
+            continue;
+        }
+        already := false;
+        for s in 0..seen.len {
+            if seen[s] == fact.parameter {
+                already = true;
+                break;
+            }
+        }
+        if already {
+            continue;
+        }
+        vec.push[usize](&!seen, fact.parameter) or (_err) {
+            c.alloc_failed = true;
+            return;
+        };
+        if fact.identity != 0 {
+            record(c, dst_payload_off, fact.parameter - element_key(), fact.identity, fact.origin);
+        }
+    }
+}
+
+pub fun check_insert(c: &!Checker, ptr: MirPlace, val: MirPlace, span: Span) -> void ! Fail {
+    if c.no_emit {
+        return;
+    }
+    seen := vec.new[usize]();
+    i := c.frame.identities.len;
+    for i > 0 {
+        i = i - 1;
+        fact := c.frame.identities[i];
+        if fact.offset != ptr.offset || fact.parameter < element_key() {
+            continue;
+        }
+        already := false;
+        for s in 0..seen.len {
+            if seen[s] == fact.parameter {
+                already = true;
+                break;
+            }
+        }
+        if already {
+            continue;
+        }
+        vec.push[usize](&!seen, fact.parameter) or (_err) {
+            c.alloc_failed = true;
+            return;
+        };
+        if fact.identity == 0 {
+            continue;
+        }
+        val_key := fact.parameter - element_key();
+        if fact.identity != get(c, val.offset, val_key) {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+        }
+    }
+}

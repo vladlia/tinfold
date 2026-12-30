@@ -1,0 +1,433 @@
+// Contextual inspection is independent of executable lowering and capture discovery.
+import flowquery "check/flow_query"
+import chunked "std/chunked"
+import bytes "std/bytes"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import nodes "check/ast_nodes"
+import registry "check/meta_registry"
+import meta "check/meta_info"
+import ctype "check/properties"
+import typeintern "check/intern"
+import intern "check/intern"
+import slots "check/slots"
+import lookup "check/lookup"
+import scope "check/callscope"
+import checkdiag "check/diagnostics"
+import coerce "check/coerce"
+import ide "ide/record"
+
+type Inspection struct {
+    pool: &!VecBuffer[SyntaxNode];
+    owner: usize;
+    fallback: Span;
+    params: usize;
+    count: usize;
+    shadow: usize;
+}
+
+fun typed(c: &!Checker, n: &!SyntaxNode, ty: TypeId) {
+    mid := registry.intern_meta_type(c, ty) or { return; };
+    n.type_id = mid + 1;
+    n.kind = @cast(usize, meta.meta_kind_tag(c, ty)) + 1;
+    n.copyable = !ctype.is_move_only(c, ty);
+    if _idx := c.ide {
+        ide.record_expr_type(c, n.name, ty);
+    }
+}
+
+fun type_of(c: &Checker, n: SyntaxNode) -> ?TypeId {
+    if n.type_id == 0 {
+        return none;
+    }
+    return c.meta_types[n.type_id - 1];
+}
+
+fun variable(c: &!Checker, ctx: Inspection, n: &!SyntaxNode, name: Span) {
+    n.name = name;
+    shadow := ctx.shadow;
+    for shadow != 0 {
+        param := ctx.pool[shadow - 1];
+        if bytes.same[u8](slots.span_text(c, name), slots.span_text(c, param.name)) {
+            return;
+        }
+        shadow = param.left;
+    }
+    for i in 0..ctx.count {
+        b := ctx.pool[ctx.params + i];
+        if bytes.same[u8](slots.span_text(c, name), slots.span_text(c, b.name)) {
+            n.tag = 6;
+            n.binding = ctx.params + i + 1;
+            if ty := type_of(c, b) {
+                typed(c, n, ty);
+            }
+            if _idx := c.ide {
+                ide.record_ref_to_span(c, name, b.name);
+            }
+            return;
+        }
+    }
+    if idx := scope.find_local_binding(c, name) {
+        slot := c.locals[idx];
+        n.tag = 6;
+        n.binding = ctx.pool.len + 1;
+        for i in 0..ctx.pool.len {
+            prev := ctx.pool[i];
+            if prev.tag == 6 && prev.op == slot.name.start + 1 {
+                n.binding = prev.binding;
+                break;
+            }
+        }
+        n.op = slot.name.start + 1;
+        typed(c, n, slot.ty);
+        if _idx := c.ide {
+            ide.record_ref_to_span(c, name, slot.name);
+        }
+    }
+}
+
+fun field(c: &!Checker, ctx: Inspection, n: &!SyntaxNode, f: FieldExpr) -> void ! Fail {
+    n.tag = 7;
+    n.left = inspect(c, ctx, f.target, none)?;
+    base := ctx.pool[n.left - 1];
+    n.span = diag.range(base.span.start, f.field.end);
+    n.name = f.field;
+    ty := type_of(c, base) or {
+        return;
+    };
+    if intern.is_ref(ty) {
+        ty = intern.ref_inner(c, ty);
+    }
+    if ty.kind != TypeKind.Struct {
+        return;
+    }
+    sd := c.struct_defs[ty.id];
+    index := lookup.find_field(c, ty.id, slots.span_text(c, f.field)) or {
+        return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.UnknownField, f.field, ty));
+    };
+    fd := c.struct_fdefs[sd.fields_start + index];
+    if fd.is_priv && c.current_mod != c.struct_decls[sd.decl].module_id {
+        return diag.fail(c.pending, diag.with_sec(checkdiag.member_of(c, DiagCode.PrivateField, f.field, ty), fd.name));
+    }
+    n.right = index + 1;
+    typed(c, n, fd.ty);
+    if _idx := c.ide {
+        ide.record_ref_to_span(c, f.field, fd.name);
+    }
+}
+
+fun check_type(c: &!Checker, n: SyntaxNode, expected: TypeId) -> void ! Fail {
+    actual := type_of(c, n) or {
+        return;
+    };
+    if ctype.types_match(c, actual, expected) || expected.kind == TypeKind.Any {
+        return;
+    }
+    if expected.kind == TypeKind.Optional && ctype.types_match(c, actual, c.optionals[expected.id]) {
+        return;
+    }
+    if actual.kind == TypeKind.SliceU8 && expected.kind == TypeKind.Ref && mir.same_type(c.refs[expected.id], actual) {
+        return;
+    }
+    return diag.fail(c.pending, checkdiag.mismatch(c, n.span, expected, actual));
+}
+
+fun binary(c: &!Checker, ctx: Inspection, n: &!SyntaxNode, b: BinExpr, hint: ?TypeId) -> void ! Fail {
+    n.tag = 9;
+    n.op = @cast(usize, b.op);
+    compare := n.op >= 6 && n.op <= 11;
+    expected := hint;
+    if compare {
+        expected = none;
+    }
+    operands := ctx;
+    operands.fallback = b.span;
+    n.left = inspect(c, operands, b.left, expected)?;
+    left := ctx.pool[n.left - 1];
+    n.right = inspect(c, operands, b.right, type_of(c, left))?;
+    right := ctx.pool[n.right - 1];
+    n.span = diag.range(left.span.start, right.span.end);
+    if b.op is And | Or {
+        check_type(c, left, mir.prim(TypeKind.Bool))?;
+        check_type(c, right, mir.prim(TypeKind.Bool))?;
+    } else if ty := type_of(c, left) {
+        if !(b.op is Shl | Shr) {
+            check_type(c, right, ty)?;
+        }
+    }
+    if compare || b.op is And | Or {
+        typed(c, n, mir.prim(TypeKind.Bool));
+    } else if ty := type_of(c, left) {
+        typed(c, n, ty);
+    }
+}
+
+fun unary(c: &!Checker, ctx: Inspection, n: &!SyntaxNode, op: usize, u: UnaryExpr, hint: ?TypeId) -> void ! Fail {
+    n.tag = 8;
+    n.op = op;
+    n.left = inspect(c, ctx, u.operand, hint)?;
+    child := ctx.pool[n.left - 1];
+    n.span = diag.range(u.span.start, child.span.end);
+    if op == 0 {
+        check_type(c, child, mir.prim(TypeKind.Bool))?;
+    }
+    if ty := type_of(c, child) {
+        typed(c, n, ty);
+    }
+}
+
+fun closure(c: &!Checker, ctx: Inspection, n: &!SyntaxNode, ce: ClosureExpr, hint: ?TypeId) -> void ! Fail {
+    ty := hint or {
+        return nested_closure(c, ctx, ce);
+    };
+    if !(ty.kind is Fun | FunRef | FunHeap) {
+        return;
+    }
+    ft := c.fun_types[ty.id];
+    if ft.params_len != ce.params_len {
+        return;
+    }
+    n.span = ce.span;
+    n.tag = 10;
+    n.op = ce.params_len;
+    n.right = ctx.pool.len + 1;
+    typed(c, n, ty);
+    for i in 0..ce.params_len {
+        p := c.params[ce.params_start + i];
+        param := nodes.blank(n.expr, ctx.owner, p.name);
+        param.tag = 11;
+        param.binding = ctx.pool.len + 1;
+        param_ty := c.sig_params[ft.params_start + i];
+        typed(c, &!param, param_ty);
+        if _idx := c.ide {
+            ide.record_local(c, DefKind.Param, p.name, param_ty, ce.span.start, c.root_len);
+        }
+        slots.grow_push[SyntaxNode](c, ctx.pool, param);
+    }
+    if !ce.is_expr_body {
+        // The query checker has already required a single return statement.
+        frame := c.stage.expansion or {
+            return;
+        };
+        funs := c.funs;
+        if !flowquery.is_where(c, &funs[frame.decl]) || ce.stmts_len != 1 {
+            return;
+        }
+    }
+    if chunked.at[Stmt](c.stmts, ce.stmts_start) is Return(ret) {
+        nested := ctx;
+        nested.params = n.right - 1;
+        nested.count = ce.params_len;
+        n.left = inspect(c, nested, ret.expr, ft.ret)?;
+        body := ctx.pool[n.left - 1];
+        n.span = diag.range(n.span.start, body.span.end);
+        if actual := type_of(c, body) {
+            if !ctype.types_match(c, actual, ft.ret) {
+                return diag.fail(c.pending, checkdiag.mismatch(c, body.span, ft.ret, actual));
+            }
+        }
+    }
+}
+
+fun inspect(c: &!Checker, ctx: Inspection, expr: usize, hint: ?TypeId) -> usize ! Fail {
+    if ctx.pool.len >= 65536 {
+        return diag.fail(c.pending, diag.at(DiagCode.AstBudget, c.cur_span));
+    }
+    // Children precede their parent in the pool. The resulting range
+    // describes exactly which verification obligations a splice discharges.
+    start := ctx.pool.len;
+    n := nodes.blank(expr, ctx.owner, coerce.expr_span(c, expr));
+    match chunked.at[Expr](c.exprs, expr) {
+        Var(name) -> {
+            variable(c, ctx, &!n, name);
+        }
+        Field(f) -> {
+            field(c, ctx, &!n, f)?;
+        }
+        Binary(b) -> {
+            binary(c, ctx, &!n, b, hint)?;
+        }
+        Not(u) -> {
+            unary(c, ctx, &!n, 0, u, mir.prim(TypeKind.Bool))?;
+        }
+        Neg(u) -> {
+            unary(c, ctx, &!n, 1, u, hint)?;
+        }
+        BitNot(u) -> {
+            unary(c, ctx, &!n, 2, u, hint)?;
+        }
+        Closure(ce) -> {
+            closure(c, ctx, &!n, ce, hint)?;
+        }
+        _ -> {
+            opaque(c, ctx, &!n, expr, hint)?;
+        }
+    }
+    n.size = ctx.pool.len - start + 1;
+    slots.grow_push[Span](c, c.lexeme_spans, n.span);
+    n.location = c.lexeme_spans.len;
+    slots.grow_push[SyntaxNode](c, ctx.pool, n);
+    return ctx.pool.len;
+}
+
+pub fun prepare(c: &!Checker, frame: ExpansionFrame, pool: &!VecBuffer[SyntaxNode]) -> void ! Fail {
+    funs := c.funs;
+    f := &funs[frame.decl];
+    sig := c.sigs[frame.signature];
+    for i in 0..f.params_len {
+        slots.grow_push[SyntaxNode](c, pool, nodes.blank(0, i, frame.call_site));
+    }
+    for i in 0..f.params_len {
+        if c.params[f.params_start + i].is_ast {
+            arg := c.arg_ids[frame.args_start + i];
+            ctx := Inspection {
+                pool,
+                owner = i,
+                fallback = frame.call_site,
+                params = 0,
+                count = 0,
+                shadow = 0,
+            };
+            root := inspect(c, ctx, arg, c.sig_params[sig.params_start + i])?;
+            formal := c.sig_params[sig.params_start + i];
+            if !(formal.kind is Fun | FunRef | FunHeap) {
+                check_type(c, pool[root - 1], formal)?;
+            }
+            head := pool[i];
+            head.left = root;
+            pool[i] = head;
+        }
+    }
+}
+
+// Preserve caller identities and control-flow obligations under opaque views.
+fun opaque(c: &!Checker, ctx: Inspection, n: &!SyntaxNode, expr: usize, hint: ?TypeId) -> void ! Fail {
+    match chunked.at[Expr](c.exprs, expr) {
+        Index(ix) -> {
+            _base := inspect(c, ctx, ix.target, none)?;
+            _index := inspect(c, ctx, ix.index, none)?;
+        }
+        IfExpr(branch) -> {
+            _cond := inspect(c, ctx, branch.cond, mir.prim(TypeKind.Bool))?;
+            _yes := inspect(c, ctx, branch.then_expr, hint)?;
+            _no := inspect(c, ctx, branch.else_expr, hint)?;
+        }
+        Cast(cast) -> {
+            _value := inspect(c, ctx, cast.value, none)?;
+        }
+        Must(u) -> {
+            _value := inspect(c, ctx, u.operand, none)?;
+        }
+        Deref(u) -> {
+            _value := inspect(c, ctx, u.operand, none)?;
+        }
+        _ -> {
+            container(c, ctx, n, expr, hint)?;
+        }
+    }
+}
+
+fun container(c: &!Checker, ctx: Inspection, n: &!SyntaxNode, expr: usize, hint: ?TypeId) -> void ! Fail {
+    match chunked.at[Expr](c.exprs, expr) {
+        Call(call) -> {
+            arguments(c, ctx, call.args_start, call.args_len)?;
+        }
+        QualCall(q) -> {
+            arguments(c, ctx, q.args_start, q.args_len)?;
+        }
+        ArrayLit(arr) -> {
+            arguments(c, ctx, arr.elems_start, arr.elems_len)?;
+        }
+        TupleLit(arr) -> {
+            arguments(c, ctx, arr.elems_start, arr.elems_len)?;
+        }
+        Slice(s) -> {
+            _base := inspect(c, ctx, s.target, none)?;
+            if lo := s.start {
+                _lo := inspect(c, ctx, lo, none)?;
+            }
+            if hi := s.end {
+                _hi := inspect(c, ctx, hi, none)?;
+            }
+        }
+        _ -> {
+            literal(c, n, expr, hint);
+        }
+    }
+}
+
+fun literal(c: &!Checker, n: &!SyntaxNode, expr: usize, hint: ?TypeId) {
+    match chunked.at[Expr](c.exprs, expr) {
+        Try(u) -> {
+            n.span = u.span;
+        }
+        Int(sp) -> {
+            n.tag = 1;
+            n.span = sp;
+            if ty := hint {
+                if mir.is_int(ty) {
+                    typed(c, n, ty);
+                }
+            }
+        }
+        Float(sp) -> {
+            n.tag = 2;
+            n.span = sp;
+            if ty := hint {
+                if mir.is_float(ty) {
+                    typed(c, n, ty);
+                }
+            }
+        }
+        RawString(sp) -> {
+            n.tag = 3;
+            n.span = sp;
+            typed(c, n, typeintern.text_type(c));
+        }
+        String(sp) -> {
+            n.tag = 3;
+            n.span = sp;
+            typed(c, n, typeintern.text_type(c));
+        }
+        Bool(b) -> {
+            n.tag = 4;
+            n.span = b.span;
+            if b.value {
+                n.op = 1;
+            }
+            typed(c, n, mir.prim(TypeKind.Bool));
+        }
+        NoneVal(sp) -> {
+            n.tag = 5;
+            n.span = sp;
+        }
+        _ -> {}
+    }
+}
+
+// A call stays opaque to transformers. Record its children so the original
+// local identities are still available when executable lowering sees them.
+fun arguments(c: &!Checker, ctx: Inspection, start: usize, len: usize) -> void ! Fail {
+    for i in start..(start + len) {
+        _arg := inspect(c, ctx, c.arg_ids[i], none)?;
+    }
+}
+
+// An untyped nested closure stays opaque. Its own parameters shadow any
+// identically spelled outer binders when inspecting references in its body.
+fun nested_closure(c: &!Checker, ctx: Inspection, ce: ClosureExpr) -> void ! Fail {
+    if !ce.is_expr_body {
+        return;
+    }
+    nested := ctx;
+    for i in ce.params_start..(ce.params_start + ce.params_len) {
+        param := nodes.blank(0, ctx.owner, c.params[i].name);
+        param.tag = 12;
+        param.left = nested.shadow;
+        slots.grow_push[SyntaxNode](c, ctx.pool, param);
+        nested.shadow = ctx.pool.len;
+    }
+    if chunked.at[Stmt](c.stmts, ce.stmts_start) is Return(ret) {
+        _body := inspect(c, nested, ret.expr, none)?;
+    }
+}

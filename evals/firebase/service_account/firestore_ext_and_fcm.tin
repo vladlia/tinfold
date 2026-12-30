@@ -1,0 +1,221 @@
+// Comprehensive eval for PR 2: Firestore emulator endpoints, timestamp-ms, run_query_tx,
+// aggregation COUNT, batch_get, serverTimestamp transforms, retry/backoff, service_account.from_parts,
+// and FCM HTTP v1 request/response handling.
+import _drop "std/drop"
+import bytes "std/bytes"
+import client "std/http/client"
+import env "std/env"
+import fcm "firebase/fcm"
+import firestore "firebase/firestore"
+import fs_tx "firebase/firestore_tx"
+import io "std/io"
+import json "std/json"
+import sa "firebase/service_account"
+import vec "std/vec"
+
+fun assert(cond: bool) {
+    if !cond {
+        env.exit(1);
+    }
+}
+
+fun fcm_err(status: usize, body: &Slice[u8]) -> ?fcm.FcmErr {
+    r := fcm.read_send_reply(status, body) or (err) {
+        return err;
+    };
+    Drop.drop(r);
+    return none;
+}
+
+fun sa_err_parts(proj: &Slice[u8], email: &Slice[u8], pem: &Slice[u8], uri: &Slice[u8]) -> ?sa.SaErr {
+    s := sa.from_parts_with_uri(proj, email, pem, uri) or (err) {
+        return err;
+    };
+    Drop.drop(s);
+    return none;
+}
+
+fun test_firestore_extensions() {
+    // 1. Configurable emulator endpoint
+    ep := fs_tx.custom_endpoint(b"http://127.0.0.1:8080/v1/projects", b"demo-buffmeter", b"owner");
+    g := fs_tx.get_doc_ep(&ep, b"users/u1")!;
+    defer firestore.wipe(&!g);
+    assert(
+        bytes.same[u8](&g.url, b"http://127.0.0.1:8080/v1/projects/demo-buffmeter/databases/(default)/documents/users/u1")
+    );
+
+    // 2. Millisecond timestamps (put_timestamp_ms, get_timestamp_ms, parse_rfc3339_ms)
+    buf := vec.new[u8]();
+    defer Drop.drop(buf);
+    w := firestore.fields_start(&!buf)!;
+    fs_tx.put_timestamp_ms(&!w, &!buf, b"ts", 1700000000123)!;
+    firestore.fields_end(&!buf)!;
+    assert(bytes.same[u8](&buf, b"{\"ts\":{\"timestampValue\":\"2023-11-14T22:13:20.123Z\"}}"));
+    wrapped := vec.new[u8]();
+    defer Drop.drop(wrapped);
+    vec.extend[u8](&!wrapped, b"{\"fields\":")!;
+    vec.extend[u8](&!wrapped, &buf)!;
+    vec.extend[u8](&!wrapped, b"}")!;
+    doc := json.parse(&wrapped)!;
+    defer Drop.drop(doc);
+    fields := firestore.doc_fields(&doc, json.root(&doc))!;
+    assert(fs_tx.get_timestamp_ms(&doc, fields, b"ts")! == 1700000000123);
+    assert(fs_tx.parse_rfc3339_ms(b"2023-11-14T22:13:20Z")! == 1700000000000);
+    assert(fs_tx.parse_rfc3339_ms(b"2023-11-14T22:13:20.5Z")! == 1700000000500);
+    assert(fs_tx.parse_rfc3339_ms(b"2023-11-14T22:13:20.123456789Z")! == 1700000000123);
+    assert(fs_tx.parse_rfc3339_ms(b"2023-11-14T22:13:20.Z") == none);
+    assert(fs_tx.parse_rfc3339_ms(b"bad") == none);
+
+    // 3. Transactional structured query (`:runQuery` with transaction selector)
+    rq := fs_tx.run_query_tx_ep(&ep, b"users/u1", b"dHgtMQ==", b"{\"from\":[{\"collectionId\":\"meals\"}]}")!;
+    defer firestore.wipe(&!rq);
+    assert(
+        bytes.same[u8](
+            &rq.url,
+            b"http://127.0.0.1:8080/v1/projects/demo-buffmeter/databases/(default)/documents/users/u1:runQuery"
+        )
+    );
+    assert(
+        bytes.same[u8](
+            &rq.body,
+            b"{\"transaction\":\"dHgtMQ==\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"meals\"}]}}"
+        )
+    );
+
+    // 4. Aggregation COUNT query + response parser
+    aq := fs_tx.run_aggregation_query_ep(&ep, b"", b"{\"from\":[{\"collectionId\":\"logs\"}]}", b"total")!;
+    defer firestore.wipe(&!aq);
+    assert(
+        bytes.same[u8](
+            &aq.url,
+            b"http://127.0.0.1:8080/v1/projects/demo-buffmeter/databases/(default)/documents:runAggregationQuery"
+        )
+    );
+    assert(
+        bytes.same[u8](
+            &aq.body,
+            b"{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"logs\"}]},\"aggregations\":[{\"alias\":\"total\",\"count\":{}}]}}"
+        )
+    );
+    cnt := fs_tx.read_aggregation_count(
+        200,
+        b"[{\"readTime\":\"2026-12-30T00:00:00Z\"},{\"result\":{\"aggregateFields\":{\"total\":{\"integerValue\":\"42\"}}}}]",
+        b"total"
+    )!;
+    assert(cnt == 42);
+
+    // 5. batchGet
+    paths := [&Slice[u8]; 2] { b"users/u1", b"/users/u2" };
+    bg := fs_tx.batch_get_ep(&ep, paths[..])!;
+    defer firestore.wipe(&!bg);
+    assert(
+        bytes.same[u8](
+            &bg.url,
+            b"http://127.0.0.1:8080/v1/projects/demo-buffmeter/databases/(default)/documents:batchGet"
+        )
+    );
+    assert(
+        bytes.same[u8](
+            &bg.body,
+            b"{\"documents\":[\"projects/demo-buffmeter/databases/(default)/documents/users/u1\",\"projects/demo-buffmeter/databases/(default)/documents/users/u2\"]}"
+        )
+    );
+
+    // 6. FieldValue.serverTimestamp() updateTransforms helper
+    tr := vec.new[u8]();
+    defer Drop.drop(tr);
+    tf_paths := [&Slice[u8]; 2] { b"createdAt", b"updatedAt" };
+    fs_tx.write_server_timestamp_transforms(&!tr, tf_paths[..])!;
+    assert(
+        bytes.same[u8](
+            &tr,
+            b"\"updateTransforms\":[{\"fieldPath\":\"createdAt\",\"setToServerValue\":\"REQUEST_TIME\"},{\"fieldPath\":\"updatedAt\",\"setToServerValue\":\"REQUEST_TIME\"}]"
+        )
+    );
+
+    // 7. Transaction retry/backoff helpers
+    pol := fs_tx.default_retry_policy();
+    assert(fs_tx.is_retryable(firestore.FirestoreErr.Aborted));
+    assert(fs_tx.is_retryable(firestore.FirestoreErr.RateLimited));
+    assert(fs_tx.is_retryable(firestore.FirestoreErr.ServerError));
+    assert(!fs_tx.is_retryable(firestore.FirestoreErr.InvalidArgument));
+    assert(!fs_tx.is_retryable(firestore.FirestoreErr.NotFound));
+    assert(fs_tx.backoff_ms(&pol, 0) == 50);
+    assert(fs_tx.backoff_ms(&pol, 1) == 100);
+    assert(fs_tx.backoff_ms(&pol, 10) == 1000);
+
+    // 8. service_account.from_parts_with_uri validation (non-HTTPS rejected)
+    assert(
+        sa_err_parts(b"p", b"a@b.iam.gserviceaccount.com", b"bad-pem", b"http://insecure.local/token")! == sa.SaErr.InvalidCredentials
+    );
+    assert(
+        sa_err_parts(b"", b"a@b.iam.gserviceaccount.com", b"bad-pem", sa.DEFAULT_TOKEN_URI)! == sa.SaErr.InvalidCredentials
+    );
+}
+
+fun test_fcm() {
+    entries := [fcm.DataEntry; 2] {
+        fcm.DataEntry { key = b"kind", value = b"reminder" },
+        fcm.DataEntry { key = b"id", value = b"42" },
+    };
+    msg := fcm.Message {
+        token = b"dev_tok_123",
+        title = b"Time to log",
+        body = b"Track your \"lunch\"",
+        data = entries[..],
+        android_high_priority = true,
+    };
+    p := fcm.send_message(b"buffmeter-prod", b"ya29.tok", &msg)!;
+    defer fcm.wipe(&!p);
+    hdrs := [client.Header; _] { client.Header { name = b"", value = b"" }; 2 };
+    req := fcm.request(&p, &!hdrs);
+    assert(bytes.same[u8](req.url, b"https://fcm.googleapis.com/v1/projects/buffmeter-prod/messages:send"));
+    assert(bytes.same[u8](req.headers[0].value, b"Bearer ya29.tok"));
+    assert(
+        bytes.same[u8](
+            req.body,
+            b"{\"message\":{\"token\":\"dev_tok_123\",\"notification\":{\"title\":\"Time to log\",\"body\":\"Track your \\\"lunch\\\"\"},\"data\":{\"kind\":\"reminder\",\"id\":\"42\"},\"android\":{\"priority\":\"high\"}}}"
+        )
+    );
+
+    // 200 OK returns message resource name
+    name := fcm.read_send_reply(200, b"{\"name\":\"projects/buffmeter-prod/messages/0:123\"}")!;
+    defer Drop.drop(name);
+    assert(bytes.same[u8](&name, b"projects/buffmeter-prod/messages/0:123"));
+
+    // Error classification: dead tokens vs transient/auth/rate-limit
+    e_unreg := fcm_err(404, b"{\"error\":{\"status\":\"NOT_FOUND\",\"details\":[{\"errorCode\":\"UNREGISTERED\"}]}}")!;
+    assert(e_unreg == fcm.FcmErr.Unregistered && fcm.is_dead_token(e_unreg));
+
+    e_inv := fcm_err(
+        400,
+        b"{\"error\":{\"status\":\"INVALID_ARGUMENT\",\"message\":\"The registration token is not a valid FCM registration token\",\"details\":[{\"errorCode\":\"INVALID_ARGUMENT\"}]}}"
+    )!;
+    assert(e_inv == fcm.FcmErr.InvalidToken && fcm.is_dead_token(e_inv));
+
+    // Generic INVALID_ARGUMENT (e.g. bad payload) must NOT be treated as a dead token
+    e_bad_payload := fcm_err(
+        400,
+        b"{\"error\":{\"status\":\"INVALID_ARGUMENT\",\"message\":\"Message payload too big\",\"details\":[{\"errorCode\":\"INVALID_ARGUMENT\"}]}}"
+    )!;
+    assert(e_bad_payload == fcm.FcmErr.InvalidArgument && !fcm.is_dead_token(e_bad_payload));
+
+    // Bare 404 without UNREGISTERED must NOT be treated as a dead token
+    e_404 := fcm_err(404, b"{\"error\":{\"status\":\"NOT_FOUND\"}}")!;
+    assert(e_404 == fcm.FcmErr.InvalidArgument && !fcm.is_dead_token(e_404));
+
+    e_tr := fcm_err(503, b"{\"error\":{\"status\":\"UNAVAILABLE\"}}")!;
+    assert(e_tr == fcm.FcmErr.Transient && !fcm.is_dead_token(e_tr));
+
+    e_rl := fcm_err(429, b"{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"errorCode\":\"QUOTA_EXCEEDED\"}]}}")!;
+    assert(e_rl == fcm.FcmErr.RateLimited && !fcm.is_dead_token(e_rl));
+
+    e_auth := fcm_err(401, b"{}")!;
+    assert(e_auth == fcm.FcmErr.Unauthenticated && !fcm.is_dead_token(e_auth));
+}
+
+fun main() {
+    test_firestore_extensions();
+    test_fcm();
+    io.println("ok")!;
+}

@@ -1,0 +1,490 @@
+import bindings "ide/shape_compare"
+import _shape_model "ide/shape_model"
+import bytes "std/bytes"
+import vec "std/vec"
+import _index "ide/index"
+import shapes "ide/shape_pool"
+import _mir "mir"
+
+// --- Argument Compatibility Matching ---
+pub type MatchBorrow enum[u8] {
+    None = 0;
+    Ref = 1;
+    MutRef = 2;
+}
+
+pub type MatchOutcome struct {
+    // 0 = exact, 1 = borrow/coercion, 2 = structured generic, 3 = trait-bounded generic
+    specificity: u8;
+    borrow: MatchBorrow;
+    consumes: bool;
+}
+
+pub type MultiMatchOutcome struct {
+    specificity: u8;
+    borrows: [
+        MatchBorrow;
+        8
+    ];
+    consumes: bool;
+}
+
+pub type ExprFacts struct {
+    shape: u32;
+    borrow_forms: BorrowForms;
+    flags: u8;
+    ownership: OwnershipKind;
+}
+
+type ArgumentPairs struct {
+    facts: &Slice[ExprFacts];
+    shapes: &Slice[u32];
+    where facts.len == shapes.len;
+}
+
+fun pair_args(facts: &Slice[ExprFacts], shapes: &Slice[u32]) -> ?ArgumentPairs {
+    if facts.len == shapes.len {
+        return ArgumentPairs {
+            facts,
+            shapes,
+        };
+    }
+    return none;
+}
+
+pub type Evidence struct {
+    shape: u32;
+    name: &Slice[u8];
+}
+
+pub type TraitSet struct {
+    evidence: &Slice[Evidence];
+    is_copy: bool;
+    copy_name: &Slice[u8];
+    target: u32;
+}
+
+fun trait_set_has(ts: TraitSet, trait_name: &Slice[u8]) -> bool {
+    if bytes.same[u8](trait_name, ts.copy_name) {
+        return ts.is_copy;
+    }
+    for i in 0..ts.evidence.len {
+        e := ts.evidence[i];
+        if e.shape == ts.target && bytes.same[u8](e.name, trait_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun has_bound(bounds: &Slice[u8], wanted: &Slice[u8]) -> bool {
+    i: usize = 0;
+    for i < bounds.len {
+        end := i;
+        for end < bounds.len && bounds[end] != 0 {
+            end = end + 1;
+        }
+        if bytes.same[u8](bounds[i..end], wanted) {
+            return true;
+        }
+        i = end + 1;
+    }
+    return false;
+}
+
+fun bounds_ok(ep: &ShapePool, cp: &ShapePool, tp_node: ShapeNode, ts: TraitSet) -> bool {
+    // Each bound occupies one NUL-delimited key in the pool.
+    req := shapes.pool_str(cp, tp_node.mod_path);
+    if req.len == 0 {
+        return false;
+    }
+    i: usize = 0;
+    for i < req.len {
+        end := i;
+        for end < req.len && req[end] != 0 {
+            end = end + 1;
+        }
+        target := ep.nodes[@cast(usize, ts.target)];
+        if target.kind == IdeShapeKind.CallerTypeParam {
+            if !has_bound(shapes.pool_str(ep, target.mod_path), req[i..end]) {
+                return false;
+            }
+        } else if !trait_set_has(ts, req[i..end]) {
+            return false;
+        }
+        i = end + 1;
+    }
+    return true;
+}
+
+pub fun impl_matches(ep: &ShapePool, cp: &ShapePool, cs: u32, ts: TraitSet) -> bool {
+    sub := bindings.empty_subst();
+    if !bindings.compare(ep, ts.target, cp, cs, &!sub, true, 0) {
+        return false;
+    }
+    return !sub.used_generic || verify_bounds_rec(ep, cp, cs, &sub, ts, 0);
+}
+
+fun check_substitution(ep: &ShapePool, cp: &ShapePool, node: ShapeNode, sub: &Subst, ts: TraitSet) -> bool {
+    if node.mod_path.start == node.mod_path.end {
+        return true;
+    }
+    idx := @cast(usize, node.a);
+    if idx >= bindings.MAX_TP {
+        return false;
+    }
+    bound := sub.bound[idx];
+    if bound == NO_SHAPE {
+        return false;
+    }
+    if bound == ts.target {
+        return bounds_ok(ep, cp, node, ts);
+    }
+    inner := TraitSet {
+        evidence = ts.evidence,
+        is_copy = ep.nodes[@cast(usize, bound)].copyable,
+        copy_name = ts.copy_name,
+        target = bound,
+    };
+    return bounds_ok(ep, cp, node, inner);
+}
+
+fun verify_bounds_rec(ep: &ShapePool, cp: &ShapePool, cs: u32, sub: &Subst, ts: TraitSet, depth: usize) -> bool {
+    if depth >= 20 || cs == NO_SHAPE || @cast(usize, cs) >= vec.len[ShapeNode](&cp.nodes) {
+        return true;
+    }
+    cnodes: &Slice[ShapeNode] = &cp.nodes;
+    c := cnodes[@cast(usize, cs)];
+    if c.kind == IdeShapeKind.TypeParam {
+        return check_substitution(ep, cp, c, sub, ts);
+    }
+    if c.kind is Ref | MutRef | Slice | MutSlice | Buffer | Array | Optional | Builtin1 {
+        return verify_bounds_rec(ep, cp, c.a, sub, ts, depth + 1);
+    }
+    if c.kind == IdeShapeKind.Result {
+        return verify_bounds_rec(ep, cp, c.a, sub, ts, depth + 1) && verify_bounds_rec(ep, cp, c.b, sub, ts, depth + 1);
+    }
+    if c.kind is Tuple | Callable | Nominal {
+        cargs: &Slice[u32] = &cp.args;
+        for i in 0..@cast(usize, c.b) {
+            if !verify_bounds_rec(ep, cp, cargs[@cast(usize, c.a) + i], sub, ts, depth + 1) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fun match_integer(ep: &ShapePool, e: ShapeNode, c: ShapeNode) -> ?MatchOutcome {
+    if c.kind == IdeShapeKind.Prim {
+        for i in 0..@cast(usize, e.b) {
+            if ep.args[@cast(usize, e.a) + i] == @cast(u32, c.tag) {
+                return MatchOutcome {
+                    specificity = 0,
+                    borrow = MatchBorrow.None,
+                    consumes = false,
+                };
+            }
+        }
+    }
+    return none;
+}
+
+// Only copyable literal elements can be boxed individually under an expected &Slice[any].
+fun boxes_elements(ep: &ShapePool, ef: ExprFacts, e: ShapeNode, cp: &ShapePool, c: ShapeNode) -> bool {
+    if (ef.flags & EXPR_ARRAY_LITERAL) == 0 || !(e.kind is Slice | Array) || c.kind != IdeShapeKind.Slice {
+        return false;
+    }
+    if e.a == NO_SHAPE || @cast(usize, e.a) >= ep.nodes.len || !ep.nodes[@cast(usize, e.a)].copyable {
+        return false;
+    }
+    if @cast(usize, c.a) >= cp.nodes.len {
+        return false;
+    }
+    elem := cp.nodes[@cast(usize, c.a)];
+    return elem.kind == IdeShapeKind.Prim && elem.tag == @cast(u8, TypeKind.Any);
+}
+
+// Compiler-aligned argument compatibility check.
+pub fun match_param(ep: &ShapePool, ef: ExprFacts, cp: &ShapePool, param_shape: u32, ts: TraitSet) -> ?MatchOutcome {
+    sub := bindings.empty_subst();
+    out := match_one_in_subst(ep, ef, cp, param_shape, &!sub, false)?;
+    if sub.used_generic && !verify_bounds_rec(ep, cp, param_shape, &sub, ts, 0) {
+        return none;
+    }
+    return out;
+}
+
+// Only explicit positional lists need the bindings after ranking.
+pub fun inferred(ep: &ShapePool, es: u32, cp: &ShapePool, cs: u32, borrow: MatchBorrow, i: usize) -> ?ShapeNode {
+    ef := ExprFacts {
+        shape = es,
+        borrow_forms = BorrowForms.Neither,
+        flags = 0,
+        ownership = OwnershipKind.Unknown,
+    };
+    efs := [ef];
+    ps := [cs];
+    bs := [borrow];
+    return inferred_multi(ep, efs[..], cp, ps[..], bs[..], i);
+}
+
+fun try_in_subst(
+    ep: &ShapePool,
+    es: u32,
+    cp: &ShapePool,
+    cs: u32,
+    sub: &!Subst,
+    borrow: MatchBorrow,
+    generic: bool,
+    consumes: bool,
+    direct: bool
+) -> ?MatchOutcome {
+    trial := *sub;
+    if !bindings.compare(ep, es, cp, cs, &!trial, true, 0) {
+        return none;
+    }
+    *sub = trial;
+    specificity: u8 = if direct {
+        0
+    } else {
+        1
+    };
+    if trial.used_generic {
+        specificity = if generic {
+            3
+        } else {
+            2
+        };
+    }
+    return MatchOutcome {
+        specificity,
+        borrow,
+        consumes,
+    };
+}
+
+fun adapt(ep: &ShapePool, ef: ExprFacts, cp: &ShapePool, c: ShapeNode, sub: &!Subst, generic: bool) -> ?MatchOutcome {
+    e := ep.nodes[@cast(usize, ef.shape)];
+    if e.kind == IdeShapeKind.MutRef && c.kind == IdeShapeKind.Ref {
+        return try_in_subst(ep, e.a, cp, c.a, sub, MatchBorrow.None, generic, false, false);
+    }
+    if e.kind == IdeShapeKind.MutSlice && c.kind == IdeShapeKind.Slice && !bindings.is_str_slice(ep, ef.shape) {
+        return try_in_subst(ep, e.a, cp, c.a, sub, MatchBorrow.None, generic, false, false);
+    }
+    if (ef.flags & EXPR_IS_EXPLICIT_BORROW) != 0 && c.kind is Slice | MutSlice && e.kind is Ref | MutRef {
+        elem := bindings.slice_element(ep, e, c.kind == IdeShapeKind.MutSlice);
+        return try_in_subst(ep, elem, cp, c.a, sub, MatchBorrow.None, false, false, false);
+    }
+    if ef.borrow_forms == BorrowForms.Neither {
+        return none;
+    }
+    mutable := c.kind is MutRef | MutSlice;
+    if mutable && ef.borrow_forms != BorrowForms.SharedAndMutable {
+        return none;
+    }
+    borrow := if mutable {
+        MatchBorrow.MutRef
+    } else {
+        MatchBorrow.Ref
+    };
+    if c.kind is Ref | MutRef && !(e.kind is Ref | MutRef) {
+        return try_in_subst(ep, ef.shape, cp, c.a, sub, borrow, generic, false, false);
+    }
+    if !(c.kind is Slice | MutSlice) {
+        return none;
+    }
+    elem := bindings.slice_element(ep, e, mutable);
+    return try_in_subst(ep, elem, cp, c.a, sub, borrow, false, false, false);
+}
+
+fun match_bound_integer(ep: &ShapePool, e: ShapeNode, c: ShapeNode, sub: &Subst) -> ?MatchOutcome {
+    if c.kind != IdeShapeKind.TypeParam {
+        return match_integer(ep, e, c);
+    }
+    idx := @cast(usize, c.a);
+    if idx >= bindings.MAX_TP || sub.bound[idx] == NO_SHAPE {
+        return none;
+    }
+    out := match_integer(ep, e, ep.nodes[@cast(usize, sub.bound[idx])])?;
+    return MatchOutcome {
+        specificity = 2,
+        borrow = out.borrow,
+        consumes = false,
+    };
+}
+
+fun match_one_in_subst(
+    ep: &ShapePool,
+    ef: ExprFacts,
+    cp: &ShapePool,
+    param_shape: u32,
+    sub: &!Subst,
+    allow_bound_tp: bool
+) -> ?MatchOutcome {
+    if ef.shape == NO_SHAPE || param_shape == NO_SHAPE {
+        return none;
+    }
+    enodes: &Slice[ShapeNode] = &ep.nodes;
+    cnodes: &Slice[ShapeNode] = &cp.nodes;
+    if @cast(usize, ef.shape) >= enodes.len || @cast(usize, param_shape) >= cnodes.len {
+        return none;
+    }
+    c := cnodes[@cast(usize, param_shape)];
+    explicit_mut := (ef.flags & EXPR_EXPLICIT_MUT_BORROW) != 0;
+    moves_val := ef.ownership is Linear | MoveOnly;
+    if explicit_mut && !(c.kind is MutRef | MutSlice) {
+        return none;
+    }
+    e := enodes[@cast(usize, ef.shape)];
+    if e.kind == IdeShapeKind.IntegerLiteral {
+        return match_bound_integer(ep, e, c, sub);
+    }
+    if c.kind == IdeShapeKind.Prim {
+        if e.kind != c.kind || e.tag != c.tag || e.a != c.a {
+            return none;
+        }
+        return MatchOutcome {
+            specificity = 0,
+            borrow = MatchBorrow.None,
+            consumes = moves_val,
+        };
+    }
+    if boxes_elements(ep, ef, e, cp, c) {
+        return MatchOutcome {
+            specificity = 1,
+            borrow = MatchBorrow.None,
+            consumes = false,
+        };
+    }
+    if e.kind != c.kind && !(c.kind is TypeParam | Ref | MutRef | Slice | MutSlice) {
+        return none;
+    }
+    generic := c.kind == IdeShapeKind.TypeParam || bindings.bounded_ref(cp, c);
+    if generic && !bindings.can_bind(cp, c, sub, allow_bound_tp) {
+        return none;
+    }
+    consumes := moves_val && !(c.kind is Ref | MutRef | Slice | MutSlice);
+    if direct := try_in_subst(ep, ef.shape, cp, param_shape, sub, MatchBorrow.None, generic, consumes, true) {
+        return direct;
+    }
+    return adapt(ep, ef, cp, c, sub, generic);
+}
+
+// Multi-argument compatibility check with shared generic substitution across all arguments.
+pub fun match_params(
+    ep: &ShapePool,
+    efs: &Slice[ExprFacts],
+    cp: &ShapePool,
+    param_shapes: &Slice[u32],
+    evidence: &Slice[Evidence],
+    copy_name: &Slice[u8]
+) -> ?MultiMatchOutcome {
+    if efs.len == 0 || efs.len > 8 {
+        return none;
+    }
+    args := pair_args(efs, param_shapes)?;
+    sub := bindings.empty_subst();
+    borrows := [
+        MatchBorrow.None;
+        8
+    ];
+    max_spec: u8 = 0;
+    any_consumes := false;
+    // Pass 1: match concrete / structurally constrained parameters first
+    // so they bind generic TypeParams before bare unconstrained TypeParams or integer literals.
+    for i in 0..args.facts.len {
+        if bindings.defer_in_multi(ep, args.facts[i].shape, cp, args.shapes[i]) {
+            continue;
+        }
+        out := match_one_in_subst(ep, args.facts[i], cp, args.shapes[i], &!sub, false)?;
+        if out.specificity > max_spec {
+            max_spec = out.specificity;
+        }
+        borrows[i] = out.borrow;
+        any_consumes = any_consumes || out.consumes;
+    }
+    // Pass 2: match deferred bare TypeParams and integer literals using substitutions bound in Pass 1.
+    for i in 0..args.facts.len {
+        if !bindings.defer_in_multi(ep, args.facts[i].shape, cp, args.shapes[i]) {
+            continue;
+        }
+        out := match_one_in_subst(ep, args.facts[i], cp, args.shapes[i], &!sub, true)?;
+        if out.specificity > max_spec {
+            max_spec = out.specificity;
+        }
+        borrows[i] = out.borrow;
+        any_consumes = any_consumes || out.consumes;
+    }
+    if sub.used_generic {
+        for i in 0..args.facts.len {
+            ts := TraitSet {
+                evidence,
+                is_copy = args.facts[i].ownership == OwnershipKind.Copy,
+                copy_name,
+                target = args.facts[i].shape,
+            };
+            if !verify_bounds_rec(ep, cp, args.shapes[i], &sub, ts, 0) {
+                return none;
+            }
+        }
+    }
+    return MultiMatchOutcome {
+        specificity = max_spec,
+        borrows,
+        consumes = any_consumes,
+    };
+}
+
+fun infer_one(ep: &ShapePool, es: u32, cp: &ShapePool, cs: u32, borrow: MatchBorrow, sub: &!Subst) {
+    e := ep.nodes[@cast(usize, es)];
+    c := cp.nodes[@cast(usize, cs)];
+    if e.kind == IdeShapeKind.IntegerLiteral && c.kind == IdeShapeKind.TypeParam {
+        return;
+    }
+    if borrow == MatchBorrow.None && e.kind == c.kind || c.kind == IdeShapeKind.TypeParam {
+        _direct := bindings.compare(ep, es, cp, cs, sub, true, 0);
+        return;
+    }
+    elem := if c.kind is Slice | MutSlice && e.kind is Ref | MutRef {
+        bindings.slice_element(ep, e, c.kind == IdeShapeKind.MutSlice)
+    } else if borrow == MatchBorrow.None {
+        e.a
+    } else if c.kind is Slice | MutSlice {
+        bindings.slice_element(ep, e, c.kind == IdeShapeKind.MutSlice)
+    } else {
+        es
+    };
+    _adapted := bindings.compare(ep, elem, cp, c.a, sub, true, 0);
+}
+
+pub fun inferred_multi(
+    ep: &ShapePool,
+    efs: &Slice[ExprFacts],
+    cp: &ShapePool,
+    param_shapes: &Slice[u32],
+    borrows: &Slice[MatchBorrow],
+    i: usize
+) -> ?ShapeNode {
+    if i >= bindings.MAX_TP || efs.len != borrows.len {
+        return none;
+    }
+    args := pair_args(efs, param_shapes)?;
+    sub := bindings.empty_subst();
+    // Replay the same two-pass order as `match_params` so concrete/structured
+    // arguments bind generic parameters before deferred bare TypeParams.
+    for j in 0..args.facts.len {
+        if !bindings.defer_in_multi(ep, args.facts[j].shape, cp, args.shapes[j]) {
+            infer_one(ep, args.facts[j].shape, cp, args.shapes[j], borrows[j], &!sub);
+        }
+    }
+    for j in 0..args.facts.len {
+        if bindings.defer_in_multi(ep, args.facts[j].shape, cp, args.shapes[j]) {
+            infer_one(ep, args.facts[j].shape, cp, args.shapes[j], borrows[j], &!sub);
+        }
+    }
+    if sub.bound[i] == NO_SHAPE {
+        return none;
+    }
+    return ep.nodes[@cast(usize, sub.bound[i])];
+}

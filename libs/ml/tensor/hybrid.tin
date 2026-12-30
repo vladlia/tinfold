@@ -1,0 +1,215 @@
+
+// Alternating gated DeltaNet and gated grouped attention. Both mixers
+// use FP32 activations, depth 128, epsilon 1e-6 and BF16 projections.
+import tensor_rt "std/tensor_rt"
+import t "ml/tensor"
+import r "ml/tensor/resident"
+import vec "std/vec"
+import simd "std/simd"
+import batch "ml/tensor/batch"
+import num "std/num"
+
+pub type Shape struct {
+    heads: usize; kv: usize;
+    hk: usize; hv: usize;
+    pairs: usize;
+}
+
+pub type Delta struct {
+    qkv: r.BFloat; z: r.BFloat; a: r.BFloat; b: r.BFloat; out_proj: r.BFloat;
+    conv: r.Matrix; gain: r.Matrix; decay: r.Matrix; bias: r.Matrix;
+}
+
+pub type Full struct {
+    q: r.BFloat; k: r.BFloat; v: r.BFloat; o: r.BFloat;
+    qgain: r.Matrix; kgain: r.Matrix;
+}
+
+pub type Mixer enum {
+    Delta: Delta;
+    Attention: Full;
+}
+
+pub type Layer struct {
+    mixer: Mixer;
+    input_gain: r.Matrix; post_gain: r.Matrix;
+    gate: r.BFloat; up: r.BFloat; down: r.BFloat;
+}
+
+// Only weights may be shared. Each session owns one state per layer,
+// either recurrent memory and convolution history, or keys and values.
+pub type State struct { first: r.Matrix; second: r.Matrix; }
+
+pub fun state(s: Shape, capacity: usize, linear: bool) -> State ! t.TensorErr {
+    if linear {
+        if s.hk > 0xffffffffffffffff/512 || s.hv > 0xffffffffffffffff/256 { return t.TensorErr.Overflow; }
+        return State {
+            first = r.zeros(s.hv*128,128)?,
+            second = r.zeros((2*s.hk+s.hv)*128,3)?,
+        };
+    }
+    cols := num.checked_mul[usize](s.kv,128) or { return t.TensorErr.Overflow; };
+    return State { first = r.zeros(capacity,cols)?, second = r.zeros(capacity,cols)? };
+}
+
+fun capture(m: &Mixer) -> Mixer ! t.TensorErr {
+    match m {
+        Mixer.Delta(d) -> {
+            return Mixer.Delta(Delta {
+                qkv = r.share_bf16(&d.qkv)?, z = r.share_bf16(&d.z)?,
+                a = r.share_bf16(&d.a)?, b = r.share_bf16(&d.b)?,
+                out_proj = r.share_bf16(&d.out_proj)?,
+                conv = r.share(&d.conv)?, gain = r.share(&d.gain)?,
+                decay = r.share(&d.decay)?, bias = r.share(&d.bias)?,
+            });
+        }
+        Mixer.Attention(f) -> {
+            return Mixer.Attention(Full {
+                q = r.share_bf16(&f.q)?, k = r.share_bf16(&f.k)?,
+                v = r.share_bf16(&f.v)?, o = r.share_bf16(&f.o)?,
+                qgain = r.share(&f.qgain)?, kgain = r.share(&f.kgain)?,
+            });
+        }
+    }
+}
+
+pub fun share(layers: &Slice[Layer]) -> VecBuffer[Layer] ! t.TensorErr {
+    result := vec.with_cap[Layer](layers.len) or (err) { return t.TensorErr.OutOfMemory; };
+    for i in 0..layers.len {
+        l := &layers[i];
+        layer := Layer {
+            mixer = capture(&l.mixer)?,
+            input_gain = r.share(&l.input_gain)?, post_gain = r.share(&l.post_gain)?,
+            gate = r.share_bf16(&l.gate)?, up = r.share_bf16(&l.up)?, down = r.share_bf16(&l.down)?,
+        };
+        vec.push(&!result,layer)!;
+    }
+    return result;
+}
+
+// Preserve the opaque handle bits, including high words.
+fun encode(dst: &!Slice[f32], at: usize, ids: &Slice[usize]) {
+    pair := [f32; _] { 0.0; 4 };
+    for i in 0..ids.len {
+        lo := @cast(u32, ids[i] & 0xffffffff);
+        hi := @cast(u32, ids[i] >> 32);
+        pair = simd.to_array(simd.from_bits([lo,hi,0,0]));
+        dst[at+2*i] = pair[0];
+        dst[at+2*i+1] = pair[1];
+    }
+}
+
+fun describe(dst: &!Slice[f32], at: usize, l: &Layer, cache: &State) {
+    encode(dst,at+2,[r.id(&l.input_gain),r.id(&l.post_gain),r.bf_id(&l.gate),r.bf_id(&l.up),r.bf_id(&l.down)]);
+    match &l.mixer {
+        Mixer.Delta(d) -> {
+            encode(dst,at,[0]);
+            encode(dst,at+12,[r.bf_id(&d.qkv),r.bf_id(&d.z),r.bf_id(&d.a),r.bf_id(&d.b),r.bf_id(&d.out_proj),
+                             r.id(&d.conv),r.id(&d.gain),r.id(&d.decay),r.id(&d.bias)]);
+        }
+        Mixer.Attention(f) -> {
+            encode(dst,at,[1]);
+            encode(dst,at+12,[r.bf_id(&f.q),r.bf_id(&f.k),r.bf_id(&f.v),r.bf_id(&f.o),
+                             r.id(&f.qgain),r.id(&f.kgain),0,0,0]);
+        }
+    }
+    encode(dst,at+30,[r.id(&cache.first),r.id(&cache.second)]);
+}
+
+fun request(d: &[usize;10], words: &Slice[f32]) -> usize {
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { words, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    return tensor_rt.resident(args,dst,*d);
+}
+
+// shared indicates that the model already owns the weight snapshots.
+pub fun prefill_rows(s: Shape, rows: usize, width: usize, capacity: usize,
+                     deltas: usize, full: usize, hidden: usize, shared: bool) -> usize {
+    d := [usize; 10] { rows, width, capacity, 0, s.heads, s.kv, 344, s.hk, s.hv, s.pairs };
+    return plan(&d,deltas,full,hidden,shared);
+}
+
+fun plan(d: &[usize;10], deltas: usize, full: usize, hidden: usize, shared: bool) -> usize {
+    words := [f32; _] { 0.0; 8 };
+    own: usize = 0;
+    if shared { own = 1; }
+    ids := [usize; 4] { deltas, full, hidden, own };
+    pair := [f32; _] { 0.0; 4 };
+    for i in 0..4 {
+        lo := @cast(u32, ids[i] & 0xffffffff);
+        hi := @cast(u32, ids[i] >> 32);
+        pair = simd.to_array(simd.from_bits([lo,hi,0,0]));
+        words[2*i] = pair[0];
+        words[2*i+1] = pair[1];
+    }
+    return request(d,words[..]);
+}
+
+// x contains exactly the active rows. A failed stack leaves the prefix,
+// recurrent state and input intact for a fallback at the same position.
+pub fun run(s: Shape, layers: &Slice[Layer], states: &!Slice[State], x: &!r.Matrix,
+            cos: &r.Matrix, sin: &r.Matrix, start: usize) -> void ! t.TensorErr {
+    if layers.len == 0 || layers.len != states.len { return t.TensorErr.ShapeMismatch; }
+    count := num.checked_mul[usize](layers.len,34) or { return t.TensorErr.Overflow; };
+    words := vec.alloc[f32](count) or (err) { return t.TensorErr.OutOfMemory; };
+    for i in 0..layers.len { describe(&!words,i*34,&layers[i],&states[i]); }
+    d := [usize; 10] { r.id(x), r.id(cos), r.id(sin), start, s.heads, s.kv, 343, s.hk, s.hv, s.pairs };
+    status := request(&d,&words);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+}
+
+// Immutable depth-major embedding and output projections [width,vocab]
+// plus the final RMSNorm gain [1,width]. Both weights may be shared.
+pub type Vocabulary struct {
+    embed: r.BFloat;
+    head: r.BFloat;
+    gain: r.Matrix;
+}
+
+// The stack and states are already resident. shared counts vocabulary
+// weights already owned by the caller, independently of the block weights.
+pub fun continuation_rows(s: Shape, steps: usize, width: usize, vocab: usize, start: usize,
+                          deltas: usize, full: usize, hidden: usize, shared: bool) -> usize {
+    d := [usize; 10] { steps, width, vocab, start, s.heads, s.kv, 346, s.hk, s.hv, s.pairs };
+    return plan(&d,deltas,full,hidden,shared);
+}
+
+fun window(layers: &Slice[Layer], states: &Slice[State], seed: usize, eos: usize, second: usize)
+    -> VecBuffer[f32] ! t.TensorErr {
+    if layers.len == 0 || layers.len != states.len { return t.TensorErr.ShapeMismatch; }
+    count := num.checked_mul[usize](layers.len,34) or { return t.TensorErr.Overflow; };
+    length := num.checked_add[usize](count,6) or { return t.TensorErr.Overflow; };
+    words := vec.alloc[f32](length) or (err) { return t.TensorErr.OutOfMemory; };
+    encode(&!words,0,[seed,eos,second]);
+    for i in 0..layers.len { describe(&!words,6+i*34,&layers[i],&states[i]); }
+    return words;
+}
+
+// Each step consumes the preceding ID and returns the next greedy ID.
+// Commit only through the first stop token. Pass the same ID for both
+// stops when there is only one. Failed windows leave states unchanged.
+pub fun continuation(
+    s: Shape, layers: &Slice[Layer], states: &!Slice[State], vocab: &Vocabulary,
+    cos: &Slice[f32], sin: &Slice[f32], start: usize, seed: usize,
+    eos: usize, second: usize, tokens: &!Slice[f32]
+) -> usize ! t.TensorErr {
+    if tokens.len == 0 || tokens.len > r.continuation_limit() { return t.TensorErr.ShapeMismatch; }
+    if s.pairs > 64 || cos.len != tokens.len*s.pairs || sin.len != cos.len { return t.TensorErr.ShapeMismatch; }
+    words := window(layers,states[..],seed,eos,second)?;
+    d := [usize; 10] {
+        r.bf_id(&vocab.embed), r.bf_id(&vocab.head), r.id(&vocab.gain), start, s.heads,
+        s.kv, 345, s.hk, s.hv, s.pairs,
+    };
+    args := [&Slice[f32]; 3] { &words, cos, sin };
+    status := tensor_rt.resident(args,tokens,d);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+    for i in 0..tokens.len {
+        id := @cast(usize,tokens[i]);
+        if id == eos || id == second { return i+1; }
+    }
+    return tokens.len;
+}

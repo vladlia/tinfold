@@ -1,0 +1,265 @@
+import query "check/comptime_query"
+import instances "check/instances"
+import arrays "check/arrays"
+import clauses "check/clauses"
+import emit "check/emit"
+import callvalues "check/callvalues"
+import addresses "check/addresses"
+import ownership "check/ownership"
+import hash "std/hash"
+import chunked "std/chunked"
+import variants "check/variants"
+import slicing "check/slicing"
+import set "std/set"
+import quoted "syntax/quoted"
+import vec "std/vec"
+import bytes "std/bytes"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import _lowering "check/lowering"
+import lookup "check/lookup"
+import slots "check/slots"
+import coerce "check/coerce"
+import namespaces "check/namespaces"
+
+pub type MapLiteral struct {
+    owner: usize;
+    key: TypeId;
+    value: TypeId;
+}
+
+fun element[L: Lowering](c: &!Checker, id: usize) -> TypeId ! Fail {
+    // Probe the operand. Lowering still evaluates the original expression.
+    original := id;
+    for chunked.at[Expr](c.exprs, id) is Expr.Comptime(u) {
+        if chunked.at[Expr](c.exprs, u.operand) is Expr.ArrayLit(al) && al.is_map {
+            break;
+        }
+        id = u.operand;
+    }
+    // The other branch can contain names that don't exist for this target.
+    if chunked.at[Expr](c.exprs, id) is Expr.ComptimeIf(ci) {
+        base := c.comptime_locals.len;
+        defer clauses.pop_comptime_locals(c, base);
+        if clauses.select[L](c, ci.cond, base)? {
+            return element[L](c, ci.then_expr);
+        }
+        if ci.has_else {
+            return element[L](c, ci.else_expr);
+        }
+    }
+    return arrays.probe_element[L](c, id) or {
+        if c.in_comptime && chunked.at[Expr](c.exprs, id) is Expr.Var(span) && query.has_outer_local(c, span) {
+            return diag.fail(c.pending, diag.at(DiagCode.ComptimeNotConst, span));
+        }
+        // When neither arm has a concrete type, apply the element default.
+        if original != id && chunked.at[Expr](c.exprs, id) is Expr.IfExpr(branch) {
+            return element[L](c, branch.then_expr);
+        }
+        return diag.fail(c.pending, diag.at(DiagCode.MapTypes, coerce.expr_span(c, original)));
+    };
+}
+
+fun owner_module(c: &!Checker, span: Span) -> usize ! Fail {
+    for owner in 0..c.namespace_files.modules.len {
+        if lookup.module_has_path(c, owner, c.t.names.map_module) && (
+            owner == c.current_mod || namespaces.direct_import(c, c.current_mod, owner)
+        ) {
+            return owner;
+        }
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.MapImport, span));
+}
+
+pub fun resolve[L: Lowering](c: &!Checker, al: ArrayLitExpr, expected: ?TypeId) -> MapLiteral ! Fail {
+    owner := owner_module(c, al.span)?;
+    context := coerce.value_expected(c, expected);
+    if idx := al.annotation {
+        context = Lowering.value_type[L](c, c.type_refs[idx])?;
+    }
+    if context is Some(ty) && ty.kind == TypeKind.Struct {
+        def := c.struct_defs[ty.id];
+        if def.args_len == 2 && bytes.same[u8](slots.span_text(c, def.name), c.t.names.map_type) && c.struct_decls[
+            def.decl
+        ].module_id == owner {
+            return MapLiteral {
+                owner,
+                key = c.inst_args[def.args_start],
+                value = c.inst_args[def.args_start + 1],
+            };
+        }
+    }
+    if al.elems_len == 0 || al.annotation is Some {
+        return diag.fail(c.pending, diag.at(DiagCode.MapTypes, al.span));
+    }
+    return MapLiteral {
+        owner,
+        key = element[L](c, c.arg_ids[al.elems_start])?,
+        value = element[L](c, c.arg_ids[al.elems_start + 1])?,
+    };
+}
+
+fun scalar[L: Lowering](c: &!Checker, id: usize, ty: TypeId) -> ?usize ! Fail {
+    match chunked.at[Expr](c.exprs, id) {
+        Bool(b) -> {
+            if b.value {
+                one: usize = 1;
+                return one;
+            }
+            zero: usize = 0;
+            return zero;
+        }
+        Int | GeneratedInt | Byte | Char -> {
+            return variants.parse_pat_int(c, id, ty, coerce.expr_span(c, id))?;
+        }
+        Neg(n) -> {
+            if chunked.at[Expr](c.exprs, n.operand) is Expr.Int {
+                return variants.parse_pat_int(c, id, ty, n.span)?;
+            }
+        }
+        Var | Field -> {
+            if v := slicing.named_const[L](c, id)? {
+                return v.scalar;
+            }
+        }
+        _ -> {}
+    }
+    return none;
+}
+
+fun text_key(c: &!Checker, id: usize, buf: &!VecBuffer[u8]) -> ?&Slice[u8] ! Fail {
+    text := b"";
+    style := quoted.text_style(b'"');
+    match chunked.at[Expr](c.exprs, id) {
+        RawString(s) -> {
+            return quoted.raw_body(slots.span_text(c, s));
+        }
+        String(s) -> {
+            text = slots.span_text(c, s);
+        }
+        ByteString(s) -> {
+            raw := slots.span_text(c, s);
+            text = raw[2..raw.len - 1];
+            style = quoted.byte_style(b'"');
+        }
+        _ -> {
+            return none;
+        }
+    }
+    for i in 0..text.len {
+        if text[i] == b'\\' {
+            quoted.decode_string(text, style, buf) or (err) {
+                return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+            };
+            return buf[..];
+        }
+    }
+    return text;
+}
+
+// Keep borrowed text out of the set. A hash hit still requires byte equality.
+fun repeated_text(c: &!Checker, start: usize, count: usize) -> bool ! Fail {
+    decoded := vec.new[u8]();
+    key := text_key(c, c.arg_ids[start + count * 2], &!decoded)? or {
+        return false;
+    };
+    for i in 0..count {
+        buf := vec.new[u8]();
+        if prior := text_key(c, c.arg_ids[start + i * 2], &!buf)? {
+            if bytes.same[u8](key, prior) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fun unique_keys[L: Lowering](c: &!Checker, al: ArrayLitExpr, ty: TypeId) -> void ! Fail {
+    text := ty.kind == TypeKind.SliceU8;
+    if al.elems_len < 4 || !(text || mir.is_ordinal(ty) || ty.kind == TypeKind.Bool) {
+        return;
+    }
+    seen := set.new[usize]();
+    for i in 0..al.elems_len / 2 {
+        id := c.arg_ids[al.elems_start + i * 2];
+        buf := vec.new[u8]();
+        value: usize = 0;
+        if text {
+            key := text_key(c, id, &!buf)? or {
+                continue;
+            };
+            value = hash.fnv1a(key);
+        } else {
+            value = scalar[L](c, id, ty)? or {
+                continue;
+            };
+        }
+        // Delay allocation until the first known key. Dynamic keys need no set.
+        if set.len[usize](&seen) == 0 {
+            seen = set.with_cap[usize](al.elems_len / 2) or {
+                return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+            };
+        }
+        fresh := set.insert[usize](&!seen, value) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+        if !fresh && (!text || repeated_text(c, al.elems_start, i)?) {
+            return diag.fail(c.pending, diag.at(DiagCode.DuplicateMapKey, coerce.expr_span(c, id)));
+        }
+    }
+}
+
+// Evaluate all entries even on allocation failure. In that case discard each
+// value as it arrives. Only take a mutable address on the successful path.
+pub fun put[L: Lowering](c: &!Checker, m: TypedPlace, f: usize, args: usize, dest: ArenaDest, at: Span) -> void ! Fail {
+    if c.no_emit {
+        return;
+    }
+    sig := c.sigs[f];
+    branch := slots.dst_inst(MirOp.BranchFalse, 0, 0, m.place.offset);
+    success := slots.emit_inst(c, branch);
+    value := TypedPlace {
+        place = c.out_call_args[args + 2],
+        ty = c.sig_params[sig.params_start + 2],
+    };
+    if cleanup := Lowering.prepare[L](c, value, at, false)? {
+        ownership.emit_drop(c, cleanup);
+    }
+    jump := slots.bare_inst(MirOp.Jump, 0, 0);
+    done := slots.emit_inst(c, jump);
+    emit.patch_target(c, success, branch);
+    def := c.result_defs[m.ty.id];
+    target := PlaceAddr {
+        in_frame = true,
+        off = m.place.offset + def.payload_offset,
+        ty = def.ok,
+        projection = none,
+        via_shared = false,
+    };
+    addr := addresses.finish_mut_borrow(c, target, c.sig_params[sig.params_start], at)?;
+    c.out_call_args[args] = addr.place;
+    _insert := callvalues.emit_resolved[L](c, f, sig, args, 3, dest, at)?;
+    emit.patch_target(c, done, jump);
+}
+
+pub fun constructor(c: &Checker, al: ArrayLitExpr) -> &Slice[u8] {
+    if al.elems_len == 0 {
+        return c.t.names.map_empty;
+    }
+    return c.t.names.map_capacity;
+}
+
+pub fun probe[L: Lowering](c: &!Checker, al: ArrayLitExpr) -> ?TypeId {
+    if al.elems_len == 0 && al.annotation is None {
+        return none;
+    }
+    spec := resolve[L](c, al, none) or {
+        return none;
+    };
+    name := constructor(c, al);
+    decl := lookup.find_sym(c, SymKind.GenericFun, spec.owner, name)?;
+    plan := instances.plan_arguments[L](c, decl, [spec.key, spec.value], al.span) or {
+        return none;
+    };
+    return plan.sig.ret_ty;
+}

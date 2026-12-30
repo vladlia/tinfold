@@ -1,0 +1,224 @@
+import io "std/io"
+import net "std/net/loop"
+import process "std/process"
+import vec "std/vec"
+
+fun put_bool(ok: bool) {
+    if ok {
+        io.write_stdout(b"1\n") or (_e) {
+            return;
+        };
+    } else {
+        io.write_stdout(b"0\n") or (_e) {
+            return;
+        };
+    }
+}
+
+fun send_expect(l: &!net.Loop, conn: net.Conn, data: &Slice[u8], want: net.SendErr) -> bool {
+    net.send(l, conn, data) or (err) {
+        return err == want;
+    };
+    return false;
+}
+
+fun send_is_full(l: &!net.Loop, conn: net.Conn, data: &Slice[u8]) -> bool {
+    net.send(l, conn, data) or (err) {
+        return err == net.SendErr.Full;
+    };
+    return false;
+}
+
+// `send_some` right after `connect` sends nothing yet, but `Room` says when to go on.
+fun room_after_connect(l: &!net.Loop, port: usize) -> bool {
+    conn := net.connect(l, b"127.0.0.1", port) or (_e) {
+        return false;
+    };
+    sent := net.send_some(l, conn, b"early") or (_e) {
+        return false;
+    };
+    if sent == 5 {
+        return true;
+    }
+    _late := net.start_timer(l, process.clock_ms() + 2000) or (_e) {
+        return false;
+    };
+    for true {
+        net.wait(l) or (_e) {
+            return false;
+        };
+        for true {
+            ev := net.next(l) or {
+                break;
+            };
+            match ev {
+                net.Event.Room(c) -> {
+                    return c.slot == conn.slot && c.gen == conn.gen;
+                }
+                net.Event.Expired(_e) -> {
+                    return false;
+                }
+                _ -> {}
+            }
+        }
+    }
+    return false;
+}
+
+fun main() {
+    send_cap: usize = 65536;
+    l := net.open(
+        net.Config {
+            connections = 8,
+            receive = 65536,
+            send = send_cap,
+        }
+    ) or (_e) {
+        put_bool(false);
+        return;
+    };
+    defer net.close(l);
+    listener := net.listen(&!l, b"127.0.0.1", 0) or (_e) {
+        put_bool(false);
+        return;
+    };
+    port := net.local_port(&l, listener) or (_e) {
+        put_bool(false);
+        return;
+    };
+    writer := net.connect(&!l, b"127.0.0.1", port) or (_e) {
+        put_bool(false);
+        return;
+    };
+    // Wait for both sides to open.
+    reader := net.Conn {
+        slot = 0,
+        gen = 0,
+    };
+    got_reader := false;
+    got_writer := false;
+    for _i in 0..16 {
+        if got_reader && got_writer {
+            break;
+        }
+        net.wait(&!l) or (_e) {
+            break;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Opened(c) -> {
+                    if c.slot == writer.slot && c.gen == writer.gen {
+                        got_writer = true;
+                    } else {
+                        reader = c;
+                        got_reader = true;
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+    put_bool(got_reader && got_writer);
+    // TooLarge sends nothing at all.
+    too_big := vec.alloc[u8](send_cap + 1) or (_e) {
+        put_bool(false);
+        return;
+    };
+    got_too_large := send_expect(&!l, writer, &too_big, net.SendErr.TooLarge);
+    put_bool(got_too_large && net.unsent(&l, writer) == 0);
+    // Pause reader so kernel socket buffer fills and send() must queue & hit Full.
+    net.pause(&!l, reader);
+    chunk := vec.alloc[u8](65536) or (_e) {
+        put_bool(false);
+        return;
+    };
+    for i in 0..chunk.len {
+        chunk[i] = @cast(u8, (i * 3 + 5) & 255);
+    }
+    hit_full := false;
+    total_sent: usize = 0;
+    for _k in 0..256 {
+        if send_is_full(&!l, writer, &chunk) {
+            hit_full = true;
+            break;
+        }
+        total_sent = total_sent + chunk.len;
+    }
+    put_bool(hit_full && net.unsent(&l, writer) > 0);
+    // Resume reader and confirm Room fires once the >= 64 KiB send buffer empties.
+    net.resume(&!l, reader);
+    saw_room := false;
+    total_read: usize = 0;
+    bytes_ok := true;
+    for _turn in 0..4096 {
+        if saw_room && total_read == total_sent {
+            break;
+        }
+        net.wait(&!l) or (_e) {
+            break;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Room(c) -> {
+                    if c.slot == writer.slot && c.gen == writer.gen {
+                        saw_room = true;
+                    }
+                }
+                net.Event.Received(r) -> {
+                    if r.conn.slot == reader.slot && r.conn.gen == reader.gen {
+                        data := net.received(&l, r);
+                        for j in 0..data.len {
+                            idx := (total_read + j) % 65536;
+                            if data[j] != @cast(u8, (idx * 3 + 5) & 255) {
+                                bytes_ok = false;
+                            }
+                        }
+                        total_read = total_read + data.len;
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+    put_bool(saw_room && net.unsent(&l, writer) == 0);
+    put_bool(total_read == total_sent && bytes_ok);
+    // Reusable after discard: short write still succeeds and arrives.
+    net.send(&!l, writer, b"after-discard") or (_e) {
+        put_bool(false);
+        return;
+    };
+    got_after := false;
+    for _t in 0..16 {
+        if got_after {
+            break;
+        }
+        net.wait(&!l) or (_e) {
+            break;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Received(r) -> {
+                    if r.conn.slot == reader.slot && r.conn.gen == reader.gen {
+                        if r.len == 13 {
+                            got_after = true;
+                        }
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+    put_bool(got_after);
+    net.abort(&!l, writer);
+    net.abort(&!l, reader);
+    put_bool(room_after_connect(&!l, port));
+}

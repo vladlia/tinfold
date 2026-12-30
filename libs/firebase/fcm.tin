@@ -1,0 +1,249 @@
+// Firebase Cloud Messaging (FCM) HTTP v1 sans-I/O request builder and response parser.
+// Uses Google Service Account OAuth2 bearer tokens; caller owns `std/http/client` I/O and calls `wipe`.
+import _drop "std/drop"
+import bytes "std/bytes"
+import client "std/http/client"
+import fs "firebase/firestore"
+import json "std/json"
+import mem "std/mem"
+import url "std/url"
+import vec "std/vec"
+
+pub const DEFAULT_BASE: &Slice[u8] = b"https://fcm.googleapis.com/v1/projects/";
+
+pub type FcmErr error {
+    Unregistered;
+    InvalidToken;
+    InvalidArgument;
+    Unauthenticated;
+    PermissionDenied;
+    RateLimited;
+    Transient;
+    Malformed;
+    OutOfMemory;
+}
+
+// True when the device registration token is permanently dead and should be removed.
+pub fun is_dead_token(err: FcmErr) -> bool {
+    return err is Unregistered | InvalidToken;
+}
+
+pub type DataEntry struct {
+    key: &Slice[u8];
+    value: &Slice[u8];
+}
+
+pub type Message struct {
+    token: &Slice[u8];
+    title: &Slice[u8];
+    body: &Slice[u8];
+    data: &Slice[DataEntry];
+    android_high_priority: bool;
+}
+
+// Prepared FCM HTTP v1 request. Caller MUST call `defer fcm.wipe(&!p)`.
+pub type Prepared struct {
+    url: VecBuffer[u8];
+    auth_value: VecBuffer[u8];
+    body: VecBuffer[u8];
+}
+
+pub fun wipe(p: &!Prepared) {
+    if vec.len[u8](&p.auth_value) > 0 {
+        mem.wipe(&!p.auth_value[..]);
+    }
+}
+
+pub fun request(
+    p: &Prepared,
+    headers: &![
+        client.Header;
+        2
+    ]
+) -> client.Request {
+    headers[0] = client.Header { name = b"Authorization", value = &p.auth_value };
+    headers[1] = client.Header { name = b"Content-Type", value = b"application/json" };
+    req := client.request(client.Method.Post, &p.url);
+    req.headers = headers[..];
+    req.body = &p.body;
+    return req;
+}
+
+// Builds `POST https://fcm.googleapis.com/v1/projects/{project_id}/messages:send`.
+pub fun send_message(
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    msg: &Message
+) -> Prepared<out> ! FcmErr {
+    return send_message_at(DEFAULT_BASE, project_id, access_token, msg)<out>;
+}
+
+fun write_message_body(body: &!VecBuffer[u8], msg: &Message) -> void ! FcmErr {
+    push_raw(body, b"{\"message\":{\"token\":")?;
+    push_json_str(body, msg.token)?;
+    if msg.title.len > 0 || msg.body.len > 0 {
+        push_raw(body, b",\"notification\":{\"title\":")?;
+        push_json_str(body, msg.title)?;
+        push_raw(body, b",\"body\":")?;
+        push_json_str(body, msg.body)?;
+        push_raw(body, b"}")?;
+    }
+    if msg.data.len > 0 {
+        write_data_map(body, msg.data)?;
+    }
+    if msg.android_high_priority {
+        push_raw(body, b",\"android\":{\"priority\":\"high\"}")?;
+    }
+    push_raw(body, b"}}")?;
+}
+
+fun write_data_map(body: &!VecBuffer[u8], data: &Slice[DataEntry]) -> void ! FcmErr {
+    push_raw(body, b",\"data\":{")?;
+    for i in 0..data.len {
+        if i > 0 {
+            push_raw(body, b",")?;
+        }
+        push_json_str(body, data[i].key)?;
+        push_raw(body, b":")?;
+        push_json_str(body, data[i].value)?;
+    }
+    push_raw(body, b"}")?;
+}
+
+// Builds `POST {base}{project_id}/messages:send` (configurable base URL for tests/emulators).
+pub fun send_message_at(
+    base: &Slice[u8],
+    project_id: &Slice[u8],
+    access_token: &Slice[u8],
+    msg: &Message
+) -> Prepared<out> ! FcmErr {
+    if base.len == 0 || project_id.len == 0 || access_token.len == 0 || msg.token.len == 0 {
+        return FcmErr.InvalidArgument;
+    }
+    u := vec.new[u8]()<out>;
+    push_raw(&!u, base)?;
+    if base[base.len - 1] != b'/' {
+        push_raw(&!u, b"/")?;
+    }
+    url.encode(&!u, project_id) or (_e) {
+        return FcmErr.OutOfMemory;
+    };
+    push_raw(&!u, b"/messages:send")?;
+    auth_value := vec.new[u8]()<out>;
+    push_raw(&!auth_value, b"Bearer ")?;
+    push_raw(&!auth_value, access_token)?;
+    body := vec.new[u8]()<out>;
+    write_message_body(&!body, msg)?;
+    return Prepared { url = u, auth_value, body };
+}
+
+// Parses an FCM HTTP v1 `:send` response, returning the message resource `name` on 2xx or a classified `FcmErr`.
+pub fun read_send_reply(status: usize, body: &Slice[u8]) -> VecBuffer[u8]<out> ! FcmErr {
+    if status >= 200 && status < 300 {
+        return read_message_name(body)<out>;
+    }
+    return classify_error(status, body);
+}
+
+fun read_message_name(body: &Slice[u8]) -> VecBuffer[u8]<out> ! FcmErr {
+    with arena scratch {
+        doc := json.parse(body) or (err) {
+            if err == JsonErr.AllocFailed {
+                return FcmErr.OutOfMemory;
+            }
+            return FcmErr.Malformed;
+        };
+        top := json.root(&doc);
+        v := json.object_get(&doc, top, b"name") or {
+            return FcmErr.Malformed;
+        };
+        name := json.as_str(&doc, v) or {
+            return FcmErr.Malformed;
+        };
+        if name.len == 0 {
+            return FcmErr.Malformed;
+        }
+        return vec.from[u8](name)<out> or (_e) {
+            return FcmErr.OutOfMemory;
+        };
+    }
+}
+
+fun msg_mentions_token(doc: &json.JsonDoc, err_obj: json.JsonVal) -> bool {
+    mv := json.object_get(doc, err_obj, b"message") or { return false; };
+    msg := json.as_str(doc, mv) or { return false; };
+    needle := b"registration token";
+    if needle.len > msg.len {
+        return false;
+    }
+    for i in 0..msg.len - needle.len + 1 {
+        if bytes.same[u8](msg[i..i + needle.len], needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun map_error_code(code: &Slice[u8], token_msg: bool) -> ?FcmErr {
+    if bytes.same[u8](code, b"UNREGISTERED") { return FcmErr.Unregistered; }
+    if bytes.same[u8](code, b"INVALID_ARGUMENT") {
+        return if token_msg { FcmErr.InvalidToken } else { FcmErr.InvalidArgument };
+    }
+    if bytes.same[u8](code, b"QUOTA_EXCEEDED") { return FcmErr.RateLimited; }
+    if bytes.same[u8](code, b"UNAVAILABLE") || bytes.same[u8](code, b"INTERNAL") { return FcmErr.Transient; }
+    return none;
+}
+
+fun classify_details(doc: &json.JsonDoc, err_obj: json.JsonVal, token_msg: bool) -> ?FcmErr {
+    details := json.object_get(doc, err_obj, b"details")?;
+    if json.kind(doc, details) != json.JsonKind.Array {
+        return none;
+    }
+    n := json.array_len(doc, details);
+    for i in 0..n {
+        item := json.array_get(doc, details, i) or { continue; };
+        ec := json.object_get(doc, item, b"errorCode") or { continue; };
+        code := json.as_str(doc, ec) or { continue; };
+        if mapped := map_error_code(code, token_msg) {
+            return mapped;
+        }
+    }
+    return none;
+}
+
+fun classify_status_str(doc: &json.JsonDoc, err_obj: json.JsonVal, token_msg: bool) -> ?FcmErr {
+    st_v := json.object_get(doc, err_obj, b"status")?;
+    st := json.as_str(doc, st_v)?;
+    if bytes.same[u8](st, b"INVALID_ARGUMENT") {
+        return if token_msg { FcmErr.InvalidToken } else { FcmErr.InvalidArgument };
+    }
+    if bytes.same[u8](st, b"UNAVAILABLE") || bytes.same[u8](st, b"INTERNAL") { return FcmErr.Transient; }
+    return none;
+}
+
+fun classify_error(status: usize, body: &Slice[u8]) -> FcmErr {
+    if status == 401 { return FcmErr.Unauthenticated; }
+    if status == 403 { return FcmErr.PermissionDenied; }
+    if status == 429 { return FcmErr.RateLimited; }
+    if status >= 500 { return FcmErr.Transient; }
+    with arena scratch {
+        doc := json.parse(body) or (_e) { return FcmErr.InvalidArgument; };
+        err_obj := json.object_get(&doc, json.root(&doc), b"error") or { return FcmErr.InvalidArgument; };
+        token_msg := msg_mentions_token(&doc, err_obj);
+        if e := classify_details(&doc, err_obj, token_msg) { return e; }
+        if e := classify_status_str(&doc, err_obj, token_msg) { return e; }
+    }
+    return FcmErr.InvalidArgument;
+}
+
+fun push_raw(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! FcmErr {
+    fs.push_raw(out, s) or (_e) {
+        return FcmErr.OutOfMemory;
+    };
+}
+
+fun push_json_str(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! FcmErr {
+    fs.push_json_str(out, s) or (_e) {
+        return FcmErr.OutOfMemory;
+    };
+}

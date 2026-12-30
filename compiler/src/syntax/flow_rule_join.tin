@@ -1,0 +1,198 @@
+import vec "std/vec"
+import cursor "syntax/cursor"
+import gen "syntax/flow_text"
+import names "syntax/flow_check_names"
+import ranges "syntax/flow_check_range"
+import indexes "syntax/flow_indexes"
+import scan "syntax/flow_rule_scan"
+
+pub fun body(p: &!Parser, f: FlowDecl, r: FlowRuleDecl, v: FlowVariant, out: &!VecBuffer[u8]) -> void ! Fail {
+    bound := vec.new[Span]();
+    // In the backwards DRed pass, start with the marked head's bare
+    // variables. This gives the join planner keys before its first probe.
+    if v.mode == FlowRuleMode.Restore {
+        bind(p, f, r.head, r.body_len, &!bound, out)?;
+    }
+    plan(p, f, out, v, &!bound)?;
+    equalities(p, r, &!bound, out)?;
+    filters(p, f, r, out)?;
+    antijoin(p, f, v, &bound, out)?;
+}
+
+fun member(p: &!Parser, out: &!VecBuffer[u8], j: usize, name: Span) -> void ! Fail {
+    gen.put(out, b"__row")?;
+    gen.number(out, j)?;
+    gen.put(out, b".")?;
+    gen.name(p, out, name)?;
+}
+
+fun seen(p: &!Parser, bound: &VecBuffer[Span], name: Span) -> bool {
+    for i in 0..bound.len {
+        if names.same(p, bound[i], name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun bind(p: &!Parser, f: FlowDecl, a: FlowAtom, j: usize, bs: &!VecBuffer[Span], out: &!VecBuffer[u8]) -> void ! Fail {
+    idx := names.rel_index(p, f, a.rel_name) or {
+        return;
+    };
+    s := names.row(p, p.flow_rels[idx]) or {
+        return;
+    };
+    for i in 0..a.args_len {
+        arg := p.flow_args[a.args_start + i];
+        v := names.variable(p, arg) or {
+            continue;
+        };
+        col := names.column(p, s, a, i) or {
+            continue;
+        };
+        if seen(p, bs, v) {
+            compare(p, out, j, col.name, v)?;
+        } else {
+            cursor.push_item[Span](p, bs, v);
+            gen.name(p, out, v)?;
+            gen.put(out, b" := ")?;
+            member(p, out, j, col.name)?;
+            gen.put(out, b"; ")?;
+        }
+    }
+}
+
+fun equalities(p: &!Parser, rule: FlowRuleDecl, bound: &!VecBuffer[Span], out: &!VecBuffer[u8]) -> void ! Fail {
+    adds := vec.new[FlowBinding]();
+    ranges.bindings(p, rule, bound, &!adds);
+    for i in 0..adds.len {
+        gen.name(p, out, adds[i].name)?;
+        gen.put(out, b" := ")?;
+        gen.expression(p, out, adds[i].span)?;
+        gen.put(out, b"; ")?;
+    }
+}
+
+fun compare(p: &!Parser, out: &!VecBuffer[u8], j: usize, col: Span, value: Span) -> void ! Fail {
+    gen.put(out, b"if __flow.cmp(")?;
+    member(p, out, j, col)?;
+    gen.put(out, b", ")?;
+    gen.expression(p, out, value)?;
+    gen.put(out, b") != 0 { continue; } ")?;
+}
+
+fun tests(p: &!Parser, f: FlowDecl, item: FlowBodyItem, j: usize, out: &!VecBuffer[u8]) -> void ! Fail {
+    a := item.atom;
+    idx := names.rel_index(p, f, a.rel_name) or {
+        return;
+    };
+    s := names.row(p, p.flow_rels[idx]) or {
+        return;
+    };
+    for i in 0..a.args_len {
+        arg := p.flow_args[a.args_start + i];
+        if arg.term_kind == FlowTermKind.Wildcard {
+            continue;
+        }
+        if item.kind == FlowBodyKind.PosAtom {
+            if _v := names.variable(p, arg) {
+                continue;
+            }
+        }
+        col := names.column(p, s, a, i) or {
+            continue;
+        };
+        compare(p, out, j, col.name, arg.span)?;
+    }
+}
+
+fun filters(p: &!Parser, f: FlowDecl, r: FlowRuleDecl, out: &!VecBuffer[u8]) -> void ! Fail {
+    for j in 0..r.body_len {
+        item := p.flow_body[r.body_start + j];
+        if item.kind == FlowBodyKind.Guard {
+            gen.put(out, b"if !(")?;
+            gen.expression(p, out, item.span)?;
+            gen.put(out, b") { continue; } ")?;
+        } else if item.kind == FlowBodyKind.PosAtom {
+            tests(p, f, item, j, out)?;
+        }
+    }
+}
+
+fun anti(p: &!Parser, f: FlowDecl, v: FlowVariant, old: bool, b: &VecBuffer[Span], o: &!VecBuffer[u8]) -> void ! Fail {
+    r := v.rule;
+    for j in 0..r.body_len {
+        item := p.flow_body[r.body_start + j];
+        if item.kind == FlowBodyKind.NegAtom {
+            gen.put(o, b"if __pass { ")?;
+            scan.snapshot(p, f, item.atom, j, b, old, o)?;
+            tests(p, f, item, j, o)?;
+            if v.mode == FlowRuleMode.SignedBoundary && v.pivot == j {
+                gen.put(o, b"__chosen = __flow.cmp(__change.row, __row")?;
+                gen.number(o, j)?;
+                gen.put(o, b") == 0; ")?;
+            }
+            gen.put(o, b"__pass = false; break; } } ")?;
+        }
+    }
+}
+
+fun antijoin(p: &!Parser, f: FlowDecl, v: FlowVariant, b: &VecBuffer[Span], o: &!VecBuffer[u8]) -> void ! Fail {
+    r := v.rule;
+    gen.put(o, b"__pass := true; ")?;
+    if v.mode == FlowRuleMode.SignedBoundary {
+        // Exactly one side of a crossing has any blocker. Only its first
+        // matching row can emit the transition, even with several changed
+        // negated atoms or several matching wildcard witnesses.
+        if v.pivot < r.body_len {
+            gen.put(o, b"__chosen := false; ")?;
+        }
+        anti(p, f, v, true, b, o)?;
+        gen.put(o, b"__before := __pass && !__initial; __pass = true; ")?;
+        anti(p, f, v, false, b, o)?;
+        if v.pivot < r.body_len {
+            gen.put(o, b"if !__chosen { continue; } ")?;
+        }
+        gen.put(o, b"if __pass == __before { continue; } __weight: i64 = 1; if !__pass { __weight = -1; } ")?;
+        return;
+    }
+    old := v.mode is DeleteSeed | DeleteRound;
+    anti(p, f, v, old, b, o)?;
+    gen.put(o, b"if !__pass { continue; } ")?;
+    if v.pivot == r.body_len && (v.mode is AddSeed | DeleteSeed) {
+        anti(p, f, v, !old, b, o)?;
+        gen.put(o, b"if __pass { continue; } ")?;
+    }
+}
+
+// Delta rows bind first. Remaining joins use the longest available prefix,
+// independently of the original atom position used for delta partitioning.
+fun plan(p: &!Parser, f: FlowDecl, o: &!VecBuffer[u8], v: FlowVariant, b: &!VecBuffer[Span]) -> void ! Fail {
+    r := v.rule;
+    done := vec.new[bool]();
+    for i in 0..r.body_len {
+        item := p.flow_body[r.body_start + i];
+        cursor.push_item[bool](p, &!done, i == v.pivot || item.kind != FlowBodyKind.PosAtom);
+    }
+    if p.alloc_failed {
+        return Fail.Failed;
+    }
+    if v.pivot < r.body_len {
+        a := p.flow_body[r.body_start + v.pivot].atom;
+        scan.pivot(p, f, a, v, o)?;
+        if v.mode == FlowRuleMode.SignedBoundary {
+            bind(p, f, a, r.body_len, b, o)?;
+        } else {
+            bind(p, f, a, v.pivot, b, o)?;
+        }
+    }
+    for _i in 0..r.body_len {
+        j := indexes.choose(p, f, r, &done, b) or {
+            break;
+        };
+        done[j] = true;
+        a := p.flow_body[r.body_start + j].atom;
+        scan.snapshot(p, f, a, j, b, scan.prior(v, j), o)?;
+        bind(p, f, a, j, b, o)?;
+    }
+}

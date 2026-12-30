@@ -1,0 +1,319 @@
+// S3 / DigitalOcean Spaces sans-I/O request builders (PutObject, GetObject, HeadObject,
+// DeleteObject, and query-string presigned GET URLs).
+import client "std/http/client"
+import fmt_int "std/fmt/int"
+import mem "std/mem"
+import sigv4 "s3/sigv4"
+import url "std/url"
+import vec "std/vec"
+
+pub type S3Err = sigv4.SigErr;
+
+// Endpoint configuration, e.g. endpoint_host = "nyc3.digitaloceanspaces.com", region = "nyc3".
+pub type Config struct {
+    endpoint_host: &Slice[u8];
+    region: &Slice[u8];
+    bucket: &Slice[u8];
+    access_key: &Slice[u8];
+    secret_key: &Slice[u8];
+}
+
+// Prepared S3 HTTP request. Caller MUST call `defer s3.wipe(&!p)` after sending.
+pub type Prepared struct {
+    method: client.Method;
+    url: VecBuffer[u8];
+    amz_date: [
+        u8;
+        16
+    ];
+    payload_hash: [
+        u8;
+        64
+    ];
+    authorization: VecBuffer[u8];
+    content_type: VecBuffer[u8];
+    acl: VecBuffer[u8];
+    has_content_type: bool;
+    has_acl: bool;
+}
+
+pub fun wipe(p: &!Prepared) {
+    if vec.len[u8](&p.authorization) > 0 {
+        mem.wipe(&!p.authorization[..]);
+    }
+}
+
+// Populates `headers` (up to 5 entries) and returns a `client.Request` borrowing from `p`, `headers`, and `body`.
+pub fun request(
+    p: &Prepared,
+    body: &Slice[u8],
+    headers: &![
+        client.Header;
+        5
+    ]
+) -> client.Request {
+    n: usize = 0;
+    headers[n] = client.Header {
+        name = b"Authorization",
+        value = &p.authorization,
+    };
+    n = n + 1;
+    headers[n] = client.Header {
+        name = b"x-amz-content-sha256",
+        value = p.payload_hash[..],
+    };
+    n = n + 1;
+    headers[n] = client.Header {
+        name = b"x-amz-date",
+        value = p.amz_date[..],
+    };
+    n = n + 1;
+    if p.has_content_type {
+        headers[n] = client.Header {
+            name = b"Content-Type",
+            value = &p.content_type,
+        };
+        n = n + 1;
+    }
+    if p.has_acl {
+        headers[n] = client.Header {
+            name = b"x-amz-acl",
+            value = &p.acl,
+        };
+        n = n + 1;
+    }
+    req := client.request(p.method, &p.url);
+    req.headers = headers[..n];
+    req.body = body;
+    return req;
+}
+
+// Builds a signed `PUT` request for `key` (pass `acl = b"public-read"` or `b""`).
+pub fun put_object(
+    cfg: &Config,
+    key: &Slice[u8],
+    content_type: &Slice[u8],
+    acl: &Slice[u8],
+    body: &Slice[u8],
+    unix_s: usize
+) -> Prepared<out> ! S3Err {
+    payload_hash := sigv4.sha256_hex(body);
+    return build_signed(cfg, client.Method.Put, b"PUT", key, b"", content_type, acl, payload_hash, unix_s)<out>;
+}
+
+pub fun get_object(cfg: &Config, key: &Slice[u8], unix_s: usize) -> Prepared<out> ! S3Err {
+    return build_signed(cfg, client.Method.Get, b"GET", key, b"", b"", b"", empty_hash(), unix_s)<out>;
+}
+
+pub fun head_object(cfg: &Config, key: &Slice[u8], unix_s: usize) -> Prepared<out> ! S3Err {
+    return build_signed(cfg, client.Method.Head, b"HEAD", key, b"", b"", b"", empty_hash(), unix_s)<out>;
+}
+
+pub fun delete_object(cfg: &Config, key: &Slice[u8], unix_s: usize) -> Prepared<out> ! S3Err {
+    return build_signed(cfg, client.Method.Delete, b"DELETE", key, b"", b"", b"", empty_hash(), unix_s)<out>;
+}
+
+// Builds a signed `GET /<bucket>?list-type=2&...` (`ListObjectsV2`) request.
+// Pass empty `prefix` / `continuation_token` or `max_keys == 0` to omit those parameters.
+pub fun list_objects_v2(
+    cfg: &Config,
+    prefix: &Slice[u8],
+    continuation_token: &Slice[u8],
+    max_keys: usize,
+    unix_s: usize
+) -> Prepared<out> ! S3Err {
+    if cfg.endpoint_host.len == 0 || cfg.bucket.len == 0 {
+        return S3Err.InvalidArgument;
+    }
+    with arena scratch {
+        query := vec.new[u8]();
+        build_list_query(&!query, prefix, continuation_token, max_keys)?;
+        return build_signed(cfg, client.Method.Get, b"GET", b"", &query, b"", b"", empty_hash(), unix_s)<out>;
+    }
+}
+
+// Canonical query parameters sorted alphabetically: continuation-token, list-type, max-keys, prefix.
+fun build_list_query(
+    out: &!VecBuffer[u8],
+    prefix: &Slice[u8],
+    continuation_token: &Slice[u8],
+    max_keys: usize
+) -> void ! S3Err {
+    if continuation_token.len > 0 {
+        push_raw(out, b"continuation-token=")?;
+        url.encode(out, continuation_token) or (_e) {
+            return S3Err.OutOfMemory;
+        };
+        push_raw(out, b"&")?;
+    }
+    push_raw(out, b"list-type=2")?;
+    if max_keys > 0 {
+        push_raw(out, b"&max-keys=")?;
+        fmt_int.push_usize(out, max_keys) or (_e) {
+            return S3Err.OutOfMemory;
+        };
+    }
+    if prefix.len > 0 {
+        push_raw(out, b"&prefix=")?;
+        url.encode(out, prefix) or (_e) {
+            return S3Err.OutOfMemory;
+        };
+    }
+}
+
+// Writes a presigned HTTPS `GET` URL for private object `key` into `url_out`.
+pub fun presign_get(
+    cfg: &Config,
+    key: &Slice[u8],
+    expires_in: usize,
+    unix_s: usize,
+    url_out: &!VecBuffer[u8]
+) -> void ! S3Err {
+    if cfg.bucket.len == 0 || key.len == 0 {
+        return S3Err.InvalidArgument;
+    }
+    with arena scratch {
+        raw_path := vec.new[u8]();
+        build_raw_path(&!raw_path, cfg.bucket, key)?;
+        sigv4.presign_get_url(
+            cfg.access_key,
+            cfg.secret_key,
+            cfg.region,
+            cfg.endpoint_host,
+            &raw_path,
+            expires_in,
+            unix_s,
+            url_out
+        )?;
+    }
+}
+
+fun empty_hash() -> [
+    u8;
+    64
+] {
+    return sigv4.sha256_hex(b"");
+}
+
+fun build_raw_path(out: &!VecBuffer[u8], bucket: &Slice[u8], key: &Slice[u8]) -> void ! S3Err {
+    push_raw(out, b"/")?;
+    push_raw(out, bucket)?;
+    if key.len > 0 {
+        push_raw(out, b"/")?;
+        push_raw(out, key)?;
+    }
+}
+
+fun build_request_url(
+    out: &!VecBuffer[u8],
+    endpoint_host: &Slice[u8],
+    canon_uri: &Slice[u8],
+    canonical_query: &Slice[u8]
+) -> void ! S3Err {
+    push_raw(out, b"https://")?;
+    push_raw(out, endpoint_host)?;
+    push_raw(out, canon_uri)?;
+    if canonical_query.len > 0 {
+        push_raw(out, b"?")?;
+        push_raw(out, canonical_query)?;
+    }
+}
+
+fun build_signed(
+    cfg: &Config,
+    method: client.Method,
+    method_str: &Slice[u8],
+    key: &Slice[u8],
+    canonical_query: &Slice[u8],
+    content_type: &Slice[u8],
+    acl: &Slice[u8],
+    payload_hash: [
+        u8;
+        64
+    ],
+    unix_s: usize
+) -> Prepared<out> ! S3Err {
+    if cfg.endpoint_host.len == 0 || cfg.bucket.len == 0 || (key.len == 0 && canonical_query.len == 0) {
+        return S3Err.InvalidArgument;
+    }
+    ts := sigv4.format_timestamps(unix_s)?;
+    req_url := vec.new[u8]()<out>;
+    authorization := vec.new[u8]()<out>;
+    ct_buf := vec.from[u8](content_type)<out> or (_e) {
+        return S3Err.OutOfMemory;
+    };
+    acl_buf := vec.from[u8](acl)<out> or (_e) {
+        return S3Err.OutOfMemory;
+    };
+    with arena scratch {
+        raw_path := vec.new[u8]();
+        build_raw_path(&!raw_path, cfg.bucket, key)?;
+        canon_uri := vec.new[u8]();
+        sigv4.encode_uri_path(&!canon_uri, &raw_path)?;
+        build_request_url(&!req_url, cfg.endpoint_host, &canon_uri, canonical_query)?;
+        // Canonical headers sorted alphabetically: host, [x-amz-acl], x-amz-content-sha256, x-amz-date.
+        canon_hdrs := vec.new[u8]();
+        signed_hdrs := build_canonical_headers(
+            &!canon_hdrs,
+            cfg.endpoint_host,
+            acl,
+            payload_hash[..],
+            ts.amz_date[..]
+        )?;
+        sigv4.sign_authorization(
+            cfg.access_key,
+            cfg.secret_key,
+            cfg.region,
+            method_str,
+            &canon_uri,
+            canonical_query,
+            &canon_hdrs,
+            signed_hdrs,
+            payload_hash[..],
+            &ts,
+            &!authorization
+        )?;
+    }
+    return Prepared {
+        method,
+        url = req_url,
+        amz_date = ts.amz_date,
+        payload_hash,
+        authorization,
+        content_type = ct_buf,
+        acl = acl_buf,
+        has_content_type = content_type.len > 0,
+        has_acl = acl.len > 0,
+    };
+}
+
+fun build_canonical_headers(
+    out: &!VecBuffer[u8],
+    host: &Slice[u8],
+    acl: &Slice[u8],
+    payload_hash: &Slice[u8],
+    amz_date: &Slice[u8]
+) -> &Slice[u8] ! S3Err {
+    push_raw(out, b"host:")?;
+    push_raw(out, host)?;
+    push_raw(out, b"\n")?;
+    signed_hdrs: &Slice[u8] = b"host;x-amz-content-sha256;x-amz-date";
+    if acl.len > 0 {
+        push_raw(out, b"x-amz-acl:")?;
+        push_raw(out, acl)?;
+        push_raw(out, b"\n")?;
+        signed_hdrs = b"host;x-amz-acl;x-amz-content-sha256;x-amz-date";
+    }
+    push_raw(out, b"x-amz-content-sha256:")?;
+    push_raw(out, payload_hash)?;
+    push_raw(out, b"\nx-amz-date:")?;
+    push_raw(out, amz_date)?;
+    push_raw(out, b"\n")?;
+    return signed_hdrs;
+}
+
+fun push_raw(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! S3Err {
+    vec.extend[u8](out, s) or (_e) {
+        return S3Err.OutOfMemory;
+    };
+}

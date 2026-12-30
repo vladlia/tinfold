@@ -1,0 +1,414 @@
+// Constant-time RSASSA-PKCS1-v1_5 signing (RFC 8017 §8.2) using CRT, base blinding,
+// and Bellcore CRT fault checking. Secret key material lives in stable, non-growing
+// storage and is wiped on Drop.
+import _drop "std/drop"
+import bytes "std/bytes"
+import digest "std/crypto/digest"
+import mem "std/mem"
+import modulus "std/crypto/modulus"
+import ct "std/crypto/modulus_ct"
+import num "std/num"
+import pkcs8 "std/crypto/pkcs8"
+import random "std/random"
+import vec "std/vec"
+
+const DIGITS: usize = modulus.MOST_DIGITS;
+
+const MOST_BYTES: usize = 8 * DIGITS;
+
+pub type SignErr error {
+    InvalidKey;
+    BufferTooSmall;
+    RandomFailed;
+    InternalError;
+    OutOfMemory;
+}
+
+// Secret CRT parameters stored in a single non-growing buffer (moved by handle, wiped on Drop).
+type SecretCrt struct {
+    p_mod: modulus.Modulus;
+    q_mod: modulus.Modulus;
+    dp: [
+        u64;
+        DIGITS
+    ];
+    dq: [
+        u64;
+        DIGITS
+    ];
+    qinv_mont: [
+        u64;
+        DIGITS
+    ];
+    one_p: [
+        u64;
+        DIGITS
+    ];
+    one_q: [
+        u64;
+        DIGITS
+    ];
+}
+
+// Linear RSA private key (2,048–4,096 bits). Moves by handle without copying secret limbs;
+// wipes all CRT secrets on Drop.
+pub type PrivateKey<s> struct {
+    priv n: modulus.Modulus;
+    priv e: u64;
+    priv secret: VecBuffer[SecretCrt]<s>;
+}
+
+impl Drop for PrivateKey {
+    fun drop(self: Self) {
+        let PrivateKey{n: _, e: _, secret} = self;
+        s := secret;
+        if vec.len[SecretCrt](&s) > 0 {
+            wipe_crt(&!s[0]);
+        }
+        Drop.drop(s);
+    }
+}
+
+fun wipe_crt(c: &!SecretCrt) {
+    ct.wipe_u64(&!c.p_mod.digits[..]);
+    ct.wipe_u64(&!c.q_mod.digits[..]);
+    ct.wipe_u64(&!c.dp[..]);
+    ct.wipe_u64(&!c.dq[..]);
+    ct.wipe_u64(&!c.qinv_mont[..]);
+    ct.wipe_u64(&!c.one_p[..]);
+    ct.wipe_u64(&!c.one_q[..]);
+}
+
+// Size of signatures produced by `key`, in bytes (e.g. 256 for RSA-2048).
+pub fun signature_len(key: &PrivateKey) -> usize {
+    return key.n.size;
+}
+
+// Builds a validated `PrivateKey` from parsed PKCS#8 `RsaParts`.
+pub fun from_parts(parts: &pkcs8.RsaParts) -> PrivateKey<out> ! SignErr {
+    if parts.n.len < 256 || parts.n.len > MOST_BYTES || parts.n[0] < 0x80 || parts.e.len == 0 || parts.e.len > 4 {
+        return SignErr.InvalidKey;
+    }
+    exp_arr := [u64; 1] { 0 };
+    modulus.read(&!exp_arr[..], parts.e);
+    e := exp_arr[0];
+    if e < 3 || e % 2 == 0 {
+        return SignErr.InvalidKey;
+    }
+    n_mod := modulus.new(parts.n) or {
+        return SignErr.InvalidKey;
+    };
+    crt := build_crt(parts, &n_mod)?;
+    secret := vec.with_cap[SecretCrt](1)<out> or (_err) {
+        wipe_crt(&!crt);
+        return SignErr.OutOfMemory;
+    };
+    vec.push[SecretCrt](&!secret, crt) or (_err) {
+        return SignErr.OutOfMemory;
+    };
+    return PrivateKey {
+        n = n_mod,
+        e,
+        secret,
+    };
+}
+
+fun build_crt(parts: &pkcs8.RsaParts, n_mod: &modulus.Modulus) -> SecretCrt ! SignErr {
+    p_mod := modulus.new_odd(parts.p) or {
+        return SignErr.InvalidKey;
+    };
+    q_mod := modulus.new_odd(parts.q) or {
+        return SignErr.InvalidKey;
+    };
+    if !check_product(modulus.digits(&p_mod), modulus.digits(&q_mod), modulus.digits(n_mod)) {
+        return SignErr.InvalidKey;
+    }
+    if parts.dp.len == 0 || parts.dp.len > p_mod.len * 8 || parts.dq.len == 0 || parts.dq.len > q_mod.len * 8 {
+        return SignErr.InvalidKey;
+    }
+    if parts.qinv.len == 0 || parts.qinv.len > p_mod.len * 8 {
+        return SignErr.InvalidKey;
+    }
+    crt := SecretCrt {
+        p_mod,
+        q_mod,
+        dp = [0; DIGITS],
+        dq = [0; DIGITS],
+        qinv_mont = [0; DIGITS],
+        one_p = [0; DIGITS],
+        one_q = [0; DIGITS],
+    };
+    modulus.read(&!crt.dp[..p_mod.len], parts.dp);
+    modulus.read(&!crt.dq[..q_mod.len], parts.dq);
+    qinv := [u64; _] { 0; DIGITS };
+    modulus.read(&!qinv[..p_mod.len], parts.qinv);
+    if !modulus.is_less(crt.dp[..p_mod.len], modulus.digits(&p_mod)) ||
+        !modulus.is_less(crt.dq[..q_mod.len], modulus.digits(&q_mod)) ||
+        !modulus.is_less(qinv[..p_mod.len], modulus.digits(&p_mod)) {
+        wipe_crt(&!crt);
+        ct.wipe_u64(&!qinv[..]);
+        return SignErr.InvalidKey;
+    }
+    one := [u64; _] { 0; DIGITS };
+    one[0] = 1;
+    ct.enter(&!crt.one_p[..p_mod.len], one[..p_mod.len], &crt.p_mod);
+    ct.enter(&!crt.one_q[..q_mod.len], one[..q_mod.len], &crt.q_mod);
+    ct.enter(&!crt.qinv_mont[..p_mod.len], qinv[..p_mod.len], &crt.p_mod);
+    ct.wipe_u64(&!qinv[..]);
+
+    if !check_qinv(&crt) {
+        wipe_crt(&!crt);
+        return SignErr.InvalidKey;
+    }
+    return crt;
+}
+
+fun check_qinv(crt: &SecretCrt) -> bool {
+    p_len := crt.p_mod.len;
+    q_mod_p := [u64; _] { 0; DIGITS };
+    q_mod_p_mont := [u64; _] { 0; DIGITS };
+    chk := [u64; _] { 0; DIGITS };
+    ct.reduce_wide(&!q_mod_p[..p_len], modulus.digits(&crt.q_mod), &crt.p_mod);
+    ct.enter(&!q_mod_p_mont[..p_len], q_mod_p[..p_len], &crt.p_mod);
+    ct.multiply(&!chk[..p_len], q_mod_p_mont[..p_len], crt.qinv_mont[..p_len], &crt.p_mod);
+    ok := bytes.same[u64](chk[..p_len], crt.one_p[..p_len]);
+    ct.wipe_u64(&!q_mod_p[..]);
+    ct.wipe_u64(&!q_mod_p_mont[..]);
+    ct.wipe_u64(&!chk[..]);
+    return ok;
+}
+
+// Parses a PKCS#8 PEM RSA private key, wiping the intermediate DER buffer on all paths.
+pub fun from_pkcs8_pem(pem: &Slice[u8]) -> PrivateKey<out> ! SignErr {
+    der_buf := [u8; _] { 0; pkcs8.MAX_DER_BYTES };
+    der_len := pkcs8.decode_pem(pem, &!der_buf[..]) or (_e) {
+        mem.wipe(&!der_buf[..]);
+        return SignErr.InvalidKey;
+    };
+    parts := pkcs8.parse_rsa_der(der_buf[..der_len]) or (_e) {
+        mem.wipe(&!der_buf[..der_len]);
+        return SignErr.InvalidKey;
+    };
+    key := from_parts(&parts)<out> or (err) {
+        mem.wipe(&!der_buf[..der_len]);
+        return err;
+    };
+    mem.wipe(&!der_buf[..der_len]);
+    return key;
+}
+
+fun build_pkcs1_em(em: &!Slice[u8], hash: digest.Hash, message: &Slice[u8]) {
+    for i in 0..em.len {
+        em[i] = 0xff;
+    }
+    d := digest.of(hash, message);
+    h := digest.view(&d);
+    kind: u8 = 1;
+    if h.len > 32 {
+        kind = @cast(u8, h.len / 16 - 1);
+    }
+    hsize := @cast(u8, h.len);
+    info := [u8; 20] { 0, 0x30, hsize + 17, 0x30, 13, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, kind, 5, 0, 4, hsize };
+    em[0] = 0;
+    em[1] = 1;
+    at := em.len - h.len;
+    bytes.copy[u8](&!em[at - info.len..at], info[..]);
+    bytes.copy[u8](&!em[at..em.len], h);
+}
+
+fun mul_mod_n(out: &!Slice[u64], a: &Slice[u64], b: &Slice[u64], n: &modulus.Modulus) {
+    len := n.len;
+    am := [u64; _] { 0; DIGITS };
+    bm := [u64; _] { 0; DIGITS };
+    pm := [u64; _] { 0; DIGITS };
+    ct.enter(&!am[..len], a, n);
+    ct.enter(&!bm[..len], b, n);
+    ct.multiply(&!pm[..len], am[..len], bm[..len], n);
+    ct.leave(out, pm[..len], n);
+    ct.wipe_u64(&!am[..len]);
+    ct.wipe_u64(&!bm[..len]);
+    ct.wipe_u64(&!pm[..len]);
+}
+
+// Signs `message` with RSASSA-PKCS1-v1_5 (`RS256`/`RS384`/`RS512`), writing `key.n.size` bytes to `out`.
+pub fun sign_pkcs1(key: &PrivateKey, hash: digest.Hash, message: &Slice[u8], out: &!Slice[u8]) -> usize ! SignErr {
+    sig_len := key.n.size;
+    if out.len < sig_len {
+        return SignErr.BufferTooSmall;
+    }
+    em := [u8; _] { 0; MOST_BYTES };
+    build_pkcs1_em(&!em[..sig_len], hash, message);
+
+    n_len := key.n.len;
+    m := [u64; _] { 0; DIGITS };
+    modulus.read(&!m[..n_len], em[..sig_len]);
+
+    r := [u64; _] { 0; DIGITS };
+    r_inv := [u64; _] { 0; DIGITS };
+    gen_blinding(&!r[..n_len], &!r_inv[..n_len], &key.n)?;
+
+    r_e := [u64; _] { 0; DIGITS };
+    modulus.power(&!r_e[..n_len], r[..n_len], key.e, &key.n);
+    m_blind := [u64; _] { 0; DIGITS };
+    mul_mod_n(&!m_blind[..n_len], m[..n_len], r_e[..n_len], &key.n);
+
+    s_blind := [u64; _] { 0; DIGITS };
+    crt_sign(&!s_blind[..n_len], m_blind[..n_len], &key.secret[0]);
+
+    s := [u64; _] { 0; DIGITS };
+    mul_mod_n(&!s[..n_len], s_blind[..n_len], r_inv[..n_len], &key.n);
+
+    // Bellcore CRT fault check: verify s^e mod n == m.
+    check := [u64; _] { 0; DIGITS };
+    modulus.power(&!check[..n_len], s[..n_len], key.e, &key.n);
+    ok := bytes.same[u64](check[..n_len], m[..n_len]);
+    if ok {
+        modulus.write(&!out[..sig_len], s[..n_len]);
+    } else {
+        mem.wipe(&!out[..sig_len]);
+    }
+
+    ct.wipe_u64(&!r[..n_len]);
+    ct.wipe_u64(&!r_inv[..n_len]);
+    ct.wipe_u64(&!r_e[..n_len]);
+    ct.wipe_u64(&!m_blind[..n_len]);
+    ct.wipe_u64(&!s_blind[..n_len]);
+    ct.wipe_u64(&!s[..n_len]);
+    ct.wipe_u64(&!check[..n_len]);
+    if !ok {
+        return SignErr.InternalError;
+    }
+    return sig_len;
+}
+
+// Constant-time CRT signing: computes `s = m^d mod n` from `(p, q, dp, dq, qinv)`.
+fun crt_sign(out: &!Slice[u64], m: &Slice[u64], crt: &SecretCrt) {
+    p_len := crt.p_mod.len;
+    q_len := crt.q_mod.len;
+
+    mp := [u64; _] { 0; DIGITS };
+    mp_mont := [u64; _] { 0; DIGITS };
+    sp_mont := [u64; _] { 0; DIGITS };
+    sp := [u64; _] { 0; DIGITS };
+    ct.reduce_wide(&!mp[..p_len], m, &crt.p_mod);
+    ct.enter(&!mp_mont[..p_len], mp[..p_len], &crt.p_mod);
+    ct.pow_mont(&!sp_mont[..p_len], mp_mont[..p_len], crt.one_p[..p_len], crt.dp[..p_len], &crt.p_mod);
+    ct.leave(&!sp[..p_len], sp_mont[..p_len], &crt.p_mod);
+
+    mq := [u64; _] { 0; DIGITS };
+    mq_mont := [u64; _] { 0; DIGITS };
+    sq_mont := [u64; _] { 0; DIGITS };
+    sq := [u64; _] { 0; DIGITS };
+    ct.reduce_wide(&!mq[..q_len], m, &crt.q_mod);
+    ct.enter(&!mq_mont[..q_len], mq[..q_len], &crt.q_mod);
+    ct.pow_mont(&!sq_mont[..q_len], mq_mont[..q_len], crt.one_q[..q_len], crt.dq[..q_len], &crt.q_mod);
+    ct.leave(&!sq[..q_len], sq_mont[..q_len], &crt.q_mod);
+
+    // Garner recombination: h = ((sp - (sq mod p)) mod p) * qinv mod p; s = sq + h * q.
+    sq_mod_p := [u64; _] { 0; DIGITS };
+    diff := [u64; _] { 0; DIGITS };
+    diff_mont := [u64; _] { 0; DIGITS };
+    h_mont := [u64; _] { 0; DIGITS };
+    h := [u64; _] { 0; DIGITS };
+    ct.reduce_wide(&!sq_mod_p[..p_len], sq[..q_len], &crt.p_mod);
+    ct.sub(&!diff[..p_len], sp[..p_len], sq_mod_p[..p_len], modulus.digits(&crt.p_mod));
+    ct.enter(&!diff_mont[..p_len], diff[..p_len], &crt.p_mod);
+    ct.multiply(&!h_mont[..p_len], diff_mont[..p_len], crt.qinv_mont[..p_len], &crt.p_mod);
+    ct.leave(&!h[..p_len], h_mont[..p_len], &crt.p_mod);
+
+    // s = sq + h * q (exact schoolbook product, fits in `out.len` limbs since s < n).
+    prod := [u64; _] { 0; 2 * DIGITS };
+    qd := modulus.digits(&crt.q_mod);
+    for i in 0..p_len {
+        above: u64 = 0;
+        for j in 0..q_len {
+            lo := num.wrapping_mul[u64](qd[j], h[i]);
+            hi := num.mul_high[u64](qd[j], h[i]);
+            s1 := ct.adc(lo, prod[i + j], 0);
+            s2 := ct.adc(s1.low, above, 0);
+            prod[i + j] = s2.low;
+            above = num.wrapping_add[u64](num.wrapping_add[u64](hi, s1.high), s2.high);
+        }
+        prod[i + q_len] = above;
+    }
+    carry: u64 = 0;
+    for i in 0..out.len {
+        q_limb: u64 = 0;
+        if i < q_len {
+            q_limb = sq[i];
+        }
+        w := ct.adc(prod[i], q_limb, carry);
+        out[i] = w.low;
+        carry = w.high;
+    }
+
+    ct.wipe_u64(&!mp[..p_len]);
+    ct.wipe_u64(&!mp_mont[..p_len]);
+    ct.wipe_u64(&!sp_mont[..p_len]);
+    ct.wipe_u64(&!sp[..p_len]);
+    ct.wipe_u64(&!mq[..q_len]);
+    ct.wipe_u64(&!mq_mont[..q_len]);
+    ct.wipe_u64(&!sq_mont[..q_len]);
+    ct.wipe_u64(&!sq[..q_len]);
+    ct.wipe_u64(&!sq_mod_p[..p_len]);
+    ct.wipe_u64(&!diff[..p_len]);
+    ct.wipe_u64(&!diff_mont[..p_len]);
+    ct.wipe_u64(&!h_mont[..p_len]);
+    ct.wipe_u64(&!h[..p_len]);
+    ct.wipe_u64(&!prod[..p_len + q_len]);
+}
+
+// Verifies `p * q == n`.
+fun check_product(p: &Slice[u64], q: &Slice[u64], n: &Slice[u64]) -> bool {
+    if p.len + q.len > 2 * DIGITS {
+        return false;
+    }
+    prod := [u64; _] { 0; 2 * DIGITS };
+    for i in 0..p.len {
+        above: u64 = 0;
+        for j in 0..q.len {
+            lo := num.wrapping_mul[u64](q[j], p[i]);
+            hi := num.mul_high[u64](q[j], p[i]);
+            s1 := ct.adc(lo, prod[i + j], 0);
+            s2 := ct.adc(s1.low, above, 0);
+            prod[i + j] = s2.low;
+            above = num.wrapping_add[u64](num.wrapping_add[u64](hi, s1.high), s2.high);
+        }
+        prod[i + q.len] = above;
+    }
+    ok := true;
+    for i in 0..n.len {
+        if prod[i] != n[i] {
+            ok = false;
+        }
+    }
+    for i in n.len..(p.len + q.len) {
+        if prod[i] != 0 {
+            ok = false;
+        }
+    }
+    ct.wipe_u64(&!prod[..p.len + q.len]);
+    return ok;
+}
+
+// Generates a random 256-bit odd blinding factor `r` with `r_inv = r^-1 mod n`.
+fun gen_blinding(r: &!Slice[u64], r_inv: &!Slice[u64], n: &modulus.Modulus) -> void ! SignErr {
+    rand_bytes := [u8; _] { 0; 32 };
+    for _attempt in 0..16 {
+        random.fill(&!rand_bytes[..]) or (_e) {
+            return SignErr.RandomFailed;
+        };
+        rand_bytes[31] = rand_bytes[31] | 1;
+        rand_bytes[0] = rand_bytes[0] | 0x80;
+        for i in 0..r.len {
+            r[i] = 0;
+        }
+        modulus.read(r, rand_bytes[..]);
+        if ct.modinv_odd(r_inv, r, modulus.digits(n)) {
+            mem.wipe(&!rand_bytes[..]);
+            return;
+        }
+    }
+    mem.wipe(&!rand_bytes[..]);
+    return SignErr.RandomFailed;
+}

@@ -1,0 +1,248 @@
+import fragments "tables/tensor_text"
+// Expand only complete contextual headers. Splice checked library calls
+// into the token stream before ordinary parsing and ownership analysis.
+import sequence "syntax/tensor_sequence"
+import batch "syntax/tensor_batch"
+import fusion "syntax/tensor_fusion"
+import loops "syntax/tensor_loops"
+import parse "syntax/tensor_parse"
+import names "tables/tensor"
+import gen "syntax/flow_text"
+import cur "syntax/cursor"
+import lexer "syntax/lexer"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import bytes "std/bytes"
+
+fun product_flags(p: &!Parser, h: TensorHeader, a: &Slice[TensorAccess]) -> ?usize {
+    if h.rank != 2 || h.red == 0 || !parse.word(p, h.red, names.dot()) || a.len < 2 || a.len > 3 {
+        return none;
+    }
+    x := a[a.len - 2];
+    y := a[a.len - 1];
+    if x.first != 0 || x.second != 2 || y.first != 2 || y.second != 1 {
+        return none;
+    }
+    if x.position != h.red + 5 || h.comma != x.position + 6 || y.position != h.comma + 1 || h.close != y.position + 6 {
+        return none;
+    }
+    return epilogue(p, h, a);
+}
+
+fun epilogue(p: &!Parser, h: TensorHeader, a: &Slice[TensorAccess]) -> ?usize {
+    flags: usize = 0;
+    pos := h.body;
+    if parse.word(p, pos, names.maximum()) && pos + 4 <= h.red && p.tokens[pos + 2].kind == TokenKind.Float {
+        zero := p.tokens[pos + 2].span;
+        if !bytes.same[u8](p.source[zero.start..zero.end], b"0.0") || p.tokens[pos + 3].kind != TokenKind.Comma {
+            return none;
+        }
+        flags = 2;
+        pos = pos + 4;
+        if h.end != h.close + 2 || p.tokens[h.close + 1].kind != TokenKind.RParen {
+            return none;
+        }
+    } else if h.end != h.close + 1 {
+        return none;
+    }
+    if a.len == 3 {
+        bias := a[0].position == pos && a[0].first == 1 && a[0].second == 3;
+        if !bias || pos + 5 != h.red || p.tokens[pos + 4].kind != TokenKind.Plus {
+            return none;
+        }
+        pos = pos + 5;
+        flags = flags + 1;
+    }
+    if pos != h.red {
+        return none;
+    }
+    return flags;
+}
+
+pub fun scope(p: &!Parser, h: TensorHeader, out: &!VecBuffer[u8]) -> void ! Fail {
+    if h.scope.end != 0 {
+        gen.put(out, b"<")?;
+        gen.name(p, out, h.scope)?;
+        gen.put(out, b">")?;
+    }
+}
+
+fun emit(p: &!Parser, out: &!VecBuffer[u8], defs: &!VecBuffer[u8]) -> void ! Fail {
+    if fusion.starts(p) {
+        return fusion.emit(p, out, defs);
+    }
+    args := vec.new[TensorAccess]();
+    h := parse.parse(p, &!args)?;
+    flags := product_flags(p, h, &args) or {
+        if h.pack_a.end != 0 {
+            return diag.fail(p.pending, diag.at(DiagCode.TensorSchedule, h.pack_a));
+        }
+        loops.call(p, out, h, &args, h.body)?;
+        scope(p, h, out)?;
+        return loops.definition(p, defs, h, &args, h.body);
+    };
+    return product(p, out, h, &args, flags);
+}
+
+fun packed_side(p: &!Parser, h: TensorHeader, args: &Slice[TensorAccess], name: Span) -> usize ! Fail {
+    if name.end == 0 {
+        return 0;
+    }
+    left := parse.same(p, name, args[args.len - 2].name);
+    right := parse.same(p, name, args[args.len - 1].name);
+    if h.depth == 0 || left == right || (h.dest.end == 0 && !parse.same(p, h.scope, h.scratch)) {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorSchedule, name));
+    }
+    if left {
+        return 1;
+    }
+    return 2;
+}
+
+fun product(p: &!Parser, out: &!VecBuffer[u8], h: TensorHeader, a: &Slice[TensorAccess], flags: usize) -> void ! Fail {
+    mask := packed_side(p, h, a, h.pack_a)? + packed_side(p, h, a, h.pack_b)?;
+    gen.put(out, fragments.panels_prefix())?;
+    if mask != 0 {
+        gen.put(out, fragments.scratch())?;
+    }
+    if h.dest.end == 0 {
+        gen.put(out, fragments.fresh_product())?;
+    } else {
+        gen.put(out, fragments.product())?;
+        gen.tensor_arg(p, out, h.dest, DiagCode.TensorDestination)?;
+        gen.put(out, b",")?;
+    }
+    operands(p, out, a)?;
+    gen.put(out, b",")?;
+    gen.number(out, flags)?;
+    schedule(p, out, h, mask)?;
+}
+
+fun operands(p: &!Parser, out: &!VecBuffer[u8], args: &Slice[TensorAccess]) -> void ! Fail {
+    for i in args.len - 2..args.len {
+        gen.put(out, b"&")?;
+        gen.tensor_arg(p, out, args[i].name, DiagCode.TensorRank)?;
+        gen.put(out, b",")?;
+    }
+    if args.len == 3 {
+        gen.tensor_arg(p, out, args[0].name, DiagCode.TensorRank)?;
+    } else {
+        gen.put(out, b"[]")?;
+    }
+}
+
+fun schedule(p: &!Parser, out: &!VecBuffer[u8], h: TensorHeader, mask: usize) -> void ! Fail {
+    gen.put(out, b",[")?;
+    dimensions(out, h)?;
+    gen.put(out, b",")?;
+    gen.number(out, h.depth)?;
+    gen.put(out, b",")?;
+    gen.number(out, mask)?;
+    gen.put(out, b"])")?;
+    if mask != 0 {
+        gen.put(out, b"<")?;
+        gen.name(p, out, h.scratch)?;
+        gen.put(out, b">")?;
+    } else {
+        scope(p, h, out)?;
+    }
+}
+
+fun splice(p: &!Parser, t: Tables, text: &Slice[u8], before: usize, result: &!VecBuffer[Token]) -> void ! Fail {
+    lexer.lex_at(text[before..text.len], p.source.len + before, result, t, p.pending)?;
+    _eof := vec.pop[Token](result);
+}
+
+pub fun expand(p: &!Parser, t: Tables, generated: &!VecBuffer[u8], result: &!VecBuffer[Token]) -> void ! Fail {
+    return expand_if_needed(p, t, true, generated, result);
+}
+
+fun starts_tensor(p: &!Parser, has_word: bool) -> bool {
+    return has_word && cur.peek_kind(p) == TokenKind.Ident && (parse.starts(p) || fusion.starts(p));
+}
+
+fun starts_pair(p: &!Parser, alias: ?Span) -> bool {
+    if a := alias {
+        return batch.starts(p, a);
+    }
+    return false;
+}
+
+pub fun expand_if_needed(
+    p: &!Parser,
+    t: Tables,
+    has_tensor_word: bool,
+    generated: &!VecBuffer[u8],
+    result: &!VecBuffer[Token]
+) -> void ! Fail {
+    alias := batch.qualifier(p);
+    if !has_tensor_word && alias is None {
+        return;
+    }
+    defs := vec.new[u8]();
+    start: usize = 0;
+    for cur.peek_kind(p) != TokenKind.Eof {
+        pair := starts_pair(p, alias);
+        if !pair && !starts_tensor(p, has_tensor_word) {
+            p.pos = p.pos + 1;
+            continue;
+        }
+        vec.extend[Token](result, p.tokens[start..p.pos]) or (err) {
+            return Fail.Failed;
+        };
+        before := generated.len;
+        gen.mark(p, before, cur.peek(p).span)?;
+        if pair {
+            batch.emit(p, generated)?;
+        } else {
+            statements(p, generated, &!defs)?;
+        }
+        splice(p, t, &generated, before, result)?;
+        start = p.pos;
+    }
+    if start != 0 {
+        vec.extend[Token](result, p.tokens[start..p.pos]) or (err) {
+            return Fail.Failed;
+        };
+        if defs.len > 0 {
+            before := generated.len;
+            vec.extend[u8](generated, &defs) or (err) {
+                return Fail.Failed;
+            };
+            splice(p, t, &generated, before, result)?;
+        }
+        vec.push[Token](result, p.tokens[p.pos]) or (err) {
+            return Fail.Failed;
+        };
+    }
+    p.pos = 0;
+}
+
+fun dimensions(out: &!VecBuffer[u8], h: TensorHeader) -> void ! Fail {
+    gen.number(out, h.lanes)?;
+    gen.put(out, b",")?;
+    gen.number(out, h.rows)?;
+    gen.put(out, b",")?;
+    gen.number(out, h.cols)?;
+}
+
+// Keep original calls as the failure path. Their ordinary type checks,
+// error handlers and every write preceding a later failure stay intact.
+fun statements(p: &!Parser, out: &!VecBuffer[u8], defs: &!VecBuffer[u8]) -> void ! Fail {
+    start := p.pos;
+    count := sequence.attempt(p, out, defs)?;
+    p.pos = start;
+    if count == 0 {
+        return emit(p, out, defs);
+    }
+    for _i in 0..count {
+        emit(p, out, defs)?;
+        if p.tokens[p.pos].kind == TokenKind.Bang {
+            gen.put(out, b"!;")?;
+        } else {
+            gen.put(out, b"?;")?;
+        }
+        p.pos = p.pos + 2;
+    }
+    gen.put(out, b"}")?;
+}

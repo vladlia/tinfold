@@ -1,0 +1,410 @@
+// Captured-reference invalidation checks for closure calls. The body's own
+// summary decides for a closure that is known here, and any exclusive capture
+// counts as invalidated for one that isn't.
+import bitset "std/bitset"
+import diag "diagnostics/diagnostic"
+import facts "borrow/facts"
+import borroweffects "borrow/effects"
+import borrowcontext "borrow/context"
+import loan_types "borrow/loan_types"
+import loans "borrow/loans"
+import _view "borrow/loan_view"
+import reached "borrow/reached"
+import mir "mir"
+import projection "borrow/projection"
+
+// Whether `body` leaves everything that it captured in place. False when that
+// isn't known.
+fun keeps_captures(f: &!BorrowFn, body: usize) -> bool {
+    if !loan_types.is_self_contained(f.summaries.loans, body) {
+        return false;
+    }
+    cur := facts.row_head(f.summaries.invs, body);
+    for cur != 0 {
+        node := facts.row_node(f.summaries.invs, cur);
+        cur = node.next;
+        if facts.inv_param(node.val) == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun view_of(f: &!BorrowFn) -> LoanView {
+    return LoanView {
+        program = f.program,
+        mf = f.function,
+        regs = f.regions.table,
+        sums = f.summaries,
+        pc = 0,
+    };
+}
+
+// Whether what `slot` leads to may itself hold a borrow of local `root`.
+fun holds_borrow_of(f: &!BorrowFn, slot: usize, root: usize) -> bool {
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.is_local(r) && facts.reg_id(r) == root && facts.reg_held(r) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The instruction that alone sets all of `slot`, if one does.
+fun only_maker(f: &!BorrowFn, slot: usize) -> ?MirInst {
+    maker := loan_types.only_maker(f.summaries.loans, slot)?;
+    inst := mir.unpack(f.program.insts[maker]);
+    made := mir.unpack_slot(f.program.slots[f.function.slots_start + slot]);
+    if inst.dst_off != made.offset || inst.dst_width != made.width {
+        return none;
+    }
+    return inst;
+}
+
+// The place in the frame whose address the pointer in `slot` always holds, as the
+// `AddrOf` that made it.
+fun pointed_place(f: &!BorrowFn, slot: usize) -> ?MirInst {
+    cur := slot;
+    for _step in 0..8 {
+        inst := only_maker(f, cur)?;
+        if inst.op == MirOp.AddrOf {
+            return inst;
+        }
+        if inst.op != MirOp.Copy {
+            return none;
+        }
+        cur = borrowcontext.point_slot(f, inst.lhs_off);
+    }
+    return none;
+}
+
+// The temporary slice of a whole buffer that the pointer in `slot` leads to.
+pub fun buffer_view(f: &!BorrowFn, slot: usize) -> ?usize {
+    view := borrowcontext.point_slot(f, pointed_place(f, slot)?.lhs_off);
+    if only_maker(f, view)?.op != MirOp.BufferAsSlice {
+        return none;
+    }
+    return view;
+}
+
+// The field of `owner` that holds all `width` bytes at `place`, or zero.
+fun only_field(owner: MirSlot, place: usize, width: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    start := place - owner.offset;
+    field := projection.outer_field(owner, start);
+    if projection.outer_field(owner, start + width - 1) != field {
+        return 0;
+    }
+    return field;
+}
+
+// The field of local `root` that the pointer in `slot` leads to, itself or
+// through a slice of the buffer in that field. Zero when it isn't one known
+// field, or when the field may hold a borrow of another one.
+fun pointed_field(f: &!BorrowFn, slot: usize, root: usize) -> usize {
+    holder := slot;
+    address := pointed_place(f, slot) or {
+        return 0;
+    };
+    place := address.lhs_off;
+    width := address.rhs_off;
+    if view := buffer_view(f, slot) {
+        slice := only_maker(f, view) or {
+            return 0;
+        };
+        holder = view;
+        place = slice.lhs_off;
+        // A buffer is one field, or all of its local.
+        width = 1;
+    }
+    if borrowcontext.point_slot(f, place) != root || holds_borrow_of(f, holder, root) {
+        return 0;
+    }
+    return only_field(mir.unpack_slot(f.program.slots[f.function.slots_start + root]), place, width);
+}
+
+// The closure object that `slot` is, or the only one that it points to.
+fun only_object(f: &!BorrowFn, view: &!LoanView, slot: usize) -> ?usize {
+    if _literal := loans.literal_at(view, slot) {
+        return slot;
+    }
+    object: ?usize = none;
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        cur = node.next;
+        if reached.is_reached(view, slot, node.val) {
+            continue;
+        }
+        if _other := object {
+            return none;
+        }
+        object = loans.literal_behind(view, node.val)?;
+    }
+    return object;
+}
+
+// The slot that capture `r` of the closure in `slot` was copied from. `r` itself
+// names the place in the closure object.
+pub fun capture_source(f: &!BorrowFn, slot: usize, r: usize) -> ?usize {
+    if !facts.is_local(r) || facts.reg_field(r) == 0 {
+        return none;
+    }
+    view := view_of(f);
+    object := only_object(f, &!view, slot)?;
+    literal := loans.literal_at(&!view, object)?;
+    at := loans.next_capture(&!view, object, facts.reg_field(r), literal)?;
+    source := loans.captured_slot(&!view, at);
+    if source >= f.function.slots_len {
+        return none;
+    }
+    return source;
+}
+
+// Whether the pointers in `a` and `b` lead to different fields of local `root`.
+fun are_apart(f: &!BorrowFn, a: usize, b: usize, root: usize) -> bool {
+    owner := mir.unpack_slot(f.program.slots[f.function.slots_start + root]);
+    return !projection.may_share_field(owner, pointed_field(f, a, root), pointed_field(f, b, root));
+}
+
+// Whether `arg` leads to another field of local `root` than the pointer that a
+// closure copied from slot `captured`.
+pub fun is_apart(f: &!BorrowFn, arg: usize, root: usize, captured: ?usize) -> bool {
+    source := captured or {
+        return false;
+    };
+    return are_apart(f, arg, source, root);
+}
+
+// Whether every closure that `slot` can hold is known here and leaves its
+// captures in place.
+fun is_harmless(f: &!BorrowFn, slot: usize) -> bool {
+    view := view_of(f);
+    known := false;
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        cur = node.next;
+        if reached.is_reached(&!view, slot, node.val) {
+            continue;
+        }
+        body := loans.body_behind(&!view, node.val) or {
+            return false;
+        };
+        if !keeps_captures(f, body) {
+            return false;
+        }
+        known = true;
+    }
+    return known;
+}
+
+type ClosureEffects struct {
+    harmless: bool;
+    operand: usize;
+    arg_limit: usize;
+    base: usize;
+    opt: Invalidated;
+    buf: Invalidated;
+    arg: Invalidated;
+}
+
+fun check_slot_regions(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    mapped: Invalidated,
+    slot: usize,
+    skip_excl: bool,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if slot == mapped.skip {
+        return;
+    }
+    if _param := mapped.param {
+        if slot == mapped.root {
+            return;
+        }
+    }
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if skip_excl && facts.reg_excl(r) != 0 {
+            continue;
+        }
+        if borroweffects.intersects(r, &mapped) && borrowcontext.reaches_origin_pc(
+            f,
+            mapped.root,
+            mapped.param,
+            slot,
+            point.pc
+        )? {
+            d := borrowcontext.invalidation_diag(f, &point, &mapped, slot, text)?;
+            return diag.fail(f.program.pending, d);
+        }
+    }
+}
+
+fun check_live_targets(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    mapped: Invalidated,
+    live: &!Slice[usize],
+    base: usize,
+    candidates: &Slice[usize],
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    for word in 0..candidates.len {
+        bits := live[base + word] & candidates[word];
+        for bits != 0 {
+            bit := bitset.ctz(bits);
+            check_slot_regions(f, point, mapped, word * 64 + bit, false, text)?;
+            bits = bits & (bits - 1);
+        }
+    }
+}
+
+fun check_closure_target(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    ce: &ClosureEffects,
+    r: usize,
+    holder_slot: usize,
+    live: &!Slice[usize],
+    candidates: &Slice[usize],
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    target := facts.with_local_field(facts.without_held(r), 0);
+    if !ce.harmless {
+        if mapped := borroweffects.map_pointer_effect(f, &ce.opt, target) {
+            check_live_targets(f, point, mapped, live, ce.base, candidates, text)?;
+        }
+        if mapped := borroweffects.map_pointer_effect(f, &ce.buf, target) {
+            check_live_targets(f, point, mapped, live, ce.base, candidates, text)?;
+        }
+    }
+    if facts.is_param(r) && facts.reg_held(r) == 0 {
+        return;
+    }
+    mapped := borroweffects.map_pointer_effect(f, &ce.arg, target) or {
+        return;
+    };
+    captured: ?usize = none;
+    resolved := false;
+    for j in 0..ce.arg_limit {
+        arg := borrowcontext.arg_slot(f, point.inst, j);
+        if arg >= f.function.slots_len || facts.row_head(f.regions.table, arg) == 0 {
+            continue;
+        }
+        if j == ce.operand {
+            check_slot_regions(f, point, mapped, holder_slot, true, text)?;
+            continue;
+        }
+        if !resolved {
+            captured = capture_source(f, holder_slot, r);
+            resolved = true;
+        }
+        if !is_apart(f, arg, mapped.root, captured) {
+            check_slot_regions(f, point, mapped, arg, false, text)?;
+        }
+    }
+}
+
+fun check_closure_slot(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    ce: &ClosureEffects,
+    slot: usize,
+    follow_holder: bool,
+    live: &!Slice[usize],
+    candidates: &Slice[usize],
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    has_cl := mir.unpack_slot(f.program.slots[f.function.slots_start + slot]).has_closure;
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if has_cl && facts.reg_excl(r) != 0 {
+            check_closure_target(f, point, ce, r, slot, live, candidates, text)?;
+        } else if follow_holder && facts.is_local(r) && facts.reg_held(r) == 0 && facts.reg_depth(r) == 0 {
+            holder := facts.reg_id(r);
+            if holder < f.function.slots_len && holder != slot {
+                check_closure_slot(f, point, ce, holder, false, live, candidates, text)?;
+            }
+        }
+    }
+}
+
+pub fun check_closure_call(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    operand: usize,
+    root: usize,
+    effect: usize,
+    live: &!Slice[usize],
+    candidates: &Slice[usize],
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    inst := point.inst;
+    result := facts.no_slot();
+    if inst.dst_width > 0 {
+        result = borrowcontext.point_slot(f, inst.dst_off);
+    }
+    opt_reason := facts.indirect_optional(operand);
+    if origin_fn := facts.effect_function(effect) {
+        opt_reason = facts.effect_reason(facts.pack_inv(operand, 0, 0, 0), origin_fn, InvalOp.IndirectOptional);
+    }
+    arg_limit := inst.args_len;
+    if inst.op == MirOp.CallIndirect && arg_limit > 0 {
+        arg_limit = arg_limit - 1;
+    }
+    ce := ClosureEffects {
+        harmless = is_harmless(f, root),
+        operand,
+        arg_limit,
+        base = point.pc * candidates.len,
+        opt = Invalidated {
+            relation = 0,
+            root,
+            param = none,
+            field = 0,
+            depth = 0,
+            exact = false,
+            skip = result,
+            kind = InvalOp.Call,
+            reason = opt_reason,
+        },
+        buf = Invalidated {
+            relation = 0,
+            root,
+            param = none,
+            field = facts.element_field(),
+            depth = 1,
+            exact = false,
+            skip = result,
+            kind = InvalOp.Call,
+            reason = effect,
+        },
+        arg = Invalidated {
+            relation = 0,
+            root,
+            param = none,
+            field = 0,
+            depth = 0,
+            exact = false,
+            skip = result,
+            kind = InvalOp.Call,
+            reason = effect,
+        },
+    };
+    check_closure_slot(f, point, &ce, root, true, live, candidates, text)?;
+}

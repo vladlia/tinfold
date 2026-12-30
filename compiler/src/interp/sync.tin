@@ -1,0 +1,291 @@
+// Channels, locks and atomics of the interpreted program. Another thread runs
+// only between instructions, so each operation is atomic.
+import _mir "mir"
+import _native "driver/native"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _panics "interp/panics"
+import _problem "interp/problem"
+import _thread "interp/thread"
+import heap "interp/heap"
+import machine "interp/machine"
+import mem "interp/memory"
+import problem "interp/problem"
+import num "std/num"
+import threads "interp/threads"
+import vec "std/vec"
+
+// The index of the channel whose handle is `handle`.
+fun channel(x: &Machine, handle: usize) -> ?usize {
+    chans := x.threads.chans;
+    if handle == 0 || handle > chans.len || chans[handle - 1].refs == 0 {
+        return none;
+    }
+    return handle - 1;
+}
+
+fun not_a_channel() -> Problem {
+    return problem.missing(b"not a channel");
+}
+
+// Adds a channel with room for `cap` values. Returns its handle.
+fun add(x: &!Machine, cap: usize, size: usize) -> ?usize {
+    if cap == 0 {
+        cap = 1;
+    }
+    if size > 0 && cap > x.m.heap.limit / size {
+        return none;
+    }
+    c := Chan {
+        refs = 1,
+        values = heap.channel(x.m, cap * size)?,
+        size,
+        cap,
+        head = 0,
+        len = 0,
+        closed = false,
+    };
+    chans := x.threads.chans;
+    if k := vec.pop[usize](x.threads.idle_chans) {
+        chans[k] = c;
+        return k + 1;
+    }
+    vec.push[Chan](chans, c) or (_e) {
+        heap.release(x.m, c.values);
+        return none;
+    };
+    return chans.len;
+}
+
+fun open(x: &!Machine, f: usize, i: MirInst) {
+    dst := f + i.dst_off;
+    mem.zero(x.m, dst, i.dst_width);
+    handle := add(x, mem.load(x.m, f + i.lhs_off, 8), i.args_start) or {
+        mem.store(x.m, dst, 1, 1);
+        h := x.m.heap;
+        h.refused = h.refused + 1;
+        return;
+    };
+    mem.store(x.m, dst + i.imm, 8, handle);
+}
+
+// Makes the optional result none, or the value at `from` and some.
+fun give_none(x: &!Machine, dst: usize, i: MirInst) {
+    mem.zero(x.m, dst, i.dst_width);
+    l := x.p.opt_layouts[i.args_len - 1];
+    mem.store(x.m, dst + l.tag_offset, l.tag_width, l.none_value);
+}
+
+fun give_some(x: &!Machine, dst: usize, i: MirInst, from: usize) {
+    mem.zero(x.m, dst, i.dst_width);
+    if i.imm != 0 {
+        mem.store(x.m, dst, 1, 1);
+    }
+    mem.copy(x.m, dst + i.imm, from, i.args_start);
+}
+
+// Sends a value. A closed channel gives it back.
+fun send(x: &!Machine, k: usize, f: usize, i: MirInst) -> ?Problem {
+    chans := x.threads.chans;
+    c := chans[k];
+    if c.closed {
+        give_some(x, f + i.dst_off, i, f + i.rhs_off);
+        return none;
+    }
+    if c.len == c.cap {
+        return threads.wait_for(x, ThreadStatus.Send(k));
+    }
+    mem.copy(x.m, c.values + (c.head + c.len) % c.cap * c.size, f + i.rhs_off, c.size);
+    c.len = c.len + 1;
+    chans[k] = c;
+    give_none(x, f + i.dst_off, i);
+    return none;
+}
+
+fun receive(x: &!Machine, k: usize, f: usize, i: MirInst) -> ?Problem {
+    chans := x.threads.chans;
+    c := chans[k];
+    if c.len == 0 {
+        if !c.closed {
+            return threads.wait_for(x, ThreadStatus.Receive(k));
+        }
+        give_none(x, f + i.dst_off, i);
+        return none;
+    }
+    give_some(x, f + i.dst_off, i, c.values + c.head * c.size);
+    c.head = (c.head + 1) % c.cap;
+    c.len = c.len - 1;
+    chans[k] = c;
+    return none;
+}
+
+// Frees a channel without handles.
+fun forget(x: &!Machine, k: usize) {
+    heap.release(x.m, x.threads.chans[k].values);
+    // Without memory for the list, only the entry is lost.
+    vec.push[usize](x.threads.idle_chans, k) or (_e) {
+        return;
+    };
+}
+
+// Releases a handle. The last one frees the channel, and panics if values that
+// something has to release are left.
+fun release(x: &!Machine, f: usize, i: MirInst) -> ?Problem {
+    k := channel(x, mem.load(x.m, f + i.lhs_off, 8)) or {
+        return not_a_channel();
+    };
+    chans := x.threads.chans;
+    c := chans[k];
+    panics := i.imm != 0 && c.refs == 1 && c.len > 0;
+    // A panic may have to wait for another report, before anything changes.
+    if panics && threads.must_wait(x) {
+        return threads.wait_for(x, ThreadStatus.Report);
+    }
+    c.refs = c.refs - 1;
+    chans[k] = c;
+    if c.refs == 0 {
+        forget(x, k);
+    }
+    if panics {
+        return problem.panics();
+    }
+    return none;
+}
+
+fun channels(x: &!Machine, f: usize, i: MirInst) -> ?Problem {
+    // Other operations have the address of the handle.
+    k := channel(x, mem.load(x.m, mem.load(x.m, f + i.lhs_off, 8), 8)) or {
+        return not_a_channel();
+    };
+    match i.op {
+        ChanSend -> {
+            return send(x, k, f, i);
+        }
+        ChanRecv -> {
+            return receive(x, k, f, i);
+        }
+        ChanClone -> {
+            chans := x.threads.chans;
+            c := chans[k];
+            c.refs = c.refs + 1;
+            chans[k] = c;
+            mem.store(x.m, f + i.dst_off, 8, k + 1);
+        }
+        _ -> {
+            chans := x.threads.chans;
+            c := chans[k];
+            c.closed = true;
+            chans[k] = c;
+        }
+    }
+    return none;
+}
+
+// A lock starts with a word that is 1 while it is held, and one that is 1 after
+// a panic gave it back.
+fun lock(x: &!Machine, f: usize, i: MirInst) -> ?Problem {
+    p := mem.load(x.m, f + i.lhs_off, 8);
+    if mem.load(x.m, p, 4) != 0 {
+        return threads.wait_for(x, ThreadStatus.Lock(p));
+    }
+    dst := f + i.dst_off;
+    mem.zero(x.m, dst, i.dst_width);
+    if mem.load(x.m, p + 4, 4) != 0 {
+        mem.store(x.m, dst, 1, 1);
+        return none;
+    }
+    mem.store(x.m, p, 4, 1);
+    mem.store(x.m, dst + i.imm, 8, p);
+    return none;
+}
+
+fun locks(x: &!Machine, f: usize, i: MirInst) -> ?Problem {
+    dst := f + i.dst_off;
+    from := f + i.lhs_off;
+    match i.op {
+        MutexLock -> {
+            return lock(x, f, i);
+        }
+        MutexNew -> {
+            mem.zero(x.m, dst, i.dst_width);
+            mem.copy(x.m, dst + i.imm, from, i.args_start);
+        }
+        MutexValue -> {
+            mem.store(x.m, dst, 8, mem.load(x.m, mem.load(x.m, from, 8), 8) + i.imm);
+        }
+        MutexUnlock -> {
+            p := mem.load(x.m, from, 8);
+            if x.panic.in_cleanup || x.panic.panicking {
+                mem.store(x.m, p + 4, 4, 1);
+            }
+            mem.store(x.m, p, 4, 0);
+        }
+        _ -> {
+            mem.copy(x.m, dst, from + i.imm, i.dst_width);
+        }
+    }
+    return none;
+}
+
+fun atomics(x: &!Machine, f: usize, i: MirInst) {
+    p := mem.load(x.m, f + i.lhs_off, 8);
+    dst := f + i.dst_off;
+    if i.op == MirOp.AtomicStore {
+        mem.store(x.m, p, i.imm, mem.load(x.m, f + i.rhs_off, i.imm));
+        return;
+    }
+    if i.op == MirOp.AtomicCas {
+        same := mem.load(x.m, p, i.imm) == mem.load(x.m, f + i.rhs_off, i.imm);
+        done: usize = 0;
+        if same {
+            mem.store(x.m, p, i.imm, mem.load(x.m, f + i.callee, i.imm));
+            done = 1;
+        }
+        mem.store(x.m, dst, 1, done);
+        return;
+    }
+    old := mem.load(x.m, p, i.dst_width);
+    if i.op == MirOp.AtomicSwap {
+        mem.store(x.m, p, i.dst_width, mem.load(x.m, f + i.rhs_off, i.dst_width));
+    } else if i.op == MirOp.AtomicAdd {
+        // A sum above the width loses its upper bits.
+        mem.store(x.m, p, i.dst_width, num.wrapping_add[usize](old, mem.load(x.m, f + i.rhs_off, i.dst_width)));
+    }
+    mem.store(x.m, dst, i.dst_width, old);
+}
+
+fun is_atomic(op: MirOp) -> bool {
+    return op is AtomicLoad | AtomicStore | AtomicSwap | AtomicCas | AtomicAdd;
+}
+
+fun is_lock(op: MirOp) -> bool {
+    return op is MutexNew | MutexLock | MutexValue | MutexUnlock | MutexIntoInner;
+}
+
+fun is_channel(op: MirOp) -> bool {
+    return op is ChanOpen | ChanClone | ChanSend | ChanRecv | ChanClose | ChanRelease;
+}
+
+pub fun is_sync_op(op: MirOp) -> bool {
+    return is_atomic(op) || is_lock(op) || is_channel(op);
+}
+
+// Carries out an operation that `is_sync_op` accepts.
+pub fun step(x: &!Machine, i: MirInst) -> ?Problem {
+    f := machine.frame_address(x);
+    if is_atomic(i.op) {
+        atomics(x, f, i);
+        return none;
+    }
+    if is_lock(i.op) {
+        return locks(x, f, i);
+    }
+    if i.op == MirOp.ChanOpen {
+        open(x, f, i);
+        return none;
+    }
+    if i.op == MirOp.ChanRelease {
+        return release(x, f, i);
+    }
+    return channels(x, f, i);
+}

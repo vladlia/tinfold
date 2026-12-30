@@ -1,0 +1,174 @@
+// Covers built-in `news_cap` bound (`Later` + `Gone` on EOF/stop),
+// lazy-extend then shorten deadline renewal, and finite multi-worker `max_requests` draining.
+import bytes "std/bytes"
+import http "std/http"
+import io "std/io"
+import loop "std/net/loop"
+import net "std/net"
+import thread "std/thread"
+import time "std/time"
+import vec "std/vec"
+
+type SrvArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun run_server(args: SrvArgs) -> bool {
+    let SrvArgs{srv, router} = args;
+    http.serve(srv, router) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun read_ok_close(port: usize) -> bool {
+    conn := net.connect(b"127.0.0.1", port) or (_e) {
+        return false;
+    };
+    defer net.close_stream(conn);
+    net.write_all(&conn, b"GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") or (_e) {
+        return false;
+    };
+    buf := vec.with_cap[u8](512)<heap>!;
+    for true {
+        vec.reserve[u8](&!buf, 256) or (_e) {
+            return false;
+        };
+        n := net.read(&conn, &!buf) or (_e) {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+    }
+    return bytes.starts_with[u8](&buf, b"HTTP/1.1 200 OK") && buf.len >= 2 && buf[buf.len - 2] == b'o' && buf[
+        buf.len - 1
+    ] == b'k';
+}
+
+fun test_release_drain() -> bool {
+    r := http.router_new();
+    http.get(&!r, b"/ok") |_req, res| {
+        http.res_text(res, b"ok")?;
+    }!;
+    limits := [1, 4, 7, 8, 9, 16];
+    for i in 0..limits.len {
+        n := limits[i];
+        cfg := http.default_config();
+        cfg.port = 0;
+        cfg.workers = 4;
+        cfg.connections = 32;
+        cfg.max_requests = n;
+        cfg.max_keepalive_requests = 4;
+        srv := http.bind(cfg)!;
+        port := http.local_port(&srv);
+        s := thread.scope();
+        defer thread.join_all(s);
+        sh := thread.spawn_in(
+            &!s,
+            SrvArgs {
+                srv,
+                router = &r,
+            },
+            run_server
+        )!;
+        all_ok := true;
+        for _c in 0..n {
+            if !read_ok_close(port) {
+                all_ok = false;
+            }
+        }
+        ok := thread.join_scoped(sh) or (_p) {
+            return false;
+        };
+        if !all_ok || !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun wait_conn_expired(l: &!loop.Loop, slot: usize, deadline_ms: usize) -> bool {
+    for time.now().ms < deadline_ms {
+        loop.wait(l) or (_e) {
+            return false;
+        };
+        for true {
+            ev := loop.next(l) or {
+                break;
+            };
+            if ev is Expired(e) {
+                if e.is_conn && e.conn.slot == slot {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fun test_deadline_extend_then_shorten() -> bool {
+    cfg := loop.Config {
+        connections = 8,
+        receive = 256,
+        send = 256,
+    };
+    l := loop.open(cfg)!;
+    defer loop.close(l);
+    sp := loop.socketpair()!;
+    c := loop.adopt(&!l, sp.a_fd, loop.AdoptMode.ReadWrite)!;
+    _b := loop.adopt(&!l, sp.b_fd, loop.AdoptMode.ReadWrite)!;
+    start := time.now().ms;
+    // Original +30 -> lazy extend +5000 -> shorten back to +30 -> must fire well before +1000.
+    loop.set_deadline(&!l, c, start + 30);
+    loop.set_deadline(&!l, c, start + 5000);
+    loop.set_deadline(&!l, c, start + 30);
+    // Repeated identical deadline must remain armed.
+    loop.set_deadline(&!l, c, start + 30);
+    if !wait_conn_expired(&!l, c.slot, start + 1000) {
+        return false;
+    }
+    // Re-arming the same timestamp after expiry must register a live heap entry again.
+    loop.set_deadline(&!l, c, start + 30);
+    return wait_conn_expired(&!l, c.slot, start + 1000);
+}
+
+fun test_builtin_later_eof_news() -> bool {
+    r := http.router_new();
+    http.get(&!r, b"/later") |_req, res| {
+        http.res_later(res, 7);
+    }!;
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.connections = 4;
+    cfg.max_requests = 2;
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    sh := thread.spawn_in(
+        &!s,
+        SrvArgs {
+            srv,
+            router = &r,
+        },
+        run_server
+    )!;
+    for _k in 0..2 {
+        c := net.connect(b"127.0.0.1", port)!;
+        net.write_all(&c, b"GET /later HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")!;
+        net.close_stream(c);
+    }
+    return thread.join_scoped(sh) or (_p) {
+        return false;
+    };
+}
+
+fun main() {
+    if !test_release_drain() || !test_deadline_extend_then_shorten() || !test_builtin_later_eof_news() {
+        return;
+    }
+    _w := io.write_stdout(b"ok\n");
+}

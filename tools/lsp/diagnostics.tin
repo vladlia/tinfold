@@ -1,0 +1,377 @@
+// Two-tier realtime diagnostics publishing for tinfold-lsp.
+// Tier 1: instant syntax diagnostics (recovery parse).
+// Tier 2: debounced semantic, ownership, borrow, and optional lint diagnostics.
+import tests "test_scope"
+import mem "std/mem"
+import trace "diagnostics/trace"
+import _drop "std/drop"
+import fs "std/fs"
+import json "std/json"
+import vec "std/vec"
+import _modmodel "driver/module_model"
+import ide "ide/index"
+import analyze "ide/analyze"
+import pos "pos"
+import rpc "rpc"
+import vfs "vfs"
+
+// Builds a flat `SourceOverlay` snapshot of all currently open VFS documents.
+pub fun build_overlay(store: &vfs.Vfs, out_bytes: &!VecBuffer[u8], out_entries: &!VecBuffer[OverlaySpan],) {
+    overlay_entries(store, out_bytes, out_entries, true);
+}
+
+pub fun overlay_entries(
+    store: &vfs.Vfs,
+    out_bytes: &!VecBuffer[u8],
+    out_entries: &!VecBuffer[OverlaySpan],
+    include_text: bool
+) {
+    n := vec.len[vfs.OpenDoc](&store.docs);
+    for i in 0..n {
+        d := vfs.doc_ref(store, i);
+        if !d.open {
+            continue;
+        }
+        p_start := vec.len[u8](out_bytes);
+        vec.extend[u8](out_bytes, &d.canonical_path) or (_err) {
+            return;
+        };
+        p_end := vec.len[u8](out_bytes);
+        c_start := vec.len[u8](out_bytes);
+        if include_text {
+            vec.extend[u8](out_bytes, &d.text) or (_err) {
+                return;
+            };
+        }
+        c_end := vec.len[u8](out_bytes);
+        entry := OverlaySpan {
+            path = Span {
+                start = p_start,
+                end = p_end,
+            },
+            content = Span {
+                start = c_start,
+                end = c_end,
+            },
+        };
+        vec.push[OverlaySpan](out_entries, entry) or (_err) {
+            return;
+        };
+    }
+}
+
+fun severity_to_lsp(sev: DiagSeverity) -> i64 {
+    match sev {
+        Error -> {
+            return 1;
+        }
+        Warning -> {
+            return 2;
+        }
+        Info -> {
+            return 3;
+        }
+        Hint -> {
+            return 4;
+        }
+    }
+}
+
+fun span_to_lsp_range(text: &Slice[u8], line_starts: &Slice[usize], sp: Span, encoding: pos.PositionEncoding,) -> pos.LspRange {
+    s := sp.start;
+    e := sp.end;
+    if s > text.len {
+        s = text.len;
+    }
+    if e < s {
+        e = s;
+    }
+    if e > text.len {
+        e = text.len;
+    }
+    if e == s && s < text.len {
+        e = s + 1;
+    }
+    return pos.LspRange {
+        start = pos.offset_to_pos(text, line_starts, s, encoding),
+        end = pos.offset_to_pos(text, line_starts, e, encoding),
+    };
+}
+
+fun range_from_disk(path: &Slice[u8], sp: Span, encoding: pos.PositionEncoding) -> pos.LspRange {
+    fallback := pos.LspRange {
+        start = pos.LspPos {
+            line = 0,
+            character = 0,
+        },
+        end = pos.LspPos {
+            line = 0,
+            character = 0,
+        },
+    };
+    with arena fbuf(4096) {
+        disk := fs.read_file(path)<fbuf> or (_err) {
+            return fallback;
+        };
+        ls := vec.new[usize]()<fbuf>;
+        pos.build_line_starts(&disk, &!ls);
+        return span_to_lsp_range(&disk, &ls, sp, encoding);
+    }
+}
+
+fun write_related_info(w: &!JsonWriter, idx: &IdeIndex, d: IdeDiag, doc: &vfs.OpenDoc, store: &vfs.Vfs,) -> void ! JsonErr {
+    has_sec := d.has_sec && d.sec_file_id < ide.files_len(idx);
+    if !has_sec && d.trace.count == 0 {
+        return;
+    }
+    json.field_key(w, b"relatedInformation")?;
+    json.begin_array(w)?;
+    if has_sec {
+        msg := ide.str_of(idx, d.sec_message);
+        if msg.len == 0 {
+            msg = b"related location";
+        }
+        related(w, idx, d.sec_file_id, d.sec_span, msg, doc, store)?;
+    }
+    for i in 0..d.trace.count {
+        sp := d.trace.sites[i];
+        fid := ide.file_for_offset(idx, sp.start);
+        if fid < ide.files_len(idx) {
+            related(w, idx, fid, ide.to_local_span(idx, fid, sp), trace.trace_message(i), doc, store)?;
+        }
+    }
+    json.end_array(w)?;
+}
+
+fun related(
+    w: &!JsonWriter,
+    idx: &IdeIndex,
+    fid: usize,
+    sp: Span,
+    sec_msg: &Slice[u8],
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs
+) -> void ! JsonErr {
+    files: &Slice[IdeFile] = &idx.files;
+    sec_path := ide.str_of(idx, files[fid].path);
+    with arena scratch(2048) {
+        uri_buf := vec.new[u8]()<scratch>;
+        pos.path_to_uri(sec_path, &!uri_buf);
+        rng := pos.LspRange {
+            start = pos.LspPos {
+                line = 0,
+                character = 0,
+            },
+            end = pos.LspPos {
+                line = 0,
+                character = 0,
+            },
+        };
+        if open_idx := vfs.find_by_path(store, sec_path) {
+            od := vfs.doc_ref(store, open_idx);
+            rng = span_to_lsp_range(&od.text, &od.line_starts, sp, store.encoding);
+        } else if fid == 0 {
+            rng = span_to_lsp_range(&doc.text, &doc.line_starts, sp, store.encoding);
+        } else {
+            rng = range_from_disk(sec_path, sp, store.encoding);
+        }
+        json.begin_obj(w)?;
+        json.field_key(w, b"location")?;
+        json.begin_obj(w)?;
+        json.field_str(w, b"uri", &uri_buf)?;
+        json.field_key(w, b"range")?;
+        pos.write_lsp_range(w, rng.start, rng.end)?;
+        json.end_obj(w)?;
+        json.field_str(w, b"message", sec_msg)?;
+        json.end_obj(w)?;
+    }
+}
+
+pub fun write_single_diag(w: &!JsonWriter, idx: &IdeIndex, d: IdeDiag, doc: &vfs.OpenDoc, store: &vfs.Vfs,) -> void ! JsonErr {
+    rng := span_to_lsp_range(&doc.text, &doc.line_starts, d.span, store.encoding);
+    json.begin_obj(w)?;
+    json.field_key(w, b"range")?;
+    pos.write_lsp_range(w, rng.start, rng.end)?;
+    json.field_i64(w, b"severity", severity_to_lsp(d.severity))?;
+    code_s := ide.str_of(idx, d.code_text);
+    if code_s.len > 0 {
+        json.field_str(w, b"code", code_s)?;
+    }
+    json.field_str(w, b"source", b"tinfold")?;
+    json.field_str(w, b"message", ide.str_of(idx, d.message))?;
+    if d.unnecessary {
+        json.field_key(w, b"tags")?;
+        json.begin_array(w)?;
+        // DiagnosticTag.Unnecessary = 1
+        json.write_i64(w, 1)?;
+        json.end_array(w)?;
+    }
+    write_related_info(w, idx, d, doc, store)?;
+    json.end_obj(w)?;
+}
+
+fun already_reported(diags: &Slice[IdeDiag], fid: usize, d: IdeDiag) -> bool {
+    for i in 0..diags.len {
+        prior := diags[i];
+        if prior.file_id == fid && prior.code == d.code && prior.span.start == d.span.start && prior.span.end == d.span.end {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Publishes `textDocument/publishDiagnostics` for `doc` from `idx`.
+fun publish_for_doc(doc: &vfs.OpenDoc, idx: &IdeIndex, store: &vfs.Vfs, view: ?&tests.TestView) {
+    target_fid := ide.find_file_by_path(idx, &doc.canonical_path) or 0;
+    with arena scratch(4096) {
+        buf := vec.new[u8]()<scratch>;
+        w := json.writer(&!buf);
+        json.begin_obj(&!w) or (_err) {
+            return;
+        };
+        json.field_str(&!w, b"uri", &doc.uri) or (_err) {
+            return;
+        };
+        json.field_i64(&!w, b"version", doc.version) or (_err) {
+            return;
+        };
+        json.field_key(&!w, b"diagnostics") or (_err) {
+            return;
+        };
+        json.begin_array(&!w) or (_err) {
+            return;
+        };
+        diags: &Slice[IdeDiag] = &idx.diags;
+        for i in 0..diags.len {
+            d := diags[i];
+            if d.file_id != target_fid {
+                continue;
+            }
+            write_single_diag(&!w, idx, d, doc, store) or (_err) {
+                break;
+            };
+        }
+        if tests_view := view {
+            test_fid := ide.find_file_by_path(&tests_view.index, &doc.canonical_path) or 0;
+            extra: &Slice[IdeDiag] = &tests_view.index.diags;
+            for i in 0..extra.len {
+                d := extra[i];
+                if d.file_id != test_fid || tests.at(tests_view, d.span.start) is None || already_reported(diags, target_fid, d) {
+                    continue;
+                }
+                write_single_diag(&!w, &tests_view.index, d, doc, store) or (_err) {
+                    break;
+                };
+            }
+        }
+        json.end_array(&!w) or (_err) {
+            return;
+        };
+        json.end_obj(&!w) or (_err) {
+            return;
+        };
+        _ok := rpc.send_notification_raw(b"textDocument/publishDiagnostics", &buf);
+    }
+}
+
+// Clears diagnostics for a closed document.
+pub fun clear_for_uri(uri: &Slice[u8]) {
+    with arena scratch(512) {
+        buf := vec.new[u8]()<scratch>;
+        w := json.writer(&!buf);
+        json.begin_obj(&!w) or (_err) {
+            return;
+        };
+        json.field_str(&!w, b"uri", uri) or (_err) {
+            return;
+        };
+        json.field_key(&!w, b"diagnostics") or (_err) {
+            return;
+        };
+        json.begin_array(&!w) or (_err) {
+            return;
+        };
+        json.end_array(&!w) or (_err) {
+            return;
+        };
+        json.end_obj(&!w) or (_err) {
+            return;
+        };
+        _ok := rpc.send_notification_raw(b"textDocument/publishDiagnostics", &buf);
+    }
+}
+
+// Runs Tier-1 instant syntax diagnostics and publishes them.
+pub fun run_tier1(doc: &vfs.OpenDoc, store: &vfs.Vfs, t: Tables) {
+    with arena tier1(16384) {
+        idx := analyze.analyze_syntax_diags(&doc.canonical_path, &doc.text, t)<tier1>;
+        publish_for_doc(doc, &idx, store, none);
+    }
+}
+
+// Runs Tier-2 full semantic/borrow/lint analysis, publishes diagnostics,
+// and returns the heap-owned `IdeIndex` for caching.
+pub fun run_tier2(doc: &vfs.OpenDoc, store: &vfs.Vfs, run_lint: bool, t: Tables, view: &!tests.TestView) -> IdeIndex {
+    depth := AnalysisDepth.Borrows;
+    if run_lint {
+        depth = AnalysisDepth.Lint;
+    }
+    idx := analyzed(doc, store, depth, t);
+    with arena scratch(16384) {
+        masked := vec.new[u8]()<scratch>;
+        tests.prepare(&doc.text, t, view, &!masked);
+        if view.regions.len > 0 {
+            test_idx := analyze_doc(doc, store, AnalysisDepth.Borrows, t, &masked);
+            test_fid := ide.find_file_by_path(&test_idx, &doc.canonical_path) or 0;
+            tests.restore_docs(&doc.text, &view.regions, &!test_idx, test_fid);
+            old := mem.replace[IdeIndex](&!view.index, test_idx);
+            Drop.drop(old);
+        }
+    }
+    publish_for_doc(doc, &idx, store, view);
+    return idx;
+}
+
+// The same analysis without publishing anything.
+pub fun analyzed(doc: &vfs.OpenDoc, store: &vfs.Vfs, depth: AnalysisDepth, t: Tables) -> IdeIndex {
+    return analyze_doc(doc, store, depth, t, &doc.text);
+}
+
+fun analyze_doc(doc: &vfs.OpenDoc, store: &vfs.Vfs, depth: AnalysisDepth, t: Tables, src: &Slice[u8]) -> IdeIndex {
+    with arena scratch(16384) {
+        ov_bytes := vec.new[u8]()<scratch>;
+        ov_entries := vec.new[OverlaySpan]()<scratch>;
+        build_overlay(store, &!ov_bytes, &!ov_entries);
+        overlay := SourceOverlay {
+            bytes = &ov_bytes,
+            entries = &ov_entries,
+        };
+        return analyzed_text(&doc.canonical_path, &doc.source_root, src, &overlay, store, depth, t);
+    }
+}
+
+// Analyses the file at `path` as if it held `text`, and the files of `overlay` theirs.
+pub fun analyzed_text(
+    path: &Slice[u8],
+    source_root: &Slice[u8],
+    text: &Slice[u8],
+    overlay: &SourceOverlay,
+    store: &vfs.Vfs,
+    depth: AnalysisDepth,
+    t: Tables
+) -> IdeIndex {
+    opts := AnalyzeOptions {
+        path,
+        source_root,
+        lib_root = &store.toolchain_lib,
+        home = &store.home,
+        extra_root_bytes = b"",
+        extra_roots = [],
+        named = [],
+        rules = vfs.import_rules(store),
+        overlay,
+        depth,
+        allow_missing_main = true,
+    };
+    return analyze.analyze_semantic(text, opts, t)<heap>;
+}

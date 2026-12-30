@@ -1,0 +1,466 @@
+// The LLVM IR builder state and its text primitives: SSA values, address
+// operands, labels and blocks, and calls into the C runtime
+// (docs/COMPILER.md).
+import _target "tables/target"
+import t "llvm/text"
+import dwarf "llvm/dwarf"
+import mir "mir"
+import _span "span"
+import _tablerows "tables/rows"
+
+// An address operand: a slot's alloca, an SSA value or a null pointer.
+pub type RefKind enum[u8] {
+    Slot = 0;
+    Tmp = 1;
+    Null = 2;
+    // `%ret`, the caller's result slot for a wide result.
+    Ret = 3;
+    // `%tls`, the current thread's `TfTls` state pointer.
+    Tls = 4;
+    // `%a<n>`, an incoming wide parameter pointer aliased directly.
+    Param = 5;
+    // `<n>`, an inline scalar constant argument.
+    Const = 6;
+}
+
+pub type Ref struct {
+    kind: RefKind;
+    n: usize;
+}
+
+// An integer operand: a constant or an SSA value.
+pub type Val struct {
+    is_const: bool;
+    n: usize;
+}
+
+// A branch target: an instruction's block, its trap block, or an inner one.
+pub type LabelKind enum[u8] {
+    Block = 0;
+    Trap = 1;
+    Inner = 2;
+}
+
+pub type Label struct {
+    kind: LabelKind;
+    n: usize;
+}
+
+// Reusable per-function scratch buffers for `llvm/emit.tin`.
+pub type EmitScratch struct {
+    targets: &!Slice[u8];
+    skip: &!Slice[u8];
+    tail_ret: &!Slice[u8];
+    lpad_used: &!Slice[u8];
+    inst_lpad: &!Slice[usize];
+    no_zero: &!Slice[u8];
+}
+
+// Reusable per-function scratch buffers for `llvm/compact.tin`.
+pub type CompactScratch struct {
+    bad: &!Slice[u8];
+    def_kind: &!Slice[u8];
+    def_bb: &!Slice[usize];
+    def_pc: &!Slice[usize];
+}
+
+pub type Gen struct {
+    out: &!VecBuffer[u8];
+    funs: &Slice[MirFun];
+    slots: &Slice[SlotCell];
+    params: &Slice[MirPlace];
+    insts: &Slice[MirCell];
+    call_args: &Slice[MirPlace];
+    builtins: &Slice[BuiltinRow];
+    inst_sites: &Slice[u32];
+    // Checks that were proved and kept, or empty.
+    audited: &Slice[bool];
+    panics: &Slice[PanicRow];
+    opt_layouts: &Slice[MirOptLayout];
+    rodata: &Slice[u8];
+    // `asm` blocks (check/assembly.tin), and the target whose blocks are emitted.
+    asm_text: &Slice[u8];
+    target: Target;
+    rt: &RuntimeSyms;
+    // Operand refs (SSA temps or slot pointers) of the call being emitted.
+    args: &!Slice[Ref];
+    max_depth: &Slice[usize];
+    cannot_panic: &Slice[u8];
+    call_depth: usize;
+    fun_idx: usize;
+    fn_start: usize;
+    fn_len: usize;
+    slots_start: usize;
+    slots_len: usize;
+    ret_width: usize;
+    ret_is_ptr: bool;
+    share_return_epilogue: bool;
+    share_scalar_return: bool;
+    // Runtime instrumentation flags: `--mem-hooks`, memory observation.
+    debugger: bool;
+    source_end: usize;
+    mem_hooks: bool;
+    has_mem_obs: bool;
+    // `--mem-profile=copies`, and the site that the next copy counts for.
+    profile_copies: bool;
+    copy_site: usize;
+    // The next SSA value and inner label, and whether the current block
+    // still needs a terminator.
+    tmp: usize;
+    inner: usize;
+    open: bool;
+    // DWARF 4 debug metadata state and current instruction span.
+    spans: &Slice[Span];
+    fun_names: &Slice[Span];
+    dwarf: DwarfState;
+    has_dbg: bool;
+    in_panic_enter: bool;
+    cur_span: Span;
+    // Active unwind landing pad for the current MIR instruction (`%lp<unwind_pc>`).
+    has_unwind: bool;
+    unwind_pc: usize;
+    has_exc: bool;
+    hidden_defs: bool;
+    avail_extern: bool;
+    param_alias: &!Slice[usize];
+    const_ok: &!Slice[u8];
+    const_val: &!Slice[usize];
+    slot_offs: &!Slice[u32];
+    compact: CompactScratch;
+}
+
+pub fun enter_fun(g: &!Gen, fun_idx: usize) {
+    g.cur_span = g.fun_names[fun_idx];
+    if g.profile_copies {
+        g.copy_site = @cast(usize, g.inst_sites[g.insts.len + fun_idx]);
+    }
+}
+
+pub fun enter_inst(g: &!Gen, at: usize) {
+    g.cur_span = g.spans[at];
+    if g.profile_copies {
+        g.copy_site = @cast(usize, g.inst_sites[at]);
+    }
+}
+
+@inline
+pub fun put(g: &!Gen, text: &Slice[u8]) {
+    t.put(g.out, text);
+}
+
+@inline
+pub fun num(g: &!Gen, n: usize) {
+    t.num(g.out, n);
+}
+
+@inline
+pub fun eol(g: &!Gen) {
+    t.eol(g.out);
+}
+
+@inline
+pub fun ity(g: &!Gen, width: usize) {
+    t.int_type(g.out, width);
+}
+
+@inline
+fun fresh(g: &!Gen) -> usize {
+    n := g.tmp;
+    g.tmp = n + 1;
+    return n;
+}
+
+// `  %v<n> = `, for a new SSA value `n`.
+@inline
+pub fun def(g: &!Gen) -> usize {
+    n := fresh(g);
+    put(g, b"  %v");
+    num(g, n);
+    put(g, b" = ");
+    return n;
+}
+
+@inline
+pub fun put_tmp(g: &!Gen, n: usize) {
+    put(g, b"%v");
+    num(g, n);
+}
+
+@inline
+pub fun put_ref(g: &!Gen, r: Ref) {
+    match r.kind {
+        Slot -> {
+            put(g, b"%s");
+            num(g, r.n);
+        }
+        Tmp -> {
+            put_tmp(g, r.n);
+        }
+        Null -> {
+            put(g, b"null");
+        }
+        Ret -> {
+            put(g, b"%ret");
+        }
+        Tls -> {
+            put(g, b"%tls");
+        }
+        Param -> {
+            put(g, b"%a");
+            num(g, r.n);
+        }
+        Const -> {
+            num(g, r.n);
+        }
+    }
+}
+
+@inline
+pub fun put_val(g: &!Gen, v: Val) {
+    if v.is_const {
+        num(g, v.n);
+    } else {
+        put_tmp(g, v.n);
+    }
+}
+
+@inline
+pub fun k(n: usize) -> Val {
+    return Val {
+        is_const = true,
+        n,
+    };
+}
+
+@inline
+pub fun v(n: usize) -> Val {
+    return Val {
+        is_const = false,
+        n,
+    };
+}
+
+@inline
+pub fun tmp_ref(n: usize) -> Ref {
+    return Ref {
+        kind = RefKind.Tmp,
+        n,
+    };
+}
+
+@inline
+pub fun null_ref() -> Ref {
+    return Ref {
+        kind = RefKind.Null,
+        n = 0,
+    };
+}
+
+@inline
+pub fun slot_ref(n: usize) -> Ref {
+    return Ref {
+        kind = RefKind.Slot,
+        n,
+    };
+}
+
+@inline
+pub fun tls_ref() -> Ref {
+    return Ref {
+        kind = RefKind.Tls,
+        n = 0,
+    };
+}
+
+// Integer width of a MIR scalar access: 1 and 2 bytes are themselves, and
+// every other width is a 64-bit word, as in the reference VM.
+@inline
+pub fun word_width(width: usize) -> usize {
+    if t.is_scalar(width) {
+        return width;
+    }
+    return 8;
+}
+
+// Labels and blocks.
+fun put_label(g: &!Gen, l: Label) {
+    match l.kind {
+        Block -> {
+            put(g, b"%b");
+        }
+        Trap -> {
+            put(g, b"%t");
+        }
+        Inner -> {
+            put(g, b"%l");
+        }
+    }
+    num(g, l.n);
+}
+
+pub fun block(pc: usize) -> Label {
+    return Label {
+        kind = LabelKind.Block,
+        n = pc,
+    };
+}
+
+pub fun trap_label(at: usize) -> Label {
+    return Label {
+        kind = LabelKind.Trap,
+        n = at,
+    };
+}
+
+pub fun new_inner(g: &!Gen) -> Label {
+    n := g.inner;
+    g.inner = n + 1;
+    return Label {
+        kind = LabelKind.Inner,
+        n,
+    };
+}
+
+pub fun br(g: &!Gen, l: Label) {
+    put(g, b"  br label ");
+    put_label(g, l);
+    eol(g);
+    g.open = false;
+}
+
+// Starts block `l`, falling into it from an open block.
+pub fun start(g: &!Gen, l: Label) {
+    if g.open {
+        br(g, l);
+    }
+    match l.kind {
+        Block -> {
+            put(g, b"b");
+        }
+        Trap -> {
+            put(g, b"t");
+        }
+        Inner -> {
+            put(g, b"l");
+        }
+    }
+    num(g, l.n);
+    put(g, b":");
+    eol(g);
+    g.open = true;
+}
+
+// `br i1 %c, yes, no`, marked unlikely when `cold`.
+pub fun br_if(g: &!Gen, cond: usize, yes: Label, no: Label, cold: bool) {
+    put(g, b"  br i1 ");
+    put_tmp(g, cond);
+    put(g, b", label ");
+    put_label(g, yes);
+    put(g, b", label ");
+    put_label(g, no);
+    if cold {
+        put(g, b", !prof !0");
+    }
+    eol(g);
+    g.open = false;
+}
+
+// Branches to the trap block of `at` when `cond` holds.
+pub fun trap_if(g: &!Gen, cond: usize, at: usize) {
+    next := new_inner(g);
+    br_if(g, cond, trap_label(at), next, true);
+    start(g, next);
+}
+
+// `call <ret> @<name>(` (or `invoke <ret> @<name>(` when `g.has_unwind`).
+pub fun call_rt(g: &!Gen, ret: ?&Slice[u8], name: &Slice[u8]) -> usize {
+    n: usize = 0;
+    if ty := ret {
+        n = def(g);
+        if g.has_unwind {
+            put(g, b"invoke ");
+        } else {
+            put(g, b"call ");
+        }
+        put(g, ty);
+    } else {
+        if g.has_unwind {
+            put(g, b"  invoke void");
+        } else {
+            put(g, b"  call void");
+        }
+    }
+    put(g, b" @");
+    put(g, name);
+    put(g, b"(");
+    return n;
+}
+
+// `notail call <ret> @<name>(` (or `invoke` when `g.has_unwind`).
+pub fun call_rt_notail(g: &!Gen, ret: ?&Slice[u8], name: &Slice[u8]) -> usize {
+    if g.has_unwind {
+        return call_rt(g, ret, name);
+    }
+    n: usize = 0;
+    if ty := ret {
+        n = def(g);
+        put(g, b"notail call ");
+        put(g, ty);
+    } else {
+        put(g, b"  notail call void");
+    }
+    put(g, b" @");
+    put(g, name);
+    put(g, b"(");
+    return n;
+}
+
+pub fun arg_i64(g: &!Gen, value: Val, more: bool) {
+    put(g, b"i64 ");
+    put_val(g, value);
+    if more {
+        put(g, b", ");
+    }
+}
+
+pub fun arg_ptr(g: &!Gen, p: Ref, more: bool) {
+    put(g, b"ptr ");
+    put_ref(g, p);
+    if more {
+        put(g, b", ");
+    }
+}
+
+@inline
+pub fun put_sp(g: &!Gen) {
+    dwarf.put_sp(g.out, &g.dwarf, g.fun_idx);
+}
+
+@inline
+pub fun put_dbg(g: &!Gen) {
+    if g.has_dbg {
+        dwarf.put_dbg(g.out, &!g.dwarf, g.fun_idx, g.cur_span);
+    }
+}
+
+pub fun finish_invoke(g: &!Gen) {
+    cont := new_inner(g);
+    put(g, b" to label ");
+    put_label(g, cont);
+    put(g, b" unwind label %lp");
+    num(g, g.unwind_pc);
+    put_dbg(g);
+    eol(g);
+    g.open = false;
+    start(g, cont);
+}
+
+pub fun end_call(g: &!Gen) {
+    put(g, b")");
+    if g.has_unwind {
+        finish_invoke(g);
+        return;
+    }
+    put_dbg(g);
+    eol(g);
+}

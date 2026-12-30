@@ -1,0 +1,149 @@
+import r "ml/tensor/resident"
+import simd "std/simd"
+import host "ml/tensor/delta"
+import delta "ml/tensor/delta_resident"
+import vec "std/vec"
+import cfg "ml/tensor/config"
+import t "ml/tensor"
+
+const C: usize = 512;
+const V: usize = 256;
+const M: usize = 32768;
+const H: usize = 1536;
+
+// The second slot belongs to this layer. Oversized input and output
+// buffers must not extend the active prefix past the requested rows.
+fun run(first: usize, rows: usize, gpu: bool, memory: &!Slice[f32], history: &!Slice[f32], output: &!Slice[f32]) {
+    qkv := vec.alloc[f32]((rows+1)*C)!;
+    z := vec.alloc[f32]((rows+1)*V)!;
+    a := vec.alloc[f32]((rows+1)*2)!;
+    conv := vec.alloc[f32](C*4)!;
+    gain := vec.alloc[f32](128)!;
+    for i in 0..rows {
+        for j in 0..C {
+            qkv[i*C+j] = @cast(f32, first+i+1) + @cast(f32, j % 7);
+        }
+    }
+    for i in 0..z.len { z[i] = 1.0; }
+    for i in 0..gain.len { gain[i] = 1.0; }
+    for i in 0..conv.len { conv[i] = @cast(f32, i%4+1) * 0.125; }
+    if !gpu {
+        host.scan(rows,&!qkv,&z,&a,&a,&conv,&gain,[0.0,0.0],[0.0,0.0],memory,history,1,output,first == 0)!;
+        return;
+    }
+    delta.prefill(rows,&qkv,&z,&a,&a,&conv,&gain,[0.0,0.0],[0.0,0.0],memory,history,1,output,first == 0)!;
+}
+
+fun check() {
+    full := vec.alloc[f32](6*V)!;
+    state := vec.alloc[f32](2*M)!;
+    history := vec.alloc[f32](2*H)!;
+    expected := vec.alloc[f32](2*M)!;
+    saved := vec.alloc[f32](2*H)!;
+    state[M] = 1.0;
+    history[H] = 1.0;
+    run(0,6,false,&!expected,&!saved,&!full);
+    cfg.configure([t.Backend.Auto],[],t.Backend.Gpu,cfg.Trace.Off) or (err) { return; };
+    reference := vec.alloc[f32](6*V)!;
+    run(0,6,true,&!state,&!history,&!reference);
+    for i in 0..reference.len {
+        diff := reference[i] - full[i];
+        if !(diff < 0.0001 && diff > -0.0001) { @panic("delta host mismatch"); }
+    }
+    run(0,6,true,&!expected,&!saved,&!full);
+    chunks(&full,&!state,&!history,&expected,&saved);
+    repeat();
+}
+
+fun chunks(full: &Slice[f32], state: &!Slice[f32], history: &!Slice[f32], expected: &Slice[f32], saved: &Slice[f32]) {
+    part := vec.alloc[f32](4*V)!;
+    start: usize = 0;
+    for rows in 1..4 {
+        part[rows*V] = 42.0;
+        run(start,rows,true,state,history,&!part);
+        if part[rows*V] != 42.0 { @panic("delta wrote inactive row"); }
+        for i in 0..rows*V {
+            if part[i] != full[start*V+i] || !(part[i] > 0.0) { @panic("delta chunk result"); }
+        }
+        start = start + rows;
+        if history[H+2] != @cast(f32,start) { @panic("delta convolution suffix"); }
+    }
+    for i in 0..M {
+        if state[i] != 0.0 || state[M+i] != expected[M+i] { @panic("delta state"); }
+    }
+    for i in 0..H {
+        if history[i] != 0.0 || history[H+i] != saved[H+i] { @panic("delta history"); }
+    }
+}
+
+fun main() {
+    cfg.configure([t.Backend.Auto],[t.Backend.Gpu],t.Backend.Auto,cfg.Trace.Off)!;
+    if delta.prefill_rows(1024,1,2) != 0 { @panic("delta GPU mask"); }
+    cfg.reset();
+    cfg.batching(false);
+    if delta.prefill_rows(1024,1,2) != 0 { @panic("delta batching disabled"); }
+    cfg.batching(true);
+    old := cfg.budget();
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = 0, resident = old.resident })!;
+    if delta.prefill_rows(1024,1,2) != 0 { @panic("delta staging limit"); }
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = old.staging, resident = 0 })!;
+    if delta.prefill_rows(1024,1,2) != 0 { @panic("delta resident limit"); }
+    cfg.set_budget(old)!;
+    before := cfg.usage().resident;
+    check();
+    if cfg.usage().resident != before { @panic("retained delta snapshot"); }
+}
+
+fun ones(rows: usize, cols: usize) -> r.Matrix {
+    data := vec.alloc[f32](rows * cols)!;
+    for i in 0..data.len { data[i] = 1.0; }
+    return r.upload(&data,rows,cols)!;
+}
+
+fun unchanged(m: &r.Matrix, expected: &Slice[f32]) {
+    got := vec.alloc[f32](expected.len)!;
+    r.download(m,&!got)!;
+    for i in 0..got.len {
+        if got[i] != expected[i] { @panic("declined delta changed destination"); }
+    }
+}
+
+fun repeat() {
+    x := ones(1,C);
+    z := ones(1,V);
+    a := r.zeros(1,2)!;
+    conv := ones(C,4);
+    gain := ones(1,128);
+    mem := r.zeros(V,128)!;
+    history := r.zeros(C,3)!;
+    out := r.zeros(1,V)!;
+    delta.resident(&x,&z,&a,&a,&conv,&gain,&a,&a,&!mem,&!history,&!out)!;
+    delta.resident(&x,&z,&a,&a,&conv,&gain,&a,&a,&!mem,&!history,&!out)!;
+    state := vec.alloc[f32](M)!;
+    saved := vec.alloc[f32](H)!;
+    result := vec.alloc[f32](V)!;
+    r.download(&mem,&!state)!;
+    r.download(&history,&!saved)!;
+    r.download(&out,&!result)!;
+    verify_history(&saved);
+    if !(state[0] > 0.0 && result[0] > 0.0) { @panic("missing delta result"); }
+    invalid := bad_gate();
+    delta.resident(&x,&invalid,&a,&a,&conv,&gain,&a,&a,&!mem,&!history,&!out) or (err) {
+        if err != t.TensorErr.BackendUnavailable { @panic("unexpected delta failure"); }
+        unchanged(&mem,&state);
+        unchanged(&history,&saved);
+        unchanged(&out,&result);
+        return;
+    };
+    @panic("accepted invalid delta gate");
+}
+
+fun bad_gate() -> r.Matrix {
+    bad := vec.alloc[f32](V)!;
+    bad[0] = simd.to_array(simd.from_bits([0x7fc00000,0,0,0]))[0];
+    return r.upload(&bad,1,V)!;
+}
+
+fun verify_history(saved: &Slice[f32]) {
+    if saved[0] != 0.0 || saved[1] != 1.0 || saved[2] != 1.0 { @panic("delta lost history"); }
+}

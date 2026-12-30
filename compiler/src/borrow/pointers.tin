@@ -1,0 +1,184 @@
+// The pointer a store writes through and where it can lead.
+import facts "borrow/facts"
+import mir "mir"
+
+// The pointer an instruction writes existing bytes through. Appending to a
+// buffer leaves the bytes of its views alone.
+pub fun written_pointer(inst: MirInst) -> ?usize {
+    if inst.op == MirOp.StorePtr {
+        if inst.args_len == mir.reserve_like_flag() {
+            return none;
+        }
+        return inst.dst_off;
+    }
+    if inst.op == MirOp.SliceStore || (inst.op == MirOp.Sys && inst.imm == 1) {
+        return inst.lhs_off;
+    }
+    return none;
+}
+
+// Whether a store can go through a borrow that was loaded from storage: the
+// value stored is not itself a borrow, and the pointer is not a local's address.
+pub fun stores_through(program: &!BorrowProgram, mf: MirFun, inst: MirInst) -> bool {
+    value := facts.slot_of(program.slots, mf, inst.lhs_off);
+    if inst.op == MirOp.SliceStore {
+        value = facts.slot_of(program.slots, mf, inst.callee);
+    }
+    if value < mf.slots_len && mir.unpack_slot(program.slots[mf.slots_start + value]).has_borrow {
+        return inst.op == MirOp.Sys;
+    }
+    return inst.op != MirOp.StorePtr || !is_address(program, mf, inst.dst_off);
+}
+
+// Whether every definition of the pointer at `offset` starts at the address of
+// a local. One that was loaded or indexed may lead to other storage.
+fun is_address(program: &!BorrowProgram, mf: MirFun, offset: usize) -> bool {
+    at := offset;
+    for _step in 0..mf.insts_len {
+        source := pointer_source(program, mf, at) or {
+            return false;
+        };
+        if source.op == MirOp.AddrOf {
+            return true;
+        }
+        at = source.lhs_off;
+    }
+    return false;
+}
+
+// The instruction that takes the address in the pointer at `offset`, when the
+// pointer is only ever a copy of that one address of a local.
+pub fun local_address(program: &!BorrowProgram, mf: MirFun, offset: usize) -> ?MirInst {
+    at := offset;
+    for _step in 0..mf.insts_len {
+        source := pointer_source(program, mf, at) or {
+            return none;
+        };
+        if source.op == MirOp.AddrOf {
+            return source;
+        }
+        if source.op != MirOp.Copy {
+            return none;
+        }
+        at = source.lhs_off;
+    }
+    return none;
+}
+
+// The address behind the slice in slot `index`, when the slot only ever views one
+// whole array: a constant, that address and a constant length.
+pub fun array_address(program: &!BorrowProgram, mf: MirFun, index: usize) -> ?MirInst {
+    slot := mir.unpack_slot(program.slots[mf.slots_start + index]);
+    if slot.width != mir.slice_width() {
+        return none;
+    }
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(program.insts[mf.insts_start + pc]);
+        if inst.dst_width == 0 || inst.op == MirOp.StorePtr || facts.slot_of(program.slots, mf, inst.dst_off) != index {
+            continue;
+        }
+        is_address := inst.dst_off == slot.offset + mir.slice_addr_offset() && inst.dst_width == 8;
+        if !is_address && inst.op != MirOp.StoreConst {
+            return none;
+        }
+    }
+    return local_address(program, mf, slot.offset + mir.slice_addr_offset());
+}
+
+// The one instruction that sets the pointer at `offset`, if it takes or moves
+// an address.
+fun pointer_source(program: &!BorrowProgram, mf: MirFun, offset: usize) -> ?MirInst {
+    source := only_def(program, mf, offset) or {
+        return none;
+    };
+    if source.op is AddrOf | Copy | PtrOffset {
+        return source;
+    }
+    return none;
+}
+
+// The one instruction that sets the value at `offset`.
+fun only_def(program: &!BorrowProgram, mf: MirFun, offset: usize) -> ?MirInst {
+    found: ?MirInst = none;
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(program.insts[mf.insts_start + pc]);
+        if inst.dst_width == 0 || inst.dst_off != offset || inst.op == MirOp.StorePtr {
+            continue;
+        }
+        if _other := found {
+            return none;
+        }
+        found = inst;
+    }
+    return found;
+}
+
+// The address of the array that the pointer at `offset` stays inside, when it is
+// an element of that array or a field of one.
+pub fun element_array(program: &!BorrowProgram, mf: MirFun, offset: usize) -> ?MirInst {
+    at := offset;
+    for _step in 0..mf.insts_len {
+        source := only_def(program, mf, at) or {
+            return none;
+        };
+        if source.op == MirOp.SliceElemAddr {
+            view := facts.slot_of(program.slots, mf, source.lhs_off);
+            if view >= mf.slots_len {
+                return none;
+            }
+            return array_address(program, mf, view);
+        }
+        if !(source.op is Copy | PtrOffset) {
+            return none;
+        }
+        at = source.lhs_off;
+    }
+    return none;
+}
+
+// The parameter pointer that the pointer at `offset` starts from, and how far past
+// it the pointer is. None when either can vary.
+pub fun param_place(program: &!BorrowProgram, mf: MirFun, offset: usize) -> ?Span {
+    at := offset;
+    moved: usize = 0;
+    for _step in 0..mf.insts_len {
+        if is_param_offset(program, mf, at) {
+            return Span {
+                start = at,
+                end = moved,
+            };
+        }
+        source := pointer_source(program, mf, at) or {
+            return none;
+        };
+        if source.op == MirOp.AddrOf {
+            return none;
+        }
+        if source.op == MirOp.PtrOffset {
+            moved = moved + source.imm;
+        }
+        at = source.lhs_off;
+    }
+    return none;
+}
+
+// Whether `offset` is a parameter that the function never assigns.
+fun is_param_offset(program: &!BorrowProgram, mf: MirFun, offset: usize) -> bool {
+    found := false;
+    for i in 0..mf.params_len {
+        param := program.params[mf.params_start + i];
+        if param.width != 0 && param.offset == offset {
+            found = true;
+        }
+    }
+    if !found {
+        return false;
+    }
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(program.insts[mf.insts_start + pc]);
+        if inst.dst_width != 0 && inst.dst_off == offset && inst.op != MirOp.StorePtr {
+            return false;
+        }
+    }
+    return true;
+}

@@ -1,0 +1,389 @@
+// Checks Firebase Authentication's ID tokens with Google's public keys, as Firebase documents
+// at https://firebase.google.com/docs/auth/admin/verify-id-tokens. Nothing here goes on the
+// network: the program fetches the keys and gives them to `read_keys`.
+import _drop "std/drop"
+import base64 "std/base64"
+import bytes "std/bytes"
+import digest "std/crypto/digest"
+import roots "std/crypto/roots"
+import rsa "std/crypto/rsa"
+import x509 "std/crypto/x509"
+import json "std/json"
+import vec "std/vec"
+
+// Why a token isn't accepted.
+pub type TokenErr error {
+    // Not a token, or one without what Firebase always puts in it.
+    Malformed;
+    // For another project, or from another issuer.
+    WrongProject;
+    // The signature doesn't match the key.
+    BadSignature;
+    // Its time is over.
+    Expired;
+    // Issued in the future, or for a sign-in in the future.
+    NotYetValid;
+    // Signed with a key we don't have: the keys may be old.
+    UnknownKey;
+    // No keys have arrived yet.
+    NoKeys;
+    OutOfMemory;
+}
+
+// Why keys can't be read.
+pub type KeysErr error {
+    // Not an object of key names and certificates with RSA keys.
+    Malformed;
+    OutOfMemory;
+}
+
+// Google's keys for one project, each with its name.
+pub type Keys struct {
+    issuer: VecBuffer[u8];
+    names: VecBuffer[u8];
+    entries: VecBuffer[Entry];
+    // When Google said to fetch the keys again, in seconds since 1970.
+    refresh_at: usize;
+}
+
+type Entry struct {
+    start: usize;
+    len: usize;
+    key: rsa.Key;
+}
+
+// Who a token belongs to.
+pub type User struct {
+    // The account's ID, `sub` in the token.
+    id: VecBuffer[u8];
+    // Empty if the account has none.
+    email: VecBuffer[u8];
+    email_verified: bool;
+    // When the token ends, in seconds since 1970.
+    expires: usize;
+}
+
+const ISSUER: &Slice[u8] = b"https://securetoken.google.com/";
+
+// Limits that no real token or key list comes near.
+const MOST_TOKEN: usize = 8192;
+
+const MOST_HEADER: usize = 512;
+
+// A 4,096-bit signature, and room for the group that base64 rounds up to.
+const MOST_SIGNATURE: usize = 515;
+
+const MOST_KEYS: usize = 16;
+
+const MOST_ID: usize = 128;
+
+// How far the clocks of Google and of this computer may differ, in seconds.
+const LEEWAY: usize = 60;
+
+// No keys yet for `project`, the Firebase project's ID.
+pub fun keys(project: &Slice[u8]) -> Keys<out> ! KeysErr {
+    issuer := vec.with_cap[u8](ISSUER.len + project.len) or (err) {
+        return KeysErr.OutOfMemory;
+    };
+    vec.extend[u8](&!issuer, ISSUER) or (err) {
+        return KeysErr.OutOfMemory;
+    };
+    vec.extend[u8](&!issuer, project) or (err) {
+        return KeysErr.OutOfMemory;
+    };
+    return Keys {
+        issuer,
+        names = vec.new[u8]()<out>,
+        entries = vec.new[Entry]()<out>,
+        refresh_at = 0,
+    };
+}
+
+// When to fetch the keys again.
+pub fun refresh_at(keys: &Keys) -> usize {
+    return keys.refresh_at;
+}
+
+// Replaces the keys with those in `text`, Google's answer from
+// `https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com`: an object from each
+// key's name to a certificate. `refresh_at` is when its `Cache-Control` says they end. If
+// `text` can't be read, the old keys stay.
+pub fun read_keys(keys: &!Keys, text: &Slice[u8], refresh_at: usize) -> void ! KeysErr {
+    with arena scratch {
+        doc := json.parse(text) or (err) {
+            if err == JsonErr.AllocFailed {
+                return KeysErr.OutOfMemory;
+            }
+            return KeysErr.Malformed;
+        };
+        top := json.root(&doc);
+        count := json.object_len(&doc, top);
+        if json.kind(&doc, top) != json.JsonKind.Object || count == 0 || count > MOST_KEYS {
+            return KeysErr.Malformed;
+        }
+        found := Found {
+            names = vec.new[u8](),
+            entries = vec.with_cap[Entry](count) or (err) {
+                return KeysErr.OutOfMemory;
+            },
+        };
+        for i in 0..count {
+            add_key(&doc, top, i, &!found)?;
+        }
+        // Room first, so that the old keys stay if memory runs out.
+        make_room[u8](&!keys.names, vec.len[u8](&found.names))?;
+        make_room[Entry](&!keys.entries, vec.len[Entry](&found.entries))?;
+        vec.clear[u8](&!keys.names);
+        vec.clear[Entry](&!keys.entries);
+        vec.extend[u8](&!keys.names, &found.names) or (err) {
+            return KeysErr.OutOfMemory;
+        };
+        vec.extend[Entry](&!keys.entries, &found.entries) or (err) {
+            return KeysErr.OutOfMemory;
+        };
+        keys.refresh_at = refresh_at;
+    }
+}
+
+// Makes `buf` able to hold `len` items without growing.
+fun make_room[T](buf: &!VecBuffer[T], len: usize) -> void ! KeysErr {
+    if len > vec.len[T](buf) {
+        vec.reserve[T](buf, len - vec.len[T](buf)) or (err) {
+            return KeysErr.OutOfMemory;
+        };
+    }
+}
+
+// Keys read so far, before they replace the old ones.
+type Found struct {
+    names: VecBuffer[u8];
+    entries: VecBuffer[Entry];
+}
+
+impl Drop for Found {
+    fun drop(self: Self) {
+        let Found{names, entries} = self;
+        Drop.drop(entries);
+        Drop.drop(names);
+    }
+}
+
+// Adds the key of entry `i` of `top`, a name and a certificate with an RSA key.
+fun add_key(doc: &json.JsonDoc, top: json.JsonVal, i: usize, found: &!Found) -> void ! KeysErr {
+    name := json.object_key(doc, top, i) or {
+        return KeysErr.Malformed;
+    };
+    value := json.object_val(doc, top, i) or {
+        return KeysErr.Malformed;
+    };
+    pem := json.as_str(doc, value) or {
+        return KeysErr.Malformed;
+    };
+    certificates := roots.read(pem) or (err) {
+        if err == RootsErr.OutOfMemory {
+            return KeysErr.OutOfMemory;
+        }
+        return KeysErr.Malformed;
+    };
+    defer Drop.drop(certificates);
+    cert := x509.read(roots.certificate(&certificates, 0)) or {
+        return KeysErr.Malformed;
+    };
+    if roots.count(&certificates) != 1 || cert.key.kind != x509.KeyKind.Rsa || name.len == 0 {
+        return KeysErr.Malformed;
+    }
+    key := rsa.key(cert.key.n, cert.key.e) or {
+        return KeysErr.Malformed;
+    };
+    start := vec.len[u8](&found.names);
+    vec.extend[u8](&!found.names, name) or (err) {
+        return KeysErr.OutOfMemory;
+    };
+    vec.push[Entry](
+        &!found.entries,
+        Entry {
+            start,
+            len = name.len,
+            key,
+        }
+    ) or (err) {
+        return KeysErr.OutOfMemory;
+    };
+}
+
+// The key named `name`.
+fun find<owner>(keys: &<owner>Keys, name: &Slice[u8]) -> ?&<owner>rsa.Key {
+    all: &Slice[u8] = &keys.names;
+    for i in 0..vec.len[Entry](&keys.entries) {
+        e := &keys.entries[i];
+        if bytes.same[u8](all[e.start..e.start + e.len], name) {
+            return &e.key;
+        }
+    }
+    return none;
+}
+
+// Checks `token` at `now`, in seconds since 1970, and says whose it is. The cheapest checks
+// come first, and the signature last.
+pub fun check(keys: &Keys, token: &Slice[u8], now: usize) -> User<out> ! TokenErr {
+    if vec.is_empty[Entry](&keys.entries) {
+        return TokenErr.NoKeys;
+    }
+    if token.len > MOST_TOKEN {
+        return TokenErr.Malformed;
+    }
+    first := bytes.find_byte(token, b'.') or {
+        return TokenErr.Malformed;
+    };
+    second := first + 1 + (
+        bytes.find_byte(token[first + 1..], b'.') or {
+            return TokenErr.Malformed;
+        }
+    );
+    // The work happens in an arena of its own, freed on return, and only the user goes to
+    // the caller's.
+    with arena scratch {
+        key := header_key(keys, token[..first])?;
+        room := vec.alloc[u8](base64.decoded_len(second - first - 1)) or (err) {
+            return TokenErr.OutOfMemory;
+        };
+        len := base64.decode(&!room[..], token[first + 1..second], base64.Alphabet.Url) or {
+            return TokenErr.Malformed;
+        };
+        doc := json.parse(room[..len]) or (err) {
+            return token_err(err);
+        };
+        user := read_claims(keys, &doc, now)<out>?;
+        if !signed(key, token[..second], token[second + 1..]) {
+            Drop.drop(user);
+            return TokenErr.BadSignature;
+        }
+        return user;
+    }
+}
+
+// The key that the header names, if it asks for `RS256`, the only algorithm allowed.
+fun header_key<owner>(keys: &<owner>Keys, text: &Slice[u8]) -> &<owner>rsa.Key ! TokenErr {
+    room := [u8; _] { 0; MOST_HEADER };
+    if base64.decoded_len(text.len) > MOST_HEADER {
+        return TokenErr.Malformed;
+    }
+    len := base64.decode(&!room[..], text, base64.Alphabet.Url) or {
+        return TokenErr.Malformed;
+    };
+    doc := json.parse(room[..len]) or (err) {
+        return token_err(err);
+    };
+    defer Drop.drop(doc);
+    top := json.root(&doc);
+    alg := text_of(&doc, top, b"alg") or {
+        return TokenErr.Malformed;
+    };
+    name := text_of(&doc, top, b"kid") or {
+        return TokenErr.Malformed;
+    };
+    if !bytes.same[u8](alg, b"RS256") {
+        return TokenErr.Malformed;
+    }
+    return find(keys, name) or {
+        return TokenErr.UnknownKey;
+    };
+}
+
+// The project, the times and the account, as Firebase requires them.
+fun read_claims(keys: &Keys, doc: &json.JsonDoc, now: usize) -> User<out> ! TokenErr {
+    top := json.root(doc);
+    issuer := text_of(doc, top, b"iss") or {
+        return TokenErr.Malformed;
+    };
+    audience := text_of(doc, top, b"aud") or {
+        return TokenErr.Malformed;
+    };
+    if !bytes.same[u8](issuer, &keys.issuer) || !bytes.same[u8](audience, keys.issuer[ISSUER.len..]) {
+        return TokenErr.WrongProject;
+    }
+    expires := time_of(doc, top, b"exp")?;
+    if now >= expires + LEEWAY {
+        return TokenErr.Expired;
+    }
+    if time_of(doc, top, b"iat")? > now + LEEWAY || time_of(doc, top, b"auth_time")? > now + LEEWAY {
+        return TokenErr.NotYetValid;
+    }
+    id := text_of(doc, top, b"sub") or {
+        return TokenErr.Malformed;
+    };
+    if id.len == 0 || characters(id) > MOST_ID {
+        return TokenErr.Malformed;
+    }
+    email: &Slice[u8] = b"";
+    if found := text_of(doc, top, b"email") {
+        email = found;
+    }
+    verified := false;
+    if v := json.object_get(doc, top, b"email_verified") {
+        verified = json.as_bool(doc, v) or {
+            return TokenErr.Malformed;
+        };
+    }
+    return User {
+        id = vec.from[u8](id)<out> or (err) {
+            return TokenErr.OutOfMemory;
+        },
+        email = vec.from[u8](email)<out> or (err) {
+            return TokenErr.OutOfMemory;
+        },
+        email_verified = verified,
+        expires,
+    };
+}
+
+// What a JSON error means for a token: memory, or a damaged token.
+fun token_err(err: JsonErr) -> TokenErr {
+    if err == JsonErr.AllocFailed {
+        return TokenErr.OutOfMemory;
+    }
+    return TokenErr.Malformed;
+}
+
+// The characters of `text`, valid UTF-8 as JSON gives it, which Firebase limits in IDs.
+fun characters(text: &Slice[u8]) -> usize {
+    n: usize = 0;
+    for x in text {
+        if x & 0xc0 != 0x80 {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fun text_of<owner>(doc: &<owner>json.JsonDoc, top: json.JsonVal, name: &Slice[u8]) -> ?&<owner>Slice[u8] {
+    return json.as_str(doc, json.object_get(doc, top, name)?);
+}
+
+// A time in whole seconds since 1970.
+fun time_of(doc: &json.JsonDoc, top: json.JsonVal, name: &Slice[u8]) -> usize ! TokenErr {
+    value := json.as_i64(
+        doc,
+        json.object_get(doc, top, name) or {
+            return TokenErr.Malformed;
+        }
+    ) or {
+        return TokenErr.Malformed;
+    };
+    if value < 0 {
+        return TokenErr.Malformed;
+    }
+    return @cast(usize, value);
+}
+
+// Whether `signature`, in base64, is `key`'s RS256 signature of `message`.
+fun signed(key: &rsa.Key, message: &Slice[u8], text: &Slice[u8]) -> bool {
+    room := [u8; _] { 0; MOST_SIGNATURE };
+    if base64.decoded_len(text.len) > MOST_SIGNATURE {
+        return false;
+    }
+    len := base64.decode(&!room[..], text, base64.Alphabet.Url) or {
+        return false;
+    };
+    return rsa.verify_pkcs1(key, digest.Hash.Sha256, message, room[..len]);
+}

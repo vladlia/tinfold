@@ -1,0 +1,716 @@
+// Compile-time storage equality proofs (`proven(src == out)`) and MIR
+// specialization. Borrow checking verifies every truth assignment of a
+// function's `ProvenEq` predicates; after checking succeeds, call sites where
+// an argument's exact arena matches the call's destination are specialized to
+// clones with `ProvenEq` folded to `StoreConst`.
+import textfacts "borrow/summary/text"
+import facts "borrow/facts"
+import loans "borrow/loans"
+import mir "mir"
+import diag "diagnostics/diagnostic"
+import queue "std/queue"
+import returnproof "borrow/returnproof"
+import summary "borrow/summary"
+import vec "std/vec"
+import arenas "arena_sizes"
+import cells "mir/cells"
+
+pub type ConstBool enum[u8] {
+    Unknown = 0;
+    False = 1;
+    True = 2;
+}
+
+pub type CloneEntry struct {
+    orig: usize;
+    mask: usize;
+    fun_idx: usize;
+}
+
+pub type CallRewrite struct {
+    inst_idx: usize;
+    callee: usize;
+}
+
+fun mask_has(mask: usize, bit: usize) -> bool {
+    return bit < 64 && ((mask >> bit) & 1) != 0;
+}
+
+// The instruction that stores `val` where the test `cell` would put its result.
+fun fold_proven(cell: MirCell, val: usize) -> MirCell {
+    return MirCell {
+        op = MirOp.StoreConst,
+        bin_op = BinOp.Add,
+        dst_off = cell.dst_off,
+        dst_width = 1,
+        lhs_off = 0,
+        rhs_off = 0,
+        imm = val,
+        callee = 0,
+        args_start = 0,
+        args_len = 0,
+    };
+}
+
+fun is_proven_op(op: MirOp) -> bool {
+    return op is ProvenEq | ProvenOutlives;
+}
+
+fun proven_bit(inst: MirInst) -> usize {
+    if inst.op == MirOp.ProvenOutlives {
+        return 32 + inst.imm;
+    }
+    return inst.imm;
+}
+
+pub fun has_any(insts: &Slice[MirCell]) -> bool {
+    for i in 0..insts.len {
+        if is_proven_op(insts[i].op) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun proven_params(mf: MirFun, insts: &Slice[MirCell]) -> usize {
+    mask: usize = 0;
+    for pc in 0..mf.insts_len {
+        cell := insts[mf.insts_start + pc];
+        if is_proven_op(cell.op) && cell.imm < 32 {
+            bit := cell.imm;
+            if cell.op == MirOp.ProvenOutlives {
+                bit = 32 + bit;
+            }
+            mask = mask | (1 << bit);
+        }
+    }
+    return mask;
+}
+
+fun writes_slot(inst: MirInst) -> bool {
+    if inst.dst_width == 0 {
+        return false;
+    }
+    return !(inst.op is StorePtr | SliceStore | Jump | BranchFalse | Return);
+}
+
+fun count_slot_writes(
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    writes: &!Slice[usize]
+) {
+    // Parameters carry an implicit write on function entry, so a later
+    // reassignment makes `writes[s] > 1` and prevents flow-insensitive folding.
+    for i in 0..mf.params_len {
+        param := params[mf.params_start + i];
+        if param.width == 0 {
+            continue;
+        }
+        s := facts.slot_of(slots, mf, param.offset);
+        if s < mf.slots_len {
+            writes[s] = writes[s] + 1;
+        }
+    }
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.op == MirOp.AddrOf && inst.imm != 0 {
+            s := facts.slot_of(slots, mf, inst.lhs_off);
+            if s < mf.slots_len {
+                writes[s] = writes[s] + 2;
+            }
+        }
+        if writes_slot(inst) {
+            dst := facts.slot_of(slots, mf, inst.dst_off);
+            if dst < mf.slots_len {
+                writes[dst] = writes[dst] + 1;
+            }
+        }
+    }
+}
+
+fun invert_const(v: ConstBool) -> ConstBool {
+    match v {
+        True -> {
+            return ConstBool.False;
+        }
+        False -> {
+            return ConstBool.True;
+        }
+        Unknown -> {
+            return ConstBool.Unknown;
+        }
+    }
+}
+
+fun eval_bool_inst(slots: &Slice[SlotCell], mf: MirFun, inst: MirInst, mask: usize, known: &!Slice[ConstBool]) -> ConstBool {
+    if is_proven_op(inst.op) {
+        if inst.imm < 32 && mask_has(mask, proven_bit(inst)) {
+            return ConstBool.True;
+        }
+        return ConstBool.False;
+    }
+    if inst.op == MirOp.StoreConst && inst.dst_width == 1 {
+        if inst.imm == 0 {
+            return ConstBool.False;
+        }
+        if inst.imm == 1 {
+            return ConstBool.True;
+        }
+        return ConstBool.Unknown;
+    }
+    if inst.op == MirOp.Not {
+        lhs := facts.slot_of(slots, mf, inst.lhs_off);
+        if lhs < mf.slots_len {
+            return invert_const(known[lhs]);
+        }
+        return ConstBool.Unknown;
+    }
+    if inst.op == MirOp.Copy && inst.dst_width == 1 {
+        lhs := facts.slot_of(slots, mf, inst.lhs_off);
+        if lhs < mf.slots_len {
+            return known[lhs];
+        }
+    }
+    return ConstBool.Unknown;
+}
+
+fun propagate_bools(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    mask: usize,
+    writes: &Slice[usize],
+    const_val: &!Slice[ConstBool]
+) {
+    for true {
+        changed := false;
+        for pc in 0..mf.insts_len {
+            inst := mir.unpack(insts[mf.insts_start + pc]);
+            dst := facts.slot_of(slots, mf, inst.dst_off);
+            if dst >= mf.slots_len || writes[dst] != 1 || const_val[dst] != ConstBool.Unknown {
+                continue;
+            }
+            val := eval_bool_inst(slots, mf, inst, mask, const_val);
+            if val != ConstBool.Unknown {
+                const_val[dst] = val;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+fun enqueue_pc(q: &!Queue[usize], reachable: &!Slice[bool], pc: usize, limit: usize) -> void ! AllocErr {
+    if pc >= limit || reachable[pc] {
+        return;
+    }
+    reachable[pc] = true;
+    queue.push_back[usize](q, pc)?;
+}
+
+pub fun mark_reachable(
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    mask: usize,
+    reachable: &!Slice[bool]
+) -> void ! AllocErr {
+    for i in 0..mf.insts_len {
+        reachable[i] = false;
+    }
+    if mf.insts_len == 0 {
+        return;
+    }
+    writes := vec.alloc[usize](mf.slots_len + 1)?;
+    const_val := vec.alloc[ConstBool](mf.slots_len + 1)?;
+    count_slot_writes(slots, params, mf, insts, &!writes);
+    propagate_bools(slots, mf, insts, mask, &writes, &!const_val);
+    q := queue.with_cap[usize](mf.insts_len + 4, 0)?;
+    enqueue_pc(&!q, reachable, 0, mf.insts_len)?;
+    for !queue.is_empty[usize](&!q) {
+        pc := queue.pop_front[usize](&!q) or {
+            break;
+        };
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.op == MirOp.Return {
+            continue;
+        }
+        if inst.op == MirOp.Jump {
+            enqueue_pc(&!q, reachable, inst.imm, mf.insts_len)?;
+            continue;
+        }
+        if inst.op == MirOp.BranchFalse {
+            lhs := facts.slot_of(slots, mf, inst.lhs_off);
+            v := ConstBool.Unknown;
+            if lhs < mf.slots_len {
+                v = const_val[lhs];
+            }
+            if v != ConstBool.False {
+                enqueue_pc(&!q, reachable, pc + 1, mf.insts_len)?;
+            }
+            if v != ConstBool.True {
+                enqueue_pc(&!q, reachable, inst.imm, mf.insts_len)?;
+            }
+            continue;
+        }
+        enqueue_pc(&!q, reachable, pc + 1, mf.insts_len)?;
+    }
+}
+
+fun arg_matches_dest(
+    mf: MirFun,
+    regions: &!FnRegions,
+    unproven: &Slice[bool],
+    fn_mask: usize,
+    arg_slot: usize,
+    dest_slot: usize
+) -> bool {
+    if arg_slot >= mf.slots_len || dest_slot >= mf.slots_len {
+        return false;
+    }
+    if unproven[arg_slot] {
+        return false;
+    }
+    if facts.row_len(regions.table, arg_slot) != 1 || facts.row_len(regions.table, dest_slot) != 1 {
+        return false;
+    }
+    ar := facts.row_first(regions.table, arg_slot);
+    dr := facts.row_first(regions.table, dest_slot);
+    if facts.reg_held(ar) != 0 {
+        return false;
+    }
+    if facts.reg_depth(ar) == 1 && facts.reg_kind(ar) == facts.reg_kind(dr) && facts.reg_id(ar) == facts.reg_id(dr) {
+        return true;
+    }
+    if mf.storage == ReturnStorage.Out && facts.is_param(dr) && facts.reg_id(dr) == mf.params_len - 1 && facts.is_param(
+        ar
+    ) && facts.reg_depth(ar) == 0 {
+        pid := facts.reg_id(ar);
+        return pid < 32 && mask_has(fn_mask, pid);
+    }
+    return false;
+}
+
+fun region_outlives_dest(slots: &Slice[SlotCell], mf: MirFun, fn_mask: usize, ar: usize, dr: usize) -> bool {
+    ak := facts.reg_kind(ar);
+    if ak is 2 | 3 {
+        return true;
+    }
+    if facts.is_local(dr) {
+        did := facts.reg_id(dr);
+        if did >= mf.slots_len || !mir.unpack_slot(slots[mf.slots_start + did]).is_arena {
+            return false;
+        }
+        if mf.storage == ReturnStorage.Out && facts.is_out_region(mf, ar) {
+            return true;
+        }
+        if facts.is_local(ar) {
+            aid := facts.reg_id(ar);
+            return aid < mf.slots_len && mir.unpack_slot(slots[mf.slots_start + aid]).is_arena && aid <= did;
+        }
+        return false;
+    }
+    if mf.storage == ReturnStorage.Out && facts.is_out_region(mf, dr) {
+        if facts.is_out_region(mf, ar) {
+            return true;
+        }
+        if facts.is_param(ar) && facts.reg_depth(ar) == 0 {
+            pid := facts.reg_id(ar);
+            return pid < 32 && (mask_has(fn_mask, pid) || mask_has(fn_mask, 32 + pid));
+        }
+        return false;
+    }
+    return false;
+}
+
+fun arg_outlives_dest(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    regions: &!FnRegions,
+    fn_mask: usize,
+    arg_slot: usize,
+    dest_slot: usize
+) -> bool {
+    if arg_slot >= mf.slots_len || dest_slot >= mf.slots_len {
+        return false;
+    }
+    if facts.row_len(regions.table, arg_slot) != 1 || facts.row_len(regions.table, dest_slot) != 1 {
+        return false;
+    }
+    ar := facts.row_first(regions.table, arg_slot);
+    dr := facts.row_first(regions.table, dest_slot);
+    return region_outlives_dest(slots, mf, fn_mask, ar, dr);
+}
+
+fun find_clone(clones: &Slice[CloneEntry], orig: usize, mask: usize) -> ?usize {
+    for i in 0..clones.len {
+        if clones[i].orig == orig && clones[i].mask == mask {
+            return clones[i].fun_idx;
+        }
+    }
+    return none;
+}
+
+fun clone_specialized(
+    orig: usize,
+    mask: usize,
+    funs: &!VecBuffer[MirFun],
+    insts: &!VecBuffer[MirCell],
+    spans: &!VecBuffer[Span],
+    fun_names: &!VecBuffer[Span],
+    clones: &!VecBuffer[CloneEntry],
+    fn_masks: &!VecBuffer[usize],
+    fn_origs: &!VecBuffer[usize]
+) -> usize ! AllocErr {
+    if existing := find_clone(&clones, orig, mask) {
+        return existing;
+    }
+    src := funs[orig];
+    effective := mask | facts.scope_assumptions(src);
+    new_start := insts.len;
+    for pc in 0..src.insts_len {
+        cell := insts[src.insts_start + pc];
+        if is_proven_op(cell.op) {
+            inst := mir.unpack(cell);
+            val: usize = 0;
+            if inst.imm < 32 && mask_has(effective, proven_bit(inst)) {
+                val = 1;
+            }
+            cell = fold_proven(cell, val);
+        }
+        vec.push[MirCell](insts, cell)?;
+        vec.push[Span](spans, spans[src.insts_start + pc])?;
+    }
+    clone := src;
+    clone.insts_start = new_start;
+    clone.addr_taken = false;
+    new_idx := funs.len;
+    vec.push[MirFun](funs, clone)?;
+    vec.push[Span](fun_names, fun_names[orig])?;
+    vec.push[usize](fn_masks, mask)?;
+    vec.push[usize](fn_origs, orig)?;
+    vec.push[CloneEntry](
+        clones,
+        CloneEntry {
+            orig,
+            mask,
+            fun_idx = new_idx,
+        }
+    )?;
+    return new_idx;
+}
+
+fun propagate_orig_summaries(program: &!BorrowProgram, sums: &!Summaries, regions: &!FnRegions) {
+    for true {
+        changed := false;
+        for fi in 0..program.funs.len {
+            if summary.propagate_fun(program, fi, sums, regions) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+fun compute_call_mask(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    cmask: usize,
+    regions: &!FnRegions,
+    unproven: &Slice[bool],
+    cur_mask: usize
+) -> usize {
+    dest_slot := facts.slot_of(slots, mf, call_args[inst.args_start + inst.args_len - 1].offset);
+    call_mask: usize = 0;
+    for p in 0..(inst.args_len - 1) {
+        if p >= 32 {
+            continue;
+        }
+        arg_slot := facts.slot_of(slots, mf, call_args[inst.args_start + p].offset);
+        if mask_has(cmask, p) && arg_matches_dest(mf, regions, unproven, cur_mask, arg_slot, dest_slot) {
+            call_mask = call_mask | (1 << p);
+        }
+        if mask_has(cmask, 32 + p) && arg_outlives_dest(slots, mf, regions, cur_mask, arg_slot, dest_slot) {
+            call_mask = call_mask | (1 << (32 + p));
+        }
+    }
+    return call_mask;
+}
+
+fun specialize_fun_calls(
+    fi: usize,
+    orig_n: usize,
+    callee_masks: &Slice[usize],
+    funs: &!VecBuffer[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!VecBuffer[MirCell],
+    call_args: &Slice[MirPlace],
+    spans: &!VecBuffer[Span],
+    fun_names: &!VecBuffer[Span],
+    source: &Slice[u8],
+    builtins: &Slice[BuiltinRow],
+    sums: &!Summaries,
+    regions: &!FnRegions,
+    clones: &!VecBuffer[CloneEntry],
+    rewrites: &!VecBuffer[CallRewrite],
+    fn_masks: &!VecBuffer[usize],
+    fn_origs: &!VecBuffer[usize]
+) -> void ! AllocErr {
+    mf := funs[fi];
+    cur_mask := fn_masks[fi] | facts.scope_assumptions(mf);
+    cur_orig := fn_origs[fi];
+    pending := diag.new_pending();
+    prog_view := BorrowProgram {
+        funs = &funs,
+        slots,
+        params,
+        insts = &insts,
+        call_args,
+        spans = &spans,
+        source,
+        fun_names = &fun_names,
+        builtins,
+        pending = &!pending,
+    };
+    _ch := summary.propagate_fun(&!prog_view, cur_orig, sums, regions);
+    with arena fn_scratch {
+        unproven := vec.alloc[bool](mf.slots_len + 1)?;
+        known_err := vec.alloc[bool](mf.slots_len + 1)?;
+        reachable := vec.alloc[bool](mf.insts_len + 1)?;
+        mark_reachable(slots, params, mf, &insts, cur_mask, &!reachable)?;
+        proof := ReturnProof {
+            program = &!prog_view,
+            function = &mf,
+            unproven = &!unproven,
+            known_error = &!known_err,
+            reachable = &reachable,
+            proven_out_mask = cur_mask,
+            any_exact = true,
+            replacements = none,
+        };
+        returnproof.prove(proof);
+        for pc in 0..mf.insts_len {
+            if !reachable[pc] {
+                continue;
+            }
+            cell := insts[mf.insts_start + pc];
+            if cell.op != MirOp.Call || @cast(usize, cell.callee) >= orig_n || cell.args_len == 0 {
+                continue;
+            }
+            cmask := callee_masks[@cast(usize, cell.callee)];
+            if cmask == 0 {
+                continue;
+            }
+            inst := mir.unpack(cell);
+            call_mask := compute_call_mask(slots, mf, call_args, inst, cmask, regions, &unproven, cur_mask);
+            if call_mask != 0 {
+                target := clone_specialized(
+                    inst.callee,
+                    call_mask,
+                    funs,
+                    insts,
+                    spans,
+                    fun_names,
+                    clones,
+                    fn_masks,
+                    fn_origs
+                )?;
+                vec.push[CallRewrite](
+                    rewrites,
+                    CallRewrite {
+                        inst_idx = mf.insts_start + pc,
+                        callee = target,
+                    }
+                )?;
+            }
+        }
+    }
+}
+
+fun apply_rewrites(insts: &!VecBuffer[MirCell], rewrites: &Slice[CallRewrite]) {
+    for i in 0..rewrites.len {
+        rw := rewrites[i];
+        cells.set_callee(&!insts[rw.inst_idx], rw.callee);
+    }
+}
+
+fun fold_remaining_proven(funs: &Slice[MirFun], orig_n: usize, callee_masks: &Slice[usize], insts: &!VecBuffer[MirCell]) {
+    for fi in 0..orig_n {
+        if callee_masks[fi] == 0 {
+            continue;
+        }
+        mf := funs[fi];
+        mask := facts.scope_assumptions(mf);
+        for pc in 0..mf.insts_len {
+            idx := mf.insts_start + pc;
+            cell := insts[idx];
+            if is_proven_op(cell.op) {
+                value: usize = 0;
+                if cell.imm < 32 && mask_has(mask, proven_bit(mir.unpack(cell))) {
+                    value = 1;
+                }
+                insts[idx] = fold_proven(cell, value);
+            }
+        }
+    }
+}
+
+fun specialize_with_capacity(
+    funs: &!VecBuffer[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!VecBuffer[MirCell],
+    call_args: &Slice[MirPlace],
+    spans: &!VecBuffer[Span],
+    fun_names: &!VecBuffer[Span],
+    source: &Slice[u8],
+    builtins: &Slice[BuiltinRow],
+    max_slots: usize
+) -> usize ! AllocErr {
+    orig_n := funs.len;
+    with arena scratch(arenas.scaled(orig_n, 80, 252 * 1024)) {
+        rets := facts.new_row_table(orig_n)?;
+        invs := facts.new_row_table(orig_n)?;
+        stores := facts.new_row_table(orig_n)?;
+        send_masks := vec.alloc[usize](orig_n)?;
+        work_masks := vec.alloc[usize](orig_n)?;
+        write_masks := vec.alloc[usize](orig_n)?;
+        text := textfacts.new_facts(orig_n)?;
+        view_writes := facts.new_row_table(orig_n)?;
+        spawn_in_scopes := vec.alloc[usize](orig_n)?;
+        spawn_in_args := vec.alloc[usize](orig_n)?;
+        spawn_shared_args := vec.alloc[usize](orig_n)?;
+        spawn_concurrent_args := vec.alloc[usize](orig_n)?;
+        inv_index := facts.new_inv_index()?;
+        lends := facts.new_row_table(orig_n)?;
+        loan_facts := loans.new_facts(orig_n)?;
+        sums := Summaries {
+            loans = &!loan_facts,
+            lends = &!lends,
+            replacements = none,
+            rets = &!rets,
+            invs = &!invs,
+            stores = &!stores,
+            send_masks = &!send_masks,
+            work_masks = &!work_masks,
+            write_masks = &!write_masks,
+            text = &!text,
+            view_writes = &!view_writes,
+            spawn_in_scopes = &!spawn_in_scopes,
+            spawn_in_args = &!spawn_in_args,
+            spawn_shared_args = &!spawn_shared_args,
+            spawn_concurrent_args = &!spawn_concurrent_args,
+            inv_index = &!inv_index,
+        };
+        regs := facts.new_row_table(max_slots)?;
+        bspans := vec.alloc[Span](max_slots)?;
+        regions := FnRegions {
+            table = &!regs,
+            spans = &!bspans,
+        };
+        pending := diag.new_pending();
+        orig_prog := BorrowProgram {
+            funs = &funs,
+            slots,
+            params,
+            insts = &insts,
+            call_args,
+            spans = &spans,
+            source,
+            fun_names = &fun_names,
+            builtins,
+            pending = &!pending,
+        };
+        propagate_orig_summaries(&!orig_prog, &!sums, &!regions);
+        if summary.tables_failed(&regs, &!sums) {
+            return 1;
+        }
+        callee_masks := vec.alloc[usize](orig_n)?;
+        for fi in 0..orig_n {
+            callee_masks[fi] = proven_params(funs[fi], &insts);
+        }
+        clones := vec.new[CloneEntry]();
+        rewrites := vec.new[CallRewrite]();
+        fn_masks := vec.with_cap[usize](orig_n + 16)?;
+        fn_origs := vec.with_cap[usize](orig_n + 16)?;
+        for fi in 0..orig_n {
+            vec.push[usize](&!fn_masks, 0)?;
+            vec.push[usize](&!fn_origs, fi)?;
+        }
+        fi: usize = 0;
+        for fi < funs.len {
+            specialize_fun_calls(
+                fi,
+                orig_n,
+                &callee_masks,
+                funs,
+                slots,
+                params,
+                insts,
+                call_args,
+                spans,
+                fun_names,
+                source,
+                builtins,
+                &!sums,
+                &!regions,
+                &!clones,
+                &!rewrites,
+                &!fn_masks,
+                &!fn_origs
+            )?;
+            fi = fi + 1;
+        }
+        apply_rewrites(insts, &rewrites);
+        fold_remaining_proven(&funs, orig_n, &callee_masks, insts);
+        return 0;
+    }
+    return 0;
+}
+
+pub fun specialize(
+    funs: &!VecBuffer[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!VecBuffer[MirCell],
+    call_args: &Slice[MirPlace],
+    spans: &!VecBuffer[Span],
+    fun_names: &!VecBuffer[Span],
+    source: &Slice[u8],
+    builtins: &Slice[BuiltinRow]
+) -> bool {
+    if !has_any(&insts) {
+        return true;
+    }
+    max_slots: usize = 1;
+    for i in 0..funs.len {
+        if funs[i].slots_len > max_slots {
+            max_slots = funs[i].slots_len;
+        }
+    }
+    res := specialize_with_capacity(
+        funs,
+        slots,
+        params,
+        insts,
+        call_args,
+        spans,
+        fun_names,
+        source,
+        builtins,
+        max_slots
+    ) or (err) {
+        return false;
+    };
+    return res == 0;
+}

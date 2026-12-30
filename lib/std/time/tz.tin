@@ -1,0 +1,338 @@
+// IANA / POSIX timezone and DST calendar conversions (TZif v1/v2/v3 + POSIX TZ rules).
+import _drop "std/drop"
+import bytes "std/bytes"
+import num "std/num"
+import posix "std/time/posix"
+import time "std/time"
+import vec "std/vec"
+
+const MAX_TZIF_BYTES: usize = 256 * 1024;
+
+const MAX_TRANSITIONS: usize = 4096;
+
+pub type TzErr = posix.TzErr;
+
+pub type DstRule = posix.DstRule;
+
+pub type PosixTz = posix.PosixTz;
+
+type Transition struct {
+    at_utc: i64;
+    offset_s: i64;
+    is_dst: bool;
+}
+
+// A timezone backed by optional TZif transitions plus a POSIX TZ rule for dates after them.
+pub type Zone struct {
+    priv transitions: VecBuffer[Transition];
+    priv initial_offset_s: i64;
+    priv initial_is_dst: bool;
+    priv has_posix: bool;
+    priv posix: PosixTz;
+}
+
+// Civil date/time in a local timezone alongside its UTC offset and DST flag.
+pub type LocalDate struct {
+    year: usize;
+    month: usize;
+    day: usize;
+    hour: usize;
+    minute: usize;
+    second: usize;
+    offset_s: i64;
+    is_dst: bool;
+}
+
+// --- Built-in zones (zero file I/O, works in minimal containers) ---
+
+pub fun utc() -> Zone<out> {
+    return from_posix(PosixTz {
+        std_offset_s = 0,
+        dst_offset_s = 0,
+        has_dst = false,
+        start = posix.empty_rule(),
+        end = posix.empty_rule(),
+    })<out>;
+}
+
+// `America/Los_Angeles` (`PST8PDT,M3.2.0/2,M11.1.0/2`).
+pub fun us_pacific() -> Zone<out> {
+    return us_zone(-8 * 3600)<out>;
+}
+
+// `America/Denver` (`MST7MDT,M3.2.0/2,M11.1.0/2`).
+pub fun us_mountain() -> Zone<out> {
+    return us_zone(-7 * 3600)<out>;
+}
+
+// `America/Chicago` (`CST6CDT,M3.2.0/2,M11.1.0/2`).
+pub fun us_central() -> Zone<out> {
+    return us_zone(-6 * 3600)<out>;
+}
+
+// `America/New_York` (`EST5EDT,M3.2.0/2,M11.1.0/2`).
+pub fun us_eastern() -> Zone<out> {
+    return us_zone(-5 * 3600)<out>;
+}
+
+fun us_zone(std_offset_s: i64) -> Zone<out> {
+    return from_posix(PosixTz {
+        std_offset_s,
+        dst_offset_s = std_offset_s + 3600,
+        has_dst = true,
+        start = DstRule { month = 3, week = 2, weekday = 0, time_s = 7200 },
+        end = DstRule { month = 11, week = 1, weekday = 0, time_s = 7200 },
+    })<out>;
+}
+
+pub fun from_posix(rule: PosixTz) -> Zone<out> {
+    return Zone {
+        transitions = vec.new[Transition]()<out>,
+        initial_offset_s = rule.std_offset_s,
+        initial_is_dst = false,
+        has_posix = true,
+        posix = rule,
+    };
+}
+
+pub fun parse_posix(spec: &Slice[u8]) -> PosixTz ! TzErr {
+    return posix.parse_posix(spec);
+}
+
+// --- Lookup & Calendar Conversions ---
+
+// UTC offset in seconds east of UTC at `unix_s` (e.g. -28800 for PST, -25200 for PDT).
+pub fun offset_at(z: &Zone, unix_s: usize) -> i64 {
+    return lookup(z, @cast(i64, unix_s)).offset_s;
+}
+
+// Whether daylight saving time is active at `unix_s`.
+pub fun is_dst_at(z: &Zone, unix_s: usize) -> bool {
+    return lookup(z, @cast(i64, unix_s)).is_dst;
+}
+
+// Converts `unix_s` (UTC epoch seconds) into a local civil date/time in `z`.
+pub fun local_date(z: &Zone, unix_s: usize) -> ?LocalDate {
+    info := lookup(z, @cast(i64, unix_s));
+    shifted := @cast(i64, unix_s) + info.offset_s;
+    if shifted < 0 {
+        return none;
+    }
+    d := time.date_of(@cast(usize, shifted))?;
+    return LocalDate {
+        year = d.year,
+        month = d.month,
+        day = d.day,
+        hour = d.hour,
+        minute = d.minute,
+        second = d.second,
+        offset_s = info.offset_s,
+        is_dst = info.is_dst,
+    };
+}
+
+// Returns the exact UTC epoch seconds for local midnight `YYYY-MM-DD 00:00:00` in `z`.
+pub fun local_day_start_utc(z: &Zone, year: usize, month: usize, day: usize) -> ?usize {
+    utc_mid := time.unix_of(time.Date {
+        year,
+        month,
+        day,
+        hour = 0,
+        minute = 0,
+        second = 0,
+    })?;
+    base := @cast(i64, utc_mid);
+    off1 := lookup(z, base).offset_s;
+    cand1 := base - off1;
+    if cand1 < 0 {
+        return none;
+    }
+    off2 := lookup(z, cand1).offset_s;
+    if off2 == off1 {
+        return @cast(usize, cand1);
+    }
+    cand2 := base - off2;
+    if cand2 < 0 {
+        return none;
+    }
+    off3 := lookup(z, cand2).offset_s;
+    if off3 == off2 {
+        return @cast(usize, cand2);
+    }
+    return none;
+}
+
+// Parses strict `"YYYY-MM-DD"` and returns `local_day_start_utc(z, year, month, day)`.
+pub fun parse_local_day_start_utc(z: &Zone, ymd: &Slice[u8]) -> ?usize {
+    if ymd.len != 10 || ymd[4] != b'-' || ymd[7] != b'-' {
+        return none;
+    }
+    year := num.parse_uint[usize](ymd[0..4], 10)?;
+    month := num.parse_uint[usize](ymd[5..7], 10)?;
+    day := num.parse_uint[usize](ymd[8..10], 10)?;
+    return local_day_start_utc(z, year, month, day);
+}
+
+// --- TZif v1/v2/v3 Binary Parser ---
+
+// Parses an IANA TZif binary file (e.g. `/usr/share/zoneinfo/America/Los_Angeles`).
+pub fun parse_tzif(data: &Slice[u8]) -> Zone<out> ! TzErr {
+    if data.len > MAX_TZIF_BYTES {
+        return TzErr.TooLarge;
+    }
+    if data.len < 44 || !bytes.same[u8](data[0..4], b"TZif") {
+        return TzErr.Malformed;
+    }
+    ver := data[4];
+    if ver == b'2' || ver == b'3' {
+        v1_end := tzif_v1_end(data)?;
+        if v1_end + 44 > data.len || !bytes.same[u8](data[v1_end..v1_end + 4], b"TZif") {
+            return TzErr.Malformed;
+        }
+        return parse_tzif_block(data, v1_end, true)<out>;
+    }
+    if ver != 0 {
+        return TzErr.Malformed;
+    }
+    return parse_tzif_block(data, 0, false)<out>;
+}
+
+// --- Internal lookup & TZif helpers ---
+
+fun lookup(z: &Zone, unix_s: i64) -> posix.OffsetInfo {
+    n := vec.len[Transition](&z.transitions);
+    if n > 0 {
+        last := z.transitions[n - 1];
+        if unix_s < z.transitions[0].at_utc {
+            return posix.OffsetInfo { offset_s = z.initial_offset_s, is_dst = z.initial_is_dst };
+        }
+        if unix_s < last.at_utc || !z.has_posix {
+            lo: usize = 0;
+            hi: usize = n;
+            for lo + 1 < hi {
+                mid := lo + (hi - lo) / 2;
+                if z.transitions[mid].at_utc <= unix_s {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            t := z.transitions[lo];
+            return posix.OffsetInfo { offset_s = t.offset_s, is_dst = t.is_dst };
+        }
+    }
+    if z.has_posix {
+        return posix.eval_posix(&z.posix, unix_s);
+    }
+    return posix.OffsetInfo { offset_s = z.initial_offset_s, is_dst = z.initial_is_dst };
+}
+
+fun read_be32(data: &Slice[u8], off: usize) -> u32 {
+    return (@cast(u32, data[off]) << 24)
+        | (@cast(u32, data[off + 1]) << 16)
+        | (@cast(u32, data[off + 2]) << 8)
+        | @cast(u32, data[off + 3]);
+}
+
+fun be32_to_i64(data: &Slice[u8], off: usize) -> i64 {
+    u := @cast(u64, read_be32(data, off));
+    if u >= 0x80000000 {
+        return @cast(i64, u - 0x80000000) - 0x80000000;
+    }
+    return @cast(i64, u);
+}
+
+fun read_be64_i64(data: &Slice[u8], off: usize) -> i64 {
+    hi := @cast(u64, read_be32(data, off));
+    lo := @cast(u64, read_be32(data, off + 4));
+    if hi >= 0x80000000 {
+        return (@cast(i64, hi - 0x80000000) - 0x80000000) * 0x100000000 + @cast(i64, lo);
+    }
+    return @cast(i64, (hi << 32) | lo);
+}
+
+fun tzif_v1_end(data: &Slice[u8]) -> usize ! TzErr {
+    isut := @cast(usize, read_be32(data, 20));
+    isstd := @cast(usize, read_be32(data, 24));
+    leap := @cast(usize, read_be32(data, 28));
+    timecnt := @cast(usize, read_be32(data, 32));
+    typecnt := @cast(usize, read_be32(data, 36));
+    charcnt := @cast(usize, read_be32(data, 40));
+    end := 44 + timecnt * 5 + typecnt * 6 + charcnt + leap * 8 + isstd + isut;
+    if end > data.len {
+        return TzErr.Malformed;
+    }
+    return end;
+}
+
+fun parse_tzif_block(data: &Slice[u8], base: usize, is_v2: bool) -> Zone<out> ! TzErr {
+    isut := @cast(usize, read_be32(data, base + 20));
+    isstd := @cast(usize, read_be32(data, base + 24));
+    leap := @cast(usize, read_be32(data, base + 28));
+    timecnt := @cast(usize, read_be32(data, base + 32));
+    typecnt := @cast(usize, read_be32(data, base + 36));
+    charcnt := @cast(usize, read_be32(data, base + 40));
+    if typecnt == 0 || timecnt > MAX_TRANSITIONS {
+        return TzErr.Malformed;
+    }
+    ts_size: usize = if is_v2 { 8 } else { 4 };
+    leap_size: usize = if is_v2 { 12 } else { 8 };
+    times_off := base + 44;
+    idx_off := times_off + timecnt * ts_size;
+    types_off := idx_off + timecnt;
+    footer_off := types_off + typecnt * 6 + charcnt + leap * leap_size + isstd + isut;
+    if footer_off > data.len {
+        return TzErr.Malformed;
+    }
+    transitions := vec.with_cap[Transition](timecnt)<out> or (_e) {
+        return TzErr.OutOfMemory;
+    };
+    prev_at: i64 = 0;
+    for i in 0..timecnt {
+        at_utc: i64 = if is_v2 {
+            read_be64_i64(data, times_off + i * 8)
+        } else {
+            be32_to_i64(data, times_off + i * 4)
+        };
+        if i > 0 && at_utc <= prev_at {
+            return TzErr.Malformed;
+        }
+        prev_at = at_utc;
+        tidx := @cast(usize, data[idx_off + i]);
+        if tidx >= typecnt {
+            return TzErr.Malformed;
+        }
+        to := types_off + tidx * 6;
+        offset_s := be32_to_i64(data, to);
+        is_dst := data[to + 4] != 0;
+        vec.push[Transition](&!transitions, Transition { at_utc, offset_s, is_dst }) or (_e) {
+            return TzErr.OutOfMemory;
+        };
+    }
+    init_off := be32_to_i64(data, types_off);
+    init_dst := data[types_off + 4] != 0;
+    has_posix := false;
+    rule := PosixTz {
+        std_offset_s = init_off,
+        dst_offset_s = init_off,
+        has_dst = false,
+        start = posix.empty_rule(),
+        end = posix.empty_rule(),
+    };
+    if is_v2 && footer_off + 2 < data.len && data[footer_off] == b'\n' {
+        nl := bytes.find_byte(data[footer_off + 1..], b'\n') or {
+            return TzErr.Malformed;
+        };
+        if nl > 0 {
+            rule = posix.parse_posix(data[footer_off + 1..footer_off + 1 + nl])?;
+            has_posix = true;
+        }
+    }
+    return Zone {
+        transitions,
+        initial_offset_s = init_off,
+        initial_is_dst = init_dst,
+        has_posix,
+        posix = rule,
+    };
+}

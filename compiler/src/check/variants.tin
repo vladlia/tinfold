@@ -1,0 +1,486 @@
+// Variant lookup for match lowering.
+import checkemit "check/emit"
+import compatible "check/compatibility"
+import ide_rec "ide/record"
+import _lowering "check/lowering"
+import typeargs "check/typeargs"
+import chunked "std/chunked"
+import typename "check/names"
+import bytes "std/bytes"
+import ctype "check/properties"
+import checklookup "check/lookup"
+import checkdiag "check/diagnostics"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import checkslots "check/slots"
+import symbols "symbols"
+import namespaces "check/namespaces"
+import literals "check/literals"
+import quoted "syntax/quoted"
+import placeemit "check/place_emit"
+
+pub type LitArmTest struct {
+    br_next: usize;
+    index: ?usize;
+}
+
+pub type ArmVariant struct {
+    index: usize;
+    disc: usize;
+    has_payload: bool;
+    payload: TypeId;
+}
+
+// Whether the values of `ty` can't be listed, so a match needs a wildcard.
+fun is_unlisted(c: &!Checker, ty: TypeId) -> bool {
+    return mir.is_ordinal(ty) || ctype.is_text(c, ty);
+}
+
+pub fun variant_count(c: &!Checker, ty: TypeId) -> usize {
+    if ty.kind is Result | Optional | Bool {
+        return 2;
+    }
+    if is_unlisted(c, ty) {
+        return 0;
+    }
+    if ty.kind == TypeKind.Error {
+        if ty.id < c.t.errors.len {
+            return 1;
+        }
+        return c.error_defs[ty.id].variants_len;
+    }
+    return c.enum_defs[ty.id].variants_len;
+}
+
+pub fun variant_name_at(c: &!Checker, ty: TypeId, j: usize) -> Span {
+    if ty.kind == TypeKind.Optional {
+        if j == 0 {
+            return typename.text_span(c, c.t.names.optional.absent);
+        }
+        return typename.text_span(c, c.t.names.optional.present);
+    }
+    if ty.kind == TypeKind.Result {
+        if j == 0 {
+            return typename.text_span(c, c.t.names.result_ok);
+        }
+        return typename.text_span(c, c.t.names.result_err);
+    }
+    if ty.kind == TypeKind.Error {
+        if ty.id < c.t.errors.len {
+            return typename.text_span(c, c.t.errors[ty.id].variant);
+        }
+        return typename.text_span(c, checkslots.span_text(c, c.error_variants[c.error_defs[ty.id].variants_start + j]));
+    }
+    return typename.text_span(c, checkslots.span_text(c, c.enum_vdefs[c.enum_defs[ty.id].variants_start + j].name));
+}
+
+pub fun variant_at(c: &!Checker, ty: TypeId, j: usize) -> ArmVariant {
+    if ty.kind == TypeKind.Optional {
+        return ArmVariant {
+            index = j,
+            disc = j,
+            has_payload = j != 0,
+            payload = c.optionals[ty.id],
+        };
+    }
+    if ty.kind == TypeKind.Result {
+        result := c.result_defs[ty.id];
+        payload := result.ok;
+        if j == 1 {
+            payload = result.err;
+        }
+        return ArmVariant {
+            index = j,
+            disc = j,
+            has_payload = payload.kind != TypeKind.Void,
+            payload,
+        };
+    }
+    if ty.kind == TypeKind.Error {
+        return ArmVariant {
+            index = j,
+            disc = j,
+            has_payload = false,
+            payload = mir.prim(TypeKind.Void),
+        };
+    }
+    vdef := c.enum_vdefs[c.enum_defs[ty.id].variants_start + j];
+    return ArmVariant {
+        index = j,
+        disc = vdef.value,
+        has_payload = vdef.has_payload,
+        payload = vdef.payload,
+    };
+}
+
+pub fun emit_arm_test(c: &!Checker, scrut: TypedPlace, v: ArmVariant, tag_width: usize) -> usize {
+    if scrut.ty.kind == TypeKind.Optional {
+        present := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+        test := checkslots.optional_inst(c, scrut.ty, MirOp.IsSome, present, scrut.place.offset);
+        _is := checkslots.emit_inst(c, test);
+        scrut.place = present;
+    }
+    disc_place := checkslots.alloc_slot(c, mir.prim(TypeKind.Usize));
+    _sd := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.StoreConst,
+            bin_op = BinOp.Add,
+            dst_off = disc_place.offset,
+            dst_width = tag_width,
+            lhs_off = 0,
+            rhs_off = 0,
+            imm = v.disc,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    cond_place := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+    _cmp := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Cmp,
+            bin_op = BinOp.Eq,
+            dst_off = cond_place.offset,
+            dst_width = tag_width,
+            lhs_off = scrut.place.offset,
+            rhs_off = disc_place.offset,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    return checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.BranchFalse,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = 0,
+            lhs_off = cond_place.offset,
+            rhs_off = 0,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+}
+
+// Borrow-only metadata. On fallthrough the tested value holds no loans.
+// Offset plus one leaves zero for branches without a refinement.
+pub fun refine_branch(c: &!Checker, idx: usize, value: TypedPlace, v: ArmVariant) {
+    if c.no_emit || c.alloc_failed || value.ty.kind != TypeKind.PayloadEnum {
+        return;
+    }
+    if ctype.is_move_only(c, value.ty) || (v.has_payload && ctype.has_borrow(c, v.payload)) {
+        return;
+    }
+    br := mir.unpack(c.fn_insts[idx]);
+    br.rhs_off = value.place.offset + 1;
+    checkemit.patch_inst(c, idx, br);
+}
+
+pub fun patch_branch_false(c: &!Checker, idx: usize, target: usize) {
+    if c.no_emit || c.alloc_failed {
+        return;
+    }
+    br := mir.unpack(c.fn_insts[idx]);
+    br.imm = target;
+    checkemit.patch_inst(c, idx, br);
+}
+
+fun pattern_owner[L: Lowering](c: &!Checker, span: Span) -> TypeId ! Fail {
+    name := checkslots.span_text(c, span);
+    if owner := checklookup.find_named_type(c, name) {
+        return owner;
+    }
+    if aid := checklookup.find_type_alias(c, name) {
+        return typeargs.resolve_type_alias[L](c, aid);
+    }
+    return diag.fail(c.pending, diag.named(DiagCode.UnknownType, span));
+}
+
+pub fun check_qualified_owner[L: Lowering](c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    if span.start == span.end {
+        return;
+    }
+    name := checkslots.span_text(c, span);
+    if !(ty.kind is PayloadEnum | Enum) && !namespaces.contains_dot(name) {
+        return;
+    }
+    if bytes.same[u8](name, c.t.names.self_type) {
+        if st := c.self_ty {
+            if !compatible.same_shape(c, st, ty) {
+                return diag.fail(c.pending, checkdiag.mismatch(c, span, ty, st));
+            }
+            return;
+        }
+    }
+    if ty.kind == TypeKind.Enum {
+        if tid := checklookup.find_nominal(c, SymKind.EnumTemplate, name) {
+            if c.enum_defs[ty.id].decl == tid {
+                return;
+            }
+        }
+    }
+    if ty.kind == TypeKind.PayloadEnum {
+        if tid := checklookup.find_payload_template(c, name) {
+            if c.enum_defs[ty.id].decl == tid {
+                return;
+            }
+        }
+    }
+    owner := pattern_owner[L](c, span)?;
+    if !compatible.same_shape(c, owner, ty) {
+        return diag.fail(c.pending, checkdiag.mismatch(c, span, ty, owner));
+    }
+}
+
+pub fun find_arm_variant(c: &!Checker, ty: TypeId, name: Span) -> ?ArmVariant {
+    target := checkslots.span_text(c, name);
+    if ty.kind == TypeKind.Optional {
+        if bytes.same[u8](target, c.t.names.optional.absent) {
+            return variant_at(c, ty, 0);
+        }
+        if bytes.same[u8](target, c.t.names.optional.present) {
+            return variant_at(c, ty, 1);
+        }
+        return none;
+    }
+    if ty.kind == TypeKind.Result {
+        if bytes.same[u8](target, c.t.names.result_ok) {
+            return variant_at(c, ty, 0);
+        }
+        if bytes.same[u8](target, c.t.names.result_err) {
+            return variant_at(c, ty, 1);
+        }
+        return none;
+    }
+    if ty.kind == TypeKind.Error && ty.id < c.t.errors.len {
+        if bytes.same[u8](target, c.t.errors[ty.id].variant) {
+            return variant_at(c, ty, 0);
+        }
+        return none;
+    }
+    j := checklookup.find_variant(c, ty, target)?;
+    return variant_at(c, ty, j);
+}
+
+pub fun remaining_linear(c: &!Checker, ty: TypeId, covered: &Slice[bool]) -> bool {
+    for i in 0..covered.len {
+        if covered[i] {
+            continue;
+        }
+        v := variant_at(c, ty, i);
+        if v.has_payload && ctype.is_linear(c, v.payload) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun check_wildcard_coverage(c: &!Checker, ty: TypeId, covered: &Slice[bool], span: Span) -> void ! Fail {
+    if ty.kind == TypeKind.Bool || is_unlisted(c, ty) {
+        return;
+    }
+    if remaining_linear(c, ty, covered) {
+        return diag.fail(c.pending, diag.at(DiagCode.LinearInWildcard, span));
+    }
+}
+
+pub fun check_exhaustive(c: &!Checker, ty: TypeId, covered: &Slice[bool], span: Span) -> void ! Fail {
+    if is_unlisted(c, ty) {
+        d := checkdiag.typed(c, DiagCode.NonExhaustive, span, ty);
+        d.u = typename.text_span(c, b"_");
+        return diag.fail(c.pending, d);
+    }
+    if ty.kind == TypeKind.Bool {
+        for j in 0..2 {
+            if !covered[j] {
+                d := checkdiag.typed(c, DiagCode.NonExhaustive, span, ty);
+                if j == 0 {
+                    d.u = typename.text_span(c, b"false");
+                } else {
+                    d.u = typename.text_span(c, b"true");
+                }
+                return diag.fail(c.pending, d);
+            }
+        }
+        return;
+    }
+    for j in 0..covered.len {
+        if !covered[j] {
+            d := checkdiag.typed(c, DiagCode.NonExhaustive, span, ty);
+            d.u = variant_name_at(c, ty, j);
+            return diag.fail(c.pending, d);
+        }
+    }
+}
+
+// All constructors, including reflected ones, use the same physical layout.
+pub fun construct_value(c: &!Checker, ty: TypeId, vd: EnumVariantDef, payload: ?MirPlace) -> TypedPlace {
+    def := c.enum_defs[ty.id];
+    dst := checkslots.alloc_slot(c, ty);
+    _z := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.StoreNone, dst.offset, dst.width, 0));
+    tag := checkslots.dst_inst(MirOp.StoreConst, dst.offset, ctype.width(c, def.repr), 0);
+    tag.imm = vd.value;
+    _tag := checkslots.emit_inst(c, tag);
+    if src := payload {
+        placeemit.emit_copy(c, dst.offset + def.payload_offset, src);
+    }
+    return TypedPlace {
+        place = dst,
+        ty,
+    };
+}
+
+pub fun try_unit_variant(c: &!Checker, ty: TypeId, field: Span) -> ?TypedPlace {
+    vname := checkslots.span_text(c, field);
+    if ty.kind is Enum | PayloadEnum {
+        i := checklookup.find_variant(c, ty, vname)?;
+        vd := c.enum_vdefs[c.enum_defs[ty.id].variants_start + i];
+        if vd.has_payload {
+            return none;
+        }
+        if _ide := c.ide {
+            ide_rec.record_ref_to_span(c, field, vd.name);
+        }
+        if ty.kind == TypeKind.Enum {
+            return TypedPlace {
+                place = placeemit.emit_const(c, ty, vd.value),
+                ty,
+            };
+        }
+        return construct_value(c, ty, vd, none);
+    }
+    if ty.kind == TypeKind.Error {
+        if i := checklookup.find_variant(c, ty, vname) {
+            return TypedPlace {
+                place = placeemit.emit_const(c, ty, i),
+                ty,
+            };
+        }
+        if ty.id < c.t.errors.len && bytes.same[u8](c.t.errors[ty.id].variant, vname) {
+            return TypedPlace {
+                place = placeemit.emit_const(c, ty, 0),
+                ty,
+            };
+        }
+    }
+    return none;
+}
+
+pub fun parse_pat_int(c: &!Checker, expr_id: usize, ty: TypeId, span: Span) -> usize ! Fail {
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Int(sp) -> {
+            return literals.parse_int_for_type(c, sp, ty);
+        }
+        GeneratedInt(value) -> {
+            return value.operand;
+        }
+        Neg(u) -> {
+            match chunked.at[Expr](c.exprs, u.operand) {
+                Int(sp) -> {
+                    return literals.parse_neg_int_for_type(c, sp, ty);
+                }
+                _ -> {
+                    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LiteralMismatch, span, ty));
+                }
+            }
+        }
+        Byte(sp) -> {
+            if ty.kind != TypeKind.U8 {
+                return diag.fail(c.pending, checkdiag.mismatch(c, sp, ty, mir.prim(TypeKind.U8)));
+            }
+            return @cast(usize, quoted.decode_byte(checkslots.span_text(c, sp)));
+        }
+        Char(sp) -> {
+            if ty.kind != TypeKind.Char {
+                return diag.fail(c.pending, checkdiag.mismatch(c, sp, ty, mir.prim(TypeKind.Char)));
+            }
+            return quoted.decode_char(checkslots.span_text(c, sp));
+        }
+        _ -> {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LiteralMismatch, span, ty));
+        }
+    }
+}
+
+fun is_empty_range(ty: TypeId, lo: usize, hi: usize, inclusive: bool) -> bool {
+    a := lo;
+    b := hi;
+    if mir.is_signed(ty) {
+        sign_bit: usize = 9223372036854775808;
+        a = a ^ sign_bit;
+        b = b ^ sign_bit;
+    }
+    if inclusive {
+        return a > b;
+    }
+    return a >= b;
+}
+
+pub fun emit_range_arm_test(c: &!Checker, scrut: TypedPlace, r: PatternRange, ty: TypeId, sp: Span) -> LitArmTest ! Fail {
+    if ty.kind == TypeKind.Bool {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LiteralMismatch, sp, ty));
+    }
+    if !mir.is_ordinal(ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.MatchInvalid, sp, ty));
+    }
+    lo := parse_pat_int(c, r.lo, ty, sp)?;
+    hi := parse_pat_int(c, r.hi, ty, sp)?;
+    if is_empty_range(ty, lo, hi, r.inclusive) {
+        return diag.fail(c.pending, diag.named(DiagCode.EmptyRangePattern, sp));
+    }
+    lo_place := placeemit.emit_const(c, ty, lo);
+    hi_place := placeemit.emit_const(c, ty, hi);
+    ge := placeemit.emit_cmp_typed(c, BinOp.Ge, ty, scrut.place.offset, lo_place.offset);
+    hi_op := BinOp.Lt;
+    if r.inclusive {
+        hi_op = BinOp.Le;
+    }
+    le := placeemit.emit_cmp_typed(c, hi_op, ty, scrut.place.offset, hi_place.offset);
+    ok := placeemit.emit_binary(c, BinOp.BitAnd, mir.prim(TypeKind.Bool), ge.offset, le.offset, 0);
+    br := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, ok.offset));
+    return LitArmTest {
+        br_next = br,
+        index = none,
+    };
+}
+
+pub fun emit_lit_arm_test(c: &!Checker, scrut: TypedPlace, lit_expr: usize, ty: TypeId, span: Span) -> LitArmTest ! Fail {
+    if ty.kind == TypeKind.Bool {
+        match chunked.at[Expr](c.exprs, lit_expr) {
+            Bool(val) -> {
+                imm: usize = 0;
+                if val.value {
+                    imm = 1;
+                }
+                lit := placeemit.emit_const(c, ty, imm);
+                eq := placeemit.emit_cmp(c, BinOp.Eq, 1, scrut.place.offset, lit.offset);
+                br := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, eq.offset));
+                return LitArmTest {
+                    br_next = br,
+                    index = imm,
+                };
+            }
+            _ -> {
+                return diag.fail(c.pending, checkdiag.typed(c, DiagCode.LiteralMismatch, span, ty));
+            }
+        }
+    }
+    if mir.is_ordinal(ty) {
+        val := parse_pat_int(c, lit_expr, ty, span)?;
+        lit := placeemit.emit_const(c, ty, val);
+        eq := placeemit.emit_cmp_typed(c, BinOp.Eq, ty, scrut.place.offset, lit.offset);
+        br := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, eq.offset));
+        return LitArmTest {
+            br_next = br,
+            index = none,
+        };
+    }
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.MatchInvalid, span, ty));
+}

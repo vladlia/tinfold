@@ -1,0 +1,150 @@
+// Automatic FP32 gated DeltaNet scan. Host and resident execution share
+// four-tap channel-major history and value-major recurrent matrices.
+import gpu "ml/tensor/delta_resident"
+import op "ml/tensor/decoder"
+import tr "ml/tensor/transform"
+import math "ml/tensor/normalize"
+import s "std/simd"
+import t "ml/tensor"
+
+const D: usize = 128;
+
+fun convolve(x: &!Slice[f32], history: &!Slice[f32], layer: usize, base: usize, kernel: &Slice[f32]) {
+    channels := kernel.len / 4;
+    for i in 0..channels {
+        j := (layer * channels + i) * 3;
+        v := history[j] * kernel[i * 4] + history[j+1] * kernel[i * 4 + 1]
+           + history[j+2] * kernel[i * 4 + 2] + x[base+i] * kernel[i * 4 + 3];
+        history[j] = history[j+1];
+        history[j+1] = history[j+2];
+        history[j+2] = x[base+i];
+        x[base+i] = v * op.sigmoid(v);
+    }
+}
+
+fun normalize(x: &!Slice[f32], base: usize, hk: usize) {
+    for h in 0..hk * 2 {
+        at := base + h * D;
+        sum: f32 = 0.0;
+        for j in 0..D { sum = sum + x[at+j] * x[at+j]; }
+        scale: f32 = 1.0 / t.root(sum + 0.000001);
+        if h < hk { scale = scale * 0.08838834764831845; }
+        for j in 0..D { x[at+j] = x[at+j] * scale; }
+    }
+}
+
+// State is value-major. Each contiguous row predicts one value component.
+fun update(memory: &!Slice[f32], base: usize, qkv: &Slice[f32], hk: usize, hv: usize, head: usize,
+           decay: f32, beta: f32, offset: usize, result: &!Slice[f32]) {
+    q := head / (hv / hk) * D;
+    k := q + hk * D;
+    // Interleave independent value rows to share key/query loads and hide
+    // FMA latency. Preserve each row's reduction and rounding order.
+    dot := [s.F32x4; _] { s.splat(0.0); 4 };
+    out := [s.F32x4; _] { s.splat(0.0); 4 };
+    delta := [f32; _] { 0.0; 4 };
+    for block in 0..D / 4 {
+        row := base + block * 4 * D;
+        dot = [s.splat(0.0);4];
+        for n in 0..D / 4 {
+            i := n * 4;
+            key := s.load(qkv, k+i);
+            comptime for r in 0..4 {
+                old := s.mul(s.load(memory[..], row+r*D+i), s.splat(decay));
+                dot[r] = s.fma(old, key, dot[r]);
+            }
+        }
+        at := head * D + block * 4;
+        comptime for r in 0..4 {
+            delta[r] = (qkv[hk * 2 * D + at+r] - s.sum_pairwise(dot[r])) * beta;
+        }
+        out = [s.splat(0.0);4];
+        for n in 0..D / 4 {
+            i := n * 4;
+            key := s.load(qkv, k+i);
+            query := s.load(qkv, q+i);
+            comptime for r in 0..4 {
+                pos := row+r*D+i;
+                old := s.mul(s.load(memory[..], pos), s.splat(decay));
+                next := s.fma(key, s.splat(delta[r]), old);
+                s.store(memory, pos, next);
+                out[r] = s.fma(next, query, out[r]);
+            }
+        }
+        comptime for r in 0..4 {
+            result[offset+at+r] = s.sum_pairwise(out[r]);
+        }
+    }
+}
+
+fun clear_layer(dst: &!Slice[f32], index: usize, n: usize) {
+    for j in 0..n { dst[index * n + j] = 0.0; }
+}
+
+fun host(
+    rows: usize, hk: usize, qkv: &!Slice[f32], z: &Slice[f32], a: &Slice[f32], b: &Slice[f32],
+    conv: &Slice[f32], gain: &Slice[f32], decay: &Slice[f32], bias: &Slice[f32],
+    memory: &!Slice[f32], history: &!Slice[f32], index: usize, output: &!Slice[f32], fresh: bool
+) {
+    hv := decay.len;
+    channels := conv.len / 4;
+    if fresh {
+        clear_layer(history, index, channels * 3);
+        clear_layer(memory, index, hv * D * D);
+    }
+    for row in 0..rows {
+        start := row * channels;
+        convolve(qkv, history, index, start, conv);
+        normalize(qkv, start, hk);
+        for h in 0..hv {
+            at := row * hv + h;
+            rate := math.exp(decay[h]) * op.softplus(a[at] + bias[h]);
+            update(memory, (index * hv + h) * D * D, qkv[start..start+channels], hk, hv, h,
+                   math.exp(-rate), op.sigmoid(b[at]), row * hv * D, output);
+            base := at * D;
+            scale := tr.inverse_rms(output[base..base+D], 0.000001);
+            for j in 0..D {
+                i := base + j;
+                output[i] = output[i] * scale * gain[j] * (z[i] * op.sigmoid(z[i]));
+            }
+        }
+    }
+}
+
+fun disjoint(writes: &Slice[&Slice[f32]], reads: &Slice[&Slice[f32]]) -> void ! t.TensorErr {
+    for i in 0..writes.len {
+        for j in 0..i { t.disjoint(writes[i], writes[j], false)?; }
+        for src in reads { t.disjoint(writes[i], src, false)?; }
+    }
+}
+
+// QKV is caller-owned scratch and may be overwritten. Consume only the
+// active prefix. See delta_resident.resident for the matrix layouts and delta_resident.prefill
+// for the layer index and reset convention. Validate before changing state.
+pub fun scan(
+    rows: usize, qkv: &!Slice[f32], z: &Slice[f32], a: &Slice[f32], b: &Slice[f32],
+    conv: &Slice[f32], gain: &Slice[f32], decay: &Slice[f32], bias: &Slice[f32],
+    memory: &!Slice[f32], history: &!Slice[f32], index: usize, output: &!Slice[f32], fresh: bool
+) -> void ! t.TensorErr {
+    hv := decay.len;
+    channels := conv.len / 4;
+    hk := gpu.key_heads(channels, hv)?;
+    width := hv * D;
+    if conv.len % 4 != 0 || gain.len != D || bias.len != hv { return t.TensorErr.ShapeMismatch; }
+    if rows == 0 || rows > qkv.len / channels || rows > z.len / width ||
+        rows > a.len / hv || rows > b.len / hv || rows > output.len / width {
+        return t.TensorErr.ShapeMismatch;
+    }
+    if index >= memory.len / width / D || index >= history.len / channels / 3 {
+        return t.TensorErr.ShapeMismatch;
+    }
+    disjoint([qkv[..],memory[..],history[..],output[..]], [z,a,b,conv,gain,decay,bias])?;
+    if rows > 1 {
+        gpu.prefill(rows, qkv[..], z, a, b, conv, gain, decay, bias, memory, history, index, output, fresh) or (err) {
+            host(rows, hk, qkv, z, a, b, conv, gain, decay, bias, memory, history, index, output, fresh);
+            return;
+        };
+        return;
+    }
+    host(rows, hk, qkv, z, a, b, conv, gain, decay, bias, memory, history, index, output, fresh);
+}

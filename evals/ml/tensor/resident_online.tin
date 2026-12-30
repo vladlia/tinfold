@@ -1,0 +1,349 @@
+import r "ml/tensor/resident"
+import p "ml/tensor/packed"
+import t "ml/tensor"
+import cfg "ml/tensor/config"
+import vec "std/vec"
+
+const ROWS: usize = 1026;
+
+fun ones(rows: usize, cols: usize) -> r.Matrix {
+    data := vec.alloc[f32](rows * cols)!;
+    for i in 0..data.len {
+        data[i] = 1.0;
+    }
+    return r.upload(&data, rows, cols)!;
+}
+
+fun projection(depth: usize, cols: usize, offset: usize, word: u16, panels: bool) -> r.BFloat {
+    words := vec.alloc[u16](depth * cols)!;
+    for j in 0..cols {
+        words[j * depth + (j + offset) % depth] = word;
+    }
+    packed := p.projection_bf16(&words, cols, depth)!;
+    // Keep the ordered reference linear and exercise a shared
+    // panel snapshot on the incremental path.
+    if !panels { return r.upload_bf16(&packed)!; }
+    w := r.upload_block_bf16(&packed, 1, false)!;
+    return r.share_bf16(&w)!;
+}
+
+// Two KV heads, independent K and V slices and no FFN update.
+fun layer(width: usize, dim: usize, panels: bool) -> r.DecoderBlock {
+    kv := dim * 2;
+    return r.DecoderBlock {
+        q = projection(width, width, 0, 0x4000, panels),
+        k = projection(width, kv, 13, 0x4000, panels),
+        v = projection(width, kv, 57, 0x3f80, panels),
+        o = projection(width, width, 0, 0x3f80, panels),
+        gate = projection(width, 32, 0, 0, panels),
+        up = projection(width, 32, 0, 0, panels),
+        down = projection(32, width, 0, 0, panels),
+        input_gain = ones(1, width),
+        post_gain = ones(1, width),
+        keys = r.zeros(ROWS, kv)!,
+        values = r.zeros(ROWS, kv)!,
+    };
+}
+
+fun check_chunk(compact: bool, heads: usize, layers: &!Slice[r.DecoderBlock], x: &Slice[f32], expected: &Slice[f32], start: usize, rows: usize) {
+    width := x.len / ROWS;
+    offset := start * width;
+    data := r.upload(x[offset..offset + rows * width], rows, width)!;
+    co := ones(rows, width / heads / 2);
+    si := r.zeros(rows, width / heads / 2)!;
+    relaxed := cfg.product_precision() == cfg.ProductPrecision.Relaxed;
+    if compact {
+        r.blocks_bf16(layers, &!data, &co, &si, start, rows, heads, 2, 3.0)!;
+    } else if start == 0 && !relaxed {
+        r.blocks_online(layers, &!data, &co, &si, start, rows, heads, 2, 3.0)!;
+    } else {
+        r.blocks_fast(layers, &!data, &co, &si, start, rows, heads, 2, 3.0)!;
+    }
+    actual := vec.alloc[f32](rows * width)!;
+    r.download(&data, &!actual)!;
+    tolerance: f32 = 0.00001;
+    // Signed inputs give exact unit Q/K and half-unit V. Allow rounding
+    // in the relaxed probability product and final identity projection.
+    if relaxed { tolerance = 0.0025; }
+    // Each V component is ±0.5, so attention stays in [-0.5, 0.5].
+    // Half a BF16 step below 0.5 is 2^-10. Allow FP32 reduction error.
+    if compact && !relaxed { tolerance = 0.001; }
+    for i in 0..actual.len {
+        delta := actual[i] - expected[offset + i];
+        if !(delta >= -tolerance && delta <= tolerance) {
+            @panic("online attention differs from ordered attention");
+        }
+    }
+}
+
+fun grouped_chunk(heads: usize, layers: &!Slice[r.DecoderBlock], x: &Slice[f32], expected: &Slice[f32], start: usize, rows: usize) {
+    check_chunk(false, heads, layers, x, expected, start, rows);
+}
+
+// The input and projection weights make Q/K/V exact in both precisions.
+// Reuse the ordered FP32 reference, including distinct query and KV heads.
+fun compact_chunks(heads: usize, x: &Slice[f32], expected: &Slice[f32]) {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    block := layer(heads * 64, 64, false);
+    block.keys = r.zeros_bf16_cache(ROWS, 128)!;
+    block.values = r.zeros_bf16_cache(ROWS, 128)!;
+    vec.push(&!layers, block)!;
+    check_chunk(true, heads, &!layers, x, expected, 0, 1024);
+    // Restart with stale future rows. The short direct grid hands off
+    // its prefix to the shared grid and then to single-token decode.
+    check_chunk(true, heads, &!layers, x, expected, 0, 128);
+    check_chunk(true, heads, &!layers, x, expected, 128, 128);
+    check_chunk(true, heads, &!layers, x, expected, 256, 768);
+    check_chunk(true, heads, &!layers, x, expected, 1024, 1);
+    // Switch precision on the same cache, across direct and shared tiles.
+    cfg.set_product_precision(cfg.ProductPrecision.Relaxed);
+    check_chunk(true, heads, &!layers, x, expected, 0, 256);
+    check_chunk(true, heads, &!layers, x, expected, 256, 768);
+    cfg.set_product_precision(cfg.ProductPrecision.Strict);
+    check_chunk(true, heads, &!layers, x, expected, 0, 1024);
+    // An unaligned prefix must keep the existing compact tail kernel.
+    check_chunk(true, heads, &!layers, x, expected, 129, 128);
+}
+
+fun chunk(layers: &!Slice[r.DecoderBlock], x: &Slice[f32], expected: &Slice[f32], start: usize, rows: usize) {
+    grouped_chunk(6, layers, x, expected, start, rows);
+}
+
+// Compare all causal outputs against the same full-prefix ordered run.
+// Restarting at zero on the same buffers also leaves stale future keys
+// in the cache, which no row may attend to.
+fun relaxed_chunks(heads: usize, x: &Slice[f32], expected: &Slice[f32]) {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!layers, layer(heads * 64, 64, false))!;
+    cfg.set_product_precision(cfg.ProductPrecision.Relaxed);
+    grouped_chunk(heads, &!layers, x, expected, 0, 1024);
+    grouped_chunk(heads, &!layers, x, expected, 1024, 2);
+    grouped_chunk(heads, &!layers, x, expected, 0, 256);
+    grouped_chunk(heads, &!layers, x, expected, 256, 768);
+    grouped_chunk(heads, &!layers, x, expected, 1024, 1);
+    grouped_chunk(heads, &!layers, x, expected, 0, 1);
+    grouped_chunk(heads, &!layers, x, expected, 1, 1024);
+    grouped_chunk(heads, &!layers, x, expected, 1025, 1);
+    cfg.set_product_precision(cfg.ProductPrecision.Strict);
+}
+
+fun run(dim: usize, heads: usize) {
+    width := dim * heads;
+    x := vec.alloc[f32](ROWS * width)!;
+    for i in 0..x.len {
+        x[i] = 1.0;
+        if (i * i + 97 * i + 11) % 1009 < 503 {
+            x[i] = -1.0;
+        }
+    }
+    strict := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push[r.DecoderBlock](&!strict, layer(width, dim, false))!;
+    data := r.upload(&x, ROWS, width)!;
+    co := ones(ROWS, dim / 2);
+    si := r.zeros(ROWS, dim / 2)!;
+    r.blocks(&!strict, &!data, &co, &si, 0, ROWS, heads, 2, 3.0)!;
+    expected := vec.alloc[f32](x.len)!;
+    r.download(&data, &!expected)!;
+    if dim == 64 {
+        relaxed_chunks(heads, &x, &expected);
+        compact_chunks(heads, &x, &expected);
+    }
+    if heads != 6 { return; }
+
+    // Start with fresh caches and a prefix shorter than a SIMD group.
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push[r.DecoderBlock](&!layers, layer(width, dim, true))!;
+    chunk(&!layers, &x, &expected, 0, 1);
+    chunk(&!layers, &x, &expected, 1, 1);
+    chunk(&!layers, &x, &expected, 2, 127);
+    // Aligned projections, a long prefix with shared KV tiles, then
+    // single-token GEMV and online attention on the same cache. Width
+    // 48 exercises the general fallback.
+    chunk(&!layers, &x, &expected, 129, 128);
+    // Three heads per KV give 288 and 96 queries, both odd multiples
+    // of 32. The half-sized shared tile must respect the existing prefix.
+    chunk(&!layers, &x, &expected, 257, 96);
+    chunk(&!layers, &x, &expected, 353, 32);
+    chunk(&!layers, &x, &expected, 385, 1);
+    chunk(&!layers, &x, &expected, 386, 128);
+    chunk(&!layers, &x, &expected, 514, 511);
+    // Non-aligned prefix and three queries per KV head exercise the split scan.
+    chunk(&!layers, &x, &expected, 1025, 1);
+}
+
+// Five 32-row tiles start after an untouched cache prefix. A quarter-turn
+// exchanges the two key halves, while values must bypass rotation.
+fun rotated_cache() {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!layers, layer(384, 64, false))!;
+    data := ones(160, 384);
+    co := r.zeros(160, 32)!;
+    si := ones(160, 32);
+    r.blocks_fast(&!layers, &!data, &co, &si, 3, 160, 6, 2, 3.0)!;
+    keys := vec.alloc[f32](163 * 128)!;
+    values := vec.alloc[f32](163 * 128)!;
+    l := &layers[0];
+    r.read_rows(&l.keys, 0, &!keys)!;
+    r.read_rows(&l.values, 0, &!values)!;
+    for i in 0..keys.len {
+        if i < 3 * 128 {
+            if keys[i] != 0.0 || values[i] != 0.0 { @panic("overwrote cache prefix"); }
+        } else {
+            expected: f32 = 1.0;
+            if i % 64 < 32 { expected = -1.0; }
+            if keys[i] != expected || values[i] != 0.5 { @panic("incorrect rotary cache"); }
+        }
+    }
+}
+
+// With post-norm x = 0.5, gate = -48 and up = 0.5, the hidden
+// activation is smaller than 2^-56. It is safe with a 2^40 down weight
+// but the product grid with a 2^-40 weight can extend below 2^-126.
+fun step_guard(down: u16, accept: bool) {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    block := r.DecoderBlock {
+        q = projection(32, 32, 0, 0, true),
+        k = projection(32, 32, 0, 0x3f80, true),
+        v = projection(32, 32, 0, 0, true),
+        o = projection(32, 32, 0, 0, true),
+        gate = projection(32, 32, 0, 0xc2c0, true),
+        up = projection(32, 32, 0, 0x3f80, true),
+        down = projection(32, 32, 0, down, true),
+        input_gain = ones(1, 32),
+        post_gain = ones(1, 32),
+        keys = ones(2, 32),
+        values = r.zeros(2, 32)!,
+    };
+    vec.push[r.DecoderBlock](&!layers, block)!;
+    x := ones(1, 32);
+    co := ones(1, 16);
+    si := r.zeros(1, 16)!;
+    r.blocks_fast(&!layers, &!x, &co, &si, 1, 1, 1, 1, 3.0) or (err) {
+        if accept || err != t.TensorErr.BackendUnavailable {
+            @panic("unexpected single-row rejection");
+        }
+        prefix := vec.alloc[f32](32)!;
+        layer_ref := &layers[0];
+        r.read_rows(&layer_ref.keys, 0, &!prefix)!;
+        for value in &prefix {
+            if value != 1.0 {
+                @panic("failed step changed committed prefix");
+            }
+        }
+        return;
+    };
+    if !accept {
+        @panic("unsafe single-row product accepted");
+    }
+}
+
+// Exercise both residual additions and the SwiGLU update, including the
+// second residual whose input and destination share storage. At 160 rows
+// there are five complete 32-row tiles and an incomplete 64-row tile.
+fun epilogue(rows: usize, gate: u16, accept: bool) {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    block := r.DecoderBlock {
+        q = projection(512, 512, 0, 0, false),
+        k = projection(512, 64, 0, 0, false),
+        v = projection(512, 64, 0, 0x3f80, false),
+        o = projection(512, 512, 0, 0x3f80, false),
+        gate = projection(512, 512, 0, gate, false),
+        up = projection(512, 512, 0, 0x3f80, false),
+        down = projection(512, 512, 0, 0x3f80, false),
+        input_gain = ones(1, 512),
+        post_gain = ones(1, 512),
+        keys = r.zeros(rows, 64)!,
+        values = r.zeros(rows, 64)!,
+    };
+    vec.push[r.DecoderBlock](&!layers, block)!;
+    x := ones(rows, 512);
+    co := ones(rows, 32);
+    si := r.zeros(rows, 32)!;
+    r.blocks_fast(&!layers, &!x, &co, &si, 0, rows, 8, 1, 3.0) or (err) {
+        if accept || err != t.TensorErr.BackendUnavailable { @panic("unexpected prefill failure"); }
+        return;
+    };
+    if !accept { @panic("unsafe SwiGLU update accepted"); }
+    actual := vec.alloc[f32](rows * 512)!;
+    r.download(&x, &!actual)!;
+    relaxed := cfg.product_precision() == cfg.ProductPrecision.Relaxed;
+    for value in &actual {
+        if relaxed {
+            if !(value > 1.78 && value < 1.784) { @panic("incorrect relaxed update"); }
+        } else if !(value > 1.782005 && value < 1.782045) {
+            @panic("incorrect prefill update");
+        }
+    }
+}
+
+// The second layer can require full hidden scratch even when the first
+// layer can pair its two products. Exercise the pending residual at the
+// layer boundary and the final flush without a vocabulary head.
+fun expanded_layer(panels: bool) -> r.DecoderBlock {
+    return r.DecoderBlock {
+        q = projection(128, 128, 0, 0, false),
+        k = projection(128, 64, 0, 0, false),
+        v = projection(128, 64, 0, 0x3f80, false),
+        o = projection(128, 128, 0, 0x3f80, true),
+        gate = projection(128, 512, 0, 0x3f80, panels),
+        up = projection(128, 512, 0, 0x3f80, panels),
+        down = projection(512, 128, 0, 0x3f80, true),
+        input_gain = ones(1, 128),
+        post_gain = ones(1, 128),
+        keys = r.zeros(128, 64)!,
+        values = r.zeros(128, 64)!,
+    };
+}
+
+fun expanded(mixed: bool, out: &!Slice[f32]) {
+    layers := vec.with_cap[r.DecoderBlock](2)!;
+    vec.push(&!layers, expanded_layer(false))!;
+    vec.push(&!layers, expanded_layer(mixed))!;
+    x := ones(128, 128);
+    co := ones(128, 32);
+    si := r.zeros(128, 32)!;
+    r.blocks_fast(&!layers, &!x, &co, &si, 0, 128, 2, 1, 3.0)!;
+    r.download(&x, out)!;
+}
+
+fun mixed_layout() {
+    linear := vec.alloc[f32](128 * 128)!;
+    mixed := vec.alloc[f32](128 * 128)!;
+    expanded(false, &!linear);
+    expanded(true, &!mixed);
+    for i in 0..linear.len {
+        delta := linear[i] - mixed[i];
+        if !(linear[i] > 2.5 && delta >= -0.00001 && delta <= 0.00001) {
+            @panic("mixed projection layout changed residual");
+        }
+    }
+}
+
+fun main() {
+    cfg.configure([t.Backend.Auto], [], t.Backend.Gpu, cfg.Trace.Off) or (err) {
+        return;
+    };
+    // Alternate modes in one process to exercise both pipeline caches.
+    cfg.set_product_precision(cfg.ProductPrecision.Strict);
+    mixed_layout();
+    rotated_cache();
+    epilogue(1024, 0x3f80, true);
+    cfg.set_product_precision(cfg.ProductPrecision.Relaxed);
+    rotated_cache();
+    epilogue(1024, 0x3f80, true);
+    epilogue(160, 0x3f80, true);
+    epilogue(1024, 0xc2c0, false);
+    cfg.set_product_precision(cfg.ProductPrecision.Strict);
+    epilogue(1024, 0x3f80, true);
+    epilogue(160, 0x3f80, true);
+    epilogue(1024, 0xc2c0, false);
+    step_guard(0x5380, true);
+    step_guard(0x2b80, false);
+    run(32, 6);
+    // Distinct signed query rows share each KV head in groups of 2, 3 and 4.
+    run(64, 4);
+    run(64, 6);
+    run(64, 8);
+    run(128, 6);
+    run(48, 6);
+}

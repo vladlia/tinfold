@@ -1,0 +1,241 @@
+import _drop "std/drop"
+import bytes "std/bytes"
+import env "std/env"
+import fs "std/fs"
+import http "std/http"
+import ht "std/http/types"
+import io "std/io"
+import pat "std/http/pattern"
+import static_mod "std/http/static"
+import strbuf "std/strbuf"
+import temp "support/temp_path"
+import vec "std/vec"
+import wire "std/http/proto"
+
+fun assert(ok: bool) {
+    if !ok {
+        io.eprintln("assertion failed")!;
+        env.exit(1);
+    }
+}
+
+fun make_reply() -> ht.Reply {
+    return ht.Reply {
+        head = vec.new[u8](),
+        headers = vec.new[u8](),
+        body = vec.new[u8](),
+        rest_at = 0,
+        head_limit = 4096,
+        body_limit = 1048576,
+    };
+}
+
+fun make_get_req(hdrs: &Slice[wire.Header], params: &Slice[pat.Param]) -> http.Request {
+    return http.Request {
+        method = wire.Method.Get,
+        version = wire.Version.Http11,
+        target = b"/asset.bin",
+        path = b"/asset.bin",
+        query = b"",
+        headers = hdrs,
+        body = b"",
+        params,
+        keep_alive = true,
+    };
+}
+
+fun has_header(raw: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len > raw.len { return false; }
+    for i in 0..raw.len - needle.len + 1 {
+        if bytes.same[u8](raw[i..i + needle.len], needle) { return true; }
+    }
+    return false;
+}
+
+fun test_parse_byte_range() {
+    match static_mod.parse_byte_range(b"bytes=0-9", 100) {
+        static_mod.RangeMatch.Valid(r) -> { assert(r.start == 0 && r.end == 9); }
+        _ -> { assert(false); }
+    }
+    match static_mod.parse_byte_range(b"bytes=90-", 100) {
+        static_mod.RangeMatch.Valid(r) -> { assert(r.start == 90 && r.end == 99); }
+        _ -> { assert(false); }
+    }
+    match static_mod.parse_byte_range(b"bytes=-5", 100) {
+        static_mod.RangeMatch.Valid(r) -> { assert(r.start == 95 && r.end == 99); }
+        _ -> { assert(false); }
+    }
+    match static_mod.parse_byte_range(b"bytes=0-999", 50) {
+        static_mod.RangeMatch.Valid(r) -> { assert(r.start == 0 && r.end == 49); }
+        _ -> { assert(false); }
+    }
+    match static_mod.parse_byte_range(b"bytes=100-", 100) {
+        static_mod.RangeMatch.Unsatisfiable -> {}
+        _ -> { assert(false); }
+    }
+    match static_mod.parse_byte_range(b"bytes=-0", 100) {
+        static_mod.RangeMatch.Unsatisfiable -> {}
+        _ -> { assert(false); }
+    }
+    match static_mod.parse_byte_range(b"bytes=0-1", 0) {
+        static_mod.RangeMatch.Unsatisfiable -> {}
+        _ -> { assert(false); }
+    }
+    match static_mod.parse_byte_range(b"bytes=5-2", 100) {
+        static_mod.RangeMatch.Invalid -> {}
+        _ -> { assert(false); }
+    }
+    match static_mod.parse_byte_range(b"bytes=0-1, 2-3", 100) {
+        static_mod.RangeMatch.Invalid -> {}
+        _ -> { assert(false); }
+    }
+}
+
+fun is_payload_too_large(asset: &static_mod.Asset, req: &http.Request, max_bytes: usize) -> bool {
+    rep := make_reply();
+    defer Drop.drop(rep);
+    res := ht.make_response(wire.Status.Ok, &!rep);
+    static_mod.serve_asset(asset, req, &!res, max_bytes) or (e) {
+        return e == http.HttpErr.PayloadTooLarge;
+    };
+    return false;
+}
+
+fun test_serve_and_ranged() {
+    dir := strbuf.new();
+    defer Drop.drop(dir);
+    temp.push_path(&!dir, b"static-ranged");
+    assert(fs.temp_dir(strbuf.as_slice(&dir)));
+
+    fpath := vec.new[u8]();
+    defer Drop.drop(fpath);
+    vec.extend[u8](&!fpath, strbuf.as_slice(&dir))!;
+    vec.extend[u8](&!fpath, b"/sample.txt")!;
+
+    content := b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    fs.write_file(&fpath, content)!;
+
+    asset := static_mod.Asset {
+        url_path = b"/sample.txt",
+        file_path = &fpath,
+        gz_file_path = b"",
+        content_type = b"text/plain; charset=utf-8",
+        etag = b"\"v1\"",
+        cache_control = b"public, max-age=60",
+    };
+
+    // 1. Full serve_asset
+    empty_params := pat.empty_params();
+    no_params := empty_params[0..0];
+    empty_hdrs := [wire.Header; 1] { wire.Header { name = b"", value = b"" } };
+    req_full := make_get_req(empty_hdrs[0..0], no_params);
+    rep1 := make_reply();
+    defer Drop.drop(rep1);
+    res1 := ht.make_response(wire.Status.Ok, &!rep1);
+    static_mod.serve_asset(&asset, &req_full, &!res1, 1024)!;
+    assert(res1.status == wire.Status.Ok);
+    assert(bytes.same[u8](&rep1.body, content));
+    assert(has_header(&rep1.headers, b"Accept-Ranges: bytes\r\n"));
+
+    // 2. PayloadTooLarge when file exceeds max_bytes
+    assert(is_payload_too_large(&asset, &req_full, 10));
+
+    // 3. ETag 304 Not Modified
+    inm_hdrs := [wire.Header; 1] { wire.Header { name = b"If-None-Match", value = b"\"v1\"" } };
+    req_304 := make_get_req(inm_hdrs[..], no_params);
+    rep_304 := make_reply();
+    defer Drop.drop(rep_304);
+    res_304 := ht.make_response(wire.Status.Ok, &!rep_304);
+    static_mod.serve_asset_ranged(&asset, &req_304, &!res_304, 16)!;
+    assert(res_304.status == wire.Status.NotModified);
+    assert(rep_304.body.len == 0);
+
+    // 4. Range 206 Partial Content (bytes=10-19 -> "ABCDEFGHIJ")
+    r1_hdrs := [wire.Header; 1] { wire.Header { name = b"Range", value = b"bytes=10-19" } };
+    req_r1 := make_get_req(r1_hdrs[..], no_params);
+    rep_r1 := make_reply();
+    defer Drop.drop(rep_r1);
+    res_r1 := ht.make_response(wire.Status.Ok, &!rep_r1);
+    static_mod.serve_asset_ranged(&asset, &req_r1, &!res_r1, 16)!;
+    assert(res_r1.status == wire.Status.PartialContent);
+    assert(bytes.same[u8](&rep_r1.body, b"ABCDEFGHIJ"));
+    assert(has_header(&rep_r1.headers, b"Content-Range: bytes 10-19/36\r\n"));
+
+    // 5. Range capped by max_chunk_bytes (bytes=0- with cap=8 -> bytes 0-7/36)
+    r2_hdrs := [wire.Header; 1] { wire.Header { name = b"Range", value = b"bytes=0-" } };
+    req_r2 := make_get_req(r2_hdrs[..], no_params);
+    rep_r2 := make_reply();
+    defer Drop.drop(rep_r2);
+    res_r2 := ht.make_response(wire.Status.Ok, &!rep_r2);
+    static_mod.serve_asset_ranged(&asset, &req_r2, &!res_r2, 8)!;
+    assert(res_r2.status == wire.Status.PartialContent);
+    assert(bytes.same[u8](&rep_r2.body, b"01234567"));
+    assert(has_header(&rep_r2.headers, b"Content-Range: bytes 0-7/36\r\n"));
+
+    // 6. Suffix range (bytes=-6 -> "UVWXYZ")
+    r3_hdrs := [wire.Header; 1] { wire.Header { name = b"Range", value = b"bytes=-6" } };
+    req_r3 := make_get_req(r3_hdrs[..], no_params);
+    rep_r3 := make_reply();
+    defer Drop.drop(rep_r3);
+    res_r3 := ht.make_response(wire.Status.Ok, &!rep_r3);
+    static_mod.serve_asset_ranged(&asset, &req_r3, &!res_r3, 16)!;
+    assert(res_r3.status == wire.Status.PartialContent);
+    assert(bytes.same[u8](&rep_r3.body, b"UVWXYZ"));
+    assert(has_header(&rep_r3.headers, b"Content-Range: bytes 30-35/36\r\n"));
+
+    // 7. Unsatisfiable range -> 416 + Content-Range: bytes */36
+    r4_hdrs := [wire.Header; 1] { wire.Header { name = b"Range", value = b"bytes=100-200" } };
+    req_r4 := make_get_req(r4_hdrs[..], no_params);
+    rep_r4 := make_reply();
+    defer Drop.drop(rep_r4);
+    res_r4 := ht.make_response(wire.Status.Ok, &!rep_r4);
+    static_mod.serve_asset_ranged(&asset, &req_r4, &!res_r4, 16)!;
+    assert(res_r4.status == wire.Status.RangeNotSatisfiable);
+    assert(rep_r4.body.len == 0);
+    assert(has_header(&rep_r4.headers, b"Content-Range: bytes */36\r\n"));
+
+    // 8. If-Range mismatch falls back to full 200 representation
+    r5_hdrs := [wire.Header; 2] {
+        wire.Header { name = b"Range", value = b"bytes=0-3" },
+        wire.Header { name = b"If-Range", value = b"\"old-etag\"" },
+    };
+    req_r5 := make_get_req(r5_hdrs[..], no_params);
+    rep_r5 := make_reply();
+    defer Drop.drop(rep_r5);
+    res_r5 := ht.make_response(wire.Status.Ok, &!rep_r5);
+    static_mod.serve_asset_ranged(&asset, &req_r5, &!res_r5, 64)!;
+    assert(res_r5.status == wire.Status.Ok);
+    assert(bytes.same[u8](&rep_r5.body, content));
+
+    // 9. If-Range matching ETag serves 206 Partial Content
+    r6_hdrs := [wire.Header; 2] {
+        wire.Header { name = b"Range", value = b"bytes=0-3" },
+        wire.Header { name = b"If-Range", value = b"\"v1\"" },
+    };
+    req_r6 := make_get_req(r6_hdrs[..], no_params);
+    rep_r6 := make_reply();
+    defer Drop.drop(rep_r6);
+    res_r6 := ht.make_response(wire.Status.Ok, &!rep_r6);
+    static_mod.serve_asset_ranged(&asset, &req_r6, &!res_r6, 64)!;
+    assert(res_r6.status == wire.Status.PartialContent);
+    assert(bytes.same[u8](&rep_r6.body, b"0123"));
+
+    // 10. max_chunk_bytes == 0 rejects nonempty ranged request with PayloadTooLarge
+    assert(is_ranged_too_large(&asset, &req_r1, 0));
+}
+
+fun is_ranged_too_large(asset: &static_mod.Asset, req: &http.Request, max_chunk: usize) -> bool {
+    rep := make_reply();
+    defer Drop.drop(rep);
+    res := ht.make_response(wire.Status.Ok, &!rep);
+    static_mod.serve_asset_ranged(asset, req, &!res, max_chunk) or (e) {
+        return e == http.HttpErr.PayloadTooLarge;
+    };
+    return false;
+}
+
+fun main() {
+    test_parse_byte_range();
+    test_serve_and_ranged();
+    io.println("ok")!;
+}

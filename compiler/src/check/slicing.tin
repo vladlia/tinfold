@@ -1,0 +1,468 @@
+// Mutable and shared subslice target resolution and result-type rules.
+import _lowering "check/lowering"
+import chunked "std/chunked"
+import strslice "check/string_slice"
+import ctype "check/properties"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import checkslots "check/slots"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import checklookup "check/lookup"
+import coerce "check/coerce"
+import ct_query "check/comptime_query"
+import ide_rec "ide/record"
+import namespaces "check/namespaces"
+import fields "check/fields"
+import placeemit "check/place_emit"
+import typeargs "check/typeargs"
+import addresses "check/addresses"
+
+// A shared field after a writable index can still be sliced as a shared view.
+// Keep the state at the last index so a shared container cannot take this path.
+type SlicePath struct {
+    shared: bool;
+    writable_index: bool;
+}
+
+fun probe_path[L: Lowering](c: &!Checker, id: usize) -> SlicePath {
+    base := id;
+    indexed := false;
+    match chunked.at[Expr](c.exprs, id) {
+        Field(f) -> {
+            base = f.target;
+        }
+        Deref(u) -> {
+            base = u.operand;
+        }
+        Index(ix) -> {
+            base = ix.target;
+            indexed = true;
+        }
+        _ -> {
+            return SlicePath {
+                shared = false,
+                writable_index = false,
+            };
+        }
+    }
+    path := probe_path[L](c, base);
+    if !path.shared {
+        if ty := Lowering.probe[L](c, base) {
+            path.shared = ty.kind == TypeKind.Ref || (indexed && ty.kind == TypeKind.SliceU8);
+        }
+    }
+    if indexed {
+        path.writable_index = !path.shared;
+    }
+    return path;
+}
+
+pub fun probe_via_shared[L: Lowering](c: &!Checker, id: usize) -> bool {
+    return probe_path[L](c, id).shared;
+}
+
+fun shared_after_index(c: &!Checker, path: SlicePath, ty: TypeId) -> bool {
+    if !path.writable_index || (!path.shared && !(ty.kind is Ref | SliceU8)) {
+        return false;
+    }
+    if typeintern.is_ref(ty) {
+        return !strslice.is_std_string(c, typeintern.ref_inner(c, ty));
+    }
+    return !strslice.is_std_string(c, ty);
+}
+
+// Shared result-type rule used by both generic type probing and slice lowering.
+pub fun slice_result_type[L: Lowering](c: &!Checker, target_ty: TypeId, sl: SliceExpr) -> ?TypeId {
+    path := probe_path[L](c, sl.target);
+    is_mut := sl.is_mut && !shared_after_index(c, path, target_ty);
+    ty := target_ty;
+    shared := path.shared;
+    if typeintern.is_ref(ty) {
+        if ty.kind == TypeKind.Ref {
+            shared = true;
+        }
+        inner := typeintern.ref_inner(c, ty);
+        if inner.kind is Buffer | Array || strslice.is_std_string(c, inner) {
+            ty = inner;
+        } else if !is_mut && (inner.kind is SliceU8 | MutSlice) {
+            ty = inner;
+        } else {
+            return none;
+        }
+    }
+    if is_mut {
+        if shared {
+            return none;
+        }
+        if ty.kind == TypeKind.MutSlice {
+            return ty;
+        }
+        if ty.kind == TypeKind.Buffer {
+            return typeintern.intern_mut_slice(c, c.buffers[ty.id]);
+        }
+        if ty.kind == TypeKind.Array {
+            return typeintern.intern_mut_slice(c, c.array_defs[ty.id].elem);
+        }
+        if strslice.is_std_string(c, ty) {
+            return typeintern.mut_text_type(c);
+        }
+        return none;
+    }
+    if strslice.is_std_string(c, ty) {
+        return typeintern.text_type(c);
+    }
+    elem := mir.prim(TypeKind.Void);
+    if ty.kind is SliceU8 | MutSlice {
+        elem = c.slices[ty.id];
+    } else if ty.kind == TypeKind.Buffer {
+        elem = c.buffers[ty.id];
+    } else if ty.kind == TypeKind.Array {
+        elem = c.array_defs[ty.id].elem;
+    } else {
+        return none;
+    }
+    if shared && elem.kind != TypeKind.Str {
+        elem = typeintern.weaken_type(c, elem);
+    }
+    return typeintern.intern_slice(c, elem);
+}
+
+pub fun as_array_slice(c: &!Checker, off: usize, id: usize, indirect: bool) -> TypedPlace {
+    adef := c.array_defs[id];
+    place := MirPlace {
+        offset = 0,
+        width = mir.slice_width(),
+        is_ptr = false,
+    };
+    if indirect {
+        place = addresses.emit_array_ptr_slice(c, off, adef, false);
+    } else {
+        place = addresses.emit_array_slice(c, off, adef, false);
+    }
+    return TypedPlace {
+        place,
+        ty = typeintern.intern_slice(c, adef.elem),
+    };
+}
+
+pub fun load_descriptor(c: &!Checker, off: usize, ty: TypeId) -> TypedPlace {
+    descriptor := checkslots.alloc_slot(c, ty);
+    _load := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.LoadPtr,
+            bin_op = BinOp.Add,
+            dst_off = descriptor.offset,
+            dst_width = descriptor.width,
+            lhs_off = off,
+            rhs_off = 0,
+            imm = 0,
+            callee = mir.load_slice_descriptor(),
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    return TypedPlace {
+        place = descriptor,
+        ty,
+    };
+}
+
+// The constant that an expression names: `NAME`, or `module.NAME`. A local hides it.
+pub fun named_const[L: Lowering](c: &!Checker, id: usize) -> ?ConstVal ! Fail {
+    path := namespaces.unshadowed_path(c, id) or {
+        return none;
+    };
+    return const_at[L](c, path, coerce.expr_span(c, id));
+}
+
+// The constant at `path`, whose last name is at `leaf`. No local may hide it.
+pub fun const_at[L: Lowering](c: &!Checker, path: Span, leaf: Span) -> ?ConstVal ! Fail {
+    if val := ct_query.find_comptime_local(c, path) {
+        return val;
+    }
+    if cp := checklookup.find_const_param(c, checkslots.span_text(c, path)) {
+        return ConstVal {
+            ty = mir.prim(TypeKind.Usize),
+            scalar = cp,
+            width = 8,
+            rodata_off = 0,
+            is_rodata_slice = false,
+            is_static_slice = false,
+            is_static_ptr = false,
+            is_static_value = false,
+            blob_id = 0,
+            slice_len = 0,
+        };
+    }
+    cid := checklookup.find_const(c, checkslots.span_text(c, path)) or {
+        return none;
+    };
+    if _ide := c.ide {
+        ide_rec.record_ref_to_span(c, leaf, c.traits.const_decls[cid].name);
+    }
+    return typeargs.eval_const_decl[L](c, cid)?;
+}
+
+// Rejects `&!CONST[..]` / `&!comptime_arr[..]` only when no local shadows the name.
+fun reject_const_mut_slice[L: Lowering](c: &!Checker, target_id: usize, span: Span) -> void ! Fail {
+    if cv := named_const[L](c, target_id)? {
+        if cv.ty.kind == TypeKind.Array {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.SliceBorrowImmutable, span, cv.ty));
+        }
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.SliceInvalid, span, cv.ty));
+    }
+}
+
+fun lower_mut_ref_slice_target(c: &!Checker, pa: PlaceAddr, span: Span) -> TypedPlace ! Fail {
+    inner := typeintern.ref_inner(c, pa.ty);
+    if inner.kind == TypeKind.Buffer {
+        bpa := PlaceAddr {
+            in_frame = false,
+            off = addresses.place_load_ptr(c, pa),
+            ty = inner,
+            projection = none,
+            via_shared = false,
+        };
+        return addresses.place_buffer_slice(c, bpa, typeintern.intern_mut_slice(c, c.buffers[inner.id]));
+    }
+    if inner.kind == TypeKind.Array {
+        adef := c.array_defs[inner.id];
+        ptr_off := addresses.place_load_ptr(c, pa);
+        return TypedPlace {
+            place = addresses.emit_array_ptr_slice(c, ptr_off, adef, true),
+            ty = typeintern.intern_mut_slice(c, adef.elem),
+        };
+    }
+    if strslice.is_std_string(c, inner) {
+        spa := PlaceAddr {
+            in_frame = false,
+            off = addresses.place_load_ptr(c, pa),
+            ty = inner,
+            projection = none,
+            via_shared = false,
+        };
+        return strslice.text_view(c, spa, true);
+    }
+    if inner.kind is SliceU8 | MutSlice {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.SliceBorrowImmutable, span, pa.ty));
+    }
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.SliceInvalid, span, pa.ty));
+}
+
+// Resolves `&!target[lo..hi]` to a mutable sequence descriptor without moving `&!str` or owners.
+pub fun lower_mut_slice_target[L: Lowering](c: &!Checker, sl: SliceExpr) -> TypedPlace ! Fail {
+    reject_const_mut_slice[L](c, sl.target, sl.span)?;
+    addresses.check_place_writable(c, sl.target)?;
+    pa := Lowering.place_addr[L](c, sl.target)?;
+    if pa.via_shared || pa.ty.kind is Ref | SliceU8 {
+        if shared_after_index(c, probe_path[L](c, sl.target), pa.ty) {
+            return shared_place_view(c, pa, false);
+        }
+    }
+    if pa.via_shared {
+        return diag.fail(c.pending, diag.named(DiagCode.MutBorrowThroughSharedRef, sl.span));
+    }
+    return mutable_view(c, sl.target, pa, sl.span);
+}
+
+// The elements of an array or buffer in the field `target`, to assign to one of them. A
+// field that holds a borrow gives `none`: reading it is enough.
+pub fun field_elements[L: Lowering](c: &!Checker, target: usize, span: Span) -> ?TypedPlace ! Fail {
+    if !(chunked.at[Expr](c.exprs, target) is Expr.Field) {
+        return none;
+    }
+    chain := fields.field_chain(c, target) or {
+        return none;
+    };
+    if !(chain.ty.kind is Buffer | Array) {
+        return none;
+    }
+    addresses.check_place_writable(c, target)?;
+    pa := Lowering.place_addr[L](c, target)?;
+    if pa.via_shared {
+        return diag.fail(c.pending, diag.named(DiagCode.AssignThroughSharedRef, span));
+    }
+    return mutable_view(c, target, pa, span)?;
+}
+
+fun mutable_view(c: &!Checker, target: usize, pa: PlaceAddr, span: Span) -> TypedPlace ! Fail {
+    if pa.ty.kind == TypeKind.MutSlice {
+        if pa.in_frame {
+            src := MirPlace {
+                offset = pa.off,
+                width = mir.slice_width(),
+                is_ptr = false,
+            };
+            if chunked.at[Expr](c.exprs, target) is Expr.Field {
+                dst := checkslots.alloc_slot(c, pa.ty);
+                placeemit.emit_copy(c, dst.offset, src);
+                return TypedPlace {
+                    place = dst,
+                    ty = pa.ty,
+                };
+            }
+            return TypedPlace {
+                place = src,
+                ty = pa.ty,
+            };
+        }
+        return load_descriptor(c, pa.off, pa.ty);
+    }
+    if pa.ty.kind == TypeKind.Buffer {
+        return addresses.place_buffer_slice(c, pa, typeintern.intern_mut_slice(c, c.buffers[pa.ty.id]));
+    }
+    if pa.ty.kind == TypeKind.Array {
+        adef := c.array_defs[pa.ty.id];
+        place := MirPlace {
+            offset = 0,
+            width = mir.slice_width(),
+            is_ptr = false,
+        };
+        if pa.in_frame {
+            place = addresses.emit_array_slice(c, pa.off, adef, true);
+        } else {
+            place = addresses.emit_array_ptr_slice(c, pa.off, adef, true);
+        }
+        return TypedPlace {
+            place,
+            ty = typeintern.intern_mut_slice(c, adef.elem),
+        };
+    }
+    if strslice.is_std_string(c, pa.ty) {
+        return strslice.text_view(c, pa, true);
+    }
+    if pa.ty.kind == TypeKind.MutRef {
+        return lower_mut_ref_slice_target(c, pa, span);
+    }
+    if pa.ty.kind == TypeKind.SliceU8 {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.SliceBorrowImmutable, span, pa.ty));
+    }
+    if pa.ty.kind == TypeKind.Ref {
+        inner := typeintern.ref_inner(c, pa.ty);
+        if inner.kind is Buffer | Array | SliceU8 | MutSlice || strslice.is_std_string(c, inner) {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.SliceBorrowImmutable, span, pa.ty));
+        }
+    }
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.SliceInvalid, span, pa.ty));
+}
+
+fun is_place_root(c: &Checker, id: usize) -> bool {
+    match chunked.at[Expr](c.exprs, id) {
+        Var | Call | QualCall | IndexCall | Must | Try | Deref | Index -> {
+            return true;
+        }
+        Field(f) -> {
+            return is_place_root(c, f.target);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun has_call_root(c: &Checker, id: usize) -> bool {
+    match chunked.at[Expr](c.exprs, id) {
+        Call | QualCall | IndexCall | Must | Try -> {
+            return true;
+        }
+        Field(f) -> {
+            return has_call_root(c, f.target);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// The value at `pa`, which has been evaluated and so must not be again.
+pub fun value_at(c: &!Checker, pa: PlaceAddr) -> TypedPlace {
+    value := TypedPlace {
+        place = MirPlace {
+            offset = pa.off,
+            width = ctype.width(c, pa.ty),
+            is_ptr = typeintern.is_ref(pa.ty),
+        },
+        ty = pa.ty,
+    };
+    if !pa.in_frame {
+        if pa.ty.kind is SliceU8 | MutSlice {
+            value = load_descriptor(c, pa.off, pa.ty);
+        } else {
+            value.place = checkslots.alloc_slot(c, pa.ty);
+            placeemit.emit_load_ptr(c, value.place, pa.off, 0);
+        }
+    }
+    if pa.via_shared {
+        value.ty = typeintern.weaken_type(c, value.ty);
+    }
+    return value;
+}
+
+fun is_shared_place_ty(c: &!Checker, ty: TypeId, allow_string: bool) -> bool {
+    return ty.kind is Buffer | Array || (allow_string && strslice.is_std_string(c, ty));
+}
+
+// Resolves a shared buffer/array/String field or indexed String place without moving it.
+// The field of a call's value can be a reference or a slice, which is returned as it is.
+pub fun try_shared_place_slice[L: Lowering](c: &!Checker, target_id: usize, allow_string: bool) -> ?TypedPlace ! Fail {
+    if !is_place_root(c, target_id) {
+        return none;
+    }
+    expr := chunked.at[Expr](c.exprs, target_id);
+    if allow_string && (expr is Index | Deref) {
+        return strslice.try_place_slice[L](c, target_id);
+    }
+    if !(expr is Expr.Field) {
+        return none;
+    }
+    if chain := fields.field_chain(c, target_id) {
+        if !is_shared_place_ty(c, chain.ty, allow_string) {
+            return none;
+        }
+    } else if probed := Lowering.probe[L](c, target_id) {
+        if !is_shared_place_ty(c, probed, allow_string) {
+            return none;
+        }
+    } else if !has_call_root(c, target_id) {
+        return none;
+    }
+    pa := Lowering.place_addr[L](c, target_id)?;
+    return shared_place_view(c, pa, allow_string);
+}
+
+fun shared_place_view(c: &!Checker, pa: PlaceAddr, allow_string: bool) -> TypedPlace {
+    if pa.ty.kind == TypeKind.Buffer {
+        elem := c.buffers[pa.ty.id];
+        if pa.via_shared {
+            elem = typeintern.weaken_type(c, elem);
+        }
+        return addresses.place_buffer_slice(c, pa, typeintern.intern_slice(c, elem));
+    }
+    if allow_string && strslice.is_std_string(c, pa.ty) {
+        return strslice.text_view(c, pa, false);
+    }
+    if pa.ty.kind == TypeKind.Array {
+        adef := c.array_defs[pa.ty.id];
+        elem := adef.elem;
+        if pa.via_shared {
+            elem = typeintern.weaken_type(c, elem);
+        }
+        place := MirPlace {
+            offset = 0,
+            width = mir.slice_width(),
+            is_ptr = false,
+        };
+        if pa.in_frame {
+            place = addresses.emit_array_slice(c, pa.off, adef, false);
+        } else {
+            place = addresses.emit_array_ptr_slice(c, pa.off, adef, false);
+        }
+        return TypedPlace {
+            place,
+            ty = typeintern.intern_slice(c, elem),
+        };
+    }
+    return value_at(c, pa);
+}

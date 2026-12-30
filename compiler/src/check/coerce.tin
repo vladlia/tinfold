@@ -1,0 +1,403 @@
+import placeemit "check/place_emit"
+import checkemit "check/emit"
+// Conversions, numeric intrinsics and expression spans.
+import _lowering "check/lowering"
+import ast_handles "check/ast_handles"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import ctype "check/properties"
+import checklookup "check/lookup"
+import checkslots "check/slots"
+import closures "check/closure"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import literals "check/literals"
+import ide_rec "ide/record"
+
+pub fun forbid_scope_type(c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    if ty.kind == TypeKind.Scope {
+        return diag.fail(c.pending, diag.at(DiagCode.ScopeValueMisuse, span));
+    }
+}
+
+pub fun parse_int_for_type(c: &!Checker, span: Span, ty: TypeId) -> usize ! Fail {
+    return literals.parse_int_for_type(c, span, ty);
+}
+
+pub fun value_expected(c: &!Checker, expected: ?TypeId) -> ?TypeId {
+    return literals.value_expected(c, expected);
+}
+
+// The type to expect of operand `e` when it names a `&!str`, so that reading
+// the operand does not move it.
+pub fun text_hint(c: &!Checker, e: usize) -> ?TypeId {
+    name := variable_name(c, e)?;
+    idx := checklookup.find_local(c, name)?;
+    if !ctype.is_mut_text(c, c.locals[idx].ty) {
+        return none;
+    }
+    return typeintern.mut_text_type(c);
+}
+
+// A `&!str` operand as the `&str` it is compared as.
+pub fun shared_text(c: &!Checker, tp: TypedPlace) -> TypedPlace {
+    if !ctype.is_mut_text(c, tp.ty) {
+        return tp;
+    }
+    return TypedPlace {
+        place = tp.place,
+        ty = typeintern.text_type(c),
+    };
+}
+
+fun variable_name(c: &!Checker, e: usize) -> ?Span {
+    match chunked.at[Expr](c.exprs, e) {
+        Var(name) -> {
+            return name;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+pub fun any_tag(c: &!Checker, ty: TypeId) -> usize {
+    return literals.any_tag(c, ty);
+}
+
+fun wrap_any(c: &!Checker, tp: TypedPlace, span: Span) -> TypedPlace ! Fail {
+    return literals.wrap_any(c, tp, span);
+}
+
+pub fun wrap_if_needed(c: &!Checker, tp: TypedPlace, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    if _ide := c.ide {
+        ide_rec.record_expr_type(c, span, tp.ty);
+    }
+    if as_ref := closure_as_ref(c, tp, expected)? {
+        return literals.wrap_if_needed(c, as_ref, expected, span);
+    }
+    return literals.wrap_if_needed(c, tp, expected, span);
+}
+
+// A plain function, or `&c` of a `fun<heap>` `c`, where `&fun` is expected.
+fun closure_as_ref(c: &!Checker, tp: TypedPlace, expected: ?TypeId) -> ?TypedPlace ! Fail {
+    target := closures.closure_target(c, expected) or {
+        return none;
+    };
+    if target.kind != TypeKind.FunRef {
+        return none;
+    }
+    if tp.ty.kind == TypeKind.Fun {
+        if !mir.same_type(closures.flavored(c, tp.ty, FunFlavor.Ref)?, target) {
+            return none;
+        }
+        return closures.plain_as_closure(c, tp)?;
+    }
+    object := closures.owner_object(c, tp)? or {
+        return none;
+    };
+    if !mir.same_type(object.ty, target) {
+        return none;
+    }
+    return object;
+}
+
+pub fun lower_string_bytes(c: &!Checker, text: &Slice[u8]) -> MirPlace ! Fail {
+    return literals.lower_string_bytes(c, text);
+}
+
+pub fun lower_checked_call[L: Lowering](c: &!Checker, op: BinOp, call: CallExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    hint := value_expected(c, expected);
+    lhs := Lowering.expression[L](c, c.arg_ids[call.args_start], hint)?;
+    if !mir.is_int(lhs.ty) {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"integer operands", lhs.ty));
+    }
+    rhs := Lowering.expression[L](c, c.arg_ids[call.args_start + 1], lhs.ty)?;
+    opt_ty := typeintern.intern_optional(c, lhs.ty);
+    dst := checkslots.alloc_slot(c, opt_ty);
+    signed: usize = 0;
+    if mir.is_signed(lhs.ty) {
+        signed = 1;
+    }
+    _idx := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.CheckedBinary,
+            bin_op = op,
+            dst_off = dst.offset,
+            dst_width = lhs.place.width,
+            lhs_off = lhs.place.offset,
+            rhs_off = rhs.place.offset,
+            imm = typeintern.opt_layout(c, opt_ty).payload_offset,
+            callee = signed,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = opt_ty,
+        },
+        expected,
+        call.span
+    );
+}
+
+// `@wrapping_add/sub/mul(a, b)` and `@mul_high(a, b)`: two integer operands of one type, same-typed result.
+pub fun lower_int_op_call[L: Lowering](c: &!Checker, op: BinOp, call: CallExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    lhs := Lowering.expression[L](c, c.arg_ids[call.args_start], value_expected(c, expected))?;
+    if !mir.is_int(lhs.ty) {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"integer operands", lhs.ty));
+    }
+    if op == BinOp.MulHigh && mir.is_signed(lhs.ty) {
+        return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"unsigned operands", lhs.ty));
+    }
+    rhs := Lowering.expression[L](c, c.arg_ids[call.args_start + 1], lhs.ty)?;
+    dst := checkslots.alloc_slot(c, lhs.ty);
+    c.cur_span = call.span;
+    _idx := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Binary,
+            bin_op = op,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = lhs.place.offset,
+            rhs_off = rhs.place.offset,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = lhs.ty,
+        },
+        expected,
+        call.span
+    );
+}
+
+// `@ctz(x)` / `@clz(x)`: unary `usize` bit count returning `usize`.
+pub fun lower_bit_count_call[L: Lowering](c: &!Checker, op: BinOp, call: CallExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    u_ty := mir.prim(TypeKind.Usize);
+    arg := Lowering.expression[L](c, c.arg_ids[call.args_start], u_ty)?;
+    dst := checkslots.alloc_slot(c, u_ty);
+    c.cur_span = call.span;
+    _idx := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Binary,
+            bin_op = op,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = arg.place.offset,
+            rhs_off = arg.place.offset,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    return wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = u_ty,
+        },
+        expected,
+        call.span
+    );
+}
+
+pub fun is_int_literal(c: &!Checker, e: usize) -> bool {
+    match chunked.at[Expr](c.exprs, e) {
+        GeneratedInt | Int -> {
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Native layouts the lowering writes field by field: an `any` is
+// `{ tag, &value }`, and a slice is `(addr, len)`.
+pub fun any_ptr_offset() -> usize {
+    return 8;
+}
+
+pub fun slice_addr_offset() -> usize {
+    return mir.slice_addr_offset();
+}
+
+pub fun slice_len_offset() -> usize {
+    return mir.slice_len_offset();
+}
+
+// AllocErr shares the payload bytes with the tag. Leave it intact on failure.
+pub fun snapshot_tag(c: &!Checker, dst: usize, payload: usize, ty: TypeId) {
+    zero := placeemit.emit_const(c, mir.prim(TypeKind.U8), 0);
+    ok := placeemit.emit_cmp(c, BinOp.Eq, 1, dst, zero.offset);
+    branch := checkslots.dst_inst(MirOp.BranchFalse, 0, 0, ok.offset);
+    skip := checkslots.emit_inst(c, branch);
+    placeemit.emit_word(c, dst + payload, literals.any_tag(c, ty));
+    checkemit.patch_target(c, skip, branch);
+}
+
+pub fun snapshot_value[L: Lowering](c: &!Checker, expr_id: usize) -> TypedPlace ! Fail {
+    val := any_value[L](c, expr_id)?;
+    span := expr_span(c, expr_id);
+    literals.check_any_copy(c, val.ty, span)?;
+    ast_handles.check_snapshot(c, val.ty, span)?;
+    return val;
+}
+
+// An expected `any` doesn't type the expression: it is lowered on its own
+// (an integer literal as `usize`) and then wrapped.
+fun any_value[L: Lowering](c: &!Checker, expr_id: usize) -> TypedPlace ! Fail {
+    hint: ?TypeId = none;
+    if is_int_literal(c, expr_id) {
+        hint = mir.prim(TypeKind.Usize);
+    }
+    return Lowering.expression[L](c, expr_id, hint);
+}
+
+pub fun lower_into_any[L: Lowering](c: &!Checker, expr_id: usize) -> TypedPlace ! Fail {
+    val := any_value[L](c, expr_id)?;
+    ast_handles.reject(c, val.ty, expr_span(c, expr_id))?;
+    return wrap_if_needed(c, val, mir.prim(TypeKind.Any), expr_span(c, expr_id));
+}
+
+// Where an expression starts, for reports about it as a whole; the current
+// span when the expression kind carries none.
+pub fun expr_span(c: &!Checker, expr_id: usize) -> Span {
+    expr := chunked.at[Expr](c.exprs, expr_id);
+    match expr {
+        Int(span) -> {
+            return span;
+        }
+        Byte(span) -> {
+            return span;
+        }
+        Char(span) -> {
+            return span;
+        }
+        ByteString(span) -> {
+            return span;
+        }
+        RawString(span) -> {
+            return span;
+        }
+        String(span) -> {
+            return span;
+        }
+        LexemeLiteral(span) -> {
+            return span;
+        }
+        NoneVal(span) -> {
+            return span;
+        }
+        Bool(b) -> {
+            return b.span;
+        }
+        Comptime(u) -> {
+            return u.span;
+        }
+        Var(span) -> {
+            return span;
+        }
+        Borrow(span) -> {
+            return span;
+        }
+        ArenaArg(span) -> {
+            return span;
+        }
+        BorrowMut(span) -> {
+            return span;
+        }
+        _ -> {
+            return composite_span(expr, c.cur_span);
+        }
+    }
+}
+
+fun composite_span(expr: Expr, fallback: Span) -> Span {
+    match expr {
+        PlaceBorrow(pb) -> {
+            return pb.span;
+        }
+        Call(cl) -> {
+            return cl.span;
+        }
+        QualCall(q) -> {
+            return q.span;
+        }
+        StructInit(si) -> {
+            return si.span;
+        }
+        ArrayLit(al) -> {
+            return al.span;
+        }
+        Slice(sl) -> {
+            return sl.span;
+        }
+        Proven(pe) -> {
+            return pe.span;
+        }
+        Is(ie) -> {
+            return ie.span;
+        }
+        ComptimeIf(ci) -> {
+            return ci.span;
+        }
+        VariantCtor(vc) -> {
+            return vc.span;
+        }
+        Error(sp) -> {
+            return sp;
+        }
+        _ -> {
+            return fallback;
+        }
+    }
+}
+
+// Where a copy of the expression's value counts for `--mem-profile=copies`, or
+// none for one that counts at its last operand.
+pub fun copy_span(c: &!Checker, expr_id: usize) -> ?Span {
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Field(f) -> {
+            return f.span;
+        }
+        Index(ix) -> {
+            return ix.span;
+        }
+        Deref(u) -> {
+            return u.span;
+        }
+        TupleLit(tl) -> {
+            return tl.span;
+        }
+        _ -> {
+            span := expr_span(c, expr_id);
+            if span.start == c.cur_span.start && span.end == c.cur_span.end {
+                return none;
+            }
+            return span;
+        }
+    }
+}
+
+// A byte offset does not name a character, so `s[i]` is not an operation.
+pub fun reject_text_index(c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    if ctype.is_any_text(c, ty) {
+        return diag.fail(c.pending, diag.at(DiagCode.StrIndexDisallowed, span));
+    }
+}

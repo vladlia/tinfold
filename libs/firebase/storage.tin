@@ -1,0 +1,476 @@
+// Google Cloud Storage / Firebase Storage JSON API v1 & GCS V4 Signed URLs (`GOOG4-RSA-SHA256`).
+// Sans-I/O: builds requests and parses replies; caller owns `std/http/client` I/O and calls `wipe`.
+import _drop "std/drop"
+import client "std/http/client"
+import digest "std/crypto/digest"
+import fmt_int "std/fmt/int"
+import json "std/json"
+import mem "std/mem"
+import num "std/num"
+import rsa "std/crypto/rsa"
+import sa "firebase/service_account"
+import sha256 "std/sha256"
+import time "std/time"
+import url "std/url"
+import vec "std/vec"
+
+pub const DEFAULT_BASE: &Slice[u8] = b"https://storage.googleapis.com";
+
+pub const DEFAULT_HOST: &Slice[u8] = b"storage.googleapis.com";
+
+const MAX_V4_EXPIRES_S: usize = 604800; // 7 days (GCS V4 maximum)
+
+const HEX_LOWER: &Slice[u8] = b"0123456789abcdef";
+
+pub type StorageErr error {
+    InvalidArgument;
+    NotFound;
+    Unauthenticated;
+    PermissionDenied;
+    RateLimited;
+    ServerError;
+    SignFailed;
+    Malformed;
+    OutOfMemory;
+}
+
+// Configurable GCS / Firebase Storage endpoint (production or local Firebase Storage Emulator).
+pub type Config struct {
+    base: &Slice[u8];
+    bucket: &Slice[u8];
+    access_token: &Slice[u8];
+}
+
+pub fun default_config(bucket: &Slice[u8], access_token: &Slice[u8]) -> Config {
+    return Config { base = DEFAULT_BASE, bucket, access_token };
+}
+
+// `base_url` e.g. `"http://127.0.0.1:9199"` for the local Firebase Storage Emulator.
+pub fun emulator_config(base_url: &Slice[u8], bucket: &Slice[u8], access_token: &Slice[u8]) -> Config {
+    return Config { base = base_url, bucket, access_token };
+}
+
+// Prepared GCS HTTP request. Caller MUST call `defer storage.wipe(&!p)`.
+pub type Prepared struct {
+    method: client.Method;
+    url: VecBuffer[u8];
+    auth_value: VecBuffer[u8];
+    content_type: VecBuffer[u8];
+    has_content_type: bool;
+}
+
+pub fun wipe(p: &!Prepared) {
+    if vec.len[u8](&p.auth_value) > 0 {
+        mem.wipe(&!p.auth_value[..]);
+    }
+}
+
+// Populates `headers` and returns a `client.Request` borrowing `p`, `headers`, and `body`.
+pub fun request(
+    p: &Prepared,
+    headers: &![
+        client.Header;
+        2
+    ],
+    body: &Slice[u8]
+) -> client.Request {
+    headers[0] = client.Header { name = b"Authorization", value = &p.auth_value };
+    count: usize = 1;
+    if p.has_content_type {
+        headers[1] = client.Header { name = b"Content-Type", value = &p.content_type };
+        count = 2;
+    }
+    req := client.request(p.method, &p.url);
+    req.headers = headers[0..count];
+    req.body = body;
+    return req;
+}
+
+// Flat-buffer object listing entry (zero per-item heap allocations).
+pub type ObjectItem struct {
+    name_start: usize;
+    name_len: usize;
+    ct_start: usize;
+    ct_len: usize;
+    size: usize;
+}
+
+pub type ListResult struct {
+    items: VecBuffer[ObjectItem];
+    text: VecBuffer[u8];
+    next_page_token: VecBuffer[u8];
+}
+
+pub fun item_name(res: &ListResult, idx: usize) -> &Slice[u8] {
+    it := &res.items[idx];
+    return res.text[it.name_start..it.name_start + it.name_len];
+}
+
+pub fun item_content_type(res: &ListResult, idx: usize) -> &Slice[u8] {
+    it := &res.items[idx];
+    return res.text[it.ct_start..it.ct_start + it.ct_len];
+}
+
+// --- Media Upload, Paginated List, and Delete ---
+
+// `POST {base}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={urlEncodedObject}`
+pub fun upload_object(
+    cfg: &Config,
+    object_name: &Slice[u8],
+    content_type: &Slice[u8]
+) -> Prepared<out> ! StorageErr {
+    if cfg.base.len == 0 || cfg.bucket.len == 0 || cfg.access_token.len == 0 || object_name.len == 0 {
+        return StorageErr.InvalidArgument;
+    }
+    u := vec.new[u8]()<out>;
+    push_base(&!u, cfg.base)?;
+    push_raw(&!u, b"/upload/storage/v1/b/")?;
+    push_url_encoded(&!u, cfg.bucket)?;
+    push_raw(&!u, b"/o?uploadType=media&name=")?;
+    push_url_encoded(&!u, object_name)?;
+    ct := vec.from[u8](content_type)<out> or (_e) { return StorageErr.OutOfMemory; };
+    auth_value := make_auth(cfg.access_token)<out>?;
+    return Prepared {
+        method = client.Method.Post,
+        url = u,
+        auth_value,
+        content_type = ct,
+        has_content_type = content_type.len > 0,
+    };
+}
+
+// `GET {base}/storage/v1/b/{bucket}/o[?prefix=...&pageToken=...&maxResults=...]`
+pub fun list_objects(
+    cfg: &Config,
+    prefix: &Slice[u8],
+    page_token: &Slice[u8],
+    max_results: usize
+) -> Prepared<out> ! StorageErr {
+    if cfg.base.len == 0 || cfg.bucket.len == 0 || cfg.access_token.len == 0 {
+        return StorageErr.InvalidArgument;
+    }
+    u := vec.new[u8]()<out>;
+    push_base(&!u, cfg.base)?;
+    push_raw(&!u, b"/storage/v1/b/")?;
+    push_url_encoded(&!u, cfg.bucket)?;
+    push_raw(&!u, b"/o")?;
+    has_q := false;
+    if prefix.len > 0 {
+        push_raw(&!u, b"?prefix=")?;
+        push_url_encoded(&!u, prefix)?;
+        has_q = true;
+    }
+    if page_token.len > 0 {
+        push_raw(&!u, if has_q { b"&pageToken=" } else { b"?pageToken=" })?;
+        push_url_encoded(&!u, page_token)?;
+        has_q = true;
+    }
+    if max_results > 0 {
+        push_raw(&!u, if has_q { b"&maxResults=" } else { b"?maxResults=" })?;
+        fmt_int.push_usize(&!u, max_results) or (_e) { return StorageErr.OutOfMemory; };
+    }
+    auth_value := make_auth(cfg.access_token)<out>?;
+    return Prepared {
+        method = client.Method.Get,
+        url = u,
+        auth_value,
+        content_type = vec.new[u8]()<out>,
+        has_content_type = false,
+    };
+}
+
+// Parses a GCS JSON `list_objects` response (`items[]` + optional `nextPageToken`).
+pub fun read_list_objects(status: usize, body: &Slice[u8]) -> ListResult<out> ! StorageErr {
+    check_status(status)?;
+    items := vec.new[ObjectItem]()<out>;
+    text := vec.new[u8]()<out>;
+    next_page_token := vec.new[u8]()<out>;
+    with arena scratch {
+        doc := json.parse(body) or (err) {
+            if err == JsonErr.AllocFailed { return StorageErr.OutOfMemory; }
+            return StorageErr.Malformed;
+        };
+        top := json.root(&doc);
+        if json.kind(&doc, top) != json.JsonKind.Object { return StorageErr.Malformed; }
+        if tok_v := json.object_get(&doc, top, b"nextPageToken") {
+            tok := json.as_str(&doc, tok_v) or { return StorageErr.Malformed; };
+            push_raw(&!next_page_token, tok)?;
+        }
+        if arr := json.object_get(&doc, top, b"items") {
+            parse_items_array(&doc, arr, &!items, &!text)?;
+        }
+    }
+    return ListResult { items, text, next_page_token };
+}
+
+fun parse_items_array(
+    doc: &json.JsonDoc,
+    arr: json.JsonVal,
+    items: &!VecBuffer[ObjectItem],
+    text: &!VecBuffer[u8]
+) -> void ! StorageErr {
+    if json.kind(doc, arr) != json.JsonKind.Array { return StorageErr.Malformed; }
+    n := json.array_len(doc, arr);
+    vec.reserve[ObjectItem](items, n) or (_e) { return StorageErr.OutOfMemory; };
+    for i in 0..n {
+        obj := json.array_get(doc, arr, i) or { return StorageErr.Malformed; };
+        nv := json.object_get(doc, obj, b"name") or { return StorageErr.Malformed; };
+        name := json.as_str(doc, nv) or { return StorageErr.Malformed; };
+        name_start := text.len;
+        push_raw(text, name)?;
+        name_len := text.len - name_start;
+        ct_start := text.len;
+        if ctv := json.object_get(doc, obj, b"contentType") {
+            if ct := json.as_str(doc, ctv) {
+                push_raw(text, ct)?;
+            }
+        }
+        ct_len := text.len - ct_start;
+        size: usize = 0;
+        if sv := json.object_get(doc, obj, b"size") {
+            if ss := json.as_str(doc, sv) {
+                size = num.parse_uint[usize](ss, 10) or { return StorageErr.Malformed; };
+            }
+        }
+        vec.push[ObjectItem](items, ObjectItem { name_start, name_len, ct_start, ct_len, size }) or (_e) {
+            return StorageErr.OutOfMemory;
+        };
+    }
+}
+
+// `DELETE {base}/storage/v1/b/{bucket}/o/{urlEncodedObject}`
+pub fun delete_object(cfg: &Config, object_name: &Slice[u8]) -> Prepared<out> ! StorageErr {
+    if cfg.base.len == 0 || cfg.bucket.len == 0 || cfg.access_token.len == 0 || object_name.len == 0 {
+        return StorageErr.InvalidArgument;
+    }
+    u := vec.new[u8]()<out>;
+    push_base(&!u, cfg.base)?;
+    push_raw(&!u, b"/storage/v1/b/")?;
+    push_url_encoded(&!u, cfg.bucket)?;
+    push_raw(&!u, b"/o/")?;
+    push_url_encoded(&!u, object_name)?;
+    auth_value := make_auth(cfg.access_token)<out>?;
+    return Prepared {
+        method = client.Method.Delete,
+        url = u,
+        auth_value,
+        content_type = vec.new[u8]()<out>,
+        has_content_type = false,
+    };
+}
+
+// Checks a GCS `delete_object` response, optionally treating `404` as success (`ignore_not_found`).
+pub fun read_delete(status: usize, ignore_not_found: bool) -> void ! StorageErr {
+    if status == 404 && ignore_not_found {
+        return;
+    }
+    return check_status(status);
+}
+
+pub fun check_status(status: usize) -> void ! StorageErr {
+    if status >= 200 && status < 300 { return; }
+    if status == 404 { return StorageErr.NotFound; }
+    if status == 401 { return StorageErr.Unauthenticated; }
+    if status == 403 { return StorageErr.PermissionDenied; }
+    if status == 429 { return StorageErr.RateLimited; }
+    if status >= 500 { return StorageErr.ServerError; }
+    return StorageErr.InvalidArgument;
+}
+
+// --- GCS V4 Signed URLs (`GOOG4-RSA-SHA256`) ---
+
+// Signs a GCS V4 URL for `https://storage.googleapis.com/{bucket}/{object_name}`.
+pub fun v4_sign_url(
+    acct: &sa.ServiceAccount,
+    method: &Slice[u8],
+    bucket: &Slice[u8],
+    object_name: &Slice[u8],
+    expires_s: usize,
+    unix_s: usize,
+    url_out: &!VecBuffer[u8]
+) -> void ! StorageErr {
+    return v4_sign_url_at(b"https", DEFAULT_HOST, acct, method, bucket, object_name, expires_s, unix_s, url_out);
+}
+
+fun append_signed_url(
+    url_out: &!VecBuffer[u8],
+    scheme: &Slice[u8],
+    host: &Slice[u8],
+    canon_uri: &Slice[u8],
+    canon_query: &Slice[u8],
+    sig_raw: &Slice[u8]
+) -> void ! StorageErr {
+    push_raw(url_out, scheme)?;
+    push_raw(url_out, b"://")?;
+    push_raw(url_out, host)?;
+    push_raw(url_out, canon_uri)?;
+    push_raw(url_out, b"?")?;
+    push_raw(url_out, canon_query)?;
+    push_raw(url_out, b"&X-Goog-Signature=")?;
+    push_hex_lower(url_out, sig_raw)?;
+}
+
+// Signs a GCS V4 URL for `{scheme}://{host}/{bucket}/{object_name}` (supports custom host/emulator).
+pub fun v4_sign_url_at(
+    scheme: &Slice[u8],
+    host: &Slice[u8],
+    acct: &sa.ServiceAccount,
+    method: &Slice[u8],
+    bucket: &Slice[u8],
+    object_name: &Slice[u8],
+    expires_s: usize,
+    unix_s: usize,
+    url_out: &!VecBuffer[u8]
+) -> void ! StorageErr {
+    if scheme.len == 0 || host.len == 0 || method.len == 0 || bucket.len == 0 || object_name.len == 0 {
+        return StorageErr.InvalidArgument;
+    }
+    if expires_s == 0 || expires_s > MAX_V4_EXPIRES_S {
+        return StorageErr.InvalidArgument;
+    }
+    ts := format_goog_timestamps(unix_s)?;
+    with arena scratch {
+        canon_uri := vec.new[u8]();
+        build_v4_canonical_uri(&!canon_uri, bucket, object_name)?;
+        canon_query := vec.new[u8]();
+        build_v4_canonical_query(&!canon_query, &acct.client_email, &ts, expires_s)?;
+        sts := vec.new[u8]();
+        build_v4_string_to_sign(&!sts, method, &canon_uri, &canon_query, host, &ts)?;
+        sig_buf := [u8; _] { 0; 512 };
+        sig_len := rsa.sign_pkcs1(&acct.private_key, digest.Hash.Sha256, &sts, &!sig_buf[..]) or (_e) {
+            return StorageErr.SignFailed;
+        };
+        append_signed_url(url_out, scheme, host, &canon_uri, &canon_query, sig_buf[0..sig_len])?;
+    }
+}
+
+type GoogTimestamps struct {
+    date_stamp: [u8; 8];
+    goog_date: [u8; 16];
+}
+
+fun format_goog_timestamps(unix_s: usize) -> GoogTimestamps ! StorageErr {
+    d := time.date_of(unix_s) or { return StorageErr.InvalidArgument; };
+    y := d.year;
+    mo := d.month;
+    da := d.day;
+    h := d.hour;
+    mi := d.minute;
+    s := d.second;
+    ds := [u8; 8] {
+        b'0' + @cast(u8, (y / 1000) % 10), b'0' + @cast(u8, (y / 100) % 10),
+        b'0' + @cast(u8, (y / 10) % 10), b'0' + @cast(u8, y % 10),
+        b'0' + @cast(u8, (mo / 10) % 10), b'0' + @cast(u8, mo % 10),
+        b'0' + @cast(u8, (da / 10) % 10), b'0' + @cast(u8, da % 10),
+    };
+    gd := [u8; 16] {
+        ds[0], ds[1], ds[2], ds[3], ds[4], ds[5], ds[6], ds[7], b'T',
+        b'0' + @cast(u8, (h / 10) % 10), b'0' + @cast(u8, h % 10),
+        b'0' + @cast(u8, (mi / 10) % 10), b'0' + @cast(u8, mi % 10),
+        b'0' + @cast(u8, (s / 10) % 10), b'0' + @cast(u8, s % 10), b'Z',
+    };
+    return GoogTimestamps { date_stamp = ds, goog_date = gd };
+}
+
+// Encodes `/{bucket}/{object_name}` using RFC 3986 uppercase percent-encoding, preserving `/`.
+fun build_v4_canonical_uri(out: &!VecBuffer[u8], bucket: &Slice[u8], object_name: &Slice[u8]) -> void ! StorageErr {
+    push_byte(out, b'/')?;
+    push_url_encoded(out, bucket)?;
+    push_byte(out, b'/')?;
+    pos: usize = 0;
+    for pos < object_name.len {
+        if object_name[pos] == b'/' {
+            push_byte(out, b'/')?;
+            pos = pos + 1;
+            continue;
+        }
+        end := pos;
+        for end < object_name.len && object_name[end] != b'/' {
+            end = end + 1;
+        }
+        push_url_encoded(out, object_name[pos..end])?;
+        pos = end;
+    }
+}
+
+fun build_v4_canonical_query(
+    out: &!VecBuffer[u8],
+    client_email: &Slice[u8],
+    ts: &GoogTimestamps,
+    expires_s: usize
+) -> void ! StorageErr {
+    push_raw(out, b"X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=")?;
+    push_url_encoded(out, client_email)?;
+    push_raw(out, b"%2F")?;
+    push_raw(out, ts.date_stamp[..])?;
+    push_raw(out, b"%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=")?;
+    push_raw(out, ts.goog_date[..])?;
+    push_raw(out, b"&X-Goog-Expires=")?;
+    fmt_int.push_usize(out, expires_s) or (_e) { return StorageErr.OutOfMemory; };
+    push_raw(out, b"&X-Goog-SignedHeaders=host")?;
+}
+
+// Builds the GCS V4 string-to-sign (`GOOG4-RSA-SHA256\n...\n{sha256_hex(canonical_request)}`).
+fun build_v4_string_to_sign(
+    out: &!VecBuffer[u8],
+    method: &Slice[u8],
+    canon_uri: &Slice[u8],
+    canon_query: &Slice[u8],
+    host: &Slice[u8],
+    ts: &GoogTimestamps
+) -> void ! StorageErr {
+    with arena scratch {
+        creq := vec.new[u8]();
+        push_raw(&!creq, method)?;
+        push_byte(&!creq, b'\n')?;
+        push_raw(&!creq, canon_uri)?;
+        push_byte(&!creq, b'\n')?;
+        push_raw(&!creq, canon_query)?;
+        push_raw(&!creq, b"\nhost:")?;
+        push_raw(&!creq, host)?;
+        push_raw(&!creq, b"\n\nhost\nUNSIGNED-PAYLOAD")?;
+        digest := sha256.hash(&creq);
+        push_raw(out, b"GOOG4-RSA-SHA256\n")?;
+        push_raw(out, ts.goog_date[..])?;
+        push_byte(out, b'\n')?;
+        push_raw(out, ts.date_stamp[..])?;
+        push_raw(out, b"/auto/storage/goog4_request\n")?;
+        push_hex_lower(out, digest[..])?;
+    }
+}
+
+// --- Internal encoding helpers ---
+
+fun push_hex_lower(out: &!VecBuffer[u8], data: &Slice[u8]) -> void ! StorageErr {
+    for b in data {
+        push_byte(out, HEX_LOWER[@cast(usize, b >> 4)])?;
+        push_byte(out, HEX_LOWER[@cast(usize, b & 15)])?;
+    }
+}
+
+fun push_base(out: &!VecBuffer[u8], base: &Slice[u8]) -> void ! StorageErr {
+    n := base.len;
+    if n > 0 && base[n - 1] == b'/' {
+        n = n - 1;
+    }
+    push_raw(out, base[0..n])?;
+}
+
+fun push_url_encoded(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! StorageErr {
+    url.encode(out, s) or (_e) { return StorageErr.OutOfMemory; };
+}
+
+fun make_auth(access_token: &Slice[u8]) -> VecBuffer[u8]<out> ! StorageErr {
+    auth_value := vec.new[u8]()<out>;
+    push_raw(&!auth_value, b"Bearer ")?;
+    push_raw(&!auth_value, access_token)?;
+    return auth_value;
+}
+
+fun push_byte(out: &!VecBuffer[u8], b: u8) -> void ! StorageErr {
+    vec.push[u8](out, b) or (_e) { return StorageErr.OutOfMemory; };
+}
+
+fun push_raw(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! StorageErr {
+    vec.extend[u8](out, s) or (_e) { return StorageErr.OutOfMemory; };
+}

@@ -1,0 +1,109 @@
+import r "ml/tensor/resident"
+import p "ml/tensor/packed"
+import a "ml/tensor/attention"
+import t "ml/tensor"
+import cfg "ml/tensor/config"
+import vec "std/vec"
+import simd "std/simd"
+
+const WIDTH: usize = 384;
+
+const KV: usize = 128;
+
+const ROWS: usize = 195;
+
+fun ones(rows: usize, cols: usize) -> r.Matrix {
+    data := vec.alloc[f32](rows * cols)!;
+    for i in 0..data.len {
+        data[i] = 1.0;
+    }
+    return r.upload(&data, rows, cols)!;
+}
+
+fun projection(depth: usize, cols: usize, offset: usize, word: u16) -> r.BFloat {
+    words := vec.alloc[u16](depth * cols)!;
+    for j in 0..cols {
+        words[j * depth + (j + offset) % depth] = word;
+    }
+    packed := p.projection_bf16(&words, cols, depth)!;
+    return r.upload_bf16(&packed)!;
+}
+
+// Identity Q and output projections, independent K and V slices,
+// identity rotation and zero feed-forward update isolate attention.
+fun layer() -> r.DecoderBlock {
+    return r.DecoderBlock {
+        q = projection(WIDTH, WIDTH, 0, 0x3f80),
+        k = projection(WIDTH, KV, 13, 0x3f80),
+        v = projection(WIDTH, KV, 181, 0x3f80),
+        o = projection(WIDTH, WIDTH, 0, 0x3f80),
+        gate = projection(WIDTH, 8, 0, 0),
+        up = projection(WIDTH, 8, 0, 0),
+        down = projection(8, WIDTH, 0, 0),
+        input_gain = ones(1, WIDTH),
+        post_gain = ones(1, WIDTH),
+        keys = r.zeros(ROWS, KV)!,
+        values = r.zeros(ROWS, KV)!,
+    };
+}
+
+fun reference(x: &Slice[f32], dst: &!Slice[f32]) {
+    // Every input is ±1, so epsilon 3 makes RMS scaling exactly 1/2.
+    q := vec.alloc[f32](x.len)!;
+    k := vec.alloc[f32](ROWS * KV)!;
+    v := vec.alloc[f32](ROWS * KV)!;
+    for i in 0..q.len {
+        q[i] = x[i] * 0.5;
+    }
+    for i in 0..k.len {
+        j := i / KV * WIDTH + i % KV;
+        k[i] = q[j + 13];
+        v[i] = q[j + 181];
+    }
+    shape := a.Shape {
+        heads = 6,
+        kv_heads = 2,
+        width = 64,
+    };
+    work := vec.alloc[f32](a.workspace(shape, ROWS, ROWS)!)!;
+    cfg.configure([t.Backend.Scalar], [], t.Backend.Auto, cfg.Trace.Off)!;
+    a.grouped(shape, 0, &q, &k, &v, &!work)!;
+    cfg.reset();
+    for i in 0..dst.len {
+        dst[i] = x[i] + work[i];
+    }
+}
+
+fun chunk(layers: &!Slice[r.DecoderBlock], x: &Slice[f32], expected: &Slice[f32], start: usize, rows: usize) {
+    offset := start * WIDTH;
+    data := r.upload(x[offset..offset + rows * WIDTH], rows, WIDTH)!;
+    co := ones(rows, 32);
+    si := r.zeros(rows, 32)!;
+    r.blocks(layers, &!data, &co, &si, start, rows, 6, 2, 3.0)!;
+    actual := vec.alloc[f32](rows * WIDTH)!;
+    r.download(&data, &!actual)!;
+    for i in 0..actual.len {
+        if simd.to_bits(simd.splat(actual[i]))[0] != simd.to_bits(simd.splat(expected[offset + i]))[0] {
+            @panic("resident GQA differs from ordered scalar attention");
+        }
+    }
+}
+
+fun main() {
+    x := vec.alloc[f32](ROWS * WIDTH)!;
+    for i in 0..x.len {
+        x[i] = 1.0;
+        if (i * i + 97 * i + 11) % 1009 < 503 {
+            x[i] = -1.0;
+        }
+    }
+    expected := vec.alloc[f32](x.len)!;
+    reference(&x, &!expected);
+    cfg.configure([t.Backend.Auto], [], t.Backend.Gpu, cfg.Trace.Off) or (err) {
+        return;
+    };
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push[r.DecoderBlock](&!layers, layer())!;
+    chunk(&!layers, &x, &expected, 0, 128);
+    chunk(&!layers, &x, &expected, 128, ROWS - 128);
+}

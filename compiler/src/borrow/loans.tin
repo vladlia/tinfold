@@ -1,0 +1,496 @@
+// Resolves which captured pointers a call can store its arguments through.
+import facts "borrow/facts"
+import bslots "borrow/slots"
+import mir "mir"
+import _view "borrow/loan_view"
+import vec "std/vec"
+import loan_types "borrow/loan_types"
+import reached "borrow/reached"
+import rows "borrow/lend_rows"
+
+pub fun new_facts(functions: usize) -> LoanFacts<out> ! AllocErr {
+    sites := vec.alloc[Span](functions)<out>?;
+    self_contained := vec.alloc[bool](functions)<out> or (err) {
+        Drop.drop(sites);
+        return err;
+    };
+    moves := vec.alloc[usize](functions)<out> or (err) {
+        Drop.drop(sites);
+        Drop.drop(self_contained);
+        return err;
+    };
+    return LoanFacts {
+        sites,
+        self_contained,
+        moves,
+        kept = vec.new[Keep]()<out>,
+        literals = vec.new[u32]()<out>,
+        writes = vec.new[u8]()<out>,
+        makers = vec.new[u32]()<out>,
+        storing = vec.new[u32]()<out>,
+        verdicts = vec.new[Verdict]()<out>,
+        covered = vec.new[usize]()<out>,
+        created = vec.new[u32]()<out>,
+        seen = vec.new[Loan]()<out>,
+        handed = vec.new[usize]()<out>,
+        gives = false,
+        failed = false,
+        closed_params = 0,
+        slot_offsets = vec.new[u32]()<out>,
+        fn_flags = vec.new[u8]()<out>,
+        has_scoped_spawns = false,
+        lend_bodies = vec.new[u32]()<out>,
+        env_store_bodies = vec.new[u32]()<out>,
+    };
+}
+
+pub fun slot_at(v: &!LoanView, slot: usize) -> MirSlot {
+    return mir.unpack_slot(v.program.slots[v.mf.slots_start + slot]);
+}
+
+pub fun holds_closure(v: &!LoanView, slot: usize) -> bool {
+    return slot < v.mf.slots_len && slot_at(v, slot).has_closure;
+}
+
+pub fun arg_slot(v: &!LoanView, inst: MirInst, i: usize) -> usize {
+    if i >= inst.args_len {
+        return facts.no_slot();
+    }
+    place := v.program.call_args[inst.args_start + i];
+    if place.width == 0 {
+        return facts.no_slot();
+    }
+    found := v.sums.loans;
+    offs := &found.slot_offsets;
+    return bslots.at_fast(v.program.slots, offs[0..offs.len], v.mf.slots_start, v.mf.slots_len, place.offset);
+}
+
+pub fun keep(v: &!LoanView, target: KeepTarget, loan: Loan, closure: usize, body: ?usize) {
+    found := v.sums.loans;
+    vec.push[Keep](
+        &!found.kept,
+        Keep {
+            pc = v.pc,
+            target,
+            loan,
+            closure,
+            body,
+        }
+    ) or {
+        found.failed = true;
+        return;
+    };
+}
+
+pub fun makes_object(program: &!BorrowProgram, inst: MirInst) -> bool {
+    return inst.op == MirOp.FunAddr && inst.imm != mir.fun_static_object() && program.funs[inst.callee].has_env;
+}
+
+// The instruction that creates the callable object `slot`.
+pub fun literal_at(v: &!LoanView, slot: usize) -> ?usize {
+    found := v.sums.loans;
+    literals := &found.literals;
+    if slot >= literals.len || literals[slot] == 0 {
+        return none;
+    }
+    return @cast(usize, literals[slot]) - 1;
+}
+
+// The part of `loan` that a store or a lend of the argument takes: all of it,
+// or only what the argument holds.
+fun part(loan: Loan, elem: bool) -> ?Loan {
+    if !elem {
+        return loan;
+    }
+    taken := loan;
+    taken.inside = false;
+    if !loan.inside {
+        if loan.source is Own {
+            return none;
+        }
+        taken.elem = true;
+    }
+    return taken;
+}
+
+fun stores_part(store: usize, loan: Loan) -> ?Loan {
+    if facts.store_target(store) != 0 || facts.store_source(store) != loan.arg {
+        return none;
+    }
+    return part(loan, facts.store_elem_only(store) || facts.store_pointee_only(store));
+}
+
+fun has_exclusive(v: &!LoanView, slot: usize) -> bool {
+    if slot >= v.mf.slots_len {
+        return false;
+    }
+    cur := facts.row_head(v.regs, slot);
+    for cur != 0 {
+        node := facts.row_node(v.regs, cur);
+        if facts.reg_excl(node.val) != 0 {
+            return true;
+        }
+        cur = node.next;
+    }
+    return false;
+}
+
+// The next instruction after `at` that copies the capture at `field`, or any
+// capture when it is zero, into the object in slot `object`. The copies follow
+// the literal, up to where the object's address is taken.
+pub fun next_capture(v: &!LoanView, object: usize, field: usize, at: usize) -> ?usize {
+    base := slot_at(v, object);
+    for i in (at + 1)..(v.mf.insts_start + v.mf.insts_len) {
+        op := v.program.insts[i].op;
+        if op == MirOp.AddrOf {
+            return none;
+        }
+        if op != MirOp.Copy {
+            continue;
+        }
+        inst := mir.unpack(v.program.insts[i]);
+        if inst.dst_off < base.offset || inst.dst_off >= base.offset + base.width {
+            continue;
+        }
+        place := base.offset + field * 8;
+        if field == 0 || (place >= inst.dst_off + 8 && place < inst.dst_off + inst.dst_width + 8) {
+            return i;
+        }
+    }
+    return none;
+}
+
+// The slot that instruction `at` captures.
+pub fun captured_slot(v: &!LoanView, at: usize) -> usize {
+    return facts.slot_of(v.program.slots, v.mf, mir.unpack(v.program.insts[at]).lhs_off);
+}
+
+// Keeps `loan` through the capture at `field` of the object in slot `object`,
+// or through every exclusive capture when the field is unknown (zero).
+pub fun keep_in_capture(v: &!LoanView, object: usize, literal: usize, field: usize, loan: Loan) {
+    body := mir.unpack(v.program.insts[literal]).callee;
+    found := false;
+    at := literal;
+    for true {
+        at = next_capture(v, object, field, at) or {
+            break;
+        };
+        captured := captured_slot(v, at);
+        if field != 0 || has_exclusive(v, captured) {
+            found = true;
+            keep(v, KeepTarget.Slot(captured), loan, object, body);
+        }
+    }
+    if !found {
+        keep(v, KeepTarget.Slot(object), loan, object, body);
+    }
+}
+
+// Gives `loan` to the closure captured at `field`, or to every captured one
+// when the field is unknown (zero).
+pub fun hand_to_capture(v: &!LoanView, object: usize, literal: usize, field: usize, loan: Loan) {
+    begin_handing(v);
+    hand_on_capture(v, object, literal, field, loan);
+}
+
+// `hand_to_capture`, within a search.
+fun hand_on_capture(v: &!LoanView, object: usize, literal: usize, field: usize, loan: Loan) {
+    if field != 0 {
+        if at := next_capture(v, object, field, literal) {
+            hand_on(v, captured_slot(v, at), loan);
+            return;
+        }
+    }
+    hand_on(v, object, loan);
+}
+
+// Gives `loan` to the literal that instruction `at` creates in slot `object`.
+fun hand_to_body(v: &!LoanView, object: usize, at: usize, loan: Loan) {
+    body := mir.unpack(v.program.insts[at]).callee;
+    cur := facts.row_head(v.sums.stores, body);
+    for cur != 0 {
+        node := facts.row_node(v.sums.stores, cur);
+        cur = node.next;
+        if taken := stores_part(node.val, loan) {
+            keep_in_capture(v, object, at, facts.store_field(node.val), taken);
+        }
+    }
+    // The body passes the argument on to a closure that it captured.
+    cur = facts.row_head(v.sums.lends, body);
+    for cur != 0 {
+        node := facts.row_node(v.sums.lends, cur);
+        cur = node.next;
+        if passed := forwarded(node.val, loan) {
+            hand_on_capture(v, object, at, rows.lend_param(node.val), passed);
+        }
+    }
+}
+
+// The loan that a body passes on, given `loan`, to a closure it captured.
+fun forwarded(row: usize, loan: Loan) -> ?Loan {
+    if !(rows.lend_capture(row) is Some) || rows.lend_own(row) || rows.lend_source(row) != loan.arg {
+        return none;
+    }
+    passed := part(loan, rows.lend_elem(row))?;
+    passed.arg = rows.lend_arg(row);
+    passed.inside = passed.inside || rows.lend_inside(row);
+    return passed;
+}
+
+// Adds a form of the argument to the search that begins at `start` in `seen`,
+// unless it is there already.
+fun note_form(v: &!LoanView, start: usize, loan: Loan) {
+    found := v.sums.loans;
+    seen := &!found.seen;
+    for i in start..seen.len {
+        old := seen[i];
+        if old.arg == loan.arg && old.inside == loan.inside && old.elem == loan.elem {
+            return;
+        }
+    }
+    vec.push[Loan](seen, loan) or {
+        found.failed = true;
+        return;
+    };
+}
+
+fun end_search(v: &!LoanView, start: usize) {
+    found := v.sums.loans;
+    seen := &!found.seen;
+    for seen.len > start {
+        _form := vec.pop[Loan](seen);
+    }
+}
+
+// Notes the forms in which `body` passes such an argument on to a closure it
+// captured.
+fun note_forwarded(v: &!LoanView, start: usize, body: usize, loan: Loan) {
+    cur := facts.row_head(v.sums.lends, body);
+    for cur != 0 {
+        node := facts.row_node(v.sums.lends, cur);
+        cur = node.next;
+        if passed := forwarded(node.val, loan) {
+            note_form(v, start, passed);
+        }
+    }
+}
+
+// Begins a search in `seen` with every form in which closures may pass `loan`
+// on, itself first. Returns where it begins.
+fun search_forms(v: &!LoanView, loan: Loan) -> usize {
+    start := loan_types.forms(v.sums.loans);
+    note_form(v, start, loan);
+    next := start;
+    for next < loan_types.forms(v.sums.loans) {
+        form := loan_types.form(v.sums.loans, next);
+        next = next + 1;
+        found := v.sums.loans;
+        lb := &found.lend_bodies;
+        nb := lb.len;
+        for bi in 0..nb {
+            found2 := v.sums.loans;
+            bodies := &found2.lend_bodies;
+            note_forwarded(v, start, @cast(usize, bodies[bi]), form);
+        }
+    }
+    return start;
+}
+
+fun body_keeps(v: &!LoanView, body: usize, loan: Loan) -> bool {
+    cur := facts.row_head(v.sums.stores, body);
+    for cur != 0 {
+        node := facts.row_node(v.sums.stores, cur);
+        cur = node.next;
+        if _taken := stores_part(node.val, loan) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun form_is_kept(v: &!LoanView, form: Loan) -> bool {
+    found := v.sums.loans;
+    eb := &found.env_store_bodies;
+    nb := eb.len;
+    for bi in 0..nb {
+        found2 := v.sums.loans;
+        bodies := &found2.env_store_bodies;
+        body := @cast(usize, bodies[bi]);
+        if body_keeps(v, body, form) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether any closure body in the program keeps such an argument, itself or
+// through a closure it captured. Decides for a closure whose literal isn't in
+// this function.
+fun any_body_keeps(v: &!LoanView, loan: Loan) -> bool {
+    start := search_forms(v, loan);
+    kept := false;
+    for i in start..loan_types.forms(v.sums.loans) {
+        kept = kept || form_is_kept(v, loan_types.form(v.sums.loans, i));
+    }
+    end_search(v, start);
+    return kept;
+}
+
+fun param_holds_closure(v: &!LoanView, param: usize) -> bool {
+    if param == 0 && v.mf.has_env {
+        return true;
+    }
+    if param >= v.mf.params_len {
+        return false;
+    }
+    place := v.program.params[v.mf.params_start + param];
+    return place.width != 0 && holds_closure(v, facts.slot_of(v.program.slots, v.mf, place.offset));
+}
+
+// The literal that region `r` of a callable slot points to, as its object's
+// slot. None when the closure isn't known here.
+pub fun literal_behind(v: &!LoanView, r: usize) -> ?usize {
+    id := facts.reg_id(r);
+    if !facts.is_local(r) || id >= v.mf.slots_len {
+        return none;
+    }
+    _at := literal_at(v, id)?;
+    return id;
+}
+
+// The body that the closure which region `r` points to runs, if known here.
+pub fun body_behind(v: &!LoanView, r: usize) -> ?usize {
+    object := literal_behind(v, r)?;
+    literal := literal_at(v, object)?;
+    return mir.unpack(v.program.insts[literal]).callee;
+}
+
+// The owned closure in `slot` may pass `loan` on to the closures it captured in
+// any form that some body does.
+fun hand_forwarded(v: &!LoanView, slot: usize, loan: Loan) {
+    start := search_forms(v, loan);
+    end := loan_types.forms(v.sums.loans);
+    for i in (start + 1)..end {
+        form := loan_types.form(v.sums.loans, i);
+        cur := facts.row_head(v.regs, slot);
+        for cur != 0 {
+            node := facts.row_node(v.regs, cur);
+            cur = node.next;
+            _route := hand_through(v, slot, node.val, form);
+        }
+    }
+    end_search(v, start);
+}
+
+fun begin_handing(v: &!LoanView) {
+    found := v.sums.loans;
+    vec.clear[usize](&!found.handed);
+}
+
+// Whether this search already handed `loan` to `slot`.
+fun was_handed(v: &!LoanView, slot: usize, loan: Loan) -> bool {
+    found := v.sums.loans;
+    handed := &found.handed;
+    key := rows.pack_lend(KeepTarget.Slot(slot), loan, false, slot);
+    for i in 0..handed.len {
+        if handed[i] == key {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether region `r` of `slot` can take `loan` to a closure that this search
+// hasn't handed it to.
+fun leads_on(v: &!LoanView, slot: usize, r: usize, loan: Loan) -> bool {
+    id := facts.reg_id(r);
+    if !facts.is_local(r) || literal_at(v, id) is Some {
+        return true;
+    }
+    return id != slot && id < v.mf.slots_len && slot_at(v, id).has_borrow && !was_handed(v, id, loan);
+}
+
+// `was_handed`, and notes that `loan` is handed to `slot` now. Closures that hold
+// each other lead back to the same slots.
+fun is_handed(v: &!LoanView, slot: usize, loan: Loan) -> bool {
+    if was_handed(v, slot, loan) {
+        return true;
+    }
+    found := v.sums.loans;
+    key := rows.pack_lend(KeepTarget.Slot(slot), loan, false, slot);
+    vec.push[usize](&!found.handed, key) or {
+        found.failed = true;
+        return true;
+    };
+    return false;
+}
+
+// Gives `loan` to every closure that `slot` holds, is, or points to.
+pub fun hand_to(v: &!LoanView, slot: usize, loan: Loan) {
+    begin_handing(v);
+    hand_on(v, slot, loan);
+}
+
+// `hand_to`, within a search.
+fun hand_on(v: &!LoanView, slot: usize, loan: Loan) {
+    if slot >= v.mf.slots_len || is_handed(v, slot, loan) {
+        return;
+    }
+    // An owned closure borrows what its literal captured, without the object.
+    owned := holds_closure(v, slot) && !(literal_at(v, slot) is Some);
+    unknown := false;
+    cur := facts.row_head(v.regs, slot);
+    for cur != 0 {
+        node := facts.row_node(v.regs, cur);
+        r := node.val;
+        cur = node.next;
+        // A held borrow only matters as a route, so most need no search.
+        if facts.reg_held(r) != 0 && !leads_on(v, slot, r, loan) {
+            continue;
+        }
+        if reached.is_reached(v, slot, r) || hand_through(v, slot, r, loan) {
+            continue;
+        }
+        if owned && facts.reg_excl(r) != 0 && facts.reg_held(r) == 0 && may_keep(v, r) {
+            unknown = true;
+        }
+    }
+    if owned && !(slot_at(v, slot).ty.kind is FunRef | Ref | MutRef) {
+        hand_forwarded(v, slot, loan);
+    }
+    if unknown && any_body_keeps(v, loan) {
+        keep(v, KeepTarget.Slot(slot), loan, slot, none);
+    }
+}
+
+// Gives `loan` to the closure behind region `r` of `slot`. False when `r` is
+// no route to a closure.
+fun hand_through(v: &!LoanView, slot: usize, r: usize, loan: Loan) -> bool {
+    id := facts.reg_id(r);
+    if facts.is_param(r) {
+        target := KeepTarget.Param(id);
+        if id == 0 && v.mf.has_env {
+            target = KeepTarget.Capture(facts.reg_field(r));
+        }
+        keep(v, target, loan, slot, none);
+        return param_holds_closure(v, id);
+    }
+    if !facts.is_local(r) || id == slot || id >= v.mf.slots_len {
+        return true;
+    }
+    if at := literal_at(v, id) {
+        hand_to_body(v, id, at, loan);
+        return true;
+    }
+    // Any other borrow may be a route too: an `any` hides its closure's type.
+    if slot_at(v, id).has_borrow {
+        hand_on(v, id, loan);
+    }
+    return holds_closure(v, id);
+}
+
+// Whether what `r` names can hold a borrow. A parameter's target isn't known.
+fun may_keep(v: &!LoanView, r: usize) -> bool {
+    id := facts.reg_id(r);
+    return facts.is_param(r) || (id < v.mf.slots_len && slot_at(v, id).has_borrow);
+}

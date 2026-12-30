@@ -1,0 +1,546 @@
+// Child process spawning, lifecycle, exit watching, and resource limits
+// (docs/TINSTUDY-TINFOLD-SERVER.md Phase 4, docs/NET.md §7).
+//
+// `argv` in legacy `spawn`/`spawn_start`/`exec` holds NUL-separated arguments,
+// program first, searched on PATH.
+enable @internals
+
+import _drop "std/drop"
+import _file "std/file"
+import bytes "std/bytes"
+import file "std/file"
+import mem "std/mem"
+import num "std/num"
+import vec "std/vec"
+
+// Why a child process can't be started or watched.
+pub type ProcessErr error {
+    InvalidCommand;
+    StartFailed;
+    WatchFailed;
+    PipeFailed;
+}
+
+// What a child's standard stream is: the null device, a new pipe to the parent, or an open
+// descriptor.
+pub type Stdio enum {
+    Null;
+    Pipe;
+    Fd: usize;
+}
+
+// An environment variable for a child.
+pub type EnvVar struct {
+    name: &Slice[u8];
+    value: &Slice[u8];
+}
+
+// Describes a child process. `args` excludes `program` (argv[0] is `program`).
+// The child inherits only the listed environment variables and standard streams.
+pub type Command struct {
+    program: &Slice[u8];
+    args: &Slice[&Slice[u8]];
+    cwd: ?&Slice[u8];
+    env: &Slice[EnvVar];
+    stdin: Stdio;
+    stdout: Stdio;
+    stderr: Stdio;
+}
+
+// How a child ended: with a status, or by a signal.
+pub type Exit enum {
+    Status: u8;
+    Signal: usize;
+}
+
+// How a child ended, and the CPU time it used in microseconds, with that of the
+// children it waited for.
+pub type Ended struct {
+    exit: Exit;
+    cpu_us: usize;
+}
+
+// Linear handle to a started child process. Only `reap` and `reap_timed` consume
+// it, keeping the PID reserved until then so `stop` cannot hit a reused PID.
+pub type Child struct {
+    priv pid: usize;
+    priv stdin_fd: usize;
+    priv stdout_fd: usize;
+    priv stderr_fd: usize;
+}
+
+// Implemented by `Watcher`, and by `std/net/loop` for its `start`, to register
+// a newly started child PID for exit notification.
+pub type ProcessWatcher trait {
+    fun watch_process(self: &!Self, pid: usize) -> bool;
+}
+
+// Standalone exit watcher backed by kqueue/EVFILT_PROC (macOS) or
+// epoll/pidfd_open (Linux).
+pub type Watcher struct {
+    priv wfd: usize;
+    priv pending: VecBuffer[usize];
+    priv pidfds: VecBuffer[usize];
+}
+
+fun no_fd() -> usize {
+    return 0xffffffffffffffff;
+}
+
+fun has_byte(text: &Slice[u8], target: u8) -> bool {
+    for i in 0..text.len {
+        if text[i] == target {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun put_blob(dst: &!Slice[u8], pos: usize, blob: &Slice[u8]) -> usize {
+    bytes.write_u64_le(dst, pos, blob.len);
+    at := pos + 8;
+    for i in 0..blob.len {
+        dst[at + i] = blob[i];
+    }
+    return at + blob.len;
+}
+
+fun encode_stdio(dst: &!Slice[u8], pos: usize, s: Stdio) {
+    match s {
+        Null -> {
+            bytes.write_u64_le(dst, pos, 0);
+            bytes.write_u64_le(dst, pos + 8, 0);
+        }
+        Pipe -> {
+            bytes.write_u64_le(dst, pos, 1);
+            bytes.write_u64_le(dst, pos + 8, 0);
+        }
+        Fd(fd) -> {
+            bytes.write_u64_le(dst, pos, 2);
+            bytes.write_u64_le(dst, pos + 8, fd);
+        }
+    }
+}
+
+fun add_blob_len(total: usize, len: usize) -> ?usize {
+    with_hdr := num.checked_add[usize](total, 8)?;
+    return num.checked_add[usize](with_hdr, len);
+}
+
+fun validate_and_measure(cmd: &Command) -> ?usize {
+    if cmd.program.len == 0 || has_byte(cmd.program, 0) {
+        return none;
+    }
+    total: usize = 80;
+    total = add_blob_len(total, cmd.program.len)?;
+    for i in 0..cmd.args.len {
+        a := cmd.args[i];
+        if has_byte(a, 0) {
+            return none;
+        }
+        total = add_blob_len(total, a.len)?;
+    }
+    if dir := cmd.cwd {
+        if dir.len == 0 || has_byte(dir, 0) {
+            return none;
+        }
+        total = add_blob_len(total, dir.len)?;
+    }
+    for i in 0..cmd.env.len {
+        entry := cmd.env[i];
+        if entry.name.len == 0 || has_byte(entry.name, 0) || has_byte(entry.name, b'=') {
+            return none;
+        }
+        if has_byte(entry.value, 0) {
+            return none;
+        }
+        total = add_blob_len(total, entry.name.len)?;
+        total = add_blob_len(total, entry.value.len)?;
+    }
+    return total;
+}
+
+fun encode_command(cmd: &Command, dst: &!Slice[u8]) {
+    bytes.write_u64_le(dst, 0, 1);
+    encode_stdio(dst, 8, cmd.stdin);
+    encode_stdio(dst, 24, cmd.stdout);
+    encode_stdio(dst, 40, cmd.stderr);
+    has_cwd: usize = 0;
+    if _dir := cmd.cwd {
+        has_cwd = 1;
+    }
+    bytes.write_u64_le(dst, 56, has_cwd);
+    bytes.write_u64_le(dst, 64, cmd.args.len);
+    bytes.write_u64_le(dst, 72, cmd.env.len);
+    pos: usize = 80;
+    pos = put_blob(dst, pos, cmd.program);
+    for i in 0..cmd.args.len {
+        pos = put_blob(dst, pos, cmd.args[i]);
+    }
+    if dir := cmd.cwd {
+        pos = put_blob(dst, pos, dir);
+    }
+    for i in 0..cmd.env.len {
+        pos = put_blob(dst, pos, cmd.env[i].name);
+        pos = put_blob(dst, pos, cmd.env[i].value);
+    }
+}
+
+@internal
+fun close_if_open(fd: usize) {
+    if fd != no_fd() {
+        _closed := @sys_file_close(fd);
+    }
+}
+
+@internal
+fun start_raw(cmd: &Command, total: usize, out: &!Slice[u8]) -> i64 {
+    if total <= 1024 {
+        buf := [u8; _] { 0; 1024 };
+        encode_command(cmd, &!buf[0..total]);
+        return @sys_proc_start(buf[0..total], out);
+    }
+    with arena scratch {
+        buf := vec.raw_bytes(total) or (_e) {
+            return -3;
+        };
+        view := &!buf;
+        encode_command(cmd, &!view[0..total]);
+        return @sys_proc_start(buf[0..total], out);
+    }
+    return -3;
+}
+
+fun map_start_err(rc: i64) -> ProcessErr {
+    if rc == -1 {
+        return ProcessErr.InvalidCommand;
+    }
+    if rc == -2 {
+        return ProcessErr.PipeFailed;
+    }
+    return ProcessErr.StartFailed;
+}
+
+@internal
+fun destroy_watcher(wfd: usize, pending: VecBuffer[usize], pidfds: VecBuffer[usize]) {
+    for i in 0..pidfds.len {
+        @sys_proc_watch_del(wfd, pidfds[i]);
+    }
+    @sys_proc_watch_close(wfd);
+    Drop.drop(pidfds);
+    Drop.drop(pending);
+}
+
+impl Drop for Watcher {
+    @internal
+    fun drop(self: Self) {
+        let Watcher{wfd, pending, pidfds} = self;
+        destroy_watcher(wfd, pending, pidfds);
+    }
+}
+
+impl ProcessWatcher for Watcher {
+    @internal
+    fun watch_process(self: &!Self, pid: usize) -> bool {
+        rc := @sys_proc_watch_add(self.wfd, pid);
+        if rc < 0 {
+            return false;
+        }
+        if rc == 0 {
+            vec.push[usize](&!self.pending, pid) or (_e) {
+                return false;
+            };
+            return true;
+        }
+        if rc == 1 {
+            return true;
+        }
+        pfd := @cast(usize, rc - 2);
+        vec.push[usize](&!self.pidfds, pfd) or (_e) {
+            @sys_proc_watch_del(self.wfd, pfd);
+            return false;
+        };
+        return true;
+    }
+}
+
+// Creates a watcher without children.
+//
+// - **Errors:** `WatchFailed`.
+@internal
+pub fun open_watcher() -> Watcher ! ProcessErr {
+    raw := @sys_proc_watch_open();
+    if raw < 0 {
+        return ProcessErr.WatchFailed;
+    }
+    return Watcher {
+        wfd = @cast(usize, raw),
+        pending = vec.new[usize]()<heap>,
+        pidfds = vec.new[usize]()<heap>,
+    };
+}
+
+// Closes a watcher. Its children keep running.
+@internal
+pub fun close_watcher(w: Watcher) {
+    let Watcher{wfd, pending, pidfds} = w;
+    destroy_watcher(wfd, pending, pidfds);
+}
+
+fun remove_pidfd(pidfds: &!VecBuffer[usize], target: usize) {
+    for i in 0..pidfds.len {
+        if pidfds[i] == target {
+            last := pidfds.len - 1;
+            if i != last {
+                pidfds[i] = pidfds[last];
+            }
+            _popped := vec.pop[usize](pidfds);
+            return;
+        }
+    }
+}
+
+// Waits up to `timeout_ms` milliseconds for a watched child to exit
+// (negative waits indefinitely, 0 returns immediately).
+// Returns the exited child's PID, or `none` on timeout.
+@internal
+pub fun wait_exit(w: &!Watcher, timeout_ms: i64) -> ?usize ! ProcessErr {
+    if vec.len[usize](&w.pending) > 0 {
+        return vec.pop[usize](&!w.pending);
+    }
+    out := [u8; _] { 0; 16 };
+    rc := @sys_proc_watch_wait(w.wfd, timeout_ms, &!out[..]);
+    if rc == 0 {
+        return none;
+    }
+    if rc < 0 {
+        return ProcessErr.WatchFailed;
+    }
+    pid := bytes.read_u64_le(out[..], 0);
+    pfd := bytes.read_u64_le(out[..], 8);
+    if pfd != no_fd() {
+        remove_pidfd(&!w.pidfds, pfd);
+    }
+    return pid;
+}
+
+// Starts `command` and registers it with `watcher`. If watching fails, stops
+// and reaps the child and closes its pipes before returning `WatchFailed`.
+@internal
+pub fun start[L: ProcessWatcher](watcher: &!L, command: &Command) -> Child ! ProcessErr {
+    total := validate_and_measure(command) or {
+        return ProcessErr.InvalidCommand;
+    };
+    out := [u8; _] { 0; 32 };
+    rc := start_raw(command, total, &!out[..]);
+    if rc != 0 {
+        return map_start_err(rc);
+    }
+    pid := bytes.read_u64_le(out[..], 0);
+    stdin_fd := bytes.read_u64_le(out[..], 8);
+    stdout_fd := bytes.read_u64_le(out[..], 16);
+    stderr_fd := bytes.read_u64_le(out[..], 24);
+    watched := false;
+    defer {
+        if !watched {
+            @sys_proc_stop(pid);
+            close_if_open(stdin_fd);
+            close_if_open(stdout_fd);
+            close_if_open(stderr_fd);
+            _ignored := @sys_proc_reap(pid);
+        }
+    }
+    if !ProcessWatcher.watch_process(watcher, pid) {
+        return ProcessErr.WatchFailed;
+    }
+    watched = true;
+    return Child {
+        pid,
+        stdin_fd,
+        stdout_fd,
+        stderr_fd,
+    };
+}
+
+// Sends SIGKILL to `child`. Safe while `child` is alive or un-reaped because
+// `Child` is linear and holds the PID reserved until `reap`.
+@internal
+pub fun stop(child: &Child) {
+    @sys_proc_stop(child.pid);
+}
+
+// Closes any untaken pipe ends, waits for `child`, and consumes the handle.
+pub fun reap(child: Child) -> Exit {
+    return reap_timed(child).exit;
+}
+
+// Like `reap`, and also says how much CPU time the child used.
+@internal
+pub fun reap_timed(child: Child) -> Ended {
+    let Child{pid, stdin_fd, stdout_fd, stderr_fd} = child;
+    close_if_open(stdin_fd);
+    close_if_open(stdout_fd);
+    close_if_open(stderr_fd);
+    raw := @sys_proc_reap(pid);
+    code := raw & 255;
+    exited := raw >> 8 & 3 == 0;
+    return Ended {
+        exit = if exited {
+            Exit.Status(@cast(u8, code))
+        } else {
+            Exit.Signal(code)
+        },
+        cpu_us = raw >> 10,
+    };
+}
+
+// Asks the system to terminate the calling process after `seconds`.
+// A value of 0 terminates immediately with SIGKILL.
+@internal
+pub fun die_after(seconds: usize) {
+    @sys_die_after(seconds);
+}
+
+// Caps total system memory obtained by the calling process from this point on
+// (all arenas, heap blocks, threads, and channels). Over the limit, allocations
+// fail with `AllocErr`.
+@internal
+pub fun limit_memory(bytes: usize) {
+    @sys_limit_memory(bytes);
+}
+
+// The process number of a child.
+pub fun child_pid(child: &Child) -> usize {
+    return child.pid;
+}
+
+fun take_fd(slot: &!usize) -> ?File {
+    fd := mem.replace[usize](slot, no_fd());
+    if fd == no_fd() {
+        return none;
+    }
+    return file.adopt(fd);
+}
+
+// Takes the writing end of the child's standard input, if it is a pipe. Close it to end the
+// input.
+pub fun take_stdin(child: &!Child) -> ?File {
+    return take_fd(&!child.stdin_fd);
+}
+
+// Takes the reading end of the child's standard output, if it is a pipe.
+pub fun take_stdout(child: &!Child) -> ?File {
+    return take_fd(&!child.stdout_fd);
+}
+
+// Takes the reading end of the child's standard error, if it is a pipe.
+pub fun take_stderr(child: &!Child) -> ?File {
+    return take_fd(&!child.stderr_fd);
+}
+
+// Runs a program and waits for it. Returns its exit status, or none if it
+// could not start or was killed by a signal.
+@internal
+pub fun spawn(argv: &Slice[u8]) -> ?u8 {
+    return @sys_spawn(argv);
+}
+
+// Starts a program without waiting. Returns a handle for `wait`, or none on failure.
+@internal
+pub fun spawn_start(argv: &Slice[u8]) -> ?usize {
+    return @sys_spawn_start(argv);
+}
+
+// Waits for a child started by `spawn_start`. Returns its exit status, or none.
+@internal
+pub fun wait(handle: usize) -> ?u8 {
+    return @sys_wait(handle);
+}
+
+// Replaces the current process. Returns only if the exec failed.
+@internal
+pub fun exec(argv: &Slice[u8]) {
+    @sys_exec(argv);
+}
+
+// Milliseconds on a monotonic clock, for measuring elapsed time.
+@internal
+pub fun clock_ms() -> usize {
+    return @sys_clock_ms();
+}
+
+// Microseconds on a monotonic clock, for sub-millisecond timing.
+@internal
+pub fun clock_us() -> usize {
+    return @sys_clock_us();
+}
+
+// Seconds since 1970 by the system's clock, which can jump when someone sets it.
+@internal
+pub fun unix_time() -> usize {
+    return @sys_unix_time();
+}
+
+// Milliseconds since 1970 by the system's clock, which can jump when someone sets it.
+@internal
+pub fun unix_time_ms() -> usize {
+    return @sys_unix_time_ms();
+}
+
+// The number of this process.
+@internal
+pub fun pid() -> usize {
+    return @sys_getpid();
+}
+
+// Spawns `program` with `args`, captures its stdout and stderr, and returns its exit code (255 on error/signal).
+fun drain_pipe(f: &File, out: &!VecBuffer[u8]) {
+    for true {
+        vec.reserve[u8](out, 4096) or (_err) {
+            return;
+        };
+        if !file.read_fill(f, out) {
+            return;
+        }
+    }
+}
+
+pub fun run_captured(
+    program: &Slice[u8],
+    args: &Slice[&Slice[u8]],
+    stdout_out: &!VecBuffer[u8],
+    stderr_out: &!VecBuffer[u8]
+) -> u8 {
+    watcher := open_watcher() or (_err) {
+        return 255;
+    };
+    defer close_watcher(watcher);
+    cmd := Command {
+        program,
+        args,
+        cwd = none,
+        env = [],
+        stdin = Stdio.Null,
+        stdout = Stdio.Pipe,
+        stderr = Stdio.Pipe,
+    };
+    child := start(&!watcher, &cmd) or (_err) {
+        return 255;
+    };
+    if f_out := take_stdout(&!child) {
+        drain_pipe(&f_out, stdout_out);
+        _cl := file.close(f_out);
+    }
+    if f_err := take_stderr(&!child) {
+        drain_pipe(&f_err, stderr_out);
+        _cl := file.close(f_err);
+    }
+    match reap(child) {
+        Status(c) -> {
+            return c;
+        }
+        _ -> {
+            return 255;
+        }
+    }
+}

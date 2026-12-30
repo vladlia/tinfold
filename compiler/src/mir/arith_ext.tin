@@ -1,0 +1,676 @@
+// Extended arithmetic guards for `mir/arith_guards.tin` and `mir/optimize.tin`:
+//   1. `LenGeConst` propagation across repeated `SliceLen` / `LoadPtr(ptr, 8)` reads.
+//   2. Monotone follower counter guards (`lt <= i < hi` => `lt + 1` safe; `lt >= k` => `lt - c` safe).
+import bf "borrow/facts"
+import cells "mir/cells"
+import jumps "mir/jumps"
+import ag "mir/arith_guards"
+import mir "mir"
+import pure "mir/pure_ops"
+
+fun const_val(c: &OptCtx, off: usize) -> ?usize {
+    s := bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, off);
+    if s >= c.mf.slots_len || c.is_const[s] == 0 {
+        return none;
+    }
+    if cells.slot_offset(c.slots[c.mf.slots_start + s]) != off {
+        return none;
+    }
+    return c.val[s];
+}
+
+fun def_inst(c: &OptCtx, off: usize) -> ?MirInst {
+    s := bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, off);
+    if s >= c.mf.slots_len || c.escaped[s] != 0 {
+        return none;
+    }
+    d := c.def_pc[s];
+    if d == 0 || d > c.mf.insts_len {
+        return none;
+    }
+    inst := mir.unpack(c.insts[c.mf.insts_start + d - 1]);
+    if inst.dst_off != off {
+        return none;
+    }
+    return inst;
+}
+
+fun def_pc_of(c: &OptCtx, off: usize) -> ?usize {
+    s := bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, off);
+    if s >= c.mf.slots_len || c.escaped[s] != 0 {
+        return none;
+    }
+    d := c.def_pc[s];
+    if d == 0 || d > c.mf.insts_len {
+        return none;
+    }
+    return d - 1;
+}
+
+fun resolve_val(c: &OptCtx, off: usize) -> usize {
+    for _i in 0..6 {
+        inst := def_inst(c, off) or {
+            return off;
+        };
+        if inst.op == MirOp.Copy && inst.dst_width == 8 {
+            if _src := def_inst(c, inst.lhs_off) {
+                off = inst.lhs_off;
+                continue;
+            }
+            return off;
+        }
+        return off;
+    }
+    return off;
+}
+
+fun is_mutating_cell(c: &OptCtx, cell: MirCell, s: usize) -> bool {
+    if cell.op == MirOp.AddrOf {
+        return bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, @cast(usize, cell.lhs_off)) == s;
+    }
+    if cell.dst_width == 0 || cell.op is Return | SliceStore | StorePtr | BorrowReturn {
+        return false;
+    }
+    return bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, @cast(usize, cell.dst_off)) == s;
+}
+
+fun may_clobber_ptr_len(op: MirOp) -> bool {
+    return !pure.is_non_buf_mut_op(op);
+}
+
+fun ptr_len_region_limit(c: &OptCtx, start: usize, end: usize, ptr_s: usize, entry_pc: usize) -> usize {
+    lim := end;
+    for pc in start..end {
+        cell := c.insts[c.mf.insts_start + pc];
+        if (ptr_s < c.mf.slots_len && is_mutating_cell(c, cell, ptr_s)) || may_clobber_ptr_len(cell.op) {
+            lim = pc;
+            break;
+        }
+    }
+    if lim <= start || jumps.has_external_entry(c.jumps, start, lim, entry_pc) {
+        return 0;
+    }
+    return lim;
+}
+
+fun ptr_unclobbered_between(c: &OptCtx, from_pc: usize, to_pc: usize, ptr_s: usize) -> bool {
+    if from_pc >= to_pc || to_pc >= c.mf.insts_len {
+        return false;
+    }
+    for pc in (from_pc + 1)..to_pc {
+        cell := c.insts[c.mf.insts_start + pc];
+        if is_mutating_cell(c, cell, ptr_s) || may_clobber_ptr_len(cell.op) {
+            return false;
+        }
+    }
+    return !jumps.has_entry_between(c.jumps, from_pc, to_pc);
+}
+
+pub fun try_add_len_ge(
+    c: &OptCtx,
+    br_pc: usize,
+    target: usize,
+    k: usize,
+    start: usize,
+    end: usize,
+    entry_pc: usize,
+    gs: &!ArithGuardSet
+) {
+    if k == 0 {
+        return;
+    }
+    t_off := resolve_val(c, target);
+    t_pc := def_pc_of(c, t_off) or {
+        return;
+    };
+    def := def_inst(c, t_off) or {
+        return;
+    };
+    if def.dst_width != 8 {
+        return;
+    }
+    if def.op == MirOp.SliceLen {
+        sl_s := bf.slot_of(c.slots, c.mf, def.lhs_off);
+        if sl_s >= c.mf.slots_len || c.escaped[sl_s] != 0 {
+            return;
+        }
+        if !ag.unmutated_between(c, t_pc, br_pc, sl_s, c.mf.slots_len) {
+            return;
+        }
+        lim := ag.region_limit(c, start, end, sl_s, c.mf.slots_len, entry_pc);
+        if lim > start {
+            ag.push(
+                gs,
+                ArithGuard {
+                    kind = ArithGuardKind.LenGeConst,
+                    a_off = def.lhs_off,
+                    b_off = 0,
+                    k,
+                    width = 8,
+                    start_pc = start,
+                    end_pc = lim,
+                }
+            );
+        }
+        return;
+    }
+    if def.op == MirOp.LoadPtr && def.imm == 8 {
+        ptr_off := resolve_val(c, def.lhs_off);
+        ptr_s := bf.slot_of(c.slots, c.mf, ptr_off);
+        if ptr_s >= c.mf.slots_len || c.escaped[ptr_s] != 0 {
+            return;
+        }
+        if !ptr_unclobbered_between(c, t_pc, br_pc, ptr_s) {
+            return;
+        }
+        lim := ptr_len_region_limit(c, start, end, ptr_s, entry_pc);
+        if lim > start {
+            ag.push(
+                gs,
+                ArithGuard {
+                    kind = ArithGuardKind.LenGeConst,
+                    a_off = ptr_off,
+                    b_off = 1,
+                    k,
+                    width = 8,
+                    start_pc = start,
+                    end_pc = lim,
+                }
+            );
+        }
+    }
+}
+
+pub fun is_guarded_len_sub(c: &OptCtx, pc: usize, inst: MirInst, gs: &ArithGuardSet) -> bool {
+    if inst.callee != 0 || inst.bin_op != BinOp.Sub || inst.dst_width != 8 {
+        return false;
+    }
+    cv := const_val(c, inst.rhs_off) or {
+        return false;
+    };
+    return len_sub_guarded(c, pc, inst.lhs_off, cv, gs);
+}
+
+fun add_len_cmp(
+    c: &OptCtx,
+    br_pc: usize,
+    cmp: MirInst,
+    start: usize,
+    end: usize,
+    negated: bool,
+    entry_pc: usize,
+    gs: &!ArithGuardSet
+) {
+    if cmp.op != MirOp.Cmp || cmp.callee != 0 || cmp.dst_width != 8 {
+        return;
+    }
+    op := cmp.bin_op;
+    if negated {
+        op = ag.invert_cmp(op) or {
+            return;
+        };
+    }
+    lhs := cmp.lhs_off;
+    rhs := cmp.rhs_off;
+    if op == BinOp.Ne {
+        if cv := const_val(c, rhs) {
+            if cv == 0 {
+                try_add_len_ge(c, br_pc, lhs, 1, start, end, entry_pc, gs);
+            }
+            return;
+        }
+        if cv := const_val(c, lhs) {
+            if cv == 0 {
+                try_add_len_ge(c, br_pc, rhs, 1, start, end, entry_pc, gs);
+            }
+        }
+        return;
+    }
+    if op is Gt | Ge {
+        if op == BinOp.Gt {
+            op = BinOp.Lt;
+        } else {
+            op = BinOp.Le;
+        }
+        tmp := lhs;
+        lhs = rhs;
+        rhs = tmp;
+    }
+    if op == BinOp.Lt {
+        if cv := const_val(c, lhs) {
+            if cv < 0xffffffffffffffff {
+                try_add_len_ge(c, br_pc, rhs, cv + 1, start, end, entry_pc, gs);
+            }
+        }
+        return;
+    }
+    if op == BinOp.Le {
+        if cv := const_val(c, lhs) {
+            if cv > 0 {
+                try_add_len_ge(c, br_pc, rhs, cv, start, end, entry_pc, gs);
+            }
+        }
+    }
+}
+
+pub fun on_branch_false(c: &OptCtx, pc: usize, inst: MirInst, param_or_esc: &Slice[u8], gs: &!ArithGuardSet) {
+    if pc == 0 || inst.imm <= pc + 1 || inst.imm > c.mf.insts_len {
+        return;
+    }
+    prev := mir.unpack(c.insts[c.mf.insts_start + pc - 1]);
+    if prev.op == MirOp.Cmp && prev.dst_off == inst.lhs_off {
+        add_len_cmp(c, pc, prev, pc + 1, inst.imm, false, c.mf.insts_len, gs);
+        if ag.sole_branch_target(c, pc, inst.imm) {
+            add_len_cmp(c, pc, prev, inst.imm, c.mf.insts_len, true, pc, gs);
+        }
+    } else if prev.op == MirOp.Copy && prev.dst_off == inst.lhs_off && pc >= 2 {
+        cinst := mir.unpack(c.insts[c.mf.insts_start + pc - 2]);
+        if cinst.op == MirOp.Cmp && cinst.dst_off == prev.lhs_off {
+            add_len_cmp(c, pc, cinst, pc + 1, inst.imm, false, c.mf.insts_len, gs);
+        }
+    }
+    on_loop_branch(c, pc, inst, param_or_esc, gs);
+}
+
+fun len_sub_guarded(c: &OptCtx, pc: usize, lhs: usize, cv: usize, gs: &ArithGuardSet) -> bool {
+    l_off := resolve_val(c, lhs);
+    l_pc := def_pc_of(c, l_off) or {
+        return false;
+    };
+    def := def_inst(c, l_off) or {
+        return false;
+    };
+    if def.dst_width != 8 {
+        return false;
+    }
+    want_b: usize = 0;
+    want_a: usize = 0;
+    if def.op == MirOp.SliceLen {
+        want_a = def.lhs_off;
+        want_b = 0;
+    } else if def.op == MirOp.LoadPtr && def.imm == 8 {
+        want_a = resolve_val(c, def.lhs_off);
+        want_b = 1;
+    } else {
+        return false;
+    }
+    for i in 0..gs.len {
+        g := gs.items[i];
+        if g.kind == ArithGuardKind.LenGeConst && pc >= g.start_pc && pc < g.end_pc && l_pc >= g.start_pc && g.a_off == want_a && g.b_off == want_b && cv <= g.k {
+            return true;
+        }
+    }
+    return false;
+}
+
+// --- Monotone follower arithmetic guards (`lt = lt + 1`, `lt - k`) ---
+fun dominates(c: &OptCtx, from_pc: usize, to_pc: usize) -> bool {
+    return jumps.dominates_end(c.jumps, c.mf.insts_len, from_pc, to_pc) is Some;
+}
+
+fun is_add_one(c: &OptCtx, inst: MirInst, off: usize) -> bool {
+    if inst.op != MirOp.Binary || inst.bin_op != BinOp.Add || inst.callee != 0 || inst.dst_width != 8 || inst.lhs_off != off {
+        return false;
+    }
+    cv := const_val(c, inst.rhs_off) or {
+        return false;
+    };
+    return cv == 1;
+}
+
+fun is_unit_inc_at(c: &OptCtx, pc: usize, s: usize, off: usize, after_pc: usize) -> bool {
+    inst := mir.unpack(c.insts[c.mf.insts_start + pc]);
+    if inst.dst_off != off || inst.dst_width != 8 {
+        return false;
+    }
+    if is_add_one(c, inst, off) {
+        return true;
+    }
+    if inst.op != MirOp.Copy {
+        return false;
+    }
+    src_pc := def_pc_of(c, inst.lhs_off) or {
+        return false;
+    };
+    if src_pc <= after_pc || src_pc >= pc {
+        return false;
+    }
+    add := def_inst(c, inst.lhs_off) or {
+        return false;
+    };
+    if !is_add_one(c, add, off) {
+        return false;
+    }
+    for k in (src_pc + 1)..pc {
+        if is_mutating_cell(c, c.insts[c.mf.insts_start + k], s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun init_expr_of(c: &OptCtx, write_pc: usize) -> ?MirInst {
+    inst := mir.unpack(c.insts[c.mf.insts_start + write_pc]);
+    if inst.dst_width != 8 {
+        return none;
+    }
+    if inst.op == MirOp.Copy {
+        src := resolve_val(c, inst.lhs_off);
+        if def := def_inst(c, src) {
+            if def.dst_width == 8 {
+                return def;
+            }
+        }
+    }
+    return inst;
+}
+
+fun init_min_const(c: &OptCtx, write_pc: usize) -> usize {
+    expr := init_expr_of(c, write_pc) or {
+        return 0;
+    };
+    if expr.op == MirOp.StoreConst {
+        return expr.imm;
+    }
+    if expr.op == MirOp.Binary && expr.bin_op == BinOp.Add && expr.callee == 0 && expr.imm != 2 {
+        if cv := const_val(c, expr.rhs_off) {
+            return cv;
+        }
+        if cv := const_val(c, expr.lhs_off) {
+            return cv;
+        }
+    }
+    return 0;
+}
+
+fun slot_unmutated_in(c: &OptCtx, s: usize, lo_pc: usize, hi_pc: usize) -> bool {
+    if s >= c.mf.slots_len || c.escaped[s] != 0 {
+        return false;
+    }
+    for pc in lo_pc..hi_pc {
+        if is_mutating_cell(c, c.insts[c.mf.insts_start + pc], s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun resolve_read_pc(c: &OptCtx, off: usize, fallback_pc: usize) -> usize {
+    read_pc := fallback_pc;
+    for _i in 0..6 {
+        inst := def_inst(c, off) or {
+            return read_pc;
+        };
+        if inst.op == MirOp.Copy && inst.dst_width == 8 {
+            if dpc := def_pc_of(c, off) {
+                if dpc < read_pc {
+                    read_pc = dpc;
+                }
+            }
+            if _src := def_inst(c, inst.lhs_off) {
+                off = inst.lhs_off;
+                continue;
+            }
+            return read_pc;
+        }
+        return read_pc;
+    }
+    return read_pc;
+}
+
+fun same_add_init(c: &OptCtx, a: MirInst, b: MirInst, hdr_pc: usize) -> bool {
+    if a.op != MirOp.Binary || b.op != MirOp.Binary || a.bin_op != BinOp.Add || b.bin_op != BinOp.Add || a.callee != 0 || b.callee != 0 {
+        return false;
+    }
+    ba := resolve_val(c, a.lhs_off);
+    if ba != resolve_val(c, b.lhs_off) {
+        return false;
+    }
+    ka := const_val(c, a.rhs_off) or {
+        return false;
+    };
+    kb := const_val(c, b.rhs_off) or {
+        return false;
+    };
+    if ka != kb {
+        return false;
+    }
+    pa := def_pc_of(c, a.dst_off) or {
+        return false;
+    };
+    pb := def_pc_of(c, b.dst_off) or {
+        return false;
+    };
+    ra := resolve_read_pc(c, a.lhs_off, pa);
+    rb := resolve_read_pc(c, b.lhs_off, pb);
+    lo_pc := ra;
+    if rb < lo_pc {
+        lo_pc = rb;
+    }
+    return slot_unmutated_in(c, bf.slot_of(c.slots, c.mf, ba), lo_pc, hdr_pc);
+}
+
+fun same_init_value(c: &OptCtx, lt_pc: usize, i_pc: usize, hdr_pc: usize) -> bool {
+    lt_w := mir.unpack(c.insts[c.mf.insts_start + lt_pc]);
+    i_w := mir.unpack(c.insts[c.mf.insts_start + i_pc]);
+    if lt_w.op == MirOp.Copy && lt_pc > i_pc && lt_w.lhs_off == i_w.dst_off {
+        return true;
+    }
+    if i_w.op == MirOp.Copy && i_pc > lt_pc && i_w.lhs_off == lt_w.dst_off {
+        return true;
+    }
+    a := init_expr_of(c, lt_pc) or {
+        return false;
+    };
+    b := init_expr_of(c, i_pc) or {
+        return false;
+    };
+    if a.op == MirOp.StoreConst && b.op == MirOp.StoreConst {
+        return a.imm == b.imm;
+    }
+    if a.op == MirOp.Copy && b.op == MirOp.Copy {
+        sa := resolve_val(c, a.lhs_off);
+        if sa != resolve_val(c, b.lhs_off) {
+            return false;
+        }
+        pa := lt_pc;
+        if d := def_pc_of(c, a.dst_off) {
+            pa = d;
+        }
+        pb := i_pc;
+        if d := def_pc_of(c, b.dst_off) {
+            pb = d;
+        }
+        ra := resolve_read_pc(c, a.lhs_off, pa);
+        rb := resolve_read_pc(c, b.lhs_off, pb);
+        lo_pc := ra;
+        if rb < lo_pc {
+            lo_pc = rb;
+        }
+        return slot_unmutated_in(c, bf.slot_of(c.slots, c.mf, sa), lo_pc, hdr_pc);
+    }
+    return same_add_init(c, a, b, hdr_pc);
+}
+
+fun has_clean_loop_cfg(c: &OptCtx, hdr_pc: usize, br_pc: usize, exit_pc: usize) -> bool {
+    return jumps.has_clean_loop_cfg(c.jumps, hdr_pc, br_pc, exit_pc);
+}
+
+fun find_single_write(c: &OptCtx, s: usize, start_pc: usize, end_pc: usize) -> ?usize {
+    found: usize = c.mf.insts_len;
+    for pc in start_pc..end_pc {
+        if is_mutating_cell(c, c.insts[c.mf.insts_start + pc], s) {
+            if found != c.mf.insts_len {
+                return none;
+            }
+            found = pc;
+        }
+    }
+    if found == c.mf.insts_len {
+        return none;
+    }
+    return found;
+}
+
+fun step_always_runs(c: &OptCtx, br_pc: usize, step_pc: usize, exit_pc: usize) -> bool {
+    for pc in (step_pc + 1)..(exit_pc - 1) {
+        if _t := cells.cell_explicit_target(c.insts[c.mf.insts_start + pc]) {
+            return false;
+        }
+    }
+    for pc in (br_pc + 1)..step_pc {
+        if t := cells.cell_explicit_target(c.insts[c.mf.insts_start + pc]) {
+            if t > step_pc && t < exit_pc {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fun has_no_writes_after(c: &OptCtx, s: usize, from_pc: usize) -> bool {
+    for pc in from_pc..c.mf.insts_len {
+        if is_mutating_cell(c, c.insts[c.mf.insts_start + pc], s) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun check_follower_candidate(
+    c: &OptCtx,
+    lt_s: usize,
+    lt_off: usize,
+    lt_inc: usize,
+    i_init: usize,
+    hdr_pc: usize,
+    br_pc: usize,
+    exit_pc: usize,
+    hi_off: usize,
+    gs: &!ArithGuardSet
+) {
+    only_inc := find_single_write(c, lt_s, hdr_pc, exit_pc) or {
+        return;
+    };
+    if only_inc != lt_inc {
+        return;
+    }
+    lt_init := find_single_write(c, lt_s, 0, hdr_pc) or {
+        return;
+    };
+    if !dominates(c, lt_init, hdr_pc) || !same_init_value(c, lt_init, i_init, hdr_pc) {
+        return;
+    }
+    ag.push(
+        gs,
+        ArithGuard {
+            kind = ArithGuardKind.Lt,
+            a_off = lt_off,
+            b_off = hi_off,
+            k = 0,
+            width = 8,
+            start_pc = br_pc + 1,
+            end_pc = lt_inc + 1,
+        }
+    );
+    min_k := init_min_const(c, lt_init);
+    if min_k > 0 && exit_pc < c.mf.insts_len && has_no_writes_after(c, lt_s, exit_pc) && dominates(c, lt_init, exit_pc) {
+        ag.push(
+            gs,
+            ArithGuard {
+                kind = ArithGuardKind.GeConst,
+                a_off = lt_off,
+                b_off = 0,
+                k = min_k,
+                width = 8,
+                start_pc = exit_pc,
+                end_pc = c.mf.insts_len,
+            }
+        );
+    }
+}
+
+fun scan_follower_candidates(
+    c: &OptCtx,
+    i_s: usize,
+    hi_s: usize,
+    i_init: usize,
+    hdr_pc: usize,
+    br_pc: usize,
+    step_pc: usize,
+    exit_pc: usize,
+    hi_off: usize,
+    is_param: &Slice[u8],
+    gs: &!ArithGuardSet
+) {
+    for pc in (br_pc + 1)..step_pc {
+        cell := c.insts[c.mf.insts_start + pc];
+        if !(cell.op is Binary | Copy) || cell.dst_width != 8 {
+            continue;
+        }
+        lt_off := @cast(usize, cell.dst_off);
+        lt_s := bf.slot_at(c.slots, c.mf.slots_start, c.mf.slots_len, lt_off);
+        if lt_s >= c.mf.slots_len || lt_s == i_s || lt_s == hi_s || is_param[lt_s] != 0 || c.escaped[lt_s] != 0 {
+            continue;
+        }
+        sl := c.slots[c.mf.slots_start + lt_s];
+        if cells.slot_width(sl) != 8 || cells.slot_offset(sl) != lt_off {
+            continue;
+        }
+        if is_unit_inc_at(c, pc, lt_s, lt_off, br_pc) {
+            check_follower_candidate(c, lt_s, lt_off, pc, i_init, hdr_pc, br_pc, exit_pc, hi_off, gs);
+        }
+    }
+}
+
+fun is_monotone_loop_header(c: &OptCtx, br_pc: usize, inst: MirInst) -> bool {
+    if br_pc == 0 || inst.imm <= br_pc + 2 || inst.imm > c.mf.insts_len {
+        return false;
+    }
+    hdr_pc := br_pc - 1;
+    cmp := mir.unpack(c.insts[c.mf.insts_start + hdr_pc]);
+    if cmp.op != MirOp.Cmp || cmp.callee != 0 || cmp.bin_op != BinOp.Lt || cmp.dst_off != inst.lhs_off || cmp.dst_width != 8 {
+        return false;
+    }
+    back := mir.unpack(c.insts[c.mf.insts_start + inst.imm - 1]);
+    return back.op == MirOp.Jump && back.imm == hdr_pc;
+}
+
+pub fun on_loop_branch(c: &OptCtx, br_pc: usize, inst: MirInst, is_param: &Slice[u8], gs: &!ArithGuardSet) {
+    if !is_monotone_loop_header(c, br_pc, inst) {
+        return;
+    }
+    hdr_pc := br_pc - 1;
+    exit_pc := inst.imm;
+    cmp := mir.unpack(c.insts[c.mf.insts_start + hdr_pc]);
+    i_off := cmp.lhs_off;
+    hi_off := cmp.rhs_off;
+    i_s := bf.slot_of(c.slots, c.mf, i_off);
+    hi_s := bf.slot_of(c.slots, c.mf, hi_off);
+    if i_s >= c.mf.slots_len || hi_s >= c.mf.slots_len {
+        return;
+    }
+    if is_param[i_s] != 0 || c.escaped[i_s] != 0 {
+        return;
+    }
+    slot := mir.unpack_slot(c.slots[c.mf.slots_start + i_s]);
+    if slot.width != 8 || slot.offset != i_off {
+        return;
+    }
+    if !has_clean_loop_cfg(c, hdr_pc, br_pc, exit_pc) || !slot_unmutated_in(c, hi_s, hdr_pc, exit_pc) {
+        return;
+    }
+    i_init := find_single_write(c, i_s, 0, hdr_pc) or {
+        return;
+    };
+    step_pc := find_single_write(c, i_s, hdr_pc, exit_pc) or {
+        return;
+    };
+    if step_pc <= br_pc || !is_unit_inc_at(c, step_pc, i_s, i_off, br_pc) {
+        return;
+    }
+    if !step_always_runs(c, br_pc, step_pc, exit_pc) || !dominates(c, i_init, hdr_pc) {
+        return;
+    }
+    scan_follower_candidates(c, i_s, hi_s, i_init, hdr_pc, br_pc, step_pc, exit_pc, hi_off, is_param, gs);
+}

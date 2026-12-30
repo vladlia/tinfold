@@ -1,0 +1,493 @@
+// What an instruction does to a word, for `mir/prove/check.tin`. The search has
+// its own rules (`mir/prove/rules.tin`), and neither uses the other's, so that a
+// mistake in one of them can't remove a check. These follow the lowering in
+// `llvm/`, in bytes of the frame. A case that isn't listed here proves nothing.
+import bound "mir/prove/bound"
+import cells "mir/cells"
+import facts "borrow/facts"
+import mir "mir"
+import _ops "mir/ops"
+import _tables "mir/prove/tables"
+
+// The bytes from `start` up to `end`.
+pub type FrameBytes struct {
+    start: usize;
+    end: usize;
+}
+
+// A term, or nothing. `add` is biased: the value is the term plus this.
+pub type Origin struct {
+    known: bool;
+    term: BoundTerm;
+    add: usize;
+}
+
+@inline
+fun origin(term: BoundTerm, add: usize) -> Origin {
+    return Origin {
+        known = true,
+        term,
+        add,
+    };
+}
+
+@inline
+fun unknown() -> Origin {
+    return Origin {
+        known = false,
+        term = bound.zero(),
+        add = bound.bias(),
+    };
+}
+
+// The slot that holds all `width` bytes at `off`.
+pub fun slot_with(t: &ProofTables, fb: &FnBounds, off: usize, width: usize) -> ?usize {
+    start := @cast(usize, fb.slots_start);
+    len := @cast(usize, fb.slots_len);
+    index := facts.slot_at(t.slots, start, len, off);
+    if index >= len {
+        return none;
+    }
+    cell := t.slots[start + index];
+    so := cells.slot_offset(cell);
+    if off < so || off + width > so + cells.slot_width(cell) {
+        return none;
+    }
+    return start + index;
+}
+
+// Independently verifies a cached global slot index in O(1) when `width > 0`
+// (slots are non-overlapping, so containment proves uniqueness); falls back to
+// `slot_with` on a miss.
+@inline
+pub fun slot_with_hint(t: &ProofTables, fb: &FnBounds, off: usize, width: usize, hint: u32) -> ?usize {
+    if width > 0 {
+        s := @cast(usize, hint);
+        start := @cast(usize, fb.slots_start);
+        if s >= start && s < start + @cast(usize, fb.slots_len) {
+            cell := t.slots[s];
+            so := cells.slot_offset(cell);
+            if off >= so && off + width <= so + cells.slot_width(cell) {
+                return s;
+            }
+        }
+    }
+    return slot_with(t, fb, off, width);
+}
+
+fun whole_slot(t: &ProofTables, fb: &FnBounds, off: usize) -> FrameBytes {
+    if s := slot_with(t, fb, off, 0) {
+        cell := t.slots[s];
+        so := cells.slot_offset(cell);
+        return FrameBytes {
+            start = so,
+            end = so + cells.slot_width(cell),
+        };
+    }
+    // Not a place of this frame, so it could be any.
+    return FrameBytes {
+        start = 0,
+        end = bound.bias(),
+    };
+}
+
+@inline
+fun overlaps(bytes: FrameBytes, off: usize) -> bool {
+    return off < bytes.end && bytes.start < off + 8;
+}
+
+// Whether `op` only computes a result from its operands.
+fun only_computes(op: MirOp) -> bool {
+    if op is StoreConst | StoreFloat | StoreRodata | StoreSlice | StoreStaticSlice | StoreStaticPtr | StoreNone {
+        return true;
+    }
+    if op is Copy | Binary | CheckedBinary | Cmp | Cast | Not | IsSome | WrapSome | UnwrapSome | FunAddr {
+        return true;
+    }
+    return op is SliceLen | SubSlice | SliceIndex | SliceElemAddr | BufferAsSlice | LoadPtr | AddrOf | PtrOffset;
+}
+
+fun has_no_effect(op: MirOp) -> bool {
+    return op is Jump | BranchFalse | UnwindCheck | CheckEmpty | Return | Panic | BorrowEnd | BorrowMove | BorrowReturn;
+}
+
+pub fun writes_memory(t: &ProofTables, inst: MirInst) -> bool {
+    if only_computes(inst.op) || has_no_effect(inst.op) {
+        return false;
+    }
+    return inst.op != MirOp.Call || t.writes_memory[inst.callee];
+}
+
+// The bytes of the frame that `inst` writes as its result.
+pub fun result_bytes(t: &ProofTables, fb: &FnBounds, inst: MirInst) -> FrameBytes {
+    if has_no_effect(inst.op) || inst.op is StorePtr | SliceStore || (
+        inst.op is Call | CallIndirect && inst.dst_width == 0
+    ) {
+        return FrameBytes {
+            start = 0,
+            end = 0,
+        };
+    }
+    if inst.op is StoreConst | Copy | Binary | Cast | LoadPtr | SliceIndex && (
+        inst.dst_width is 1 | 2 | 4 | 8 || inst.op is Copy | LoadPtr | SliceIndex
+    ) {
+        return FrameBytes {
+            start = inst.dst_off,
+            end = inst.dst_off + inst.dst_width,
+        };
+    }
+    return whole_slot(t, fb, inst.dst_off);
+}
+
+// Whether the word at `off` may be part of an operand that `inst` changes, such
+// as the state of an arena.
+fun in_changed_operand(t: &ProofTables, fb: &FnBounds, inst: MirInst, off: usize) -> bool {
+    if only_computes(inst.op) || has_no_effect(inst.op) || inst.op is Call | CallIndirect | StorePtr | SliceStore {
+        return false;
+    }
+    if overlaps(whole_slot(t, fb, inst.lhs_off), off) || overlaps(whole_slot(t, fb, inst.rhs_off), off) {
+        return true;
+    }
+    // Without `callee` bit 4, which selects the heap, `args_start` is an arena.
+    from_arena := inst.op is BufReserve | BufEmpty && (inst.callee & 4) == 0;
+    return from_arena && overlaps(whole_slot(t, fb, inst.args_start), off);
+}
+
+// Whether `inst` leaves the `width` bytes at `off` (in verified slot `s`) alone.
+fun leaves_slot_alone(t: &ProofTables, fb: &FnBounds, inst: MirInst, s: usize, off: usize) -> bool {
+    if t.addressed[s] == SlotAddress.Written && writes_memory(t, inst) {
+        return false;
+    }
+    return !overlaps(result_bytes(t, fb, inst), off) && !in_changed_operand(t, fb, inst, off);
+}
+
+// A slot that only ever holds one small number (`mir/prove/audit_tables.tin`).
+pub fun constant(t: &ProofTables, fb: &FnBounds, off: usize) -> ?usize {
+    s := slot_with(t, fb, off, 8)?;
+    return constant_in_slot(t, s, off);
+}
+
+@inline
+fun constant_in_slot(t: &ProofTables, s: usize, off: usize) -> ?usize {
+    if cells.slot_offset(t.slots[s]) != off || t.constants[s] == 0 {
+        return none;
+    }
+    k := t.constants[s] - 1;
+    if !bound.small(k) {
+        return none;
+    }
+    return k;
+}
+
+// `width` bytes of the result, from `to`, that are a copy of those at `from`.
+type MovedBytes struct {
+    to: usize;
+    width: usize;
+    from: BoundTerm;
+}
+
+fun from_frame(to: usize, width: usize, off: usize) -> MovedBytes {
+    return MovedBytes {
+        to,
+        width,
+        from = bound.word(off),
+    };
+}
+
+fun moved_bytes(inst: MirInst) -> ?MovedBytes {
+    if inst.op == MirOp.Copy {
+        return from_frame(inst.dst_off, inst.dst_width, inst.lhs_off);
+    }
+    if inst.op == MirOp.UnwrapSome {
+        return from_frame(inst.dst_off, inst.dst_width, inst.lhs_off + inst.imm);
+    }
+    if inst.op == MirOp.WrapSome {
+        return from_frame(inst.dst_off + inst.imm, inst.dst_width, inst.lhs_off);
+    }
+    if inst.op == MirOp.SliceLen {
+        return from_frame(inst.dst_off, 8, inst.lhs_off + mir.slice_len_offset());
+    }
+    if inst.op == MirOp.BufferAsSlice {
+        // `imm` selects a raw capacity view (`cap` at +16); otherwise `len` at +8.
+        src := inst.lhs_off + 8;
+        if inst.imm != 0 {
+            src = inst.lhs_off + 16;
+        }
+        return from_frame(inst.dst_off + mir.slice_len_offset(), 8, src);
+    }
+    if inst.op == MirOp.LoadPtr {
+        return MovedBytes {
+            to = inst.dst_off,
+            width = inst.dst_width,
+            from = bound.mem(inst.lhs_off, inst.imm),
+        };
+    }
+    if inst.op == MirOp.Cast && inst.callee == 0 && inst.rhs_off == 8 && inst.dst_width == 8 {
+        return from_frame(inst.dst_off, 8, inst.lhs_off);
+    }
+    return none;
+}
+
+fun moved_word(inst: MirInst, off: usize) -> Origin {
+    m := moved_bytes(inst) or {
+        return unknown();
+    };
+    if off < m.to || off + 8 > m.to + m.width {
+        return unknown();
+    }
+    from := m.from;
+    delta := off - m.to;
+    if from.kind == BoundTermKind.Mem {
+        from.disp = from.disp + delta;
+    } else {
+        from.off = from.off + delta;
+    }
+    from.slot = bound.no_slot_hint();
+    return origin(from, bound.bias());
+}
+
+pub fun is_word_arithmetic(inst: MirInst) -> bool {
+    // An unsigned result that was checked or proved, so it did not wrap.
+    return inst.op == MirOp.Binary && inst.callee == 0 && inst.dst_width == 8 && inst.imm != 2;
+}
+
+fun binary_word(t: &ProofTables, fb: &FnBounds, inst: MirInst) -> Origin {
+    if k := constant(t, fb, inst.rhs_off) {
+        if inst.bin_op == BinOp.Add {
+            return origin(bound.word(inst.lhs_off), bound.bias() + k);
+        }
+        if inst.bin_op == BinOp.Sub {
+            return origin(bound.word(inst.lhs_off), bound.bias() - k);
+        }
+        if inst.bin_op == BinOp.Shr && k >= 1 && k <= 6 {
+            return origin(bound.shr(inst.lhs_off, k), bound.bias());
+        }
+    }
+    if inst.bin_op == BinOp.Add {
+        if k := constant(t, fb, inst.lhs_off) {
+            return origin(bound.word(inst.rhs_off), bound.bias() + k);
+        }
+    }
+    return unknown();
+}
+
+// What the word at `off`, which `inst` writes, equals in values before `inst`.
+fun computed_word(t: &ProofTables, fb: &FnBounds, inst: MirInst, off: usize) -> Origin {
+    if inst.op == MirOp.StoreConst && inst.dst_off == off && inst.dst_width == 8 && bound.small(inst.imm) {
+        return origin(bound.zero(), bound.bias() + inst.imm);
+    }
+    len_off := inst.dst_off + mir.slice_len_offset();
+    if inst.op is StoreSlice | StoreStaticSlice && off == len_off && bound.small(inst.imm) {
+        return origin(bound.zero(), bound.bias() + inst.imm);
+    }
+    if inst.op == MirOp.SubSlice && off == len_off {
+        k := constant(t, fb, inst.rhs_off) or {
+            return unknown();
+        };
+        return origin(bound.word(inst.callee), bound.bias() - k);
+    }
+    if !is_word_arithmetic(inst) || inst.dst_off != off {
+        return moved_word(inst, off);
+    }
+    return binary_word(t, fb, inst);
+}
+
+// A word behind the pointer at `m.off`.
+fun memory_word(t: &ProofTables, fb: &FnBounds, inst: MirInst, m: BoundTerm) -> Origin {
+    if writes_memory(t, inst) {
+        return unknown();
+    }
+    bytes := result_bytes(t, fb, inst);
+    if bytes.start < bytes.end {
+        // The pointer could lead to the result itself.
+        s := slot_with(t, fb, inst.dst_off, 0) or {
+            return unknown();
+        };
+        if t.addressed[s] != SlotAddress.Unused {
+            return unknown();
+        }
+    }
+    if s := slot_with_hint(t, fb, m.off, 8, m.slot) {
+        if leaves_slot_alone(t, fb, inst, s, m.off) {
+            return origin(bound.with_slot(m, s), bound.bias());
+        }
+    }
+    if inst.op == MirOp.AddrOf && inst.dst_off == m.off {
+        // A field of the place, so still in its slot.
+        if _s := slot_with(t, fb, inst.lhs_off, m.disp + 8) {
+            return origin(bound.word(inst.lhs_off + m.disp), bound.bias());
+        }
+        return unknown();
+    }
+    if inst.op == MirOp.PtrOffset && inst.dst_off == m.off {
+        return origin(bound.mem(inst.lhs_off, m.disp + inst.imm), bound.bias());
+    }
+    if inst.op != MirOp.Copy {
+        return unknown();
+    }
+    pointer := moved_word(inst, m.off);
+    pointer.term = bound.mem(pointer.term.off, m.disp);
+    return pointer;
+}
+
+// What `term`, after `inst` completed, equals in values before it.
+pub fun before(t: &ProofTables, fb: &FnBounds, inst: MirInst, term: BoundTerm) -> Origin {
+    if term.kind == BoundTermKind.Unused {
+        return unknown();
+    }
+    if term.kind is Zero | Max {
+        return origin(term, bound.bias());
+    }
+    if term.kind == BoundTermKind.Mem {
+        return memory_word(t, fb, inst, term);
+    }
+    if term.kind == BoundTermKind.Shr {
+        src := before(t, fb, inst, bound.as_word(term));
+        if !src.known {
+            return unknown();
+        }
+        if src.term.kind == BoundTermKind.Word && src.add == bound.bias() {
+            res := bound.shr(src.term.off, term.disp);
+            res.slot = src.term.slot;
+            return origin(res, bound.bias());
+        }
+        if src.term.kind == BoundTermKind.Zero && src.add >= bound.bias() {
+            return origin(bound.zero(), bound.bias() + ((src.add - bound.bias()) >> term.disp));
+        }
+        return unknown();
+    }
+    if s := slot_with_hint(t, fb, term.off, 8, term.slot) {
+        if k := constant_in_slot(t, s, term.off) {
+            return origin(bound.zero(), bound.bias() + k);
+        }
+        if leaves_slot_alone(t, fb, inst, s, term.off) {
+            return origin(bound.with_slot(term, s), bound.bias());
+        }
+    }
+    return computed_word(t, fb, inst, term.off);
+}
+
+// Rewrites a goal `dst + c <= b` across `dst = lhs << k` (`1 <= k <= 6`) into `lhs + 1 <= b >> k`
+// when `c <= 2^k` and `b` is a frame word unaffected by `inst`.
+pub fun shifted_goal(t: &ProofTables, fb: &FnBounds, inst: MirInst, g: &Bound) -> ?Bound {
+    if inst.op != MirOp.Binary || inst.bin_op != BinOp.Shl || inst.callee != 0 || inst.dst_width != 8 {
+        return none;
+    }
+    if g.a.kind != BoundTermKind.Word || g.a.off != inst.dst_off || g.b.kind != BoundTermKind.Word {
+        return none;
+    }
+    shift := constant(t, fb, inst.rhs_off)?;
+    if shift < 1 || shift > 6 {
+        return none;
+    }
+    one: usize = 1;
+    limit := bound.bias() + (one << shift);
+    floor := bound.bias() - (bound.bias() >> 1);
+    if g.c <= floor || g.c > limit {
+        return none;
+    }
+    rhs := before(t, fb, inst, g.b);
+    if !rhs.known || rhs.add != bound.bias() || rhs.term.kind != BoundTermKind.Word {
+        return none;
+    }
+    return bound.le(bound.word(inst.lhs_off), bound.bias() + 1, bound.shr(rhs.term.off, shift));
+}
+
+// Rewrites a goal `0 + k <= s.len` across `s = data[start..end]` into `start + k <= end`,
+// valid because `s` already passed `start <= end` so `s.len == end - start`.
+pub fun subslice_len_goal(t: &ProofTables, fb: &FnBounds, inst: MirInst, g: &Bound) -> ?Bound {
+    if inst.op != MirOp.SubSlice || g.a.kind != BoundTermKind.Zero || g.b.kind != BoundTermKind.Word {
+        return none;
+    }
+    if g.b.off != inst.dst_off + mir.slice_len_offset() || g.c <= bound.bias() || !bound.small(g.c - bound.bias()) {
+        return none;
+    }
+    _r := slot_with(t, fb, inst.rhs_off, 8)?;
+    _e := slot_with(t, fb, inst.callee, 8)?;
+    return bound.le(bound.word(inst.rhs_off), g.c, bound.word(inst.callee));
+}
+
+// Something that the word at `off`, which `inst` writes, is at most.
+pub fun at_most(t: &ProofTables, fb: &FnBounds, inst: MirInst, off: usize) -> Origin {
+    if inst.op == MirOp.SubSlice && off == inst.dst_off + mir.slice_len_offset() {
+        return origin(bound.word(inst.callee), bound.bias());
+    }
+    if inst.dst_off != off {
+        return unknown();
+    }
+    if inst.op == MirOp.Cast && inst.callee == 0 && inst.dst_width == 8 && inst.rhs_off is 1 | 2 | 4 {
+        return origin(bound.zero(), bound.bias() + ((1 << (8 * inst.rhs_off)) - 1));
+    }
+    if !is_word_arithmetic(inst) {
+        return unknown();
+    }
+    if inst.bin_op == BinOp.Rem {
+        return origin(bound.word(inst.rhs_off), bound.bias() - 1);
+    }
+    if inst.bin_op == BinOp.BitAnd {
+        if k := constant(t, fb, inst.rhs_off) {
+            return origin(bound.zero(), bound.bias() + k);
+        }
+        return origin(bound.word(inst.lhs_off), bound.bias());
+    }
+    if inst.bin_op is Sub | Div | Shr {
+        return origin(bound.word(inst.lhs_off), bound.bias());
+    }
+    return unknown();
+}
+
+// Where the condition at byte `off` was before `inst`.
+pub type ConditionOrigin enum {
+    // It was at `off`, and `negated` says that it was the opposite.
+    At: ConditionPlace;
+    // `inst` stored this value.
+    Stored: bool;
+    // `inst` compared two words.
+    Compared;
+    Unknown;
+}
+
+pub type ConditionPlace struct {
+    off: usize;
+    slot: u32;
+    negated: bool;
+}
+
+fun condition_at(off: usize, slot: u32, negated: bool) -> ConditionOrigin {
+    return ConditionOrigin.At(
+        ConditionPlace {
+            off,
+            slot,
+            negated,
+        }
+    );
+}
+
+pub fun condition_before(t: &ProofTables, fb: &FnBounds, inst: MirInst, off: usize, hint: u32) -> ConditionOrigin {
+    s := slot_with_hint(t, fb, off, 1, hint) or {
+        return ConditionOrigin.Unknown;
+    };
+    if t.addressed[s] == SlotAddress.Written && writes_memory(t, inst) {
+        return ConditionOrigin.Unknown;
+    }
+    bytes := result_bytes(t, fb, inst);
+    if (off < bytes.start || off >= bytes.end) && !in_changed_operand(t, fb, inst, off) {
+        return condition_at(off, @cast(u32, s), false);
+    }
+    if inst.op == MirOp.Copy && off >= inst.dst_off && off < inst.dst_off + inst.dst_width {
+        return condition_at(inst.lhs_off + (off - inst.dst_off), bound.no_slot_hint(), false);
+    }
+    if inst.dst_off != off {
+        return ConditionOrigin.Unknown;
+    }
+    if inst.op == MirOp.Not {
+        return condition_at(inst.lhs_off, bound.no_slot_hint(), true);
+    }
+    if inst.op == MirOp.StoreConst && inst.dst_width == 1 {
+        return ConditionOrigin.Stored(inst.imm != 0);
+    }
+    if inst.op == MirOp.Cmp && inst.callee == 0 && inst.dst_width == 8 {
+        return ConditionOrigin.Compared;
+    }
+    return ConditionOrigin.Unknown;
+}

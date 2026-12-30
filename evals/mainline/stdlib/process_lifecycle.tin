@@ -1,0 +1,756 @@
+import _panic "std/panic"
+import env "std/env"
+import file "std/file"
+import fmt "std/fmt"
+import fs "std/fs"
+import io "std/io"
+import panic "std/panic"
+import process "std/process"
+import str "std/strbuf"
+import temp "support/temp_path"
+import vec "std/vec"
+import worker "std/worker"
+
+type FailWatcher struct {}
+
+impl ProcessWatcher for FailWatcher {
+    fun watch_process(self: &!Self, _pid: usize) -> bool {
+        return false;
+    }
+}
+
+type PanicWatcher struct {}
+
+impl ProcessWatcher for PanicWatcher {
+    fun watch_process(self: &!Self, _pid: usize) -> bool {
+        @panic("watcher-boom");
+        return false;
+    }
+}
+
+fun silent_report(_r: PanicReport) {}
+
+fun start_with_panicking_watcher(_x: usize) -> usize {
+    pw := PanicWatcher {};
+    sleep_args: &Slice[&Slice[u8]] = [b"30"];
+    cmd := Command {
+        program = b"/bin/sleep",
+        args = sleep_args,
+        cwd = none,
+        env = [],
+        stdin = Stdio.Pipe,
+        stdout = Stdio.Pipe,
+        stderr = Stdio.Pipe,
+    };
+    c := process.start(&!pw, &cmd) or (_e) {
+        return 0;
+    };
+    process.stop(&c);
+    _e := process.reap(c);
+    return 1;
+}
+
+fun check_panicking_watcher() -> bool {
+    site := PanicSite {
+        file = b"",
+        line = 0,
+        column = 0,
+    };
+    _rc := worker.run(0, &!site, start_with_panicking_watcher) or (_p) {
+        return true;
+    };
+    return false;
+}
+
+type NoopWatcher struct {}
+
+impl ProcessWatcher for NoopWatcher {
+    fun watch_process(self: &!Self, _pid: usize) -> bool {
+        return true;
+    }
+}
+
+fun is_status(ex: Exit, want: u8) -> bool {
+    match ex {
+        Status(code) -> {
+            return code == want;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun is_signal(ex: Exit, want: usize) -> bool {
+    match ex {
+        Signal(sig) -> {
+            return sig == want;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Waits for `pid`, the next child to exit. The watch on a child stays open until
+// its exit is seen, so a missed one would look like a leaked descriptor. The time
+// limit is below the eval runner's, so that a failure is reported.
+fun saw_exit(w: &!Watcher, pid: usize) -> bool {
+    exited := process.wait_exit(w, 20000) or (_e) {
+        io.println("wait_exit failed")!;
+        return false;
+    };
+    if exited == pid {
+        return true;
+    }
+    io.println("expected another child to exit, or it took too long")!;
+    return false;
+}
+
+fun make_cmd(program: &Slice[u8], args: &Slice[&Slice[u8]]) -> Command {
+    return Command {
+        program,
+        args,
+        cwd = none,
+        env = [],
+        stdin = Stdio.Null,
+        stdout = Stdio.Null,
+        stderr = Stdio.Null,
+    };
+}
+
+fun read_all(f: &File) -> VecBuffer[u8] {
+    out := vec.new[u8]();
+    for true {
+        vec.reserve[u8](&!out, 256) or (_e) {
+            break;
+        };
+        prev := out.len;
+        _filled := file.read_fill(f, &!out);
+        if out.len == prev {
+            break;
+        }
+    }
+    return out;
+}
+
+fun write_bytes(f: &File, data: &Slice[u8]) {
+    if !file.write(f, data) {
+        io.println("write failed")!;
+    }
+}
+
+fun check_eq(label: &Slice[u8], got: &Slice[u8], want: &Slice[u8]) -> bool {
+    if got.len != want.len {
+        io.write_stdout(label)!;
+        io.println(" len mismatch")!;
+        return false;
+    }
+    for i in 0..got.len {
+        if got[i] != want[i] {
+            io.write_stdout(label)!;
+            io.println(" byte mismatch")!;
+            return false;
+        }
+    }
+    return true;
+}
+
+fun join_path(dir: &Slice[u8], name: &Slice[u8]) -> VecBuffer[u8] {
+    p := vec.new[u8]();
+    fmt.push_slice[u8](&!p, dir);
+    fmt.push_byte(&!p, 47);
+    fmt.push_slice[u8](&!p, name);
+    return p;
+}
+
+fun probe_fd(path: &Slice[u8]) -> usize {
+    f := file.open(path, FileMode.WriteTruncate) or (_e) {
+        return 9999;
+    };
+    n := file.fd(&f);
+    _c := file.close(f);
+    return n;
+}
+
+fun test_args_env_cwd(w: &!Watcher, dir: &Slice[u8]) -> bool {
+    args: &Slice[&Slice[u8]] = [b"-c", b"pwd; printf '[%s][%s]\\n' \"$1\" \"$2\"; env", b"sh", b"hello", b""];
+    vars: &Slice[EnvVar] = [
+        EnvVar {
+            name = b"ONLY_ME",
+            value = b"yes",
+        },
+        EnvVar {
+            name = b"EMPTY_VAL",
+            value = b"",
+        },
+    ];
+    cmd := Command {
+        program = b"/bin/sh",
+        args,
+        cwd = dir,
+        env = vars,
+        stdin = Stdio.Null,
+        stdout = Stdio.Pipe,
+        stderr = Stdio.Pipe,
+    };
+    child := process.start(w, &cmd) or (_e) {
+        io.println("args_env_cwd start failed")!;
+        return false;
+    };
+    cpid := process.child_pid(&child);
+    out_f := process.take_stdout(&!child) or {
+        _e := process.reap(child);
+        return false;
+    };
+    err_f := process.take_stderr(&!child) or {
+        _c := file.close(out_f);
+        _e := process.reap(child);
+        return false;
+    };
+    out := read_all(&out_f);
+    err := read_all(&err_f);
+    _c1 := file.close(out_f);
+    _c2 := file.close(err_f);
+    if !saw_exit(w, cpid) {
+        _e := process.reap(child);
+        return false;
+    }
+    // Check that legacy `process.wait` cannot reap a live managed `Child`.
+    if _stolen := process.wait(cpid) {
+        _e := process.reap(child);
+        io.println("legacy wait stole managed child")!;
+        return false;
+    }
+    ex := process.reap(child);
+    if !is_status(ex, 0) {
+        io.println("args_env_cwd bad exit")!;
+        return false;
+    }
+    if err.len != 0 {
+        io.println("args_env_cwd unexpected stderr")!;
+        return false;
+    }
+    // Confirm isolated env contains ONLY_ME and EMPTY_VAL and not PATH or PWD-inherited leak.
+    // Check that "[hello][]" is present and "ONLY_ME=yes" and "EMPTY_VAL=" are present.
+    if !contains(&out, b"[hello][]\n") || !contains(&out, b"ONLY_ME=yes\n") || !contains(&out, b"EMPTY_VAL=\n") {
+        io.println("args_env_cwd missing expected output")!;
+        return false;
+    }
+    if contains(&out, b"PATH=") {
+        io.println("args_env_cwd leaked PATH")!;
+        return false;
+    }
+    return true;
+}
+
+fun contains(haystack: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len > haystack.len {
+        return false;
+    }
+    limit := haystack.len - needle.len + 1;
+    for i in 0..limit {
+        matched := true;
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun test_fd_isolation_and_stdio_fd(w: &!Watcher, dir: &Slice[u8]) -> bool {
+    secret_path := join_path(dir, b"secret");
+    secret_f := file.open(&secret_path, FileMode.WriteTruncate) or (_e) {
+        return false;
+    };
+    defer {
+        _cs := file.close(secret_f);
+    }
+    sfd := file.fd(&secret_f);
+    script := vec.new[u8]();
+    fmt.push_slice[u8](&!script, b"echo leaked >&");
+    fmt.push_dec(&!script, sfd);
+    fmt.push_slice[u8](&!script, b" 2>/dev/null && exit 42; exit 0");
+    args1: &Slice[&Slice[u8]] = [b"-c", &script];
+    cmd1 := make_cmd(b"/bin/sh", args1);
+    c1 := process.start(w, &cmd1) or (_e) {
+        io.println("fd_iso start failed")!;
+        return false;
+    };
+    if !saw_exit(w, process.child_pid(&c1)) {
+        _r := process.reap(c1);
+        return false;
+    }
+    if !is_status(process.reap(c1), 0) {
+        io.println("fd_iso leaked descriptor")!;
+        return false;
+    }
+    // Relative PATH entry resolves against the requested child cwd.
+    rel_script := vec.new[u8]();
+    fmt.push_slice[u8](&!rel_script, b"mkdir -p '");
+    fmt.push_slice[u8](&!rel_script, dir);
+    fmt.push_slice[u8](&!rel_script, b"/bin' && printf '#!/bin/sh\\necho rel-ok\\n' > '");
+    fmt.push_slice[u8](&!rel_script, dir);
+    fmt.push_slice[u8](&!rel_script, b"/bin/reltool' && chmod +x '");
+    fmt.push_slice[u8](&!rel_script, dir);
+    fmt.push_slice[u8](&!rel_script, b"/bin/reltool'");
+    mk_args: &Slice[&Slice[u8]] = [b"-c", &rel_script];
+    mk_cmd := make_cmd(b"/bin/sh", mk_args);
+    mk_c := process.start(w, &mk_cmd) or (_e) {
+        io.println("relpath setup start failed")!;
+        return false;
+    };
+    if !saw_exit(w, process.child_pid(&mk_c)) {
+        _r := process.reap(mk_c);
+        return false;
+    }
+    if !is_status(process.reap(mk_c), 0) {
+        io.println("relpath setup failed")!;
+        return false;
+    }
+    rel_env: &Slice[EnvVar] = [
+        EnvVar {
+            name = b"PATH",
+            value = b"bin",
+        }
+    ];
+    rel_cmd := Command {
+        program = b"reltool",
+        args = [],
+        cwd = dir,
+        env = rel_env,
+        stdin = Stdio.Null,
+        stdout = Stdio.Pipe,
+        stderr = Stdio.Null,
+    };
+    rel_c := process.start(w, &rel_cmd) or (_e) {
+        io.println("relpath start failed")!;
+        return false;
+    };
+    rel_out_f := process.take_stdout(&!rel_c) or {
+        _r := process.reap(rel_c);
+        return false;
+    };
+    rel_out := read_all(&rel_out_f);
+    _rc := file.close(rel_out_f);
+    if !saw_exit(w, process.child_pid(&rel_c)) {
+        _r := process.reap(rel_c);
+        return false;
+    }
+    if !is_status(process.reap(rel_c), 0) || !check_eq(b"relpath", &rel_out, b"rel-ok\n") {
+        return false;
+    }
+    // Stdio.Fd redirects stdout even when the source File is FD_CLOEXEC.
+    out_path := join_path(dir, b"out");
+    out_f := file.open(&out_path, FileMode.WriteTruncate) or (_e) {
+        return false;
+    };
+    args2: &Slice[&Slice[u8]] = [b"-c", b"printf 'via-fd'"];
+    cmd2 := Command {
+        program = b"/bin/sh",
+        args = args2,
+        cwd = none,
+        env = [],
+        stdin = Stdio.Null,
+        stdout = Stdio.Fd(file.fd(&out_f)),
+        stderr = Stdio.Null,
+    };
+    c2 := process.start(w, &cmd2) or (_e) {
+        _co := file.close(out_f);
+        io.println("stdio_fd start failed")!;
+        return false;
+    };
+    _co := file.close(out_f);
+    if !saw_exit(w, process.child_pid(&c2)) {
+        _r := process.reap(c2);
+        return false;
+    }
+    if !is_status(process.reap(c2), 0) {
+        io.println("stdio_fd bad exit")!;
+        return false;
+    }
+    got := fs.read_file(&out_path) or (_e) {
+        return false;
+    };
+    return check_eq(b"stdio_fd", &got, b"via-fd");
+}
+
+fun test_pipes_status_and_crash(w: &!Watcher) -> bool {
+    args: &Slice[&Slice[u8]] = [b"-c", b"cat; echo err >&2; exit 42"];
+    cmd := Command {
+        program = b"/bin/sh",
+        args,
+        cwd = none,
+        env = [],
+        stdin = Stdio.Pipe,
+        stdout = Stdio.Pipe,
+        stderr = Stdio.Pipe,
+    };
+    child := process.start(w, &cmd) or (_e) {
+        io.println("pipes start failed")!;
+        return false;
+    };
+    if in_f := process.take_stdin(&!child) {
+        write_bytes(&in_f, b"ping");
+        _ci := file.close(in_f);
+    }
+    out_f := process.take_stdout(&!child) or {
+        _e := process.reap(child);
+        return false;
+    };
+    err_f := process.take_stderr(&!child) or {
+        _co := file.close(out_f);
+        _e := process.reap(child);
+        return false;
+    };
+    out := read_all(&out_f);
+    err := read_all(&err_f);
+    _co := file.close(out_f);
+    _ce := file.close(err_f);
+    if !saw_exit(w, process.child_pid(&child)) {
+        _r := process.reap(child);
+        return false;
+    }
+    ex := process.reap(child);
+    if !is_status(ex, 42) {
+        io.println("pipes expected status 42")!;
+        return false;
+    }
+    if !check_eq(b"pipes stdout", &out, b"ping") || !check_eq(b"pipes stderr", &err, b"err\n") {
+        return false;
+    }
+    crash_args: &Slice[&Slice[u8]] = [b"-c", b"kill -ABRT $$"];
+    crash_cmd := make_cmd(b"/bin/sh", crash_args);
+    crash_child := process.start(w, &crash_cmd) or (_e) {
+        io.println("crash start failed")!;
+        return false;
+    };
+    if !saw_exit(w, process.child_pid(&crash_child)) {
+        _r := process.reap(crash_child);
+        return false;
+    }
+    crash_ex := process.reap(crash_child);
+    if !is_signal(crash_ex, 6) {
+        io.println("crash expected SIGABRT")!;
+        return false;
+    }
+    return true;
+}
+
+fun check_start_fails(w: &!Watcher, cmd: &Command, want: ProcessErr, label: &Slice[u8]) -> bool {
+    c := process.start(w, cmd) or (err) {
+        if err != want {
+            io.write_stdout(label)!;
+            io.println(" wrong error")!;
+            return false;
+        }
+        return true;
+    };
+    process.stop(&c);
+    _e := process.reap(c);
+    io.write_stdout(label)!;
+    io.println(" unexpectedly started")!;
+    return false;
+}
+
+fun check_watch_fails(w: &!FailWatcher, cmd: &Command) -> bool {
+    c := process.start(w, cmd) or (err) {
+        if err != ProcessErr.WatchFailed {
+            io.println("watch_fail wrong error")!;
+            return false;
+        }
+        return true;
+    };
+    process.stop(&c);
+    _e := process.reap(c);
+    io.println("watch_fail unexpectedly succeeded")!;
+    return false;
+}
+
+fun test_failed_starts_stuck_and_watch_fail(w: &!Watcher, dir: &Slice[u8]) -> bool {
+    probe := join_path(dir, b"probe");
+    base_fd := probe_fd(&probe);
+    for _i in 0..10 {
+        bad_prog := Command {
+            program = b"/tinfold-no-such-program-xyz",
+            args = [],
+            cwd = none,
+            env = [],
+            stdin = Stdio.Pipe,
+            stdout = Stdio.Pipe,
+            stderr = Stdio.Pipe,
+        };
+        if !check_start_fails(w, &bad_prog, ProcessErr.StartFailed, b"bad_prog") {
+            return false;
+        }
+        bad_cwd := Command {
+            program = b"/bin/sh",
+            args = [],
+            cwd = b"/tinfold-no-such-dir-xyz",
+            env = [],
+            stdin = Stdio.Pipe,
+            stdout = Stdio.Pipe,
+            stderr = Stdio.Pipe,
+        };
+        if !check_start_fails(w, &bad_cwd, ProcessErr.StartFailed, b"bad_cwd") {
+            return false;
+        }
+        bad_fd := Command {
+            program = b"/bin/sh",
+            args = [],
+            cwd = none,
+            env = [],
+            stdin = Stdio.Fd(987654),
+            stdout = Stdio.Pipe,
+            stderr = Stdio.Pipe,
+        };
+        if !check_start_fails(w, &bad_fd, ProcessErr.InvalidCommand, b"bad_fd") {
+            return false;
+        }
+        bad_env: &Slice[EnvVar] = [
+            EnvVar {
+                name = b"A=B",
+                value = b"1",
+            }
+        ];
+        bad_env_cmd := Command {
+            program = b"/bin/sh",
+            args = [],
+            cwd = none,
+            env = bad_env,
+            stdin = Stdio.Pipe,
+            stdout = Stdio.Pipe,
+            stderr = Stdio.Pipe,
+        };
+        if !check_start_fails(w, &bad_env_cmd, ProcessErr.InvalidCommand, b"bad_env") {
+            return false;
+        }
+    }
+    // Validate supplied fds before opening temporary streams (a free fd number
+    // must not be filled by stdin=Null and silently adopted as stdout=Fd).
+    temp_fd_path := join_path(dir, b"free_fd");
+    temp_f := file.open(&temp_fd_path, FileMode.WriteTruncate) or (_e) {
+        return false;
+    };
+    freed_fd := file.fd(&temp_f);
+    _cf := file.close(temp_f);
+    reuse_cmd := Command {
+        program = b"/bin/sh",
+        args = [],
+        cwd = none,
+        env = [],
+        stdin = Stdio.Null,
+        stdout = Stdio.Fd(freed_fd),
+        stderr = Stdio.Null,
+    };
+    if !check_start_fails(w, &reuse_cmd, ProcessErr.InvalidCommand, b"freed_fd_reuse") {
+        return false;
+    }
+    // Writing to a dead child's stdin pipe returns false without SIGPIPE.
+    dead_args: &Slice[&Slice[u8]] = [b"-c", b"exit 0"];
+    dead_cmd := Command {
+        program = b"/bin/sh",
+        args = dead_args,
+        cwd = none,
+        env = [],
+        stdin = Stdio.Pipe,
+        stdout = Stdio.Null,
+        stderr = Stdio.Null,
+    };
+    dead_c := process.start(w, &dead_cmd) or (_e) {
+        io.println("sigpipe child start failed")!;
+        return false;
+    };
+    dead_in := process.take_stdin(&!dead_c) or {
+        _r := process.reap(dead_c);
+        return false;
+    };
+    if !saw_exit(w, process.child_pid(&dead_c)) {
+        _ci := file.close(dead_in);
+        _r := process.reap(dead_c);
+        return false;
+    }
+    _de := process.reap(dead_c);
+    if file.write(&dead_in, b"after-exit") {
+        _ci := file.close(dead_in);
+        io.println("expected write to closed child stdin to fail")!;
+        return false;
+    }
+    _ci := file.close(dead_in);
+    // Watch failure must stop and reap the child and close all pipe fds.
+    fail_w := FailWatcher {};
+    sleep_args: &Slice[&Slice[u8]] = [b"30"];
+    sleep_cmd := Command {
+        program = b"/bin/sleep",
+        args = sleep_args,
+        cwd = none,
+        env = [],
+        stdin = Stdio.Pipe,
+        stdout = Stdio.Pipe,
+        stderr = Stdio.Pipe,
+    };
+    for _i in 0..5 {
+        if !check_watch_fails(&!fail_w, &sleep_cmd) {
+            return false;
+        }
+    }
+    // Panicking watcher must still stop and reap the child and close all pipes.
+    panic.set_reporter(silent_report);
+    for _i in 0..3 {
+        if !check_panicking_watcher() {
+            panic.clear_reporter();
+            io.println("panicking watcher did not panic")!;
+            return false;
+        }
+    }
+    panic.clear_reporter();
+    // Children that ignore input or get stuck leave no process or fd behind.
+    stuck_args: &Slice[&Slice[u8]] = [b"-c", b"while :; do :; done"];
+    stuck_cmd := Command {
+        program = b"/bin/sh",
+        args = stuck_args,
+        cwd = none,
+        env = [],
+        stdin = Stdio.Pipe,
+        stdout = Stdio.Pipe,
+        stderr = Stdio.Pipe,
+    };
+    for _i in 0..5 {
+        c := process.start(w, &stuck_cmd) or (_e) {
+            io.println("stuck start failed")!;
+            return false;
+        };
+        process.stop(&c);
+        if !saw_exit(w, process.child_pid(&c)) {
+            _e2 := process.reap(c);
+            return false;
+        }
+        ex := process.reap(c);
+        if !is_signal(ex, 9) {
+            io.println("stuck expected SIGKILL")!;
+            return false;
+        }
+    }
+    // Reap without stop when child is blocked reading stdin: closing stdin sends EOF.
+    cat_cmd := Command {
+        program = b"/bin/cat",
+        args = [],
+        cwd = none,
+        env = [],
+        stdin = Stdio.Pipe,
+        stdout = Stdio.Pipe,
+        stderr = Stdio.Pipe,
+    };
+    cat_child := process.start(w, &cat_cmd) or (_e) {
+        io.println("cat start failed")!;
+        return false;
+    };
+    cat_pid := process.child_pid(&cat_child);
+    cat_ex := process.reap(cat_child);
+    if !is_status(cat_ex, 0) {
+        io.println("cat expected clean EOF exit")!;
+        return false;
+    }
+    if !saw_exit(w, cat_pid) {
+        return false;
+    }
+    after_fd := probe_fd(&probe);
+    if after_fd != base_fd {
+        io.println("fd leaked")!;
+        return false;
+    }
+    return true;
+}
+
+// Waits for a child to exit, without reaping it or touching the test's watcher.
+fun has_exited(pid: usize) -> bool {
+    other := process.open_watcher() or (_e) {
+        return false;
+    };
+    defer process.close_watcher(other);
+    return ProcessWatcher.watch_process(&!other, pid) && saw_exit(&!other, pid);
+}
+
+fun test_already_exited(w: &!Watcher) -> bool {
+    noop := NoopWatcher {};
+    cmd := make_cmd(b"true", []);
+    c := process.start(&!noop, &cmd) or (_e) {
+        io.println("already_exited start failed")!;
+        return false;
+    };
+    cpid := process.child_pid(&c);
+    // Let the child exit before registering with `w` (exercises ESRCH / zombie watch).
+    if !has_exited(cpid) {
+        io.println("already_exited child not seen to exit")!;
+        _e := process.reap(c);
+        return false;
+    }
+    if !ProcessWatcher.watch_process(w, cpid) {
+        _e := process.reap(c);
+        io.println("already_exited watch failed")!;
+        return false;
+    }
+    ev := process.wait_exit(w, 0) or (_e) {
+        _e2 := process.reap(c);
+        return false;
+    };
+    ex := process.reap(c);
+    if !is_status(ex, 0) {
+        io.println("already_exited bad status")!;
+        return false;
+    }
+    if ev == cpid {
+        return true;
+    }
+    io.println("already_exited not reported at once")!;
+    return false;
+}
+
+fun main() {
+    dir := str.new();
+    temp.push_path(&!dir, b"proc-life");
+    if !fs.temp_dir(str.as_slice(&dir)) {
+        io.println("temp_dir failed")!;
+        return;
+    }
+    dir_slice := str.as_slice(&dir);
+    w := process.open_watcher() or (_e) {
+        io.println("open_watcher failed")!;
+        return;
+    };
+    defer process.close_watcher(w);
+    if !test_args_env_cwd(&!w, dir_slice) {
+        return;
+    }
+    if !test_fd_isolation_and_stdio_fd(&!w, dir_slice) {
+        return;
+    }
+    if !test_pipes_status_and_crash(&!w) {
+        return;
+    }
+    if !test_failed_starts_stuck_and_watch_fail(&!w, dir_slice) {
+        return;
+    }
+    if !test_already_exited(&!w) {
+        return;
+    }
+    // Failed `process.exec` with a >1024-byte argv must free cleanly and return.
+    long_argv := vec.with_cap[u8](1500) or (_e) {
+        io.println("long_argv alloc failed")!;
+        return;
+    };
+    fmt.push_slice[u8](&!long_argv, b"/tinfold-no-such-exec-target");
+    fmt.push_byte(&!long_argv, 0);
+    for _i in 0..1200 {
+        fmt.push_byte(&!long_argv, b'x');
+    }
+    fmt.push_byte(&!long_argv, 0);
+    process.exec(&long_argv);
+    io.println("ok")!;
+}

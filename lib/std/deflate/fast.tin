@@ -1,0 +1,668 @@
+// lint-allow: max-file-lines
+// Register-hoisted fast inflate loop and wide LZ77 match copy for `std/deflate`.
+enable @internals
+
+import bytes "std/bytes"
+import env "std/env"
+import huff "std/deflate/huffman"
+import num "std/num"
+import st "std/deflate/state"
+
+// Matches TF_CPU_AVX2 in lib/runtime/tinfold-os.h.
+const CPU_AVX2: usize = 2;
+
+// Returns 1 on native `linux-x64` codegen and 0 in comptime/interpreter/other targets,
+// keeping `env.cpu_features()` out of compile-time evaluation.
+@internal
+fun is_native_x64() -> u64 {
+    asm linux-x64 -> out {
+        mov out, 1;
+    }
+    return 0;
+}
+
+@internal
+@inline
+fun has_avx2() -> bool {
+    return is_native_x64() != 0 && (env.cpu_features() & CPU_AVX2) != 0;
+}
+
+// AVX2 match copy for `linux-x64`. Caller guarantees `CPU_AVX2`, `dst_off - src_off >= 32`
+// (or non-overlapping `src_off >= dst_off + count + 15`), `count >= 32`, and `dst_off + count <= win.len`.
+// Uses single 32-byte load/store pairs (safe for all `dist >= 32` including overlapping 228/258)
+// and an overlapping final 32-byte store (0 slop bytes). Every AVX2 exit executes `vzeroupper`.
+@internal
+@inline
+fun copy16_avx2(win: &!Slice[u8], dst_off: usize, src_off: usize, count: usize) {
+    asm linux-x64 {
+        add dst_off, win;
+        add src_off, win;
+        cmp count, 258;
+        jne loop32;
+        vmovdqu ymm0, [src_off];
+        vmovdqu [dst_off], ymm0;
+        vmovdqu ymm0, [src_off + 32];
+        vmovdqu [dst_off + 32], ymm0;
+        vmovdqu ymm0, [src_off + 64];
+        vmovdqu [dst_off + 64], ymm0;
+        vmovdqu ymm0, [src_off + 96];
+        vmovdqu [dst_off + 96], ymm0;
+        vmovdqu ymm0, [src_off + 128];
+        vmovdqu [dst_off + 128], ymm0;
+        vmovdqu ymm0, [src_off + 160];
+        vmovdqu [dst_off + 160], ymm0;
+        vmovdqu ymm0, [src_off + 192];
+        vmovdqu [dst_off + 192], ymm0;
+        vmovdqu ymm0, [src_off + 224];
+        vmovdqu [dst_off + 224], ymm0;
+        vmovdqu ymm0, [src_off + 226];
+        vmovdqu [dst_off + 226], ymm0;
+        vzeroupper;
+        jmp done;
+        loop32:
+        vmovdqu ymm0, [src_off];
+        vmovdqu [dst_off], ymm0;
+        add src_off, 32;
+        add dst_off, 32;
+        sub count, 32;
+        cmp count, 32;
+        jae loop32;
+        test count, count;
+        jz avx_done;
+        add src_off, count;
+        add dst_off, count;
+        sub src_off, 32;
+        sub dst_off, 32;
+        vmovdqu ymm0, [src_off];
+        vmovdqu [dst_off], ymm0;
+        avx_done:
+        vzeroupper;
+        done:
+    }
+    copy16(win, dst_off, src_off, count);
+}
+
+// Copies `count` bytes (writing up to 15 slop bytes past `dst_off + count`) when
+// `dst_off - src_off >= 16` or `src_off >= dst_off + count + 15`.
+@internal
+@inline
+fun copy16(win: &!Slice[u8], dst_off: usize, src_off: usize, count: usize) { // lint-allow: max-lines
+    asm macos-arm64 {
+        cbz count, done;
+        sub x11, dst_off, src_off;
+        add x9, win, dst_off;
+        add x10, win, src_off;
+        cmp x11, 32;
+        b.lo loop16;
+        cmp count, 64;
+        b.lo tail32;
+        loop64:
+        ldp q0, q1, [x10], 32;
+        stp q0, q1, [x9], 32;
+        ldp q0, q1, [x10], 32;
+        stp q0, q1, [x9], 32;
+        sub count, count, 64;
+        cmp count, 64;
+        b.hs loop64;
+        tail32:
+        cmp count, 32;
+        b.lo tail16;
+        ldp q0, q1, [x10], 32;
+        stp q0, q1, [x9], 32;
+        sub count, count, 32;
+        tail16:
+        cbz count, done;
+        loop16:
+        ldp x11, x12, [x10], 16;
+        stp x11, x12, [x9], 16;
+        subs count, count, 16;
+        b.hi loop16;
+        done:
+    }
+    asm linux-x64 {
+        test count, count;
+        jz done;
+        mov rax, dst_off;
+        sub rax, src_off;
+        add dst_off, win;
+        add src_off, win;
+        cmp rax, 32;
+        jb loop16;
+        cmp count, 64;
+        jb tail32;
+        loop64:
+        movdqu xmm0, [src_off];
+        movdqu xmm1, [src_off + 16];
+        movdqu [dst_off], xmm0;
+        movdqu [dst_off + 16], xmm1;
+        movdqu xmm0, [src_off + 32];
+        movdqu xmm1, [src_off + 48];
+        movdqu [dst_off + 32], xmm0;
+        movdqu [dst_off + 48], xmm1;
+        add src_off, 64;
+        add dst_off, 64;
+        sub count, 64;
+        cmp count, 64;
+        jae loop64;
+        tail32:
+        cmp count, 32;
+        jb tail16;
+        movdqu xmm0, [src_off];
+        movdqu xmm1, [src_off + 16];
+        movdqu [dst_off], xmm0;
+        movdqu [dst_off + 16], xmm1;
+        add src_off, 32;
+        add dst_off, 32;
+        sub count, 32;
+        tail16:
+        test count, count;
+        jz done;
+        loop16:
+        movdqu xmm0, [src_off];
+        movdqu [dst_off], xmm0;
+        add src_off, 16;
+        add dst_off, 16;
+        sub count, 16;
+        ja loop16;
+        done:
+    }
+    i: usize = 0;
+    for i < count {
+        w0 := bytes.read_word_le(win[..], src_off + i);
+        w1 := bytes.read_word_le(win[..], src_off + i + 8);
+        bytes.write_word_le(win, dst_off + i, w0);
+        bytes.write_word_le(win, dst_off + i + 8, w1);
+        i = i + 16;
+    }
+}
+
+// Copies `count` bytes (writing up to 7 slop bytes past `dst_off + count`) when `dst_off - src_off >= 8`.
+@internal
+fun copy8(win: &!Slice[u8], dst_off: usize, src_off: usize, count: usize) {
+    asm macos-arm64 {
+        cbz count, done;
+        add x9, win, dst_off;
+        add x10, win, src_off;
+        loop:
+        ldr x11, [x10], 8;
+        str x11, [x9], 8;
+        subs count, count, 8;
+        b.hi loop;
+        done:
+    }
+    asm linux-x64 {
+        test count, count;
+        jz done;
+        add dst_off, win;
+        add src_off, win;
+        loop:
+        mov rax, [src_off];
+        mov [dst_off], rax;
+        add src_off, 8;
+        add dst_off, 8;
+        sub count, 8;
+        ja loop;
+        done:
+    }
+    i: usize = 0;
+    for i < count {
+        w := bytes.read_word_le(win[..], src_off + i);
+        bytes.write_word_le(win, dst_off + i, w);
+        i = i + 8;
+    }
+}
+
+// Fills `count` bytes (writing up to 7 slop bytes past `dst_off + count`) by repeating `word`.
+@internal
+fun fill_word(win: &!Slice[u8], dst_off: usize, word: usize, count: usize) {
+    asm macos-arm64 {
+        cbz count, done;
+        add x9, win, dst_off;
+        loop:
+        str word, [x9], 8;
+        subs count, count, 8;
+        b.hi loop;
+        done:
+    }
+    asm linux-x64 {
+        test count, count;
+        jz done;
+        add dst_off, win;
+        loop:
+        mov [dst_off], word;
+        add dst_off, 8;
+        sub count, 8;
+        ja loop;
+        done:
+    }
+    i: usize = 0;
+    for i < count {
+        bytes.write_word_le(win, dst_off + i, word);
+        i = i + 8;
+    }
+}
+
+// Outlined short-distance match copy (`1 <= dist < 16`) so `decode_fast` stays compact.
+fun copy_match_short(win: &!Slice[u8], wp: usize, dist: usize, count: usize) {
+    src_start := wp - dist;
+    if dist >= 8 {
+        copy8(win, wp, src_start, count);
+        return;
+    }
+    if dist == 1 {
+        if count > 16 {
+            bytes.fill[u8](&!win[wp..wp + count], win[src_start]);
+            return;
+        }
+        splat := num.wrapping_mul[usize](@cast(usize, win[src_start]), 0x0101010101010101);
+        fill_word(win, wp, splat, count);
+        return;
+    }
+    if dist == 2 || dist == 4 {
+        splat: usize = 0;
+        if dist == 2 {
+            p2 := @cast(usize, win[src_start]) | (@cast(usize, win[src_start + 1]) << 8);
+            splat = num.wrapping_mul[usize](p2, 0x0001000100010001);
+        } else {
+            p4 := @cast(usize, win[src_start]) | (@cast(usize, win[src_start + 1]) << 8) | (
+                @cast(usize, win[src_start + 2]) << 16
+            ) | (@cast(usize, win[src_start + 3]) << 24);
+            splat = p4 | (p4 << 32);
+        }
+        fill_word(win, wp, splat, count);
+        return;
+    }
+    // dist in {3, 5, 6, 7}: seed 8 bytes, then stride by 6 (for dist 3) or dist.
+    for i in 0..8 {
+        win[wp + i] = win[src_start + i];
+    }
+    if count > 8 {
+        stride: usize = if dist == 3 {
+            6
+        } else {
+            dist
+        };
+        i := stride;
+        for i < count {
+            w := bytes.read_word_le(win[..], wp + i - stride);
+            bytes.write_word_le(win, wp + i, w);
+            i = i + stride;
+        }
+    }
+}
+
+// Outlined wraparound copy when `wp < mdist` in the 64 KiB ring buffer.
+fun copy_match_wrap(win: &!Slice[u8], wp: usize, mdist: usize, mlen: usize) {
+    src_start := wp + st.WIN_SIZE - mdist;
+    first := st.WIN_SIZE - src_start;
+    if first >= mlen && src_start >= wp + mlen + 15 && src_start + mlen + 16 <= st.WIN_SIZE {
+        copy16(win, wp, src_start, mlen);
+        return;
+    }
+    src_idx := src_start & st.WIN_MASK;
+    for i in 0..mlen {
+        win[wp + i] = win[src_idx];
+        src_idx = (src_idx + 1) & st.WIN_MASK;
+    }
+}
+
+// Wide match copy when `wp >= dist`, `wp + count + 15 <= buf.len`, and `dst` allows 15 slop bytes.
+@inline
+pub fun copy_match_wide(win: &!Slice[u8], wp: usize, dist: usize, count: usize) {
+    if dist >= 16 {
+        copy16(win, wp, wp - dist, count);
+        return;
+    }
+    copy_match_short(win, wp, dist, count);
+}
+
+@inline
+fun copy_match_wide_fast(win: &!Slice[u8], wp: usize, dist: usize, count: usize, use_avx2: bool) {
+    if dist >= 16 {
+        if use_avx2 && dist >= 32 && count >= 32 {
+            copy16_avx2(win, wp, wp - dist, count);
+            return;
+        }
+        copy16(win, wp, wp - dist, count);
+        return;
+    }
+    copy_match_short(win, wp, dist, count);
+}
+
+@inline
+fun commit_fast<s>(
+    dec: &!st.Decoder<s>,
+    src_pos: &!usize,
+    bits: u64,
+    nbits: u8,
+    pos: usize,
+    wp: usize,
+    pending: usize,
+    total: usize
+) {
+    dec.shared.bits = bits & st.bit_mask(nbits);
+    dec.shared.nbits = nbits;
+    *src_pos = pos;
+    dec.win_pos = @cast(u32, wp & st.WIN_MASK);
+    dec.win_pending = @cast(u32, pending);
+    dec.total_out = total;
+    dec.win_filled = @cast(
+        u32,
+        if total > st.MAX_DIST {
+            st.MAX_DIST
+        } else {
+            total
+        }
+    );
+}
+
+@inline
+fun commit_direct<s>(
+    s: &!st.SharedState<s>,
+    src_pos: &!usize,
+    out_wp: &!usize,
+    bits: u64,
+    nbits: u8,
+    pos: usize,
+    wp: usize
+) {
+    s.bits = bits & st.bit_mask(nbits);
+    s.nbits = nbits;
+    *src_pos = pos;
+    *out_wp = wp;
+}
+
+// Fast-loop bit-budget invariant: loop entry guarantees `48 <= nbits <= 63` (refill sets `| 56`
+// whenever `nbits < 48`). `build_table` caps code lengths at 15, `KIND_INVALID` consumes 1 bit
+// with 0 extra, `len_extra <= 5`, and `dist_extra <= 13`. One litlen+len_extra+dist+dist_extra
+// step consumes at most `15 + 5 + 15 + 13 = 48` bits, and subtable entries store `sub_len =
+// full_len - root_bits <= 15 - root_bits`, so `wrapping_add`/`wrapping_sub` on `nbits` never wraps.
+@inline
+fun resolve_subtable(tbl: &Slice[u32], e0: u32, bits: &!u64, nbits: &!u8) -> u32 {
+    one: u64 = 1;
+    rb := @cast(u8, huff.entry_bits(e0));
+    sub_bits := @cast(u8, huff.entry_extra(e0));
+    sub_off := @cast(usize, huff.entry_val(e0));
+    e := tbl[sub_off + @cast(usize, (*bits >> @cast(u64, rb)) & ((one << @cast(u64, sub_bits)) - 1))];
+    tb := num.wrapping_add[u8](rb, @cast(u8, huff.entry_bits(e)));
+    *bits = *bits >> @cast(u64, tb);
+    *nbits = num.wrapping_sub[u8](*nbits, tb);
+    return e;
+}
+
+@inline
+fun lookup_fast(tbl: &Slice[u32], root: &Slice[u32], root_mask: u64, bits: &!u64, nbits: &!u8) -> u32 {
+    e := root[@cast(usize, *bits & root_mask)];
+    if huff.entry_kind(e) == huff.KIND_SUBTABLE {
+        return resolve_subtable(tbl, e, bits, nbits);
+    }
+    b := @cast(u8, huff.entry_bits(e));
+    *bits = *bits >> @cast(u64, b);
+    *nbits = num.wrapping_sub[u8](*nbits, b);
+    return e;
+}
+
+@inline
+fun copy_match_contig(win: &!Slice[u8], wp: usize, mdist: usize, mlen: usize, use_avx2: bool) {
+    if wp >= mdist {
+        copy_match_wide_fast(win, wp, mdist, mlen, use_avx2);
+        return;
+    }
+    copy_match_wrap(win, wp, mdist, mlen);
+}
+
+@inline
+fun fast_match(
+    e: u32,
+    dist_tbl: &Slice[u32],
+    dist_root: &Slice[u32],
+    win: &!Slice[u8],
+    bits: &!u64,
+    nbits: &!u8,
+    wp: &!usize,
+    start_wp: usize,
+    total: usize,
+    contig_direct: bool,
+    use_avx2: bool
+) -> void ! st.FlateErr {
+    one: u64 = 1;
+    mlen := @cast(usize, huff.entry_val(e));
+    lextra := @cast(u8, huff.entry_extra(e));
+    if lextra > 0 {
+        mlen = mlen + @cast(usize, *bits & ((one << @cast(u64, lextra)) - 1));
+        *bits = *bits >> @cast(u64, lextra);
+        *nbits = num.wrapping_sub[u8](*nbits, lextra);
+    }
+    de := lookup_fast(dist_tbl, dist_root, huff.DIST_ROOT_MASK, bits, nbits);
+    if huff.entry_kind(de) != huff.KIND_DISTANCE {
+        return st.FlateErr.InvalidSymbol;
+    }
+    mdist := @cast(usize, huff.entry_val(de));
+    dextra := @cast(u8, huff.entry_extra(de));
+    if dextra > 0 {
+        mdist = mdist + @cast(usize, *bits & ((one << @cast(u64, dextra)) - 1));
+        *bits = *bits >> @cast(u64, dextra);
+        *nbits = num.wrapping_sub[u8](*nbits, dextra);
+    }
+    if total < st.MAX_DIST && mdist > total + (*wp - start_wp) {
+        return st.FlateErr.InvalidDistance;
+    }
+    if contig_direct {
+        copy_match_wide_fast(win, *wp, mdist, mlen, use_avx2);
+    } else {
+        copy_match_contig(win, *wp, mdist, mlen, use_avx2);
+    }
+    *wp = *wp + mlen;
+}
+
+@inline
+fun refill_branchless(src: &Slice[u8], pos: &!usize, bits: &!u64, nbits: &!u8) {
+    word := @cast(u64, bytes.read_word_le(src, *pos));
+    *bits = *bits | (word << @cast(u64, *nbits));
+    *pos = num.wrapping_add[usize](*pos, @cast(usize, num.wrapping_sub[u8](63, *nbits) >> 3));
+    *nbits = *nbits | 56;
+}
+
+@inline
+fun consume_entry(e: u32, bits: &!u64, nbits: &!u8) {
+    b := @cast(u8, huff.entry_bits(e));
+    *bits = *bits >> @cast(u64, b);
+    *nbits = num.wrapping_sub[u8](*nbits, b);
+}
+
+@inline
+fun emit_lit_burst(
+    e0: u32,
+    ll_root: &Slice[u32],
+    dst: &!Slice[u8],
+    bits: &!u64,
+    nbits: &!u8,
+    wp: &!usize,
+    next_e: &!u32,
+    next_kind: &!u32
+) -> bool {
+    dt := &!dst[*wp..];
+    db := &!dt[..8];
+    e := e0;
+    kind := huff.entry_kind(e0);
+    w: usize = 0;
+    comptime for _step in 0..4 {
+        if kind == huff.KIND_LITERAL2 {
+            tb := num.wrapping_add[u8](@cast(u8, huff.entry_bits(e)), @cast(u8, huff.entry_extra(e)));
+            *bits = *bits >> @cast(u64, tb);
+            *nbits = num.wrapping_sub[u8](*nbits, tb);
+            v := huff.entry_val(e);
+            db[w] = @cast(u8, v & 0xff);
+            db[num.wrapping_add[usize](w, 1)] = @cast(u8, v >> 8);
+            w = num.wrapping_add[usize](w, 2);
+        } else if kind == huff.KIND_LITERAL {
+            consume_entry(e, bits, nbits);
+            db[w] = @cast(u8, huff.entry_val(e));
+            w = num.wrapping_add[usize](w, 1);
+        } else {
+            *wp = num.wrapping_add[usize](*wp, w);
+            *next_e = e;
+            *next_kind = kind;
+            return false;
+        }
+        e = ll_root[@cast(usize, *bits & huff.LITLEN_ROOT_MASK)];
+        kind = huff.entry_kind(e);
+    }
+    *wp = num.wrapping_add[usize](*wp, w);
+    if kind == huff.KIND_LITERAL || kind == huff.KIND_LITERAL2 {
+        return true;
+    }
+    *next_e = e;
+    *next_kind = kind;
+    return false;
+}
+
+// Fast-loop output headroom: up to 8 literals from `emit_lit_burst` plus 274 bytes match-copy slack.
+pub const FAST_HEADROOM: usize = 282;
+
+// Fast inner decode loop when ample input, contiguous window space, and output budget exist.
+pub fun decode_fast<s>(dec: &!st.Decoder<s>, src: &Slice[u8], src_pos: &!usize) -> void ! st.FlateErr {
+    pending := @cast(usize, dec.win_pending);
+    start_wp := @cast(usize, dec.win_pos);
+    room := st.MAX_PENDING - pending;
+    if dec.shared.max_out - dec.total_out < room { room = dec.shared.max_out - dec.total_out; }
+    if st.WIN_SIZE - start_wp < room { room = st.WIN_SIZE - start_wp; }
+    if room < FAST_HEADROOM || src.len - *src_pos < 8 { return; }
+    ll_tbl := if dec.shared.use_fixed {
+        huff.FIXED_LITLEN
+    } else {
+        dec.shared.tables[huff.LITLEN_OFF..huff.LITLEN_OFF + huff.LITLEN_CAP]
+    };
+    dist_tbl := if dec.shared.use_fixed {
+        huff.FIXED_DIST
+    } else {
+        dec.shared.tables[huff.DIST_OFF..huff.DIST_OFF + huff.DIST_CAP]
+    };
+    ll_root := ll_tbl[0..huff.LITLEN_ROOT_SIZE];
+    dist_root := dist_tbl[0..huff.DIST_ROOT_SIZE];
+    win := &!dec.window[0..65536];
+    bits := dec.shared.bits;
+    nbits := dec.shared.nbits;
+    pos := *src_pos;
+    wp := start_wp;
+    wp_limit := start_wp + (room - FAST_HEADROOM);
+    total := dec.total_out;
+    avx2 := has_avx2();
+    for src.len - pos >= 8 && wp <= wp_limit {
+        refill_branchless(src, &!pos, &!bits, &!nbits);
+        e := ll_root[@cast(usize, bits & huff.LITLEN_ROOT_MASK)];
+        kind := huff.entry_kind(e);
+        if kind == huff.KIND_LITERAL || kind == huff.KIND_LITERAL2 {
+            if emit_lit_burst(e, ll_root, win, &!bits, &!nbits, &!wp, &!e, &!kind) { continue; }
+            if nbits < 48 {
+                if src.len - pos < 8 { break; }
+                refill_branchless(src, &!pos, &!bits, &!nbits);
+            }
+        }
+        if kind == huff.KIND_SUBTABLE {
+            e = resolve_subtable(ll_tbl, e, &!bits, &!nbits);
+            kind = huff.entry_kind(e);
+            if kind == huff.KIND_LITERAL || kind == huff.KIND_LITERAL2 {
+                win[wp] = @cast(u8, huff.entry_val(e));
+                wp = num.wrapping_add[usize](wp, 1);
+                continue;
+            }
+        } else {
+            consume_entry(e, &!bits, &!nbits);
+        }
+        if kind == huff.KIND_LENGTH {
+            fast_match(e, dist_tbl, dist_root, win, &!bits, &!nbits, &!wp, start_wp, total, false, avx2) or (err) {
+                produced := wp - start_wp;
+                commit_fast(dec, src_pos, bits, nbits, pos, wp, pending + produced, total + produced);
+                return st.set_fail(dec, err);
+            };
+            continue;
+        }
+        produced := wp - start_wp;
+        commit_fast(dec, src_pos, bits, nbits, pos, wp, pending + produced, total + produced);
+        return handle_direct_end(&!dec.shared, kind);
+    }
+    produced := wp - start_wp;
+    commit_fast(dec, src_pos, bits, nbits, pos, wp, pending + produced, total + produced);
+}
+
+@inline
+fun handle_direct_end<s>(s: &!st.SharedState<s>, kind: u32) -> void ! st.FlateErr {
+    if kind == huff.KIND_EOB {
+        s.phase = if s.bfinal {
+            st.Phase.Done
+        } else {
+            st.Phase.BlockHeader
+        };
+        return;
+    }
+    return st.set_fail_shared(s, st.FlateErr.InvalidSymbol);
+}
+
+// Direct-output fast decode loop writing straight into caller capacity `dst` (absolute `wp`).
+pub fun decode_fast_direct<s>(
+    dec: &!st.DirectDecoder<s>,
+    src: &Slice[u8],
+    src_pos: &!usize,
+    dst: &!Slice[u8],
+    chunk_end: usize
+) -> void ! st.FlateErr {
+    prod0 := dec.wp - dec.member_start;
+    rem_limit := dec.member_limit - prod0;
+    rem_cap := dst.len - dec.wp;
+    fast_room := if rem_limit < rem_cap { rem_limit } else { rem_cap };
+    if fast_room < FAST_HEADROOM || src.len - *src_pos < 8 { return; }
+    ll_tbl := if dec.shared.use_fixed {
+        huff.FIXED_LITLEN
+    } else {
+        dec.shared.tables[huff.LITLEN_OFF..huff.LITLEN_OFF + huff.LITLEN_CAP]
+    };
+    dist_tbl := if dec.shared.use_fixed {
+        huff.FIXED_DIST
+    } else {
+        dec.shared.tables[huff.DIST_OFF..huff.DIST_OFF + huff.DIST_CAP]
+    };
+    ll_root := ll_tbl[0..huff.LITLEN_ROOT_SIZE];
+    dist_root := dist_tbl[0..huff.DIST_ROOT_SIZE];
+    bits := dec.shared.bits;
+    nbits := dec.shared.nbits;
+    pos := *src_pos;
+    start_wp := dec.wp;
+    wp := start_wp;
+    wp_limit := start_wp + (fast_room - FAST_HEADROOM);
+    if chunk_end > 0 && chunk_end < wp_limit { wp_limit = chunk_end; }
+    avx2 := has_avx2();
+    for src.len - pos >= 8 && wp <= wp_limit {
+        refill_branchless(src, &!pos, &!bits, &!nbits);
+        e := ll_root[@cast(usize, bits & huff.LITLEN_ROOT_MASK)];
+        kind := huff.entry_kind(e);
+        if kind == huff.KIND_LITERAL || kind == huff.KIND_LITERAL2 {
+            if emit_lit_burst(e, ll_root, dst, &!bits, &!nbits, &!wp, &!e, &!kind) { continue; }
+            if nbits < 48 {
+                if src.len - pos < 8 { break; }
+                refill_branchless(src, &!pos, &!bits, &!nbits);
+            }
+        }
+        if kind == huff.KIND_SUBTABLE {
+            e = resolve_subtable(ll_tbl, e, &!bits, &!nbits);
+            kind = huff.entry_kind(e);
+            if kind == huff.KIND_LITERAL || kind == huff.KIND_LITERAL2 {
+                dst[wp] = @cast(u8, huff.entry_val(e));
+                wp = num.wrapping_add[usize](wp, 1);
+                continue;
+            }
+        } else {
+            consume_entry(e, &!bits, &!nbits);
+        }
+        if kind == huff.KIND_LENGTH {
+            fast_match(e, dist_tbl, dist_root, dst, &!bits, &!nbits, &!wp, start_wp, prod0, true, avx2) or (err) {
+                commit_direct(&!dec.shared, src_pos, &!dec.wp, bits, nbits, pos, wp);
+                return st.set_fail_shared(&!dec.shared, err);
+            };
+            continue;
+        }
+        commit_direct(&!dec.shared, src_pos, &!dec.wp, bits, nbits, pos, wp);
+        return handle_direct_end(&!dec.shared, kind);
+    }
+    commit_direct(&!dec.shared, src_pos, &!dec.wp, bits, nbits, pos, wp);
+}

@@ -1,0 +1,146 @@
+// Clause bindings share the failure edges of pattern conditions.
+import nullable "check/nullable"
+import _lowering "check/lowering"
+import bytes "std/bytes"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import checkslots "check/slots"
+import avail "check/availability"
+import checklookup "check/lookup"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import placeemit "check/place_emit"
+import operators "check/operators"
+import conditions "check/conditions"
+import coerce "check/coerce"
+import vmem "comptime/mem"
+import vec "std/vec"
+
+pub fun lower_binding[L: Lowering](
+    c: &!Checker,
+    binding: UnaryExpr,
+    saved: usize,
+    fail_jmps: &!VecBuffer[usize],
+    fail_joined: &!VecBuffer[LocalSlot],
+    fell: bool
+) -> bool ! Fail {
+    value := Lowering.expression[L](c, binding.operand, none)?;
+    name := binding.span;
+    value = nullable.convert_optional[L](c, value, name)?;
+    for i in saved..c.local_count {
+        if bytes.same[u8](checkslots.span_text(c, c.locals[i].name), checkslots.span_text(c, name)) {
+            return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, name, c.locals[i].name));
+        }
+    }
+    out := fell;
+    ty := value.ty;
+    if inner := typeintern.unwrap_optional(c, ty) {
+        ty = inner;
+        test := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+        _is := checkslots.emit_inst(c, checkslots.optional_inst(c, value.ty, MirOp.IsSome, test, value.place.offset));
+        out = conditions.join_cond_fail(c, saved, fail_joined, fell)?;
+        br := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, test.offset));
+        checkslots.grow_push[usize](c, fail_jmps, br);
+    }
+    place := checkslots.alloc_slot(c, ty);
+    if value.ty.kind == TypeKind.Optional {
+        unwrap := checkslots.optional_inst(c, value.ty, MirOp.UnwrapSome, place, value.place.offset);
+        _unwrap := checkslots.emit_inst(c, unwrap);
+    } else {
+        placeemit.emit_copy(c, place.offset, value.place);
+    }
+    checklookup.push_local(c, avail.live_slot(name, ty, place));
+    operators.record_binding_local(c, name, ty);
+    return out;
+}
+
+pub fun only_bindings(c: &Checker, id: usize) -> bool {
+    match chunked.at[Expr](c.exprs, id) {
+        CondBind(_) -> {
+            return true;
+        }
+        Clauses(b) -> {
+            return only_bindings(c, b.left) && only_bindings(c, b.right);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+type ClauseState struct {
+    tested: bool;
+}
+
+fun eval_clauses[L: Lowering](c: &!Checker, id: usize, base: usize, state: &!ClauseState) -> bool ! Fail {
+    match chunked.at[Expr](c.exprs, id) {
+        Clauses(b) -> {
+            if !eval_clauses[L](c, b.left, base, state)? {
+                return false;
+            }
+            return eval_clauses[L](c, b.right, base, state);
+        }
+        CondBind(b) -> {
+            val := Lowering.binding_constant[L](c, b.operand, b.span)?;
+            for i in base..c.comptime_locals.len {
+                prev := c.comptime_locals[i].name;
+                if bytes.same[u8](checkslots.span_text(c, prev), checkslots.span_text(c, b.span)) {
+                    return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, b.span, prev));
+                }
+            }
+            if inner := typeintern.unwrap_optional(c, val.ty) {
+                state.tested = true;
+                layout := typeintern.opt_layout(c, val.ty);
+                data := c.rodata;
+                if vmem.read_u64(&data, val.rodata_off + layout.tag_offset, layout.tag_width) == layout.none_value {
+                    return false;
+                }
+                val.rodata_off = val.rodata_off + layout.payload_offset;
+                val.ty = inner;
+                val.width = typeintern.type_width(c, inner);
+                val.scalar = 0;
+                if val.width > 0 && val.width <= 8 {
+                    rod := c.rodata;
+                    val.scalar = vmem.read_u64(&rod, val.rodata_off, val.width);
+                }
+            }
+            operators.record_binding_local(c, b.span, val.ty);
+            checkslots.grow_push[ComptimeLocal](
+                c,
+                c.comptime_locals,
+                ComptimeLocal {
+                    name = b.span,
+                    val,
+                }
+            );
+            return true;
+        }
+        _ -> {
+            state.tested = true;
+            cv := Lowering.constant[L](c, id, mir.prim(TypeKind.Bool), coerce.expr_span(c, id))?;
+            return cv.scalar != 0;
+        }
+    }
+}
+
+pub fun select[L: Lowering](c: &!Checker, id: usize, base: usize) -> bool ! Fail {
+    state := ClauseState {
+        tested = false,
+    };
+    ok := eval_clauses[L](c, id, base, &!state)?;
+    if !state.tested {
+        first := c.comptime_locals[base];
+        return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.IfBindNotOptional, first.name, first.val.ty));
+    }
+    if !ok {
+        pop_comptime_locals(c, base);
+    }
+    return ok;
+}
+
+pub fun pop_comptime_locals(c: &!Checker, target_len: usize) {
+    for c.comptime_locals.len > target_len {
+        _p := vec.pop[ComptimeLocal](c.comptime_locals);
+    }
+}

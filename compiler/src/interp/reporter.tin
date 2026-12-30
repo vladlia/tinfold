@@ -1,0 +1,161 @@
+// Calls the program's own panic reporter with a `PanicReport`
+// (docs/RUNTIME.md). The report is in one buffer: the `PanicReport`, the
+// frames of the trace, the text. Frames share names and paths with stack.capture.
+import _loop "interp/loop"
+import _mir "mir"
+import _native "driver/native"
+import code "interp/code"
+import _code "interp/code"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import machine "interp/machine"
+import mem "interp/memory"
+import problem "interp/problem"
+import operands "interp/operands"
+import report "interp/report"
+import unwind "interp/unwind"
+import vec "std/vec"
+
+fun report_bytes() -> usize {
+    return 72;
+}
+
+fun frame_bytes() -> usize {
+    return 48;
+}
+
+// Frame `k` of the `count` that the reporter gets. If there are more, the last
+// ones are the outermost.
+fun shown(x: &Machine, k: usize, count: usize) -> Place {
+    total := report.depth(x);
+    if total > count && k + x.t.limits.trace_tail >= count {
+        return report.place(x, total - count + k);
+    }
+    return report.place(x, k);
+}
+
+// Both panic reporters and stack.capture receive the same Frame layout.
+fun put_frame(x: &!Machine, at: usize, place: Place) -> bool {
+    return captured_name(x, at, place.f) && unwind.put_site(x, at + 16, place.position);
+}
+
+// Builds the report and returns its address.
+fun build(x: &!Machine) -> ?usize {
+    count := report.depth(x);
+    if count > x.t.limits.panic_frames {
+        count = x.t.limits.panic_frames;
+    }
+    text_at := report_bytes() + count * frame_bytes();
+    bytes := text_at + x.reports.text.len;
+    if x.reports.given == 0 {
+        state := x.reports;
+        state.given = mem.add_buffer(x.m, 1)?;
+    }
+    if !mem.renew(x.m, x.reports.given, (bytes + 7) / 8) {
+        return none;
+    }
+    p := mem.make(x.reports.given, 0);
+    mem.store(x.m, p, 1, x.panic.code);
+    if !unwind.put_site(x, p + 8, report.place(x, 0).position) {
+        return none;
+    }
+    for k in 0..count {
+        if !put_frame(x, p + report_bytes() + k * frame_bytes(), shown(x, k, count)) {
+            return none;
+        }
+    }
+    text := x.reports.text;
+    mem.put_bytes(x.m, p + text_at, &text);
+    mem.put_slice(x.m, p + 40, p + text_at, x.reports.text.len);
+    mem.put_slice(x.m, p + 56, p + report_bytes(), count);
+    return p;
+}
+
+// Whether the reporter's frame fits. Only the report of an overflow may use the
+// reserve, which is open then.
+pub fun has_room(x: &!Machine) -> bool {
+    words := x.r.base + x.r.size + code.words(x.p.functions.items[mem.function_at(x.reports.reporter)]);
+    return mem.grow_stack(x.m, words) || (x.panic.overflowed != 0 && words <= mem.stack_len(x.m));
+}
+
+// Makes the reporter's frame the current one, which `has_room` accepted.
+// Returns whether there is memory for the report.
+pub fun enter(x: &!Machine) -> bool {
+    f := x.p.functions.items[mem.function_at(x.reports.reporter)];
+    next := x.r.base + x.r.size;
+    given := build(x) or {
+        return false;
+    };
+    params := x.p.params[f.params_start..f.params_start + f.params_len];
+    frame := mem.make(x.m.own, next * 8);
+    mem.copy(x.m, frame + params[code.first_arg(f)].offset, given, report_bytes());
+    mem.store(x.m, frame + params[params.len - 1].offset, 8, x.main_arena);
+    added := machine.push_frame(
+        x,
+        Frame {
+            pc = x.r.pc,
+            base = x.r.base,
+            size = x.r.size,
+            result = 0,
+        }
+    );
+    if !added {
+        return false;
+    }
+    r := x.r;
+    r.phase = Phase.Enter;
+    r.pc = f.insts_start;
+    r.base = next;
+    r.size = code.words(f);
+    return true;
+}
+
+// Cache each function name once, like the file names in unwind.put_site.
+fun captured_name(x: &!Machine, at: usize, f: usize) -> bool {
+    known := x.reports.names;
+    for known.len <= f {
+        vec.push[usize](known, 0) or (_e) {
+            return false;
+        };
+    }
+    if known[f] == 0 {
+        name := vec.new[u8]()<heap>;
+        report.push_function(x, &!name, f);
+        id := mem.add_buffer(x.m, name.len / 8 + 2) or {
+            return false;
+        };
+        mem.store(x.m, mem.make(id, 0), 8, name.len);
+        mem.put_bytes(x.m, mem.make(id, 8), &name);
+        known[f] = id;
+    }
+    ptr := mem.make(known[f], 0);
+    mem.put_slice(x.m, at, ptr + 8, mem.load(x.m, ptr, 8));
+    return true;
+}
+
+// Skip std/stack.capture itself. Return the full depth even for a short buffer.
+fun capture(x: &!Machine, buf: usize) -> ?usize {
+    depth := machine.depth(x);
+    total := depth - x.panic.boundary - 1;
+    len := mem.load(x.m, buf + 8, 8);
+    room := mem.load(x.m, buf + 16, 8) - len;
+    first := mem.load(x.m, buf, 8) + len * frame_bytes();
+    k: usize = 0;
+    for k < total && k < room {
+        if !put_frame(x, first + k * frame_bytes(), report.caller(x, k)) {
+            return none;
+        }
+        k += 1;
+    }
+    mem.store(x.m, buf + 8, 8, len + k);
+    return total;
+}
+
+pub fun capture_into(x: &!Machine, i: MirInst) -> ?Problem {
+    f := machine.frame_address(x);
+    n := capture(x, operands.argument(x.m, &x.p, f, i, 0)) or {
+        return problem.missing(b"out of memory");
+    };
+    operands.give(x.m, f, i, n);
+    return none;
+}

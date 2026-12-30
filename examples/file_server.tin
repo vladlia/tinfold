@@ -1,0 +1,453 @@
+// Multi-threaded HTTP/1.1 static file server built on std/http with a global
+// TTL + size-bounded LRU cache.
+// Usage: file_server <root_dir> [port] [cache_max_bytes] [ttl_ms] [max_requests]
+import atomic "std/atomic"
+import bytes "std/bytes"
+import _cmp "std/cmp"
+import col "std/col"
+import env "std/env"
+import fs "std/fs"
+import hash "std/hash"
+import http "std/http"
+import io "std/io"
+import map "std/map"
+import mutex "std/mutex"
+import num "std/num"
+import proto "std/http/proto"
+import strbuf "std/strbuf"
+import time "std/time"
+import vec "std/vec"
+
+// A larger file is answered with 500, so one request can't use up the memory.
+const MAX_FILE_BYTES: usize = 67108864;
+
+// --- Global file cache ---
+type CacheEntry struct {
+    path: VecBuffer[u8];
+    body: VecBuffer[u8];
+    loaded: time.Instant;
+    last_used: time.Instant;
+}
+
+impl Drop for CacheEntry {
+    fun drop(self: Self) {
+        let CacheEntry{path: _path, body: _body, loaded: _, last_used: _} = self;
+    }
+}
+
+type PathHash struct {
+    value: usize;
+}
+
+type FileCache struct {
+    entries: Map[PathHash, CacheEntry];
+    live_bytes: usize;
+    max_bytes: usize;
+    ttl_ms: usize;
+    evictions: usize;
+}
+
+impl Hash for PathHash {
+    @inline
+    fun hash(v: Self) -> usize {
+        return hash.mix(v.value);
+    }
+}
+
+impl Eq for PathHash {
+    @inline
+    fun eq(a: Self, b: Self) -> bool {
+        return a.value == b.value;
+    }
+}
+
+fun cache_new(max_bytes: usize, ttl_ms: usize) -> FileCache {
+    return FileCache {
+        entries = map.new[PathHash, CacheEntry]()<heap>,
+        live_bytes = 0,
+        max_bytes,
+        ttl_ms,
+        evictions = 0,
+    };
+}
+
+fun release_entry(entry: MapEntry[PathHash, CacheEntry]) {
+    Drop.drop(entry.value);
+}
+
+fun record_eviction(c: &!FileCache, value: CacheEntry) {
+    c.live_bytes = c.live_bytes - (&value.body).len;
+    c.evictions = c.evictions + 1;
+    Drop.drop(value);
+}
+
+fun evict(c: &!FileCache, path_hash: usize) {
+    if value := map.remove(
+        &!c.entries,
+        PathHash {
+            value = path_hash,
+        }
+    ) {
+        record_eviction(c, value);
+    }
+}
+
+fun evict_at(c: &!FileCache, index: usize) {
+    if entry := map.take_entry_at(&!c.entries, index) {
+        record_eviction(c, entry.value);
+    }
+}
+
+fun is_expired(loaded: time.Instant, now: time.Instant, ttl_ms: usize) -> bool {
+    return time.as_ms(time.since(now, loaded)) > ttl_ms;
+}
+
+fun sweep_expired(c: &!FileCache, now: time.Instant) {
+    end := map.entry_end(&c.entries);
+    // Removal leaves positions intact, so a sweep can visit each slot once.
+    for i in 0..end {
+        entry := map.entry_ref_at(&c.entries, i) or {
+            continue;
+        };
+        if is_expired(entry.value.loaded, now, c.ttl_ms) {
+            evict_at(c, i);
+        }
+    }
+}
+
+fun evict_lru(c: &!FileCache) {
+    oldest: ?usize = none;
+    last_used: usize = 0;
+    positions := col.refs(&c.entries);
+    for entry in &!positions {
+        if _found := oldest {
+            if last_used <= entry.value.last_used.ms {
+                continue;
+            }
+        }
+        oldest = positions.idx - 1; // The iterator advances past the yielded slot.
+        last_used = entry.value.last_used.ms;
+    }
+    evict_at(c, oldest!);
+}
+
+fun cache_get(c: &!FileCache, path: &Slice[u8], h: usize, now: time.Instant, out: &!VecBuffer[u8]) -> bool ! AllocErr {
+    entry := map.get_mut(
+        &!c.entries,
+        PathHash {
+            value = h,
+        }
+    ) or {
+        return false;
+    };
+    if !bytes.same(&entry.path, path) {
+        return false;
+    }
+    if is_expired(entry.loaded, now, c.ttl_ms) {
+        evict(c, h);
+        return false;
+    }
+    vec.extend(out, &entry.body)?;
+    entry.last_used = now;
+    return true;
+}
+
+fun cache_put(c: &!FileCache, path: &Slice[u8], h: usize, body: &Slice[u8], now: time.Instant) -> void ! AllocErr {
+    if body.len > c.max_bytes {
+        return;
+    }
+    sweep_expired(c, now);
+    if previous := map.get_ref(
+        &c.entries,
+        PathHash {
+            value = h,
+        }
+    ) {
+        if !bytes.same(&previous.path, path) {
+            return;
+        }
+        evict(c, h);
+    }
+    for c.live_bytes > c.max_bytes - body.len {
+        evict_lru(c);
+    }
+    cache_insert(c, path, h, body, now)?;
+}
+
+fun cache_copy(source: &Slice[u8]) -> VecBuffer[u8]<out> ! AllocErr {
+    copy := vec.with_cap[u8](source.len)<out>?;
+    vec.extend(&!copy, source)?;
+    return copy;
+}
+
+fun cache_insert(c: &!FileCache, path: &Slice[u8], h: usize, body: &Slice[u8], now: time.Instant) -> void ! AllocErr {
+    owned_path := cache_copy(path)<heap>?;
+    owned_body := cache_copy(body)<heap>?;
+    _previous := map.insert(
+        &!c.entries,
+        PathHash {
+            value = h,
+        },
+        CacheEntry {
+            path = owned_path,
+            body = owned_body,
+            loaded = now,
+            last_used = now,
+        },
+    )?;
+    c.live_bytes = c.live_bytes + body.len;
+}
+
+// --- Path safety, MIME types, and request handling ---
+fun is_safe_path(target: &Slice[u8]) -> bool {
+    if target.len == 0 || target[0] != b'/' {
+        return false;
+    }
+    i: usize = 1;
+    for i < target.len {
+        seg_start := i;
+        for i < target.len && target[i] != b'/' {
+            if target[i] is 0 | b'\\' {
+                return false;
+            }
+            i = i + 1;
+        }
+        seg := target[seg_start..i];
+        if bytes.same(seg, b"..") {
+            return false;
+        }
+        if i < target.len {
+            i = i + 1;
+        }
+    }
+    return true;
+}
+
+fun ends_with(s: &Slice[u8], suffix: &Slice[u8]) -> bool {
+    if s.len < suffix.len {
+        return false;
+    }
+    return bytes.same(s[s.len - suffix.len..s.len], suffix);
+}
+
+fun content_type(path: &Slice[u8]) -> &Slice[u8] {
+    if ends_with(path, b".html") {
+        return b"text/html; charset=utf-8";
+    }
+    if ends_with(path, b".css") {
+        return b"text/css; charset=utf-8";
+    }
+    if ends_with(path, b".js") {
+        return b"application/javascript";
+    }
+    if ends_with(path, b".json") {
+        return b"application/json";
+    }
+    if ends_with(path, b".txt") || ends_with(path, b".md") || ends_with(path, b".tin") {
+        return b"text/plain; charset=utf-8";
+    }
+    return b"application/octet-stream";
+}
+
+fun lookup_cached(
+    cache: &Mutex[FileCache],
+    path: &Slice[u8],
+    path_hash: usize,
+    now: time.Instant,
+    out: &!VecBuffer[u8],
+) -> bool {
+    g := mutex.lock(cache) or (_e) {
+        return false;
+    };
+    defer mutex.unlock(g);
+    c := mutex.value(&!g);
+    return cache_get(c, path, path_hash, now, out) or (_e) {
+        return false;
+    };
+}
+
+fun store_cached(cache: &Mutex[FileCache], path: &Slice[u8], path_hash: usize, body: &Slice[u8], now: time.Instant) {
+    g := mutex.lock(cache) or (_e) {
+        return;
+    };
+    defer mutex.unlock(g);
+    c := mutex.value(&!g);
+    cache_put(c, path, path_hash, body, now) or (_e) {
+        return;
+    };
+}
+
+type ServerState struct {
+    root: &Slice[u8];
+    cache: &Mutex[FileCache];
+    requests: &Atomic[usize];
+    hits: &Atomic[usize];
+    misses: &Atomic[usize];
+}
+
+fun handle_file(st: ServerState, req: &http.Request, res: &!http.Response) -> void ! http.HttpErr {
+    _req_n := atomic.add(st.requests, 1);
+    if !is_safe_path(req.path) {
+        http.res_status(res, proto.Status.BadRequest);
+        http.res_header(res, b"X-Cache", b"BYPASS")?;
+        http.res_text(res, b"Invalid Path")?;
+        return;
+    }
+    rel := req.path[1..req.path.len];
+    if rel.len == 0 {
+        rel = b"index.html";
+    }
+    full := vec.new[u8]();
+    vec.extend(&!full, st.root) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    vec.push(&!full, b'/') or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    vec.extend(&!full, rel) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    now := time.now();
+    path_hash := hash.fnv1a(&full);
+    if lookup_cached(st.cache, &full, path_hash, now, http.res_body(res)) {
+        _h := atomic.add(st.hits, 1);
+        http.res_header(res, b"Content-Type", content_type(&full))?;
+        http.res_header(res, b"X-Cache", b"HIT")?;
+        return;
+    }
+    _m := atomic.add(st.misses, 1);
+    file_bytes := fs.read_file(&full) or (_e) {
+        http.res_status(res, proto.Status.NotFound);
+        http.res_header(res, b"X-Cache", b"MISS")?;
+        http.res_text(res, b"Not Found")?;
+        return;
+    };
+    store_cached(st.cache, &full, path_hash, &file_bytes, now);
+    http.res_header(res, b"X-Cache", b"MISS")?;
+    http.res_bytes(res, content_type(&full), &file_bytes)?;
+}
+
+// --- CLI parsing and server lifecycle ---
+fun arg_usize(idx: usize, fallback: usize) -> usize {
+    if env.arg_count() <= idx {
+        return fallback;
+    }
+    a := env.arg(idx) or (_e) {
+        return fallback;
+    };
+    return num.parse_uint[usize](&a, 10) or {
+        return fallback;
+    };
+}
+
+fun print_startup(port: usize, root: &Slice[u8], max_bytes: usize, ttl_ms: usize) {
+    with arena scratch {
+        line := strbuf.new();
+        strbuf.push(&!line, b"file_server listening on http://127.0.0.1:");
+        strbuf.push_dec(&!line, port);
+        strbuf.push(&!line, b" root=");
+        strbuf.push(&!line, root);
+        strbuf.push(&!line, b" cache_bytes=");
+        strbuf.push_dec(&!line, max_bytes);
+        strbuf.push(&!line, b" ttl_ms=");
+        strbuf.push_dec(&!line, ttl_ms);
+        strbuf.push(&!line, b"\n");
+        io.write_stdout(strbuf.as_slice(&line)) or (_e) {
+            return;
+        };
+    }
+}
+
+fun print_summary(reqs: usize, hits: usize, misses: usize, evictions: usize) {
+    with arena scratch {
+        line := strbuf.new();
+        strbuf.push(&!line, b"summary: requests=");
+        strbuf.push_dec(&!line, reqs);
+        strbuf.push(&!line, b" hits=");
+        strbuf.push_dec(&!line, hits);
+        strbuf.push(&!line, b" misses=");
+        strbuf.push_dec(&!line, misses);
+        strbuf.push(&!line, b" evictions=");
+        strbuf.push_dec(&!line, evictions);
+        strbuf.push(&!line, b"\n");
+        io.write_stdout(strbuf.as_slice(&line)) or (_e) {
+            return;
+        };
+    }
+}
+
+fun serve_files(srv: http.Server, st: ServerState) -> void ! http.HttpErr {
+    r := http.router_new();
+    http.get(&!r, b"/*") |req, res| {
+        return handle_file(st, req, res);
+    }?;
+    return http.serve(srv, &r);
+}
+
+fun release_cache(cache: Mutex[FileCache]) -> usize {
+    inner := mutex.into_inner(cache);
+    evictions := inner.evictions;
+    map.drop_with(inner.entries, release_entry);
+    return evictions;
+}
+
+fun run_server(root: &Slice[u8], port: usize, max_bytes: usize, ttl_ms: usize, max_requests: usize) {
+    cfg := http.default_config();
+    cfg.port = port;
+    cfg.max_requests = max_requests;
+    cfg.max_reply_bytes = MAX_FILE_BYTES;
+    if max_requests > 0 {
+        cfg.max_keepalive_requests = 1;
+    }
+    srv := http.bind(cfg) or (_e) {
+        io.eprintln("file_server: failed to bind TCP listener") or (_e2) {
+            env.exit(1);
+            return;
+        };
+        env.exit(1);
+        return;
+    };
+    print_startup(http.local_port(&srv), root, max_bytes, ttl_ms);
+    cache := mutex.new(cache_new(max_bytes, ttl_ms));
+    requests := atomic.new[usize](0);
+    hits := atomic.new[usize](0);
+    misses := atomic.new[usize](0);
+    st := ServerState {
+        root,
+        cache = &cache,
+        requests = &requests,
+        hits = &hits,
+        misses = &misses,
+    };
+    serve_files(srv, st) or (_e) {
+        _ev := release_cache(cache);
+        io.eprintln("file_server: serve failed") or (_e2) {
+            env.exit(1);
+            return;
+        };
+        env.exit(1);
+        return;
+    };
+    evictions := release_cache(cache);
+    print_summary(atomic.load(&requests), atomic.load(&hits), atomic.load(&misses), evictions);
+}
+
+fun main() {
+    if env.arg_count() < 1 {
+        io.eprintln("usage: file_server <root_dir> [port] [cache_max_bytes] [ttl_ms] [max_requests]") or (_e) {
+            env.exit(2);
+            return;
+        };
+        env.exit(2);
+        return;
+    }
+    root := env.arg(0) or (_e) {
+        env.exit(1);
+        return;
+    };
+    port := arg_usize(1, 8080);
+    max_bytes := arg_usize(2, 1048576);
+    ttl_ms := arg_usize(3, 5000);
+    max_requests := arg_usize(4, 0);
+    run_server(&root, port, max_bytes, ttl_ms, max_requests);
+}

@@ -1,0 +1,359 @@
+// Pure-Tinfold RFC 1951 (DEFLATE) streaming and one-shot decompressor.
+enable @internals
+
+import blocks "std/deflate/blocks"
+import direct "std/deflate/direct"
+import fast "std/deflate/fast"
+import huff "std/deflate/huffman"
+import st "std/deflate/state"
+import vec "std/vec"
+
+pub type FlateErr = st.FlateErr;
+
+pub type Status = st.Status;
+
+pub type Step = st.Step;
+
+type Act = st.StepAction;
+
+type Inner = st.Decoder;
+
+// Opaque move-only arena-backed DEFLATE decoder. Create with `open`, reuse with `reset`.
+pub type Decoder<s> struct {
+    priv inner: Inner<s>;
+}
+
+type LLRes enum[u8] {
+    Continue = 0;
+    NeedInput = 1;
+    NeedOutput = 2;
+    BlockEnd = 3;
+}
+
+// Allocates a DEFLATE decoder in the caller's arena (`<out>`).
+pub fun open(max_out: usize) -> Decoder<out> ! FlateErr {
+    inner := st.open(max_out)<out>?;
+    return Decoder {
+        inner,
+    };
+}
+
+// Resets `dec` for a new stream without allocating.
+pub fun reset<s>(dec: &!Decoder<s>, max_out: usize) {
+    st.reset(&!dec.inner, max_out);
+}
+
+fun tail_litlen<s>(dec: &!Inner<s>, ll_tbl: &Slice[u32], src: &Slice[u8], src_pos: &!usize) -> LLRes ! FlateErr {
+    if @cast(usize, dec.win_pending) >= st.MAX_PENDING {
+        return LLRes.NeedOutput;
+    }
+    s := &!dec.shared;
+    st.refill(s, src, src_pos);
+    e := st.decode_huffman(s, ll_tbl, huff.LITLEN_ROOT) or {
+        return LLRes.NeedInput;
+    };
+    kind := huff.entry_kind(e);
+    if kind == huff.KIND_LITERAL || kind == huff.KIND_LITERAL2 {
+        if dec.total_out >= s.max_out {
+            return st.set_fail_shared(s, FlateErr.LimitExceeded);
+        }
+        wp := @cast(usize, dec.win_pos);
+        dec.window[wp] = @cast(u8, huff.entry_val(e) & 0xff);
+        dec.win_pos = @cast(u32, (wp + 1) & st.WIN_MASK);
+        dec.win_pending = dec.win_pending + 1;
+        dec.total_out = dec.total_out + 1;
+        if @cast(usize, dec.win_filled) < st.MAX_DIST {
+            dec.win_filled = dec.win_filled + 1;
+        }
+        return LLRes.Continue;
+    }
+    if kind == huff.KIND_EOB {
+        s.phase = if s.bfinal {
+            st.Phase.Done
+        } else {
+            st.Phase.BlockHeader
+        };
+        return LLRes.BlockEnd;
+    }
+    if kind == huff.KIND_LENGTH {
+        s.match_len = @cast(u16, huff.entry_val(e));
+        s.extra_bits = @cast(u8, huff.entry_extra(e));
+        s.sub = if s.extra_bits > 0 {
+            st.DecodeSub.LenExtra
+        } else {
+            st.DecodeSub.Dist
+        };
+        return LLRes.Continue;
+    }
+    return st.set_fail_shared(s, FlateErr.InvalidSymbol);
+}
+
+fun can_resume_fast<s>(dec: &Inner<s>, src_len: usize, src_pos: usize) -> bool {
+    if dec.win_pos != 0 || src_len - src_pos < 8 {
+        return false;
+    }
+    return st.MAX_PENDING - @cast(usize, dec.win_pending) >= 274 && dec.shared.max_out - dec.total_out >= 274;
+}
+
+fun step_decode_tail<s>(dec: &!Inner<s>, src: &Slice[u8], src_pos: &!usize) -> Act ! FlateErr {
+    s := &!dec.shared;
+    ll_tbl := if s.use_fixed {
+        huff.FIXED_LITLEN
+    } else {
+        s.tables[huff.LITLEN_OFF..huff.LITLEN_OFF + huff.LITLEN_CAP]
+    };
+    dist_tbl := if s.use_fixed {
+        huff.FIXED_DIST
+    } else {
+        s.tables[huff.DIST_OFF..huff.DIST_OFF + huff.DIST_CAP]
+    };
+    for true {
+        if dec.shared.sub == st.DecodeSub.LitLen {
+            match tail_litlen(dec, ll_tbl, src, src_pos)? {
+                LLRes.Continue -> {
+                    if can_resume_fast(dec, src.len, *src_pos) {
+                        return Act.Continue;
+                    }
+                    continue;
+                }
+                LLRes.BlockEnd -> {
+                    return Act.Continue;
+                }
+                LLRes.NeedInput -> {
+                    return Act.NeedInput;
+                }
+                LLRes.NeedOutput -> {
+                    return Act.NeedOutput;
+                }
+            }
+        }
+        sh := &!dec.shared;
+        st.refill(sh, src, src_pos);
+        if sh.sub == st.DecodeSub.LenExtra {
+            if sh.nbits < sh.extra_bits {
+                return st.StepAction.NeedInput;
+            }
+            sh.match_len = sh.match_len + @cast(u16, sh.bits & st.bit_mask(sh.extra_bits));
+            st.drop_bits(sh, sh.extra_bits);
+            sh.sub = st.DecodeSub.Dist;
+            continue;
+        }
+        if sh.sub == st.DecodeSub.Dist {
+            de := st.decode_huffman(sh, dist_tbl, huff.DIST_ROOT) or {
+                return st.StepAction.NeedInput;
+            };
+            if huff.entry_kind(de) != huff.KIND_DISTANCE {
+                return st.set_fail_shared(sh, FlateErr.InvalidSymbol);
+            }
+            sh.match_dist = @cast(u16, huff.entry_val(de));
+            sh.extra_bits = @cast(u8, huff.entry_extra(de));
+            if sh.extra_bits > 0 {
+                sh.sub = st.DecodeSub.DistExtra;
+                continue;
+            }
+        } else {
+            if sh.nbits < sh.extra_bits {
+                return st.StepAction.NeedInput;
+            }
+            sh.match_dist = sh.match_dist + @cast(u16, sh.bits & st.bit_mask(sh.extra_bits));
+            st.drop_bits(sh, sh.extra_bits);
+        }
+        sh.sub = st.DecodeSub.LitLen;
+        if @cast(usize, sh.match_dist) > @cast(usize, dec.win_filled) {
+            return st.set_fail_shared(sh, FlateErr.InvalidDistance);
+        }
+        sh.phase = st.Phase.CopyMatch;
+        return st.StepAction.Continue;
+    }
+    return st.StepAction.Continue;
+}
+
+fun step_decode_phase<s>(d: &!Inner<s>, s: &Slice[u8], sp: &!usize, o: &!Slice[u8], op: &!usize) -> Act ! FlateErr {
+    if d.shared.sub == st.DecodeSub.LitLen {
+        fast.decode_fast(d, s, sp)?;
+        if d.shared.phase != st.Phase.Decode {
+            return st.StepAction.Continue;
+        }
+        if o.len == 0 && @cast(usize, d.win_pending) >= st.MAX_PENDING - 274 {
+            return st.StepAction.NeedOutput;
+        }
+        st.flush_window(d, o, op);
+        can_fast := d.win_pending == 0 && s.len - *sp >= 8;
+        if can_fast && d.shared.max_out - d.total_out >= 274 && st.WIN_SIZE - @cast(usize, d.win_pos) >= 274 {
+            return st.StepAction.Continue;
+        }
+    }
+    return step_decode_tail(d, s, sp);
+}
+
+fun step_copy_match<s>(dec: &!st.Decoder<s>) -> st.StepAction ! FlateErr {
+    room := st.MAX_PENDING - @cast(usize, dec.win_pending);
+    if room == 0 {
+        return st.StepAction.NeedOutput;
+    }
+    mlen := @cast(usize, dec.shared.match_len);
+    take := if mlen < room {
+        mlen
+    } else {
+        room
+    };
+    if take > dec.shared.max_out - dec.total_out {
+        return st.set_fail(dec, FlateErr.LimitExceeded);
+    }
+    st.copy_match_in_window(dec, @cast(usize, dec.shared.match_dist), take);
+    dec.shared.match_len = @cast(u16, mlen - take);
+    if dec.shared.match_len == 0 {
+        dec.shared.phase = st.Phase.Decode;
+        dec.shared.sub = st.DecodeSub.LitLen;
+    }
+    return st.StepAction.Continue;
+}
+
+fun step_header_phase<s>(s: &!st.SharedState<s>, src: &Slice[u8], src_pos: &!usize) -> st.StepAction ! FlateErr {
+    ok := match s.phase {
+        st.Phase.BlockHeader -> blocks.step_block_header(s, src, src_pos)?,
+        st.Phase.StoredLen -> blocks.step_stored_len(s, src, src_pos)?,
+        st.Phase.DynCounts -> blocks.step_dyn_counts(s, src, src_pos)?,
+        st.Phase.DynPrecodeLens -> blocks.step_dyn_precode(s, src, src_pos)?,
+        _ -> blocks.step_dyn_code_lens(s, src, src_pos)?,
+    };
+    return if ok {
+        st.StepAction.Continue
+    } else {
+        st.StepAction.NeedInput
+    };
+}
+
+fun step_once<s>(d: &!Inner<s>, s: &Slice[u8], sp: &!usize, o: &!Slice[u8], op: &!usize) -> Act ! FlateErr {
+    match d.shared.phase {
+        st.Phase.Decode -> {
+            return step_decode_phase(d, s, sp, o, op);
+        }
+        st.Phase.CopyMatch -> {
+            return step_copy_match(d);
+        }
+        st.Phase.StoredData -> {
+            return blocks.step_stored_data(d, s, sp);
+        }
+        st.Phase.Done | st.Phase.Failed -> {
+            return st.StepAction.Continue;
+        }
+        _ -> {
+            return step_header_phase(&!d.shared, s, sp);
+        }
+    }
+}
+
+// Advances decoding using `src` into `dst`. Set `eof = true` when no further input will arrive.
+pub fun step<s>(dec: &!Decoder<s>, src: &Slice[u8], dst: &!Slice[u8], eof: bool) -> Step ! FlateErr {
+    d := &!dec.inner;
+    if d.shared.phase == st.Phase.Failed {
+        return d.shared.fail_err;
+    }
+    src_pos: usize = 0;
+    dst_pos: usize = 0;
+    st.flush_window(d, dst, &!dst_pos);
+    for d.shared.phase != st.Phase.Done {
+        match step_once(d, src, &!src_pos, dst, &!dst_pos)? {
+            st.StepAction.Continue -> {}
+            st.StepAction.NeedInput -> {
+                st.flush_window(d, dst, &!dst_pos);
+                if d.win_pending > 0 {
+                    st.rewind_whole_bytes(&!d.shared, &!src_pos);
+                    return Step {
+                        read = src_pos,
+                        written = dst_pos,
+                        status = Status.NeedOutput,
+                    };
+                }
+                if eof {
+                    return st.set_fail(d, FlateErr.UnexpectedEof);
+                }
+                return Step {
+                    read = src_pos,
+                    written = dst_pos,
+                    status = Status.NeedInput,
+                };
+            }
+            st.StepAction.NeedOutput -> {
+                st.flush_window(d, dst, &!dst_pos);
+                if @cast(usize, d.win_pending) >= st.MAX_PENDING || (d.win_pending > 0 && dst_pos == dst.len) {
+                    st.rewind_whole_bytes(&!d.shared, &!src_pos);
+                    return Step {
+                        read = src_pos,
+                        written = dst_pos,
+                        status = Status.NeedOutput,
+                    };
+                }
+            }
+        }
+    }
+    st.align_to_byte(&!d.shared, &!src_pos);
+    st.flush_window(d, dst, &!dst_pos);
+    status := if d.win_pending > 0 {
+        Status.NeedOutput
+    } else {
+        Status.Done
+    };
+    return Step {
+        read = src_pos,
+        written = dst_pos,
+        status,
+    };
+}
+
+// Decodes an entire DEFLATE stream directly from `dec.window` into `dst`, returning bytes consumed.
+pub fun step_all_to_vec<s>(dec: &!Decoder<s>, src: &Slice[u8], dst: &!VecBuffer[u8]) -> usize ! FlateErr {
+    d := &!dec.inner;
+    if d.shared.phase == st.Phase.Failed {
+        return d.shared.fail_err;
+    }
+    src_pos: usize = 0;
+    empty_out := [u8; 0] {};
+    for d.shared.phase != st.Phase.Done {
+        dummy_pos: usize = 0;
+        act := step_once(d, src, &!src_pos, &!empty_out[..], &!dummy_pos)?;
+        if d.win_pending > 0 {
+            st.flush_window_to_vec(d, dst) or (err) {
+                return st.set_fail(d, err);
+            };
+        }
+        if act == st.StepAction.NeedInput {
+            return st.set_fail(d, FlateErr.UnexpectedEof);
+        }
+    }
+    st.align_to_byte(&!d.shared, &!src_pos);
+    st.flush_window_to_vec(d, dst) or (err) {
+        return st.set_fail(d, err);
+    };
+    return src_pos;
+}
+
+// One-shot DEFLATE decompression into a reusable `dst` (clears `dst` at start and on error).
+pub fun decompress_into(src: &Slice[u8], dst: &!VecBuffer[u8], max_out: usize) -> void ! FlateErr {
+    vec.clear[u8](dst);
+    with arena scratch {
+        dec := direct.open(max_out) or (err) {
+            return err;
+        };
+        consumed: usize = 0;
+        done := false;
+        for !done {
+            done = direct.step_to_vec(&!dec, src, &!consumed, dst, 0) or (err) {
+                vec.clear[u8](dst);
+                return err;
+            };
+        }
+        if consumed < src.len {
+            vec.clear[u8](dst);
+            return FlateErr.TrailingData;
+        }
+    }
+}
+
+// One-shot DEFLATE decompression into the caller's arena (`<out>`).
+pub fun decompress(src: &Slice[u8], max_out: usize) -> VecBuffer[u8]<out> ! FlateErr {
+    out := vec.new[u8]()<out>;
+    decompress_into(src, &!out, max_out)?;
+    return out;
+}

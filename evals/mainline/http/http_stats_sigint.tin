@@ -1,0 +1,555 @@
+import bytes "std/bytes"
+import _cmp "std/cmp"
+import fmt "std/fmt"
+import hash "std/hash"
+import http "std/http"
+import io "std/io"
+import map "std/map"
+import mem "std/mem"
+import mutex "std/mutex"
+import net "std/net"
+import num "std/num"
+import process "std/process"
+import signal "std/signal"
+import thread "std/thread"
+import vec "std/vec"
+
+type PathHash struct {
+    value: usize;
+}
+
+impl Hash for PathHash {
+    @inline
+    fun hash(k: Self) -> usize {
+        return k.value;
+    }
+}
+
+impl Eq for PathHash {
+    @inline
+    fun eq(a: Self, b: Self) -> bool {
+        return a.value == b.value;
+    }
+}
+
+type CounterEntry struct {
+    path: VecBuffer[u8];
+    count: usize;
+}
+
+type PathBucket struct {
+    first: CounterEntry;
+    extra: VecBuffer[CounterEntry];
+}
+
+type EndpointStats struct {
+    entries: Map[PathHash, PathBucket];
+    distinct: usize;
+    overflow: usize;
+}
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun matches_hash(key: &PathHash, query: usize) -> bool {
+    return key.value == query;
+}
+
+fun release_counter(entry: CounterEntry) {
+    Drop.drop(entry.path);
+}
+
+fun release_bucket(bucket: PathBucket) {
+    let PathBucket{first: first, extra: extra} = bucket;
+    release_counter(first);
+    vec.drop_with(extra, release_counter);
+}
+
+fun release_entry(entry: MapEntry[PathHash, PathBucket]) {
+    release_bucket(entry.value);
+}
+
+fun finish_pending(pair: MapPair[PathHash, PathBucket]) {
+    release_bucket(pair.value);
+}
+
+fun stats_new() -> EndpointStats {
+    return EndpointStats {
+        entries = map.new[PathHash, PathBucket]()<heap>,
+        distinct = 0,
+        overflow = 0,
+    };
+}
+
+fun endpoint_base_path(path: &Slice[u8]) -> &Slice[u8] {
+    if path.len <= 1 {
+        return b"/";
+    }
+    for i in 1..path.len {
+        if path[i] == b'/' {
+            return path[0..i];
+        }
+    }
+    return path;
+}
+
+fun copy_heap_path(src: &Slice[u8]) -> VecBuffer[u8]<out> ! AllocErr {
+    out := vec.with_cap[u8](src.len)<out>?;
+    vec.extend[u8](&!out, src)?;
+    return out;
+}
+
+fun bump_bucket(bucket: &!PathBucket, base: &Slice[u8]) -> u8 {
+    if bytes.same[u8](&bucket.first.path, base) {
+        bucket.first.count = bucket.first.count + 1;
+        return 0;
+    }
+    extra := &!bucket.extra;
+    for i in 0..vec.len(extra) {
+        e := &!extra[i];
+        if bytes.same[u8](&e.path, base) {
+            e.count = e.count + 1;
+            return 0;
+        }
+    }
+    owned := copy_heap_path(base)<heap> or (e) {
+        return 2;
+    };
+    vec.push(
+        extra,
+        CounterEntry {
+            path = owned,
+            count = 1,
+        }
+    ) or (e) {
+        return 2;
+    };
+    return 1;
+}
+
+fun record_request(mu: &Mutex[EndpointStats], raw_path: &Slice[u8]) {
+    base := endpoint_base_path(raw_path);
+    h := hash.of_bytes(base).hash;
+    g := mutex.lock(mu) or (p) {
+        return;
+    };
+    defer mutex.unlock[EndpointStats](g);
+    s := mutex.value(&!g);
+    if bucket := map.get_mut_by(&!s.entries, h, h, matches_hash) {
+        outcome := bump_bucket(bucket, base);
+        if outcome == 1 {
+            s.distinct = s.distinct + 1;
+        } else {
+            if outcome == 2 {
+                s.overflow = s.overflow + 1;
+            }
+        }
+        return;
+    }
+    owned := copy_heap_path(base)<heap> or (e) {
+        s.overflow = s.overflow + 1;
+        return;
+    };
+    pending: ?MapPair[PathHash, PathBucket] = MapPair[PathHash, PathBucket] {
+        key = PathHash {
+            value = h,
+        },
+        value = PathBucket {
+            first = CounterEntry {
+                path = owned,
+                count = 1,
+            },
+            extra = vec.new[CounterEntry]()<heap>,
+        },
+    };
+    inserted := map.insert_owned_pending(&!s.entries, &!pending) or (e) {
+        if rem := pending {
+            finish_pending(rem);
+        }
+        s.overflow = s.overflow + 1;
+        return;
+    };
+    if rem := pending {
+        finish_pending(rem);
+    }
+    if inserted {
+        s.distinct = s.distinct + 1;
+    }
+}
+
+fun lookup_count(entries: &Map[PathHash, PathBucket], base: &Slice[u8]) -> usize {
+    h := hash.of_bytes(base).hash;
+    bucket := map.get_ref_by(entries, h, h, matches_hash) or {
+        return 0;
+    };
+    if bytes.same[u8](&bucket.first.path, base) {
+        return bucket.first.count;
+    }
+    extra := &bucket.extra;
+    for i in 0..extra.len {
+        e := &extra[i];
+        if bytes.same[u8](&e.path, base) {
+            return e.count;
+        }
+    }
+    return 0;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv: srv, router: router} = args;
+    http.serve(srv, router) or (e) {
+        return false;
+    };
+    return true;
+}
+
+fun steady_hook(ev: MemEvent) {
+    match ev.op {
+        MemOp.HeapAlloc -> {
+            io.println("UNEXPECTED_HEAP_ALLOC") or (e) {
+                return;
+            };
+        }
+        MemOp.ArenaAlloc -> {
+            io.println("UNEXPECTED_ARENA_ALLOC") or (e) {
+                return;
+            };
+        }
+        _ -> {}
+    }
+}
+
+fun assert_true(label: &Slice[u8], ok: bool) -> bool {
+    if !ok {
+        io.print("FAIL: ") or (e) {
+            return false;
+        };
+        io.write_stdout(label)!; io.write_stdout(b"\n") or (e) {
+            return false;
+        };
+        return false;
+    }
+    return true;
+}
+
+fun find_head_end(data: &VecBuffer[u8]) -> ?usize {
+    if data.len < 4 {
+        return none;
+    }
+    limit := data.len - 3;
+    for i in 0..limit {
+        if data[i] == b'\r' && data[i + 1] == b'\n' && data[i + 2] == b'\r' && data[i + 3] == b'\n' {
+            return i + 4;
+        }
+    }
+    return none;
+}
+
+fun eq_ci_buf(data: &VecBuffer[u8], start: usize, end: usize, target: &Slice[u8]) -> bool {
+    if end - start != target.len {
+        return false;
+    }
+    for i in 0..target.len {
+        a := bytes.to_lower_ascii(data[start + i]);
+        b := bytes.to_lower_ascii(target[i]);
+        if a != b {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun parse_cl(data: &VecBuffer[u8], head_end: usize) -> usize {
+    i: usize = 0;
+    for i < head_end {
+        line_start := i;
+        for i < head_end && data[i] != b'\r' {
+            i = i + 1;
+        }
+        line_end := i;
+        if i + 1 < head_end && data[i] == b'\r' && data[i + 1] == b'\n' {
+            i = i + 2;
+        } else {
+            i = head_end;
+        }
+        colon: ?usize = none;
+        for j in line_start..line_end {
+            if data[j] == b':' {
+                colon = j;
+                break;
+            }
+        }
+        c := colon or {
+            continue;
+        };
+        if eq_ci_buf(data, line_start, c, b"content-length") {
+            v_start := c + 1;
+            for v_start < line_end && (data[v_start] == b' ' || data[v_start] == b'\t') {
+                v_start = v_start + 1;
+            }
+            val: usize = 0;
+            for k in v_start..line_end {
+                d := num.digit_value(data[k]) or {
+                    return 0;
+                };
+                val = val * 10 + @cast(usize, d);
+            }
+            return val;
+        }
+    }
+    return 0;
+}
+
+fun send_req_ka_noalloc(conn: &TcpStream, req: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    vec.clear(out);
+    net.write_all(conn, req) or (e) {
+        return false;
+    };
+    head_end: usize = 0;
+    for true {
+        if found := find_head_end(out) {
+            head_end = found;
+            break;
+        }
+        n := net.read(conn, out) or (e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    body_len := parse_cl(out, head_end);
+    need := head_end + body_len;
+    for out.len < need {
+        n := net.read(conn, out) or (e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    return out.len == need;
+}
+
+fun client_worker(port: usize) -> bool {
+    conn := net.connect(b"127.0.0.1", port) or (e) {
+        return false;
+    };
+    defer net.close_stream(conn);
+    resp := vec.with_cap[u8](2048) or (e) {
+        return false;
+    };
+    // 2x "/", 3x "/users/*" (collapsing into "/users"), 2x "/echo", 1x "/health", 2x "/missing/*" (404)
+    if !send_req_ka_noalloc(&conn, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"GET /users/1 HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"GET /users/42 HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"GET /users/99/posts HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nping", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\npong", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"GET /missing/a HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+        return false;
+    }
+    if !send_req_ka_noalloc(&conn, b"GET /missing/b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp) {
+        return false;
+    }
+    return true;
+}
+
+fun spawn_and_run_clients(port: usize, remaining: usize) -> bool {
+    if remaining == 0 {
+        return true;
+    }
+    cs := thread.scope();
+    defer thread.join_all(cs);
+    h := thread.spawn_in(&!cs, port, client_worker) or (e) {
+        return false;
+    };
+    rest_ok := spawn_and_run_clients(port, remaining - 1);
+    mine_ok := thread.join_scoped(h) or (p) {
+        return false;
+    };
+    return rest_ok && mine_ok;
+}
+
+fun send_self_sigint() -> bool {
+    with arena scratch {
+        argv := vec.new[u8]();
+        vec.extend[u8](&!argv, b"kill") or (e) {
+            return false;
+        };
+        vec.push(&!argv, 0) or (e) {
+            return false;
+        };
+        vec.extend[u8](&!argv, b"-INT") or (e) {
+            return false;
+        };
+        vec.push(&!argv, 0) or (e) {
+            return false;
+        };
+        fmt.format(&!argv, b"{}", [process.pid()]) or (e) {
+            return false;
+        };
+        status := process.spawn(&argv) or {
+            return false;
+        };
+        return status == 0;
+    }
+}
+
+fun run_steady_and_sigint(port: usize) -> bool {
+    idle := net.connect(b"127.0.0.1", port) or (e) {
+        _s := send_self_sigint();
+        return false;
+    };
+    defer net.close_stream(idle);
+    resp := vec.with_cap[u8](1024) or (e) {
+        _s := send_self_sigint();
+        return false;
+    };
+    // Steady-state check: all base paths are already in the Map, so
+    // subsequent keep-alive requests must do 0 heap and 0 arena allocations.
+    mem.set_hook(steady_hook);
+    ok := true;
+    for _i in 0..3 {
+        if !send_req_ka_noalloc(&idle, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+            ok = false;
+            break;
+        }
+        if !send_req_ka_noalloc(&idle, b"GET /users/777 HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) {
+            ok = false;
+            break;
+        }
+    }
+    mem.clear_hook();
+    // Keep `idle` open across SIGINT to verify idle worker wakes immediately.
+    sig_ok := send_self_sigint();
+    return ok && sig_ok;
+}
+
+fun run_test_server(stats_ref: &Mutex[EndpointStats]) -> bool {
+    r := http.router_new();
+    http.use_before(&!r) |req, _res| {
+        record_request(stats_ref, req.path);
+        return true;
+    }
+    or (e) {
+        return false;
+    };
+    http.get(&!r, b"/") |_req, res| {
+        http.res_text(res, b"ok")?;
+    }
+    or (e) {
+        return false;
+    };
+    http.get(&!r, b"/users/:id") |req, res| {
+        id := http.req_param(req, b"id") or {
+            return http.HttpErr.BadRequest;
+        };
+        http.res_text(res, id)?;
+    }
+    or (e) {
+        return false;
+    };
+    http.post(&!r, b"/echo") |req, res| {
+        http.res_text(res, req.body)?;
+    }
+    or (e) {
+        return false;
+    };
+    http.get(&!r, b"/health") |_req, res| {
+        http.res_text(res, b"healthy")?;
+    }
+    or (e) {
+        return false;
+    };
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 4;
+    cfg.max_requests = 0;
+    srv := http.bind(cfg) or (e) {
+        return assert_true(b"bind", false);
+    };
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    sh := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv = srv,
+            router = &r,
+        },
+        run_server
+    ) or (e) {
+        return assert_true(b"spawn srv", false);
+    };
+    clients_ok := spawn_and_run_clients(port, 4);
+    sig_ok := run_steady_and_sigint(port);
+    srv_ok := thread.join_scoped(sh) or (p) {
+        return assert_true(b"srv panic", false);
+    };
+    return assert_true(b"clients ok", clients_ok && sig_ok && srv_ok);
+}
+
+fun main() {
+    signal.reset_sigint();
+    signal.trap_sigint();
+    stats := mutex.new(stats_new());
+    ok := run_test_server(&stats);
+    inner := mutex.into_inner(stats);
+    defer map.drop_with(inner.entries, release_entry);
+    if !ok {
+        return;
+    }
+    c_root := lookup_count(&inner.entries, b"/");
+    c_users := lookup_count(&inner.entries, b"/users");
+    c_echo := lookup_count(&inner.entries, b"/echo");
+    c_health := lookup_count(&inner.entries, b"/health");
+    c_missing := lookup_count(&inner.entries, b"/missing");
+    if !assert_true(b"distinct base paths == 5", inner.distinct == 5) {
+        return;
+    }
+    if !assert_true(b"overflow == 0", inner.overflow == 0) {
+        return;
+    }
+    if !assert_true(b"root == 11", c_root == 11) {
+        return;
+    }
+    if !assert_true(b"users == 15", c_users == 15) {
+        return;
+    }
+    if !assert_true(b"echo == 8", c_echo == 8) {
+        return;
+    }
+    if !assert_true(b"health == 4", c_health == 4) {
+        return;
+    }
+    if !assert_true(b"missing == 8", c_missing == 8) {
+        return;
+    }
+    if !assert_true(b"sigint_received", signal.sigint_received()) {
+        return;
+    }
+    io.println("ok") or (e) {
+        return;
+    };
+}

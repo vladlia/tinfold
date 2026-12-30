@@ -1,0 +1,494 @@
+// Calls and returns. Signatures follow from value
+// widths (docs/COMPILER.md §4).
+import t "llvm/text"
+import specialize "mir/specialize"
+import gen "llvm/builder"
+import mem "llvm/memory"
+import copies "llvm/copies"
+
+pub fun is_noop_metadata(op: MirOp) -> bool {
+    return op is BorrowReturn | BorrowMove | BorrowEnd | ProvenEq | ProvenOutlives;
+}
+
+// Finds a defer-free tail Return reachable from Call/CallIndirect at `pc`
+// through an optional UnwindCheck (callee == 0) and zero-emission metadata ops.
+pub fun find_tail_return(g: &!Gen, f: MirFun, pc: usize, targets: &!Slice[u8]) -> ?usize {
+    k := pc + 1;
+    if k < f.insts_len && g.insts[f.insts_start + k].op == MirOp.UnwindCheck {
+        if g.insts[f.insts_start + k].callee != 0 || targets[k] != 0 {
+            return none;
+        }
+        k = k + 1;
+    }
+    for k < f.insts_len && targets[k] == 0 && is_noop_metadata(g.insts[f.insts_start + k].op) {
+        k = k + 1;
+    }
+    if k < f.insts_len && targets[k] == 0 && g.insts[f.insts_start + k].op == MirOp.Return {
+        return k;
+    }
+    return none;
+}
+
+// Copies the aggregate parameter `%a<i>` into its slot.
+pub fun copy_param(g: &!Gen, dst: Ref, i: usize, width: usize) {
+    copies.count(g, gen.k(width));
+    gen.put(g, b"  call void @llvm.memcpy.p0.p0.i64(ptr ");
+    gen.put_ref(g, dst);
+    gen.put(g, b", ptr %a");
+    gen.num(g, i);
+    gen.put(g, b", i64 ");
+    gen.num(g, width);
+    gen.put(g, b", i1 false)");
+    gen.eol(g);
+}
+
+// `<type> ` of a parameter or argument `p`.
+pub fun param_type(g: &!Gen, p: MirPlace) {
+    if p.is_ptr || !t.is_scalar(p.width) {
+        gen.put(g, b"ptr");
+    } else {
+        gen.ity(g, p.width);
+    }
+}
+
+pub fun ret_type(g: &!Gen, width: usize, is_ptr: bool) {
+    if is_ptr {
+        gen.put(g, b"ptr");
+    } else {
+        if t.is_scalar(width) {
+            gen.ity(g, width);
+        } else {
+            gen.put(g, b"void");
+        }
+    }
+}
+
+// Split small tagged optionals and 24-byte tagged values so callers that only
+// check the tag drop dead payload stores without sret aliasing blocking SROA.
+// Keep 16-byte values in caller storage: splitting them prevents LLVM from
+// merging calls in numeric parsing. Preserve the plain ABI for indirect calls,
+// closures, debug return epilogues and copy profiling.
+pub fun split_result(g: &Gen, f: MirFun) -> bool {
+    wide_ok := t.is_scalar(f.ret_width) || f.ret_width == 24;
+    return f.tagged_halves && wide_ok && !g.share_return_epilogue && !g.profile_copies && !f.addr_taken && !f.has_env;
+}
+
+pub fun uses_ret_ptr(g: &Gen, f: MirFun) -> bool {
+    return f.ret_width > 0 && !f.ret_is_ptr && !t.is_scalar(f.ret_width) && !split_result(g, f);
+}
+
+fun pair_type(g: &!Gen, width: usize) {
+    if width == 24 {
+        gen.put(g, b"{ i8, i64, i64 }");
+    } else {
+        gen.put(g, b"{ ");
+        gen.ity(g, width / 2);
+        gen.put(g, b", ");
+        gen.ity(g, width / 2);
+        gen.put(g, b" }");
+    }
+}
+
+fun result_type(g: &!Gen, width: usize, is_ptr: bool, split: bool) {
+    if split {
+        pair_type(g, width);
+    } else {
+        ret_type(g, width, is_ptr);
+    }
+}
+
+pub fun direct_ret_type(g: &!Gen, f: MirFun) {
+    result_type(g, f.ret_width, f.ret_is_ptr, split_result(g, f));
+}
+
+fun store_pair(g: &!Gen, inst: MirInst, value: usize) {
+    dst := mem.addr(g, inst.dst_off);
+    gen.put(g, b"  store ");
+    pair_type(g, inst.dst_width);
+    gen.put(g, b" ");
+    gen.put_tmp(g, value);
+    gen.put(g, b", ptr ");
+    gen.put_ref(g, dst);
+    gen.put(g, b", align 1");
+    gen.eol(g);
+}
+
+// Loads or addresses each argument into `g.args`.
+fun prepare_args(g: &!Gen, inst: MirInst) {
+    for i in 0..inst.args_len {
+        arg := g.call_args[inst.args_start + i];
+        if arg.is_ptr {
+            g.args[i] = gen.tmp_ref(mem.ldf_ptr(g, arg.offset));
+        } else {
+            if t.is_scalar(arg.width) {
+                val := mem.ldf_val(g, arg.width, arg.offset);
+                if val.is_const {
+                    g.args[i] = Ref {
+                        kind = RefKind.Const,
+                        n = val.n,
+                    };
+                } else {
+                    g.args[i] = gen.tmp_ref(val.n);
+                }
+            } else {
+                if arg.width > 0 {
+                    g.args[i] = mem.addr(g, arg.offset);
+                }
+            }
+        }
+    }
+}
+
+// An address-taken function without an environment parameter takes an
+// ignored `ptr %env`, so every call through a callable object agrees.
+pub fun hidden_env(f: MirFun) -> bool {
+    return f.addr_taken && !f.has_env;
+}
+
+// `(ptr %tls[, ptr null][, <args>][, ptr <result>])`.
+fun put_args(g: &!Gen, inst: MirInst, wide: bool, result: Ref, env: bool) {
+    gen.put(g, b"(ptr %tls");
+    if env {
+        gen.put(g, b", ptr null");
+    }
+    for i in 0..inst.args_len {
+        arg := g.call_args[inst.args_start + i];
+        if arg.width > 0 {
+            gen.put(g, b", ");
+            param_type(g, arg);
+            gen.put(g, b" ");
+            gen.put_ref(g, g.args[i]);
+        }
+    }
+    if wide {
+        gen.put(g, b", ptr noalias nocapture writeonly ");
+        gen.put_ref(g, result);
+    }
+    gen.put(g, b")");
+}
+
+fun call_prefix(g: &!Gen, has_value: bool) -> usize {
+    n: usize = 0;
+    if has_value {
+        n = gen.def(g);
+    } else {
+        gen.put(g, b"  ");
+    }
+    if g.has_unwind {
+        gen.put(g, b"invoke ");
+    } else {
+        gen.put(g, b"call ");
+    }
+    return n;
+}
+
+// `call <ret> <callee>(<args>)`, storing a scalar or pointer result.
+fun call_with(g: &!Gen, inst: MirInst, callee: Ref, global: bool, forward_ret: bool) {
+    w := inst.dst_width;
+    ret_ptr := false;
+    split := false;
+    env := false;
+    if global && inst.callee < g.funs.len {
+        f := g.funs[inst.callee];
+        ret_ptr = f.ret_is_ptr;
+        split = split_result(g, f);
+        env = hidden_env(f);
+    } else {
+        ret_ptr = mem.slot_is_ptr(g, inst.dst_off, w);
+    }
+    wide := !ret_ptr && !t.is_scalar(w) && !split && w > 0;
+    result := Ref {
+        kind = RefKind.Null,
+        n = 0,
+    };
+    if wide {
+        if forward_ret {
+            result = Ref {
+                kind = RefKind.Ret,
+                n = 0,
+            };
+        } else {
+            result = mem.addr(g, inst.dst_off);
+        }
+    }
+    n := call_prefix(g, ret_ptr || t.is_scalar(w) || split);
+    result_type(g, w, ret_ptr, split);
+    gen.put(g, b" ");
+    if global {
+        gen.put(g, b"@f");
+        gen.num(g, callee.n);
+    } else {
+        gen.put_ref(g, callee);
+    }
+    put_args(g, inst, wide, result, env);
+    if g.in_panic_enter {
+        gen.put(g, b" noinline");
+    }
+    if g.has_unwind {
+        gen.finish_invoke(g);
+    } else {
+        gen.put_dbg(g);
+        gen.eol(g);
+    }
+    if split {
+        store_pair(g, inst, n);
+        return;
+    }
+    if ret_ptr {
+        mem.stp(g, gen.tmp_ref(n), mem.addr(g, inst.dst_off));
+    } else {
+        if t.is_scalar(w) {
+            mem.stf(g, w, gen.v(n), inst.dst_off);
+        }
+    }
+}
+
+pub fun emit_call(g: &!Gen, inst: MirInst, forward_ret: bool) {
+    prepare_args(g, inst);
+    call_with(
+        g,
+        inst,
+        Ref {
+            kind = RefKind.Tmp,
+            n = inst.callee,
+        },
+        true,
+        forward_ret
+    );
+}
+
+// Function values are code addresses.
+fun fn_pointer(g: &!Gen, off: usize) -> Ref {
+    return gen.tmp_ref(mem.ldf_ptr(g, off));
+}
+
+fun emit_direct_branch(g: &!Gen, inst: MirInst, fid: usize, forward_ret: bool, done: Label) {
+    ic := inst;
+    ic.op = MirOp.Call;
+    ic.callee = fid;
+    if !g.funs[fid].has_env && ic.args_len > 0 {
+        ic.args_start = ic.args_start + 1;
+        ic.args_len = ic.args_len - 1;
+    }
+    prepare_args(g, ic);
+    call_with(
+        g,
+        ic,
+        Ref {
+            kind = RefKind.Tmp,
+            n = fid,
+        },
+        true,
+        forward_ret
+    );
+    gen.br(g, done);
+}
+
+fun emit_two_way_call(g: &!Gen, inst: MirInst, fn0: usize, fn1: usize, forward_ret: bool) {
+    callee := fn_pointer(g, inst.lhs_off);
+    is0 := gen.def(g);
+    gen.put(g, b"icmp eq ptr ");
+    gen.put_ref(g, callee);
+    gen.put(g, b", @f");
+    gen.num(g, fn0);
+    gen.eol(g);
+    b0 := gen.new_inner(g);
+    b1 := gen.new_inner(g);
+    done := gen.new_inner(g);
+    gen.br_if(g, is0, b0, b1, false);
+    gen.start(g, b0);
+    emit_direct_branch(g, inst, fn0, forward_ret, done);
+    gen.start(g, b1);
+    emit_direct_branch(g, inst, fn1, forward_ret, done);
+    gen.start(g, done);
+}
+
+pub fun emit_call_indirect(g: &!Gen, inst: MirInst, forward_ret: bool) {
+    caller := g.funs[g.fun_idx];
+    targets := specialize.find_indirect_targets(g.funs, g.slots, g.params, caller, inst, g.call_args);
+    if !g.in_panic_enter && targets.count == 2 && g.funs[targets.fn0].insts_len <= 48 && g.funs[targets.fn1].insts_len <= 48 {
+        emit_two_way_call(g, inst, targets.fn0, targets.fn1, forward_ret);
+        return;
+    }
+    prepare_args(g, inst);
+    callee := fn_pointer(g, inst.lhs_off);
+    call_with(g, inst, callee, false, forward_ret);
+}
+
+// Debug keeps the common void/wide return in IR. Clang's release
+// optimizer already chooses a smaller shape from the separate exits.
+pub fun shares_return_epilogue(g: &Gen) -> bool {
+    return g.share_return_epilogue && !g.ret_is_ptr && !t.is_scalar(g.ret_width);
+}
+
+// Returns the function's result: restores `@tf_depth`, then returns by value,
+// through `%ret`, or nothing.
+pub fun emit_ret_zero(g: &!Gen) {
+    w := g.ret_width;
+    gen.put(g, b"  ret ");
+    if split_result(g, g.funs[g.fun_idx]) {
+        pair_type(g, w);
+        gen.put(g, b" zeroinitializer");
+    } else if g.ret_is_ptr {
+        gen.put(g, b"ptr null");
+    } else {
+        if t.is_scalar(w) {
+            gen.ity(g, w);
+            gen.put(g, b" 0");
+        } else {
+            gen.put(g, b"void");
+        }
+    }
+    gen.eol(g);
+    g.open = false;
+}
+
+pub fun emit_scalar_ret_slot(g: &!Gen) {
+    gen.put(g, b"  %retv = alloca ");
+    ret_type(g, g.ret_width, g.ret_is_ptr);
+    gen.eol(g);
+    gen.put(g, b"  store ");
+    ret_type(g, g.ret_width, g.ret_is_ptr);
+    if g.ret_is_ptr {
+        gen.put(g, b" null, ptr %retv");
+    } else {
+        gen.put(g, b" 0, ptr %retv");
+    }
+    gen.eol(g);
+}
+
+pub fun emit_exit_return(g: &!Gen) {
+    if g.share_scalar_return {
+        v := gen.def(g);
+        gen.put(g, b"load ");
+        ret_type(g, g.ret_width, g.ret_is_ptr);
+        gen.put(g, b", ptr %retv");
+        gen.eol(g);
+        gen.put(g, b"  ret ");
+        ret_type(g, g.ret_width, g.ret_is_ptr);
+        gen.put(g, b" ");
+        gen.put_tmp(g, v);
+        gen.eol(g);
+        g.open = false;
+    } else {
+        emit_ret_zero(g);
+    }
+}
+
+fun return_pair(g: &!Gen, inst: MirInst) {
+    if inst.dst_width == 0 {
+        emit_ret_zero(g);
+        return;
+    }
+    src := mem.addr(g, inst.lhs_off);
+    v := gen.def(g);
+    gen.put(g, b"load ");
+    pair_type(g, g.ret_width);
+    gen.put(g, b", ptr ");
+    gen.put_ref(g, src);
+    gen.put(g, b", align 1");
+    gen.eol(g);
+    gen.put(g, b"  ret ");
+    pair_type(g, g.ret_width);
+    gen.put(g, b" ");
+    gen.put_tmp(g, v);
+    gen.put_dbg(g);
+    gen.eol(g);
+    g.open = false;
+}
+
+fun return_via_slot(g: &!Gen, inst: MirInst) {
+    if g.ret_is_ptr {
+        if inst.dst_width > 0 {
+            p := mem.ldf_ptr(g, inst.lhs_off);
+            gen.put(g, b"  store ptr ");
+            gen.put_tmp(g, p);
+            gen.put(g, b", ptr %retv");
+        } else {
+            gen.put(g, b"  store ptr null, ptr %retv");
+        }
+        gen.eol(g);
+    } else {
+        w := g.ret_width;
+        r := gen.k(0);
+        if inst.dst_width > 0 {
+            r = gen.v(mem.ldf(g, w, inst.lhs_off));
+        }
+        gen.put(g, b"  store ");
+        gen.ity(g, w);
+        gen.put(g, b" ");
+        gen.put_val(g, r);
+        gen.put(g, b", ptr %retv");
+        gen.eol(g);
+    }
+    gen.br(g, gen.block(g.fn_len));
+}
+
+pub fun emit_return(g: &!Gen, inst: MirInst, forwarded: bool) {
+    if split_result(g, g.funs[g.fun_idx]) {
+        return_pair(g, inst);
+        return;
+    }
+    if shares_return_epilogue(g) {
+        if !forwarded && g.ret_width > 0 && inst.dst_width > 0 {
+            mem.copy(
+                g,
+                Ref {
+                    kind = RefKind.Ret,
+                    n = 0,
+                },
+                mem.addr(g, inst.lhs_off),
+                g.ret_width
+            );
+        }
+        gen.br(g, gen.block(g.fn_len));
+        return;
+    }
+    if g.share_scalar_return {
+        return_via_slot(g, inst);
+        return;
+    }
+    w := g.ret_width;
+    if g.ret_is_ptr {
+        if inst.dst_width > 0 {
+            p := mem.ldf_ptr(g, inst.lhs_off);
+            gen.put(g, b"  ret ptr ");
+            gen.put_tmp(g, p);
+        } else {
+            gen.put(g, b"  ret ptr null");
+        }
+        gen.put_dbg(g);
+        gen.eol(g);
+        g.open = false;
+        return;
+    }
+    if t.is_scalar(w) {
+        r := gen.k(0);
+        if inst.dst_width > 0 {
+            r = mem.ldf_val(g, w, inst.lhs_off);
+        }
+        gen.put(g, b"  ret ");
+        gen.ity(g, w);
+        gen.put(g, b" ");
+        gen.put_val(g, r);
+        gen.put_dbg(g);
+        gen.eol(g);
+        g.open = false;
+        return;
+    }
+    if !forwarded && w > 0 && inst.dst_width > 0 {
+        mem.copy(
+            g,
+            Ref {
+                kind = RefKind.Ret,
+                n = 0,
+            },
+            mem.addr(g, inst.lhs_off),
+            w
+        );
+    }
+    gen.put(g, b"  ret void");
+    gen.put_dbg(g);
+    gen.eol(g);
+    g.open = false;
+}

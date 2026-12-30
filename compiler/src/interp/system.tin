@@ -1,0 +1,336 @@
+// System calls of an interpreted program.
+import _mir "mir"
+import _native "driver/native"
+import _memory "interp/memory"
+import _settings "interp/settings"
+import _problem "interp/problem"
+import _rows "tables/rows"
+import _tables "tables"
+import environment "interp/environment"
+import files "interp/files"
+import floats "interp/floats"
+import mem "interp/memory"
+import operands "interp/operands"
+import outside "interp/outside"
+import problem "interp/problem"
+import process "std/process"
+import capabilities "tables/capabilities"
+import settings "interp/settings"
+import hash "std/hash"
+import memory "std/mem"
+import random "std/random"
+import stream "std/stream"
+import vec "std/vec"
+
+// Writes to a descriptor of the interpreter itself.
+pub fun put(fd: usize, bytes: &Slice[u8]) -> bool {
+    stream.write(fd, bytes) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+// Adds the interpreter's own message after what the program wrote. It doesn't
+// count towards the output limit.
+pub fun say(m: &!Mem, bytes: &Slice[u8]) {
+    if m.world.sandbox {
+        _kept := keep(m.world.err, bytes);
+        return;
+    }
+    _ok := put(2, bytes);
+}
+
+fun keep(to: &!VecBuffer[u8], bytes: &Slice[u8]) -> bool {
+    vec.extend[u8](to, bytes) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+// Whether `fd` is a file, which doesn't count towards the output limit. The
+// sandbox has descriptor 3 for the answer.
+fun is_file(w: &World, fd: usize) -> bool {
+    return fd > 3 || (fd == 3 && !w.sandbox);
+}
+
+// Writes for the program. The sandbox keeps what goes to descriptors 1 to 3.
+// What goes over the limit is left out, and `full` ends the run.
+pub fun write(m: &!Mem, fd: usize, bytes: &Slice[u8]) -> bool {
+    w := m.world;
+    if is_file(w, fd) {
+        mem.work(m, bytes.len);
+        return files.write(w, fd, bytes);
+    }
+    n := bytes.len;
+    if n > w.room {
+        n = w.room;
+        w.full = true;
+    }
+    w.room = w.room - n;
+    if !w.sandbox {
+        return put(fd, bytes[0..n]);
+    }
+    if fd == 1 {
+        return keep(w.out, bytes[0..n]);
+    }
+    if fd == 2 {
+        return keep(w.err, bytes[0..n]);
+    }
+    return fd == 3 && keep(w.answer, bytes[0..n]);
+}
+
+// Writes what a sandboxed program wrote to the interpreter's own descriptors.
+// Returns whether its answer had somewhere to go.
+pub fun flush(m: &!Mem) -> bool {
+    w := m.world;
+    out := &w.out;
+    err := &w.err;
+    answer := &w.answer;
+    _out := put(1, out[..]);
+    _err := put(2, err[..]);
+    return answer.len == 0 || put(3, answer[..]);
+}
+
+// What the calls return on an error: -1.
+fun failure() -> usize {
+    return 0xffffffffffffffff;
+}
+
+// Reads the whole standard input, so that the sizes of its parts can't change
+// a run. Returns whether that worked.
+fun fetch(w: &!World) -> bool {
+    to := w.input;
+    for true {
+        vec.reserve[u8](to, 65536) or (_e) {
+            return false;
+        };
+        n := stream.read_some(0, to) or (_e) {
+            return false;
+        };
+        if n == 0 {
+            return true;
+        }
+    }
+    return true;
+}
+
+// Reads the sandbox's whole input. Returns whether that worked.
+pub fun prefetch(w: &!World) -> bool {
+    if w.waiting {
+        w.waiting = false;
+        w.broken = !fetch(w);
+    }
+    return !w.broken;
+}
+
+// Reads for the program into its buffer at `b`, from the sandbox's input.
+fun read_input(m: &!Mem, b: usize) -> usize {
+    w := m.world;
+    n := operands.room(m, b);
+    if n == 0 {
+        // A full buffer doesn't wait for input.
+        return 0;
+    }
+    if !prefetch(w) {
+        return failure();
+    }
+    if n > w.input.len - w.read {
+        n = w.input.len - w.read;
+    }
+    from := &w.input;
+    operands.append(m, b, from[w.read..w.read + n]);
+    w.read = w.read + n;
+    return n;
+}
+
+pub fun write_out(m: &!Mem, fd: usize, p: usize, len: usize) -> bool {
+    with arena scratch {
+        out := vec.new[u8]();
+        file := is_file(m.world, fd);
+        for k in 0..len {
+            // The rest can't be written, but its size counts.
+            if !file && k > m.world.room {
+                break;
+            }
+            vec.push[u8](&!out, @cast(u8, mem.load(m, p + k, 1))) or (_e) {
+                return false;
+            };
+        }
+        return write(m, fd, &out);
+    }
+    return false;
+}
+
+// The sandbox's time starts at one second and moves 1 ms in 100,000 steps, so
+// each run of a program sees the same times.
+fun clock_us(w: &World) -> usize {
+    if w.sandbox {
+        return 1000000 + w.steps / 100;
+    }
+    return process.clock_us();
+}
+
+fun unix_time(w: &World) -> usize {
+    if w.sandbox {
+        return clock_us(w) / 1000000;
+    }
+    return process.unix_time();
+}
+
+fun unix_time_ms(w: &World) -> usize {
+    if w.sandbox {
+        return clock_us(w) / 1000;
+    }
+    return process.unix_time_ms();
+}
+
+// Fills `out` with random bytes, which in the sandbox are the same in each run.
+fun random_bytes(w: &!World, out: &!Slice[u8]) -> bool {
+    if !w.sandbox {
+        random.fill(out) or (_e) {
+            return false;
+        };
+        return true;
+    }
+    for at in 0..out.len {
+        if w.random_bytes % 8 == 0 {
+            w.random_word = hash.mix(w.random_bytes + 1);
+        }
+        out[at] = @cast(u8, (w.random_word >> (w.random_bytes % 8 * 8)) & 0xff);
+        w.random_bytes = w.random_bytes + 1;
+    }
+    return true;
+}
+
+fun fill_random(m: &!Mem, to: usize, len: usize) -> bool {
+    mem.work(m, len);
+    with arena scratch {
+        part := vec.alloc[u8](len) or (_e) {
+            return false;
+        };
+        filled := random_bytes(m.world, &!part);
+        if filled {
+            mem.put_bytes(m, to, &part);
+        }
+        // Only the program has a copy, which it can wipe itself.
+        memory.wipe(&!part);
+        return filled;
+    }
+    return false;
+}
+
+// The calls that fill bytes of the program. Returns whether `b` is one.
+fun fill(m: &!Mem, p: &Program, f: usize, i: MirInst, b: Builtin) -> bool {
+    if !(b is SysRandom | Wipe) {
+        return false;
+    }
+    s := operands.address(p, f, i, 0);
+    to := mem.load(m, s, 8);
+    len := mem.load(m, s + 8, 8);
+    if b == Builtin.Wipe {
+        mem.work(m, len);
+        mem.zero(m, to, len);
+        return true;
+    }
+    operands.give_flag(m, f, i, fill_random(m, to, len));
+    return true;
+}
+
+// Standard input is the caller's to give, so reading it needs no capability.
+fun is_input(m: &Mem, p: &Program, f: usize, i: MirInst, b: Builtin) -> bool {
+    return b is SysReadSome | SysPollRead && operands.argument(m, p, f, i, 0) == 0;
+}
+
+// Reads or polls standard input.
+fun input(m: &!Mem, b: Builtin, given: usize) -> usize {
+    if b == Builtin.SysPollRead {
+        // The sandbox has all of its input.
+        if m.world.sandbox {
+            return 1;
+        }
+        return files.poll(m.world, 0, given);
+    }
+    if m.world.sandbox {
+        return read_input(m, given);
+    }
+    return files.read(m, 0, given);
+}
+
+// The calls that need no capability. Returns whether `b` is one.
+fun free(m: &!Mem, p: &Program, f: usize, i: MirInst, b: Builtin) -> bool {
+    if b == Builtin.SysWrite {
+        fd := operands.argument(m, p, f, i, 0);
+        s := operands.address(p, f, i, 1);
+        operands.give_flag(m, f, i, write_out(m, fd, mem.load(m, s, 8), mem.load(m, s + 8, 8)));
+        return true;
+    }
+    if b is F32Sqrt | F64Sqrt {
+        bits := mem.load(m, operands.address(p, f, i, 0), i.dst_width);
+        operands.give(m, f, i, floats.sqrt(bits, i.dst_width));
+        return true;
+    }
+    if b == Builtin.SysClockUs {
+        operands.give(m, f, i, clock_us(m.world));
+        return true;
+    }
+    if b == Builtin.SysClockMs {
+        operands.give(m, f, i, clock_us(m.world) / 1000);
+        return true;
+    }
+    if b == Builtin.SysUnixTime {
+        operands.give(m, f, i, unix_time(m.world));
+        return true;
+    }
+    if b == Builtin.SysUnixTimeMs {
+        operands.give(m, f, i, unix_time_ms(m.world));
+        return true;
+    }
+    return fill(m, p, f, i, b);
+}
+
+pub fun call(m: &!Mem, p: &Program, t: &Tables, f: usize, i: MirInst) -> ?Problem {
+    b := t.builtins[i.callee].op;
+    if is_input(m, p, f, i, b) {
+        operands.give(m, f, i, input(m, b, operands.argument(m, p, f, i, 1)));
+        return none;
+    }
+    if m.world.sandbox && !settings.is_granted(m.world.grants, capabilities.capability(b)) {
+        return problem.refused();
+    }
+    if free(m, p, f, i, b) {
+        return none;
+    }
+    done := files.call(m, p, f, i, b) or {
+        return about_process(m, p, t, f, i, b);
+    };
+    if !done {
+        return problem.missing(b"out of memory");
+    }
+    return none;
+}
+
+fun around(m: &!Mem, p: &Program, f: usize, i: MirInst, b: Builtin) -> ?bool {
+    if done := environment.call(m, p, f, i, b) {
+        return done;
+    }
+    return outside.call(m, p, f, i, b);
+}
+
+fun about_process(m: &!Mem, p: &Program, t: &Tables, f: usize, i: MirInst, b: Builtin) -> ?Problem {
+    if done := around(m, p, f, i, b) {
+        if !done {
+            return problem.missing(b"out of memory");
+        }
+        return none;
+    }
+    if b == Builtin.SysGetpid {
+        operands.give(m, f, i, process.pid());
+        return none;
+    }
+    if b == Builtin.SysExit {
+        w := m.world;
+        w.end = End.Exited;
+        return problem.exits(@cast(u8, mem.load(m, operands.address(p, f, i, 0), 1)));
+    }
+    return problem.missing(t.builtins[i.callee].name);
+}

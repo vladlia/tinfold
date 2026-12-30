@@ -1,0 +1,487 @@
+// Two-Way substring search: linear time, constant space and no allocation.
+// Crochemore and Perrin, "Two-way string-matching", 1991.
+enable @internals
+
+import bytes "std/bytes"
+import meta "std/meta"
+import num "std/num"
+
+fun rank_class(ranks: &!Slice[u8], chars: &Slice[u8], base: u8, step: u8) {
+    for i in 0..chars.len {
+        ranks[@cast(usize, chars[i])] = base + @cast(u8, i) * step;
+    }
+}
+
+// Byte frequency ranks (0 = rarest, 255 = most common) for English, code and UTF-8 text.
+fun build_byte_rank() -> &<static>Slice[u8] {
+    ranks := [u8; _] { 32; 256 };
+    for i in 128..256 {
+        ranks[i] = 130;
+    }
+    ranks[0] = 0;
+    // Ordered rarest to most common within each class.
+    rank_class(&!ranks[..], b"~`^|@$#%&*!?;:+={}[]<>\\", 40, 1);
+    rank_class(&!ranks[..], b"QZJXKVBWPGYFHDLMURCNOIATSE", 64, 1);
+    rank_class(&!ranks[..], b"9876543210", 100, 1);
+    rank_class(&!ranks[..], b"\"'().,-_/\t\r\n", 140, 1);
+    rank_class(&!ranks[..], b"zjqxkvbpgwyfmculdrhsnioate", 180, 2);
+    ranks[@cast(usize, b' ')] = 255;
+    return meta.publish_slice[u8](ranks[..]);
+}
+
+const BYTE_RANK: &<static>Slice[u8] = build_byte_rank();
+
+type RarePair struct {
+    i1: usize;
+    i2: usize;
+}
+
+// Selects the two rarest indices in `needle` (len >= 2), preferring distinct bytes.
+fun pick_pair(needle: &Slice[u8]) -> RarePair {
+    i1: usize = 0;
+    r1 := BYTE_RANK[@cast(usize, needle[0])];
+    for i in 1..needle.len {
+        r := BYTE_RANK[@cast(usize, needle[i])];
+        if r < r1 {
+            i1 = i;
+            r1 = r;
+        }
+    }
+    b1 := needle[i1];
+    i2: usize = 0;
+    if i1 == 0 {
+        i2 = needle.len - 1;
+    }
+    r2: u8 = 255;
+    have_distinct := false;
+    for i in 0..needle.len {
+        if i == i1 || needle[i] == b1 {
+            continue;
+        }
+        r := BYTE_RANK[@cast(usize, needle[i])];
+        if !have_distinct || r < r2 {
+            i2 = i;
+            r2 = r;
+            have_distinct = true;
+        }
+    }
+    return RarePair {
+        i1,
+        i2,
+    };
+}
+
+// Where to split a needle, and how far a full match of its right part moves.
+type Split struct {
+    at: usize;
+    period: usize;
+}
+
+// Byte `i`, counted from the end when `BACK` is 1.
+@inline
+fun byte_at[const BACK: usize](data: &Slice[u8], i: usize) -> u8 {
+    comptime if BACK == 1 {
+        return data[data.len - 1 - i];
+    } else {
+        return data[i];
+    }
+}
+
+// The largest suffix of `needle` and its period, in byte order or, with
+// `reverse`, in the opposite order.
+fun largest_suffix[const BACK: usize](needle: &Slice[u8], reverse: bool) -> Split {
+    best := Split {
+        at = 0,
+        period = 1,
+    };
+    start: usize = 1;
+    offset: usize = 0;
+    for start + offset < needle.len {
+        next := byte_at[BACK](needle, start + offset);
+        kept := byte_at[BACK](needle, best.at + offset);
+        if next == kept {
+            offset = offset + 1;
+            if offset == best.period {
+                start = start + offset;
+                offset = 0;
+            }
+        } else if (next < kept) != reverse {
+            start = start + offset + 1;
+            offset = 0;
+            best.period = start - best.at;
+        } else {
+            best = Split {
+                at = start,
+                period = 1,
+            };
+            start = start + 1;
+            offset = 0;
+        }
+    }
+    return best;
+}
+
+fun critical_split[const BACK: usize](needle: &Slice[u8]) -> Split {
+    forward := largest_suffix[BACK](needle, false);
+    reverse := largest_suffix[BACK](needle, true);
+    if forward.at > reverse.at {
+        return forward;
+    }
+    return reverse;
+}
+
+// Whether the part before the split repeats one period later.
+fun repeats[const BACK: usize](needle: &Slice[u8], split: Split) -> bool {
+    for i in 0..split.at {
+        if byte_at[BACK](needle, i) != byte_at[BACK](needle, i + split.period) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True if any of the 64 bytes from `at` equals `target`. Without an early exit, LLVM emits
+// `pcmpeqb`+`por`+`pmovmskb` on x86-64 SSE2 and `cmeq`+`orr`+`umaxv` on arm64 NEON.
+@inline
+fun chunk_has_byte(data: &Slice[u8], at: usize, target: u8) -> bool {
+    block := data[at..][..64];
+    hit: u8 = 0;
+    for i in 0..64 {
+        eq: u8 = 0;
+        if block[i] == target {
+            eq = 1;
+        }
+        hit = hit | eq;
+    }
+    return hit != 0;
+}
+
+// True if any lane in the 64 bytes from `at` matches both `b1` in `a` and `b2` in `b`.
+// Updating `hit` without early exit keeps the loop branchless so LLVM emits two-byte SIMD.
+@inline
+fun chunk_has_pair(a: &Slice[u8], b: &Slice[u8], at: usize, b1: u8, b2: u8) -> bool {
+    ba := a[at..][..64];
+    bb := b[at..][..64];
+    hit: u8 = 0;
+    for i in 0..64 {
+        eq1: u8 = 0;
+        if ba[i] == b1 {
+            eq1 = 1;
+        }
+        eq2: u8 = 0;
+        if bb[i] == b2 {
+            eq2 = 1;
+        }
+        hit = hit | (eq1 & eq2);
+    }
+    return hit != 0;
+}
+
+// Scans `data` 64 bytes at a time for any byte matching `needle_vec[0..16]`.
+// Returns the byte offset of the first 64-byte chunk containing a match, or `(data.len / 64) * 64`.
+// Callers ensure `needle_vec.len >= 16`.
+@internal
+fun scan_byte_chunks(data: &Slice[u8], needle_vec: &Slice[u8]) -> usize {
+    asm macos-arm64 -> out {
+        mov out, 0;
+        lsr x10, data.len, 6;
+        cbz x10, done;
+        ldr q16, [needle_vec];
+        loop:
+        ldp q0, q1, [data];
+        ldp q2, q3, [data, 32];
+        cmeq v0.16b, v0.16b, v16.16b;
+        cmeq v1.16b, v1.16b, v16.16b;
+        cmeq v2.16b, v2.16b, v16.16b;
+        cmeq v3.16b, v3.16b, v16.16b;
+        orr v0.16b, v0.16b, v1.16b;
+        orr v2.16b, v2.16b, v3.16b;
+        orr v0.16b, v0.16b, v2.16b;
+        umaxp v0.16b, v0.16b, v0.16b;
+        fmov x9, d0;
+        cbnz x9, done;
+        add data, data, 64;
+        add out, out, 64;
+        subs x10, x10, 1;
+        b.ne loop;
+        done:
+    }
+    target := needle_vec[0];
+    chunks := data.len / 64;
+    for c in 0..chunks {
+        base := c * 64;
+        if chunk_has_byte(data, base, target) {
+            return base;
+        }
+    }
+    return chunks * 64;
+}
+
+// Offset of the first `byte`, probing the first 64 bytes with SWAR before 64-byte chunks.
+@inline
+fun find_anchor(data: &Slice[u8], byte: u8) -> ?usize {
+    if data.len <= 64 {
+        return bytes.find_byte(data, byte);
+    }
+    if at := bytes.find_byte(data[..64], byte) {
+        return at;
+    }
+    splat := [u8; _] { byte; 16 };
+    off := 64 + scan_byte_chunks(data[64..], splat[..]);
+    found := bytes.find_byte(data[off..], byte) or {
+        return none;
+    };
+    return off + found;
+}
+
+fun search_byte[const BACK: usize](data: &Slice[u8], byte: u8) -> ?usize {
+    comptime if BACK == 1 {
+        if at := bytes.rfind_byte(data, byte) {
+            return data.len - 1 - at;
+        }
+        return none;
+    } else {
+        return find_anchor(data, byte);
+    }
+}
+
+// Bytes skipped before the first match, scanning from the end when `BACK` is 1.
+fun search[const BACK: usize](data: &Slice[u8], needle: &Slice[u8]) -> ?usize {
+    if needle.len == 0 {
+        return 0;
+    }
+    if needle.len == 1 {
+        return search_byte[BACK](data, needle[0]);
+    }
+    if needle.len > data.len {
+        return none;
+    }
+    split := critical_split[BACK](needle);
+    periodic := repeats[BACK](needle, split);
+    if !periodic {
+        split.period = num.max[usize](split.at, needle.len - split.at) + 1;
+    }
+    anchor := byte_at[BACK](needle, split.at);
+    pos: usize = 0;
+    // Bytes of the needle already known to match at `pos`.
+    known: usize = 0;
+    limit := data.len - needle.len;
+    for pos <= limit {
+        // When nothing is known to match, jump straight to the next anchor byte via NEON/SWAR.
+        if known == 0 {
+            comptime if BACK == 0 {
+                end_anchor := limit + split.at + 1;
+                skip := find_anchor(data[pos + split.at..end_anchor], anchor) or {
+                    return none;
+                };
+                pos = pos + skip;
+            } else {
+                // In reverse mode, byte_at[1](data, pos + split.at) is data[data.len - 1 - pos - split.at].
+                hi_ex := data.len - pos - split.at;
+                lo_inc := needle.len - 1 - split.at;
+                found := bytes.rfind_byte(data[lo_inc..hi_ex], anchor) or {
+                    return none;
+                };
+                pos = data.len - 1 - (lo_inc + found) - split.at;
+            }
+        }
+        right := num.max[usize](split.at, known);
+        for right < needle.len && byte_at[BACK](needle, right) == byte_at[BACK](data, pos + right) {
+            right = right + 1;
+        }
+        if right < needle.len {
+            pos = pos + right - split.at + 1;
+            known = 0;
+            continue;
+        }
+        left := split.at;
+        for left > known && byte_at[BACK](needle, left - 1) == byte_at[BACK](data, pos + left - 1) {
+            left = left - 1;
+        }
+        if left <= known {
+            return pos;
+        }
+        pos = pos + split.period;
+        if periodic {
+            known = needle.len - split.period;
+        }
+    }
+    return none;
+}
+
+type PairWindow struct {
+    start: usize;
+    misses: usize;
+    // Upper bound on bytes spent verifying failed candidates; keeps search strictly O(n).
+    work: usize;
+}
+
+type PairHit enum {
+    None;
+    Found: usize;
+    Fallback: usize;
+}
+
+fun resolve_hit(data: &Slice[u8], needle: &Slice[u8], hit: PairHit) -> ?usize {
+    match hit {
+        PairHit.Found(at) -> {
+            return at;
+        }
+        PairHit.Fallback(fb) -> {
+            if skipped := search[0](data[fb..], needle) {
+                return fb + skipped;
+            }
+            return none;
+        }
+        PairHit.None -> {
+            return none;
+        }
+    }
+}
+
+// Charges `needle_len` against the linear-time verification work budget (`scanned + 1024`).
+@inline
+fun over_budget(win: &!PairWindow, cand: usize, needle_len: usize) -> bool {
+    if needle_len > cand + 1024 - win.work {
+        return true;
+    }
+    win.work = win.work + needle_len;
+    return false;
+}
+
+// Records a false positive inside the rolling 512-byte window; true when `limit_misses` is reached.
+@inline
+fun note_window_miss(win: &!PairWindow, cand: usize, limit_misses: usize) -> bool {
+    if cand - win.start >= 512 {
+        win.start = cand;
+        win.misses = 1;
+        return false;
+    }
+    win.misses = win.misses + 1;
+    return win.misses >= limit_misses;
+}
+
+// Checks one 8-byte SWAR lane for matching `(b1, b2)` pairs and updates the false-positive window.
+@inline
+fun check_pair_word(
+    data: &Slice[u8],
+    needle: &Slice[u8],
+    a: &Slice[u8],
+    b: &Slice[u8],
+    off: usize,
+    s1: usize,
+    s2: usize,
+    win: &!PairWindow
+) -> PairHit {
+    mask := bytes.swar_eq_mask(bytes.read_word_le(a, off), s1) & bytes.swar_eq_mask(bytes.read_word_le(b, off), s2);
+    for mask != 0 {
+        cand := off + (num.ctz(mask) >> 3);
+        if bytes.same[u8](data[cand..cand + needle.len], needle) {
+            return PairHit.Found(cand);
+        }
+        if over_budget(win, cand, needle.len) || note_window_miss(win, cand, 16) {
+            return PairHit.Fallback(cand + 1);
+        }
+        mask = mask & (mask - 1);
+    }
+    return PairHit.None;
+}
+
+// Two-byte rare-pair SIMD scan from `start` across `0..limit`, falling back to Two-Way if
+// verification work exceeds scanned bytes or false positives crowd a 512-byte window.
+fun search_pair_first(data: &Slice[u8], needle: &Slice[u8], start: usize, pair: RarePair, win: &!PairWindow) -> ?usize {
+    limit := data.len - needle.len + 1;
+    b1 := needle[pair.i1];
+    b2 := needle[pair.i2];
+    s1 := num.wrapping_mul[usize](@cast(usize, b1), 0x0101010101010101);
+    s2 := num.wrapping_mul[usize](@cast(usize, b2), 0x0101010101010101);
+    a := data[pair.i1..limit + pair.i1];
+    b := data[pair.i2..limit + pair.i2];
+    pos := start;
+    win.start = start;
+    win.misses = 0;
+    for pos + 64 <= limit {
+        if !chunk_has_pair(a, b, pos, b1, b2) {
+            pos = pos + 64;
+            continue;
+        }
+        for w in 0..8 {
+            hit := check_pair_word(data, needle, a, b, pos + w * 8, s1, s2, win);
+            if !(hit is PairHit.None) {
+                return resolve_hit(data, needle, hit);
+            }
+        }
+        pos = pos + 64;
+    }
+    for pos + 8 <= limit {
+        hit := check_pair_word(data, needle, a, b, pos, s1, s2, win);
+        if !(hit is PairHit.None) {
+            return resolve_hit(data, needle, hit);
+        }
+        pos = pos + 8;
+    }
+    for pos < limit {
+        if a[pos] == b1 && b[pos] == b2 && bytes.same[u8](data[pos..pos + needle.len], needle) {
+            return pos;
+        }
+        pos = pos + 1;
+    }
+    return none;
+}
+
+// Forward search starts with a 1-byte scan on the rarest byte (4 loads/64B), upgrades to a
+// 2-byte rare-pair SIMD scan if that byte recurs within any 512-byte window, and falls back to
+// Two-Way once verification work exceeds scanned distance plus a small floor.
+fun search_first(data: &Slice[u8], needle: &Slice[u8]) -> ?usize {
+    if needle.len == 0 {
+        return 0;
+    }
+    if needle.len == 1 {
+        return search_byte[0](data, needle[0]);
+    }
+    if needle.len > data.len {
+        return none;
+    }
+    pair := pick_pair(needle);
+    b1 := needle[pair.i1];
+    b2 := needle[pair.i2];
+    limit := data.len - needle.len + 1;
+    pos: usize = 0;
+    win := PairWindow {
+        start = 0,
+        misses = 0,
+        work = 0,
+    };
+    for pos < limit {
+        skip := find_anchor(data[pos + pair.i1..limit + pair.i1], b1) or {
+            return none;
+        };
+        cand := pos + skip;
+        pos = cand + 1;
+        if data[cand + pair.i2] == b2 {
+            if bytes.same[u8](data[cand..cand + needle.len], needle) {
+                return cand;
+            }
+            if over_budget(&!win, cand, needle.len) {
+                return resolve_hit(data, needle, PairHit.Fallback(pos));
+            }
+        }
+        if note_window_miss(&!win, cand, 4) && pos < limit {
+            return search_pair_first(data, needle, pos, pair, &!win);
+        }
+    }
+    return none;
+}
+
+// Offset of the first `needle`; an empty one is at 0.
+pub fun first(data: &Slice[u8], needle: &Slice[u8]) -> ?usize {
+    return search_first(data, needle);
+}
+
+// Offset of the last `needle`; an empty one is at `data.len`.
+pub fun last(data: &Slice[u8], needle: &Slice[u8]) -> ?usize {
+    if skipped := search[1](data, needle) {
+        return data.len - skipped - needle.len;
+    }
+    return none;
+}

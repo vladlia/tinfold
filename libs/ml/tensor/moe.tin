@@ -1,0 +1,242 @@
+
+// Top-two routed stack with FP32 activations. Use upload_stack or
+// upload_stack_as_bf16 consistently for all expert projections in the
+// stack. The optional vocabulary projection may choose independently.
+import tensor_rt "std/tensor_rt"
+import r "ml/tensor/resident"
+import t "ml/tensor"
+import vec "std/vec"
+import simd "std/simd"
+import num "std/num"
+import batch "ml/tensor/batch"
+
+const PLAN: usize = 309;
+const PLAN_BF16: usize = 332;
+const PLAN_ALL_BF16: usize = 333;
+const PLAN_ATTENTION_BF16: usize = 334;
+const RUN: usize = 310;
+const GREEDY: usize = 315;
+const TOKEN: usize = 325;
+const CACHE: usize = 328;
+const TOKENS: usize = 331;
+const WORDS: usize = 24;
+
+pub type MoEBlock struct {
+    q: r.Matrix;
+    k: r.Matrix;
+    v: r.Matrix;
+    o: r.Matrix;
+    gate: r.Matrix;
+    up: r.Matrix;
+    down: r.Matrix;
+    input_gain: r.Matrix;
+    post_gain: r.Matrix;
+    keys: r.Matrix;
+    values: r.Matrix;
+    router: r.Matrix;
+}
+
+// A zero recommendation declines preparation. Any smaller positive
+// chunk including a single row may reuse the planned buffers.
+pub fun prefill_rows(
+    prompt: usize, width: usize, hidden: usize, heads: usize, kv: usize, capacity: usize,
+    layers: usize, experts: usize, vocab: usize
+) -> usize {
+    return plan(prompt, width, hidden, heads, kv, capacity, layers, experts, vocab, PLAN);
+}
+
+// Same workload and eligibility checks, half the expert snapshot bytes.
+pub fun prefill_rows_as_bf16(
+    prompt: usize, width: usize, hidden: usize, heads: usize, kv: usize, capacity: usize,
+    layers: usize, experts: usize, vocab: usize
+) -> usize {
+    return plan(prompt, width, hidden, heads, kv, capacity, layers, experts, vocab, PLAN_BF16);
+}
+
+// Budget BF16 Q, K, V and output projections independently of expert precision.
+// The router, gains, KV cache and activation workspace remain FP32.
+pub fun prefill_rows_with_attention_bf16(
+    prompt: usize, width: usize, hidden: usize, heads: usize, kv: usize, capacity: usize,
+    layers: usize, experts: usize, vocab: usize, experts_bf16: bool
+) -> usize {
+    op := PLAN_ATTENTION_BF16;
+    if experts_bf16 { op = PLAN_ALL_BF16; }
+    return plan(prompt, width, hidden, heads, kv, capacity, layers, experts, vocab, op);
+}
+
+fun plan(
+    prompt: usize, width: usize, hidden: usize, heads: usize, kv: usize, capacity: usize,
+    layers: usize, experts: usize, vocab: usize, op: usize
+) -> usize {
+    d := [usize; 10] { prompt, width, hidden, heads, kv, capacity, op, layers, experts, vocab };
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { empty, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    return tensor_rt.chain(args, dst, d);
+}
+
+// Keep the active matrix and committed prefix unchanged on error.
+// The next call must overwrite the same pending suffix before using it.
+pub fun blocks(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, experts: usize
+) -> void ! t.TensorErr {
+    run_blocks(layers, x, cos, sin, start, rows, heads, kv, epsilon, experts, RUN)?;
+}
+
+// Intermediate prefill updates only KV and leaves x unchanged.
+pub fun blocks_cache(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, experts: usize
+) -> void ! t.TensorErr {
+    run_blocks(layers, x, cos, sin, start, rows, heads, kv, epsilon, experts, CACHE)?;
+}
+
+fun run_blocks(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, experts: usize, op: usize
+) -> void ! t.TensorErr {
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    bits := @cast(usize, simd.to_bits(simd.splat(epsilon))[0]);
+    d := [usize; 10] { r.id(x), r.id(cos), r.id(sin), start, rows, heads, op, kv, bits, experts };
+    dispatch(layers, dst, &d, 0, 0, [], [])?;
+}
+
+// Append one row and project the normalized residual to full FP32 logits.
+// Gain and projection are read-only. Logits publish only on success.
+pub fun blocks_logits(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, experts: usize,
+    gain: &r.Matrix, weight: &r.Matrix, logits: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if logits.len == 0 { return t.TensorErr.ShapeMismatch; }
+    project_step(layers, x, cos, sin, start, 1, heads, kv, epsilon, experts, gain, weight, logits, RUN)?;
+}
+
+// Keep the full logits private and publish a single exact FP32 token ID.
+pub fun blocks_greedy(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, experts: usize,
+    gain: &r.Matrix, weight: &r.Matrix, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if token.len != 1 { return t.TensorErr.ShapeMismatch; }
+    project_step(layers, x, cos, sin, start, 1, heads, kv, epsilon, experts, gain, weight, token, GREEDY)?;
+}
+
+// Select a token from the final active prefill row.
+pub fun prefill_greedy(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, experts: usize,
+    gain: &r.Matrix, weight: &r.Matrix, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 || token.len != 1 { return t.TensorErr.ShapeMismatch; }
+    project_step(layers, x, cos, sin, start, rows, heads, kv, epsilon, experts, gain, weight, token, GREEDY)?;
+}
+
+// Update KV and return the greedy token without writing the residual back to x.
+pub fun blocks_token(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, experts: usize,
+    gain: &r.Matrix, weight: &r.Matrix, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if token.len != 1 { return t.TensorErr.ShapeMismatch; }
+    project_step(layers, x, cos, sin, start, 1, heads, kv, epsilon, experts, gain, weight, token, TOKEN)?;
+}
+
+// Consume seed and feed each greedy winner back through embedding
+// [vocabulary, width]. The angle rows start at start. As in resident.blocks_tokens,
+// only the prefix through the first EOS may be committed. x is unchanged.
+pub fun blocks_tokens(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, experts: usize,
+    gain: &r.Matrix, weight: &r.Matrix, embedding: &r.Matrix, seed: usize, eos: usize, tokens: &!Slice[f32]
+) -> void ! t.TensorErr {
+    ids := r.continuation_ids(seed, eos, tokens.len)?;
+    bits := @cast(usize, simd.to_bits(simd.splat(epsilon))[0]);
+    d := [usize; 10] { r.id(x), r.id(cos), r.id(sin), start, 1, heads, TOKENS, kv, bits, experts };
+    handle := r.id(embedding);
+    words := simd.to_array(simd.from_bits([@cast(u32, handle & 0xffffffff), @cast(u32, handle >> 32), 0, 0]));
+    dispatch(layers, tokens, &d, r.id(gain), r.id(weight), ids[..], words[..2])?;
+}
+
+// Consume the active rows and select from the last, leaving x unchanged.
+pub fun prefill_token(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, experts: usize,
+    gain: &r.Matrix, weight: &r.Matrix, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 || token.len != 1 { return t.TensorErr.ShapeMismatch; }
+    project_step(layers, x, cos, sin, start, rows, heads, kv, epsilon, experts, gain, weight, token, TOKEN)?;
+}
+
+fun project_step(
+    layers: &!Slice[MoEBlock], x: &!r.Matrix, cos: &r.Matrix, sin: &r.Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, experts: usize,
+    gain: &r.Matrix, weight: &r.Matrix, dst: &!Slice[f32], op: usize
+) -> void ! t.TensorErr {
+    bits := @cast(usize, simd.to_bits(simd.splat(epsilon))[0]);
+    d := [usize; 10] { r.id(x), r.id(cos), r.id(sin), start, rows, heads, op, kv, bits, experts };
+    dispatch(layers, dst, &d, r.id(gain), r.id(weight), [], [])?;
+}
+
+// Encode opaque handles without numerical conversion. Rebuild the small
+// descriptor so replacing a layer between calls cannot bind a stale owner.
+fun encode(layer: &MoEBlock) -> [f32;24] {
+    ids := [usize; 12] {
+        r.id(&layer.q), r.id(&layer.k), r.id(&layer.v), r.id(&layer.o),
+        r.id(&layer.gate), r.id(&layer.up), r.id(&layer.down),
+        r.id(&layer.input_gain), r.id(&layer.post_gain),
+        r.id(&layer.keys), r.id(&layer.values), r.id(&layer.router)
+    };
+    data := [f32; _] { 0.0; 24 };
+    pair := [f32; _] { 0.0; 4 };
+    for i in 0..ids.len {
+        lo := @cast(u32, ids[i] & 0xffffffff);
+        hi := @cast(u32, ids[i] >> 32);
+        pair = simd.to_array(simd.from_bits([lo, hi, 0, 0]));
+        data[i * 2] = pair[0];
+        data[i * 2 + 1] = pair[1];
+    }
+    return data;
+}
+
+fun dispatch(
+    layers: &!Slice[MoEBlock], dst: &!Slice[f32], d: &[usize;10], gain: usize, weight: usize,
+    ids: &Slice[f32], embedding: &Slice[f32]
+) -> void ! t.TensorErr {
+    n := num.checked_mul[usize](layers.len, WORDS) or { return t.TensorErr.Overflow; };
+    count := n;
+    if dst.len != 0 { count = num.checked_add[usize](n, 4) or { return t.TensorErr.Overflow; }; }
+    head := simd.to_array(simd.from_bits([
+        @cast(u32, gain & 0xffffffff), @cast(u32, gain >> 32),
+        @cast(u32, weight & 0xffffffff), @cast(u32, weight >> 32)
+    ]));
+    local := [f32; _] { 0.0; 772 };
+    block := [f32; _] { 0.0; 24 };
+    if count <= local.len {
+        for i in 0..layers.len {
+            block = encode(&layers[i]);
+            for j in 0..WORDS { local[i * WORDS + j] = block[j]; }
+        }
+        for i in n..count { local[i] = head[i - n]; }
+        return submit(dst, d, local[..count], ids, embedding);
+    }
+    data := vec.alloc[f32](count) or (err) { return t.TensorErr.OutOfMemory; };
+    for i in 0..layers.len {
+        block = encode(&layers[i]);
+        for j in 0..WORDS { data[i * WORDS + j] = block[j]; }
+    }
+    for i in n..count { data[i] = head[i - n]; }
+    submit(dst, d, &data, ids, embedding)?;
+}
+
+fun submit(
+    dst: &!Slice[f32], d: &[usize;10], data: &Slice[f32], ids: &Slice[f32], embedding: &Slice[f32]
+) -> void ! t.TensorErr {
+    args := [&Slice[f32]; 3] { data, ids, embedding };
+    status := tensor_rt.chain(args, dst, *d);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+}

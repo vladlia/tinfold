@@ -1,0 +1,451 @@
+// The requests and replies of a network thread's clients (docs/HTTP.md).
+import mem "std/mem"
+import net "std/net/loop"
+import process "std/process"
+import vec "std/vec"
+import chunked "std/http/chunked"
+import cs "std/http/conns"
+import input "std/http/input"
+import reply "std/http/reply"
+import request "std/http/request"
+import room "std/http/room"
+import router "std/http/router"
+import shares "std/http/shares"
+import ht "std/http/types"
+
+type Router = router.Router;
+
+// --- Events ---
+// Waits for events of the loop, unless there is something to do already.
+//
+// - **Errors:** `LoopErr` if the system can't wait.
+pub fun wait(h: &!cs.Http) -> void ! net.LoopErr {
+    if h.news_at < vec.len[cs.HttpEvent](&h.news) || vec.len[net.Conn](&h.again) > 0 || room.can_grant(h) {
+        return;
+    }
+    net.wait(&!h.loop)?;
+    now := net.now_ms(&h.loop);
+    if now > h.now_ms {
+        h.now_ms = now;
+    }
+}
+
+// Handles requests until there is an event for the program, and returns it. Returns `none`
+// when it is time to `wait` again.
+pub fun next(h: &!cs.Http, r: &Router) -> ?cs.HttpEvent {
+    for true {
+        if ev := take_news(h) {
+            return ev;
+        }
+        if conn := vec.pop[net.Conn](&!h.again) {
+            if cs.is_current(h, conn) && h.clients[conn.slot].phase == cs.Phase.Idle {
+                advance(h, r, conn, none);
+            }
+            continue;
+        }
+        if conn := room.next_in_line(h) {
+            serve_next(h, r, conn);
+            continue;
+        }
+        ev := net.next(&!h.loop) or {
+            return none;
+        };
+        handle_event(h, r, ev);
+    }
+    return none;
+}
+
+// A place is free for this client. Its time may be over, although the loop hasn't said so.
+fun serve_next(h: &!cs.Http, r: &Router, conn: net.Conn) {
+    // The program may have taken long since the last event.
+    h.now_ms = process.clock_ms();
+    if cs.is_overdue(h, conn) {
+        give_up(h, conn);
+        return;
+    }
+    room.grant_place(h, conn);
+    advance(h, r, conn, none);
+}
+
+fun take_news(h: &!cs.Http) -> ?cs.HttpEvent {
+    if h.news_at < vec.len[cs.HttpEvent](&h.news) {
+        ev := h.news[h.news_at];
+        h.news_at = h.news_at + 1;
+        return ev;
+    }
+    vec.clear[cs.HttpEvent](&!h.news);
+    h.news_at = 0;
+    return none;
+}
+
+fun handle_event(h: &!cs.Http, r: &Router, ev: net.Event) {
+    if ev is Opened(conn) {
+        if net.is_client(&h.loop, conn) {
+            cs.opened(h, conn);
+            return;
+        }
+    }
+    if conn := net.conn_of(ev) {
+        if cs.is_current(h, conn) {
+            handle_client(h, r, conn, ev);
+            return;
+        }
+    }
+    match ev {
+        net.Event.Crowded -> {
+            room.make_room(h);
+        }
+        net.Event.Stop -> {
+            cs.stop(h);
+            cs.report(h, cs.HttpEvent.Stop);
+        }
+        _ -> {
+            cs.report(h, cs.HttpEvent.Own(ev));
+        }
+    }
+}
+
+fun handle_client(h: &!cs.Http, r: &Router, conn: net.Conn, ev: net.Event) {
+    phase := h.clients[conn.slot].phase;
+    if ev is Closed(_c) {
+        cs.closed(h, conn);
+        return;
+    }
+    if ev is Expired(_e) {
+        if cs.is_overdue(h, conn) {
+            if phase == cs.Phase.Queued {
+                give_up(h, conn);
+            } else {
+                cs.abort(h, conn);
+            }
+        }
+        return;
+    }
+    if phase == cs.Phase.Closing {
+        // Nothing reads it now, and it may hold a password.
+        if ev is Received(got) {
+            net.wipe_received(&!h.loop, got);
+        }
+        return;
+    }
+    match ev {
+        net.Event.Received(got) -> {
+            receive(h, r, conn, got);
+            // The bytes were answered or copied, and may hold a password.
+            net.wipe_received(&!h.loop, got);
+        }
+        net.Event.Room(_c) -> {
+            if phase == cs.Phase.Replying {
+                go_on_replying(h, r, conn);
+            } else {
+                advance(h, r, conn, none);
+            }
+        }
+        net.Event.Ended(_c) -> {
+            h.clients[conn.slot].ended = true;
+            if phase is Waiting | Queued {
+                cs.abort(h, conn);
+            } else if phase != cs.Phase.Replying {
+                advance(h, r, conn, none);
+            }
+        }
+        _ -> {}
+    }
+}
+
+// --- Requests ---
+fun receive(h: &!cs.Http, r: &Router, conn: net.Conn, got: net.Received) {
+    c := h.clients[conn.slot];
+    h.clients[conn.slot].moved_ms = h.now_ms;
+    has_to_wait := c.phase is Replying | Waiting | Queued;
+    if input.size(&h.input, conn.slot) == 0 && !has_to_wait {
+        advance(h, r, conn, got);
+        return;
+    }
+    input.append(&!h.input, conn.slot, net.received(&h.loop, got));
+    if has_to_wait {
+        cs.sync_reading(h, conn);
+        return;
+    }
+    advance(h, r, conn, none);
+}
+
+fun make_turn(h: &cs.Http, slot: usize) -> request.Turn {
+    return request.Turn {
+        served = h.clients[slot].served,
+        can_start = room.can_start(h, slot),
+        owned = h.clients[slot].owning,
+        others = shares.Others {
+            clients = &h.clients,
+            places = &h.input,
+            asking = slot,
+        },
+    };
+}
+
+fun step_at(h: &!cs.Http, r: &Router, slot: usize, got: ?net.Received, at: usize) -> request.Step {
+    turn := make_turn(h, slot);
+    if piece := got {
+        data := net.received(&h.loop, piece);
+        return request.take_step(r, &h.limits, &!h.out, data[at..data.len], turn);
+    }
+    data := input.data(&h.input, slot);
+    return request.take_step(r, &h.limits, &!h.out, data[at..data.len], turn);
+}
+
+fun can_take_request(h: &cs.Http, conn: net.Conn, left: usize) -> bool {
+    c := h.clients[conn.slot];
+    if h.stopping || net.unsent(&h.loop, conn) > 0 || !(c.phase is Idle | Head | Body) {
+        return false;
+    }
+    if c.chunk.active {
+        return left > c.chunk.raw || c.ended;
+    }
+    return left > 0 && left >= c.need;
+}
+
+fun pump_chunked(h: &!cs.Http, r: &Router, conn: net.Conn) -> bool {
+    slot := conn.slot;
+    match chunked.pump(h, slot) {
+        chunked.PumpResult.NeedMore -> { return false; }
+        chunked.PumpResult.Failed(status) -> {
+            chunked.build_failure(h, slot, status);
+            send_reply(h, conn, false);
+            return false;
+        }
+        chunked.PumpResult.Ready(done) -> {
+            turn := make_turn(h, slot);
+            data := input.data(&h.input, slot);
+            step := request.take_chunked_ready(r, &h.limits, &!h.out, data[0..done.req_end], turn);
+            if step.kind == request.StepKind.Later {
+                input.compact_range(&!h.input, slot, done.req_end, done.wire_used);
+                wait_for_answer(h, conn, step);
+                return false;
+            }
+            input.drop_first(&!h.input, slot, done.wire_used);
+            send_reply(h, conn, step.kind == request.StepKind.Keep);
+            return step.kind == request.StepKind.Keep;
+        }
+    }
+}
+
+// Handles the requests that are complete, from the receive buffer or the client's own.
+fun advance(h: &!cs.Http, r: &Router, conn: net.Conn, got: ?net.Received) {
+    slot := conn.slot;
+    cur_got := got;
+    total := input.size(&h.input, slot);
+    if piece := cur_got {
+        total = piece.len;
+    }
+    at: usize = 0;
+    for can_take_request(h, conn, total - at) {
+        if h.clients[slot].chunk.active {
+            if !pump_chunked(h, r, conn) {
+                break;
+            }
+            total = input.size(&h.input, slot);
+            at = 0;
+            continue;
+        }
+        step := step_at(h, r, slot, cur_got, at);
+        if step.screened {
+            shares.set_owner(h, slot, step.owner, step.claims);
+        }
+        if step.kind == request.StepKind.NeedPlace {
+            wait_for_place(h, conn);
+            break;
+        }
+        if step.chunked {
+            if piece := cur_got {
+                data := net.received(&h.loop, piece);
+                input.append(&!h.input, slot, data[at..data.len]);
+                cur_got = none;
+            } else {
+                input.drop_first(&!h.input, slot, at);
+            }
+            chunked.begin(h, conn, step);
+            total = input.size(&h.input, slot);
+            at = 0;
+            continue;
+        }
+        if step.kind is NeedHead | NeedBody | NeedPermission {
+            ask_for_more(h, conn, step);
+            break;
+        }
+        h.clients[slot].need = 0;
+        if step.kind == request.StepKind.Later {
+            wait_for_answer(h, conn, step);
+            break;
+        }
+        at = ht.least(at + step.size, total);
+        send_reply(h, conn, step.kind == request.StepKind.Keep);
+    }
+    if h.clients[slot].phase == cs.Phase.Closing {
+        return;
+    }
+    if piece := cur_got {
+        if at < total {
+            data := net.received(&h.loop, piece);
+            input.append(&!h.input, slot, data[at..data.len]);
+        }
+    } else {
+        input.drop_first(&!h.input, slot, at);
+    }
+    settle(h, conn);
+}
+
+fun ask_for_more(h: &!cs.Http, conn: net.Conn, step: request.Step) {
+    h.clients[conn.slot].need = step.size;
+    if step.kind != request.StepKind.NeedHead {
+        input.take_place(&!h.input, conn.slot);
+        h.clients[conn.slot].started = true;
+    }
+    if step.kind == request.StepKind.NeedPermission {
+        net.send(&!h.loop, conn, b"HTTP/1.1 100 Continue\r\n\r\n") or (_e) {
+            return;
+        };
+    }
+}
+
+// Chooses the phase of a client after its complete requests were handled.
+fun settle(h: &!cs.Http, conn: net.Conn) {
+    c := h.clients[conn.slot];
+    if c.phase == cs.Phase.Queued && !room.leave_place(h, conn.slot) {
+        cs.finish(h, conn);
+        return;
+    }
+    cs.sync_reading(h, conn);
+    if c.phase is Replying | Waiting | Queued {
+        return;
+    }
+    if c.need == 0 && !c.chunk.active {
+        input.release_place(&!h.input, conn.slot);
+    }
+    if (c.ended || h.stopping) && net.unsent(&h.loop, conn) == 0 {
+        cs.finish(h, conn);
+    } else if c.need > 0 || c.chunk.active {
+        cs.enter(h, conn, cs.Phase.Body);
+    } else if input.size(&h.input, conn.slot) > 0 {
+        cs.enter(h, conn, cs.Phase.Head);
+    } else if h.crowded && c.served > 0 {
+        room.give_way(h, conn);
+    } else {
+        cs.enter(h, conn, cs.Phase.Idle);
+    }
+}
+
+// --- Replies ---
+// Sends the reply in `h.out`. What the client doesn't take now stays with it.
+pub fun send_reply(h: &!cs.Http, conn: net.Conn, keep: bool) {
+    slot := conn.slot;
+    // The handler may have taken long, which isn't the client's fault.
+    h.now_ms = process.clock_ms();
+    cs.release_owner(h, slot);
+    h.clients[slot].served = h.clients[slot].served + 1;
+    h.clients[slot].keep = keep;
+    h.clients[slot].since_ms = h.now_ms;
+    h.clients[slot].waited_ms = 0;
+    h.clients[slot].started = false;
+    net.send(&!h.loop, conn, &h.out.head) or (_e) {
+        cs.abort(h, conn);
+        return;
+    };
+    size := vec.len[u8](&h.out.body);
+    at := h.out.rest_at;
+    if at < size {
+        body: &Slice[u8] = &h.out.body;
+        count := net.send_some(&!h.loop, conn, body[at..size]) or (_e) {
+            cs.abort(h, conn);
+            return;
+        };
+        at = at + count;
+    }
+    if at < size {
+        input.take_place(&!h.input, slot);
+        keep_rest(h, slot);
+        h.clients[slot].sent = at;
+    }
+    reply.shrink(&!h.out);
+    if at < size || (keep && net.unsent(&h.loop, conn) > 0) {
+        cs.enter(h, conn, cs.Phase.Replying);
+    } else if !keep {
+        cs.finish(h, conn);
+    }
+}
+
+// Moves the body to its client, without copying it.
+fun keep_rest(h: &!cs.Http, slot: usize) {
+    cs.ensure_rest(h, slot);
+    rests := &!h.rests;
+    mine := mem.replace[VecBuffer[u8]](&!h.out.body, vec.new[u8]()<heap>);
+    _old := mem.replace[VecBuffer[u8]](&!rests[slot], mine);
+}
+
+fun go_on_replying(h: &!cs.Http, r: &Router, conn: net.Conn) {
+    slot := conn.slot;
+    if slot < vec.len[VecBuffer[u8]](&h.rests) {
+        rests := &h.rests;
+        rest: &Slice[u8] = &rests[slot];
+        at := h.clients[slot].sent;
+        if at < rest.len {
+            count := net.send_some(&!h.loop, conn, rest[at..rest.len]) or (_e) {
+                cs.abort(h, conn);
+                return;
+            };
+            at = at + count;
+            h.clients[slot].sent = at;
+            if at < rest.len {
+                cs.enter(h, conn, cs.Phase.Replying);
+                return;
+            }
+        }
+    }
+    cs.drop_rest(h, slot);
+    h.clients[slot].sent = 0;
+    if !h.clients[slot].keep {
+        cs.finish(h, conn);
+        return;
+    }
+    cs.enter(h, conn, cs.Phase.Idle);
+    advance(h, r, conn, none);
+}
+
+// --- Waiting ---
+fun wait_for_place(h: &!cs.Http, conn: net.Conn) {
+    h.clients[conn.slot].turn = h.next_turn;
+    h.next_turn = h.next_turn + 1;
+    cs.enter(h, conn, cs.Phase.Queued);
+    if h.clients[conn.slot].ended {
+        cs.abort(h, conn);
+    }
+    if h.queued == 1 {
+        // Before, nobody waited, so the others had more time.
+        room.hurry(h);
+    }
+}
+
+// No place became free in time.
+fun give_up(h: &!cs.Http, conn: net.Conn) {
+    reply.build_busy(&!h.out, input.data(&h.input, conn.slot));
+    send_reply(h, conn, false);
+}
+
+fun wait_for_answer(h: &!cs.Http, conn: net.Conn, step: request.Step) {
+    slot := conn.slot;
+    h.clients[slot].later_size = step.size;
+    h.clients[slot].later_body = step.body_at;
+    h.clients[slot].http10 = step.http10;
+    h.clients[slot].head_only = step.head_only;
+    h.clients[slot].keep = step.keep;
+    input.take_place(&!h.input, slot);
+    cs.enter(h, conn, cs.Phase.Waiting);
+    later := cs.LaterRequest {
+        ticket = cs.ticket_of(h, conn),
+        tag = step.tag,
+    };
+    cs.report(h, cs.HttpEvent.Later(later));
+    if h.clients[slot].ended {
+        // The client left before this request was read. The program hears that it's gone.
+        cs.abort(h, conn);
+    }
+}

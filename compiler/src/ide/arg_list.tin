@@ -1,0 +1,478 @@
+// Detect argument ranges at a caret or selection in statement or RHS position.
+import scan "ide/arg_tokens"
+import diag "diagnostics/diagnostic"
+import _ide "ide/index"
+import lookup "ide/lookup"
+import lexer "syntax/lexer"
+import _span "span"
+import _tables "tables"
+import _token "syntax/token"
+import vec "std/vec"
+
+pub const MAX_ARGS: usize = 8;
+
+pub type ArgList struct {
+    count: usize;
+    spans: [
+        Span;
+        8
+    ];
+    full_span: Span;
+    stmt_start: usize;
+    stmt_end: usize;
+    in_match_arm: bool;
+    can_probe: bool;
+    failed_import: ?Span;
+}
+
+fun full_span(tok: Token) -> Span {
+    return scan.full_span(tok);
+}
+
+fun has_newline(source: &Slice[u8], lo: usize, hi: usize) -> bool {
+    return scan.has_newline(source, lo, hi);
+}
+
+// Distinguishes block braces (`fun ... {`, `if ... {`, `for ... {`, `-> {`, `; {`)
+// from struct literals (`Foo { a, b }`) and struct patterns (`let Point { x, y } = p`).
+fun is_block_brace(idx: &IdeIndex, tokens: &Slice[Token], brace_idx: usize, caret: usize) -> bool {
+    brace_offset := full_span(tokens[brace_idx]).start;
+    ets: &Slice[ExprTypeEntry] = &idx.expr_types;
+    for i in 0..ets.len {
+        e := ets[i];
+        if e.file_id == 0 && (e.expr_flags & EXPR_IS_SYNTHETIC) == 0 {
+            if e.edit_span.start < brace_offset && e.edit_span.end >= caret {
+                return false;
+            }
+        }
+    }
+    if brace_idx == 0 {
+        return true;
+    }
+    prev := tokens[brace_idx - 1].kind;
+    if prev is RParen | KwElse | Arrow | LBrace | RBrace | Semi | KwOr {
+        return true;
+    }
+    // Scan back along the brace header at depth 0 for a block-introducing keyword.
+    d := scan.zero_delims();
+    i := brace_idx - 1;
+    for true {
+        k := tokens[i].kind;
+        step := scan.step_back(&!d, k);
+        if step is UnmatchedParenOrBracket | UnmatchedBrace {
+            return false;
+        }
+        if step == StepResult.None && scan.is_zero(d) {
+            if k is KwFun | KwIf | KwFor | KwWith | KwComptime | KwElse {
+                return true;
+            }
+            if k is KwLet | KwMatch | KwReturn | Semi || scan.is_assign_op(k) {
+                return false;
+            }
+        }
+        if i == 0 {
+            return false;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+fun find_stmt_start(source: &Slice[u8], tokens: &Slice[Token], before_op: usize) -> usize {
+    if before_op == 0 {
+        return full_span(tokens[0]).start;
+    }
+    d := scan.zero_delims();
+    i := before_op;
+    for true {
+        k := tokens[i].kind;
+        step := scan.step_back(&!d, k);
+        if step is UnmatchedParenOrBracket | UnmatchedBrace {
+            return full_span(tokens[i + 1]).start;
+        }
+        if step == StepResult.None && scan.is_zero(d) {
+            if k is Semi | Arrow {
+                return full_span(tokens[i + 1]).start;
+            }
+            if i + 1 <= before_op && has_newline(source, full_span(tokens[i]).end, full_span(tokens[i + 1]).start) {
+                return full_span(tokens[i + 1]).start;
+            }
+        }
+        if i == 0 {
+            return full_span(tokens[0]).start;
+        }
+        i = i - 1;
+    }
+    return full_span(tokens[0]).start;
+}
+
+fun split_args(tokens: &Slice[Token], lo: usize, hi: usize, min_args: usize) -> ?ArgList {
+    if lo > hi || hi >= tokens.len {
+        return none;
+    }
+    spans := [
+        Span {
+            start = 0,
+            end = 0,
+        };
+        8
+    ];
+    count: usize = 0;
+    seg_start := lo;
+    d := scan.zero_delims();
+    for i in lo..hi + 1 {
+        k := tokens[i].kind;
+        step := scan.step_fwd(&!d, k);
+        if step is UnmatchedParenOrBracket | UnmatchedBrace {
+            return none;
+        }
+        if step == StepResult.None && scan.is_zero(d) {
+            if k == TokenKind.Comma {
+                if i == seg_start || count >= MAX_ARGS {
+                    return none;
+                }
+                spans[count] = Span {
+                    start = full_span(tokens[seg_start]).start,
+                    end = full_span(tokens[i - 1]).end,
+                };
+                count = count + 1;
+                seg_start = i + 1;
+            } else if k is Semi | Arrow || scan.is_assign_op(k) || scan.is_decl_or_control(k) {
+                return none;
+            }
+        }
+    }
+    if !scan.is_zero(d) || seg_start > hi || count + 1 < min_args || count >= MAX_ARGS {
+        return none;
+    }
+    spans[count] = Span {
+        start = full_span(tokens[seg_start]).start,
+        end = full_span(tokens[hi]).end,
+    };
+    count = count + 1;
+    full := Span {
+        start = spans[0].start,
+        end = spans[count - 1].end,
+    };
+    return ArgList {
+        count,
+        spans,
+        full_span = full,
+        stmt_start = full.start,
+        stmt_end = full.end,
+        in_match_arm = false,
+        can_probe = true,
+        failed_import = none,
+    };
+}
+
+fun detect_selection(source: &Slice[u8], tokens: &Slice[Token], start: usize, end: usize, min_args: usize) -> ?ArgList {
+    sel := lookup.trim_selection(source, start, end)?;
+    lo: ?usize = none;
+    hi: ?usize = none;
+    for i in 0..tokens.len {
+        if tokens[i].kind == TokenKind.Eof {
+            break;
+        }
+        sp := full_span(tokens[i]);
+        if sp.end <= sel.start {
+            continue;
+        }
+        if sp.start >= sel.end {
+            break;
+        }
+        if lo is None {
+            lo = i;
+        }
+        hi = i;
+    }
+    first := lo?;
+    last := hi?;
+    if last + 1 < tokens.len && scan.is_assign_op(tokens[last + 1].kind) {
+        return none;
+    }
+    list := split_args(tokens, first, last, min_args)?;
+    if first > 0 {
+        prev := tokens[first - 1].kind;
+        if scan.is_assign_op(prev) {
+            list.stmt_start = if first >= 2 {
+                find_stmt_start(source, tokens, first - 2)
+            } else {
+                full_span(tokens[first - 1]).start
+            };
+        } else if prev == TokenKind.KwReturn {
+            list.stmt_start = full_span(tokens[first - 1]).start;
+        } else if prev == TokenKind.Arrow {
+            list.in_match_arm = true;
+        } else if !(prev is Semi | LBrace | RBrace) {
+            // Selection nested inside a call/tuple/array: probe statements would be invalid here.
+            list.can_probe = false;
+        }
+    }
+    if last + 1 < tokens.len && tokens[last + 1].kind == TokenKind.Semi {
+        list.stmt_end = full_span(tokens[last + 1]).end;
+    }
+    return list;
+}
+
+type BackScan struct {
+    list_lo: usize;
+    stmt_start: usize;
+    in_match_arm: bool;
+}
+
+// Verifies that an `=` token sits inside a block (not a struct literal `Pair { left = a, right }`).
+fun enclosing_is_block(idx: &IdeIndex, tokens: &Slice[Token], pos: usize, caret: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    d := scan.zero_delims();
+    i := pos - 1;
+    for true {
+        step := scan.step_back(&!d, tokens[i].kind);
+        if step == StepResult.UnmatchedParenOrBracket {
+            return false;
+        }
+        if step == StepResult.UnmatchedBrace {
+            return is_block_brace(idx, tokens, i, caret);
+        }
+        if i == 0 {
+            return true;
+        }
+        i = i - 1;
+    }
+    return true;
+}
+
+fun after_boundary(tokens: &Slice[Token], lo: usize, caret: usize, in_match_arm: bool) -> BackScan {
+    start := if lo < tokens.len {
+        full_span(tokens[lo]).start
+    } else {
+        caret
+    };
+    return BackScan {
+        list_lo = lo,
+        stmt_start = start,
+        in_match_arm,
+    };
+}
+
+type BackHit enum {
+    Continue;
+    Abort;
+    Found: BackScan;
+}
+
+fun back_at_zero(src: &Slice[u8], idx: &IdeIndex, toks: &Slice[Token], i: usize, anc: usize, caret: usize) -> BackHit {
+    k := toks[i].kind;
+    if k is Semi | Arrow {
+        return BackHit.Found(after_boundary(toks, i + 1, caret, k == TokenKind.Arrow));
+    }
+    if scan.is_assign_op(k) {
+        if k == TokenKind.Equal && !enclosing_is_block(idx, toks, i, caret) {
+            return BackHit.Abort;
+        }
+        st := if i > 0 {
+            find_stmt_start(src, toks, i - 1)
+        } else {
+            full_span(toks[i]).start
+        };
+        return BackHit.Found(
+            BackScan {
+                list_lo = i + 1,
+                stmt_start = st,
+                in_match_arm = false,
+            }
+        );
+    }
+    if k == TokenKind.KwReturn {
+        return BackHit.Found(
+            BackScan {
+                list_lo = i + 1,
+                stmt_start = full_span(toks[i]).start,
+                in_match_arm = false,
+            }
+        );
+    }
+    if scan.is_decl_or_control(k) {
+        return BackHit.Abort;
+    }
+    if i < anc && has_newline(src, full_span(toks[i]).end, full_span(toks[i + 1]).start) {
+        if !scan.is_continuation_op(k) && !scan.is_continuation_op(toks[i + 1].kind) {
+            return BackHit.Found(after_boundary(toks, i + 1, caret, false));
+        }
+    }
+    return BackHit.Continue;
+}
+
+fun scan_back(source: &Slice[u8], idx: &IdeIndex, tokens: &Slice[Token], anchor: usize, caret: usize) -> ?BackScan {
+    d := scan.zero_delims();
+    i := anchor;
+    // Caret at the leading edge of `(`, `[`, or `{` sits outside it, not inside an enclosing delimiter.
+    if caret == full_span(tokens[anchor]).start && (tokens[anchor].kind is LParen | LBracket | LBrace) {
+        if anchor == 0 {
+            return after_boundary(tokens, 0, caret, false);
+        }
+        i = anchor - 1;
+    }
+    for true {
+        step := scan.step_back(&!d, tokens[i].kind);
+        if step == StepResult.UnmatchedParenOrBracket {
+            return none;
+        }
+        if step == StepResult.UnmatchedBrace {
+            if !is_block_brace(idx, tokens, i, caret) {
+                return none;
+            }
+            return after_boundary(tokens, i + 1, caret, false);
+        }
+        if step == StepResult.None && scan.is_zero(d) {
+            match back_at_zero(source, idx, tokens, i, anchor, caret) {
+                BackHit.Found(bs) -> {
+                    return bs;
+                }
+                BackHit.Abort -> {
+                    return none;
+                }
+                BackHit.Continue -> {}
+            }
+        }
+        if i == 0 {
+            return after_boundary(tokens, 0, caret, false);
+        }
+        i = i - 1;
+    }
+    return none;
+}
+
+fun scan_forward(source: &Slice[u8], tokens: &Slice[Token], list_lo: usize, anchor: usize) -> ?(usize, usize) {
+    list_hi := anchor;
+    stmt_end := full_span(tokens[anchor]).end;
+    d := scan.zero_delims();
+    for j in list_lo..tokens.len {
+        k := tokens[j].kind;
+        if k == TokenKind.Eof {
+            break;
+        }
+        step := scan.step_fwd(&!d, k);
+        if step == StepResult.UnmatchedParenOrBracket {
+            return none;
+        }
+        if step == StepResult.UnmatchedBrace {
+            break;
+        }
+        if step == StepResult.None && scan.is_zero(d) {
+            if k == TokenKind.Semi {
+                stmt_end = full_span(tokens[j]).end;
+                break;
+            }
+            if scan.is_assign_op(k) || k == TokenKind.Arrow {
+                return none;
+            }
+            if j > list_lo && has_newline(source, full_span(tokens[j - 1]).end, full_span(tokens[j]).start) {
+                if !scan.is_continuation_op(tokens[j - 1].kind) && !scan.is_continuation_op(k) {
+                    break;
+                }
+            }
+        }
+        list_hi = j;
+        stmt_end = full_span(tokens[j]).end;
+    }
+    return (list_hi, stmt_end);
+}
+
+fun detect_caret(source: &Slice[u8], idx: &IdeIndex, tokens: &Slice[Token], start: usize, min_args: usize) -> ?ArgList {
+    anc := scan.anchor_token(source, tokens, start)?;
+    anchor := anc.0;
+    caret := anc.1;
+    back := scan_back(source, idx, tokens, anchor, caret)?;
+    if back.list_lo > anchor {
+        return none;
+    }
+    fwd := scan_forward(source, tokens, back.list_lo, anchor)?;
+    list := split_args(tokens, back.list_lo, fwd.0, min_args)?;
+    list.stmt_start = back.stmt_start;
+    list.stmt_end = fwd.1;
+    list.in_match_arm = back.in_match_arm;
+    return list;
+}
+
+fun import_span(tokens: &Slice[Token], at: usize) -> ?Span {
+    first := at - 1;
+    if first > 0 && tokens[first].kind == TokenKind.Ident {
+        first = first - 1;
+    }
+    if tokens[first].kind == TokenKind.KwImport {
+        return Span {
+            start = tokens[first].span.start,
+            end = full_span(tokens[at]).end,
+        };
+    }
+    return scan.legacy_import_span(tokens, at);
+}
+
+// Loading stops at a rejected import, before any local expressions get types.
+// Reuse the tokens already collected for this lookup to isolate that declaration.
+fun failed_import(idx: &IdeIndex, tokens: &Slice[Token]) -> ?Span {
+    diags: &Slice[IdeDiag] = &idx.diags;
+    for i in 0..diags.len {
+        if diags[i].file_id != 0 || !(diags[i].code is ImportNotListed | UnknownModule) {
+            continue;
+        }
+        path := diags[i].span;
+        for j in 1..tokens.len {
+            if tokens[j].span.start > path.start {
+                break;
+            }
+            tok := tokens[j];
+            if tok.kind == TokenKind.String && tok.span.start == path.start && tok.span.end == path.end {
+                return import_span(tokens, j);
+            }
+        }
+    }
+    return none;
+}
+
+fun detect_min(source: &Slice[u8], idx: &IdeIndex, start: usize, end: usize, min_args: usize, t: Tables) -> ?ArgList {
+    if min_args >= 2 && !scan.has_nearby_comma(source, start, end) {
+        return none;
+    }
+    tok_cap := source.len / 4;
+    if tok_cap < 64 {
+        tok_cap = 64;
+    }
+    with arena scratch(tok_cap * 24 + 4096) {
+        pending := diag.new_pending();
+        tokens := vec.with_cap[Token](tok_cap)<scratch> or (_err) {
+            return none;
+        };
+        lexer.lex(source, &!tokens, t, &!pending) or (_err) {
+            return none;
+        };
+        if tokens.len == 0 {
+            return none;
+        }
+        list := if start != end {
+            detect_selection(source, &tokens, start, end, min_args)?
+        } else {
+            detect_caret(source, idx, &tokens, start, min_args)?
+        };
+        if list.can_probe {
+            list.failed_import = failed_import(idx, &tokens);
+        }
+        return list;
+    }
+}
+
+pub fun detect(source: &Slice[u8], idx: &IdeIndex, start: usize, end: usize, t: Tables) -> ?ArgList {
+    return detect_min(source, idx, start, end, 2, t);
+}
+
+// Fallback for an incomplete single expression (e.g. `[x]`) in statement or RHS position.
+pub fun detect_single(source: &Slice[u8], idx: &IdeIndex, start: usize, end: usize, t: Tables) -> ?ArgList {
+    list := detect_min(source, idx, start, end, 1, t)?;
+    if list.count != 1 || !list.can_probe {
+        return none;
+    }
+    return list;
+}

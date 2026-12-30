@@ -1,0 +1,313 @@
+// Lock-free std/ring channel integration and cross-thread wakeups for std/net/loop.
+enable @internals
+
+import api "std/net/loop/api"
+import mem "std/mem"
+import ring "std/ring"
+import ty "std/net/loop/types"
+import vec "std/vec"
+
+// Wakes the loop whose wake descriptor is `token`.
+@internal
+pub fun wake_loop_fn(token: usize) {
+    @sys_loop_wake(token);
+}
+
+// What another thread's end of a channel needs to wake this loop.
+pub fun loop_wakeup(s: &LoopState) -> ring.Wakeup {
+    return ring.Wakeup {
+        sleeping = s.sleeping,
+        wakes = none,
+        wake = wake_loop_fn,
+        token = s.wake_fd,
+    };
+}
+
+// A slot for a sending end.
+pub fun make_sender_slot(tx: ring.RingSender) -> ChanSlot {
+    return ChanSlot {
+        tx,
+        rx = none,
+        gen = 1,
+        active = true,
+        is_sender = true,
+        closed_reported = false,
+        waiting = false,
+        wait_len = 0,
+    };
+}
+
+// A slot for a receiving end.
+pub fun make_receiver_slot(rx: ring.RingReceiver) -> ChanSlot {
+    return ChanSlot {
+        tx = none,
+        rx,
+        gen = 1,
+        active = true,
+        is_sender = false,
+        closed_reported = false,
+        waiting = false,
+        wait_len = 0,
+    };
+}
+
+// Puts a channel end into a free slot.
+//
+// - **Errors:** `Full` or `OutOfMemory`.
+pub fun alloc_chan_slot(chans: &!VecBuffer[ChanSlot], slot: ChanSlot) -> Chan ! LoopErr {
+    n := vec.len[ChanSlot](chans);
+    for i in 0..n {
+        if !(&chans[i]).active {
+            slot_ref := &!chans[i];
+            gen := slot_ref.gen;
+            ty.reuse_chan_slot(slot_ref, slot, gen);
+            return Chan {
+                slot = i,
+                gen = @cast(usize, gen),
+            };
+        }
+    }
+    if n < chans.cap {
+        vec.push[ChanSlot](chans, slot) or (_e) {
+            return LoopErr.OutOfMemory;
+        };
+        return Chan {
+            slot = n,
+            gen = 1,
+        };
+    }
+    return LoopErr.Full;
+}
+
+fun valid_chan(chans: &VecBuffer[ChanSlot], ch: Chan) -> bool {
+    if ch.slot >= vec.len[ChanSlot](chans) {
+        return false;
+    }
+    slot := &chans[ch.slot];
+    return slot.active && @cast(usize, slot.gen) == ch.gen;
+}
+
+// Room for a record of `len` bytes, or `none` if the channel is full. Then the slot waits for
+// room.
+//
+// - **Errors:** `Closed`, also for an old handle or a receiving end, or `TooLarge`.
+@internal
+pub fun chan_reserve(chans: &!VecBuffer[ChanSlot], ch: Chan, len: usize) -> ?&!Slice[u8] ! ring.RingErr {
+    if !valid_chan(chans, ch) {
+        return ring.RingErr.Closed;
+    }
+    slot := &!chans[ch.slot];
+    if !slot.is_sender {
+        return ring.RingErr.Closed;
+    }
+    if tx := @opt_borrow(&!slot.tx) {
+        opt := ring.reserve(tx, len)?;
+        if buf := opt {
+            slot.waiting = false;
+            slot.wait_len = 0;
+            return buf;
+        }
+        slot.waiting = true;
+        slot.wait_len = len;
+        return none;
+    }
+    return ring.RingErr.Closed;
+}
+
+// Sends the record that `chan_reserve` made room for.
+@internal
+pub fun chan_commit(chans: &!VecBuffer[ChanSlot], ch: Chan) {
+    if !valid_chan(chans, ch) {
+        return;
+    }
+    slot := &!chans[ch.slot];
+    if !slot.is_sender {
+        return;
+    }
+    if tx := @opt_borrow(&!slot.tx) {
+        ring.commit(tx);
+    }
+}
+
+// The next record, or `none`.
+@internal
+pub fun chan_receive(chans: &!VecBuffer[ChanSlot], ch: Chan) -> ?&Slice[u8] {
+    if !valid_chan(chans, ch) {
+        return none;
+    }
+    slot := &!chans[ch.slot];
+    if slot.is_sender {
+        return none;
+    }
+    if rx := @opt_borrow(&!slot.rx) {
+        return ring.receive(rx);
+    }
+    return none;
+}
+
+// Gives back the room of the record from `chan_receive`.
+@internal
+pub fun chan_release(chans: &!VecBuffer[ChanSlot], ch: Chan) {
+    if !valid_chan(chans, ch) {
+        return;
+    }
+    slot := &!chans[ch.slot];
+    if slot.is_sender {
+        return;
+    }
+    if rx := @opt_borrow(&!slot.rx) {
+        ring.release(rx);
+    }
+}
+
+// Whether the sending end is closed. Also `true` for an old handle.
+@internal
+pub fun chan_is_sender_closed(chans: &VecBuffer[ChanSlot], ch: Chan) -> bool {
+    if !valid_chan(chans, ch) {
+        return true;
+    }
+    slot := &chans[ch.slot];
+    if slot.is_sender {
+        return true;
+    }
+    if rx := @opt_borrow(&slot.rx) {
+        return ring.is_sender_closed(rx);
+    }
+    return true;
+}
+
+// Whether the receiving end is closed. Also `true` for an old handle.
+@internal
+pub fun chan_is_receiver_closed(chans: &VecBuffer[ChanSlot], ch: Chan) -> bool {
+    if !valid_chan(chans, ch) {
+        return true;
+    }
+    slot := &chans[ch.slot];
+    if !slot.is_sender {
+        return true;
+    }
+    if tx := @opt_borrow(&slot.tx) {
+        return ring.is_receiver_closed(tx);
+    }
+    return true;
+}
+
+// Closes a channel end and frees its slot.
+@internal
+pub fun close_chan(chans: &!VecBuffer[ChanSlot], ch: Chan) {
+    if !valid_chan(chans, ch) {
+        return;
+    }
+    slot := &!chans[ch.slot];
+    slot.active = false;
+    slot.waiting = false;
+    slot.wait_len = 0;
+    slot.closed_reported = true;
+    slot.gen = ty.next_gen(slot.gen);
+    if old_tx := mem.replace[?ring.RingSender](&!slot.tx, none) {
+        t := old_tx;
+        ring.close_sender(&!t);
+    }
+    if old_rx := mem.replace[?ring.RingReceiver](&!slot.rx, none) {
+        r := old_rx;
+        ring.close_receiver(&!r);
+    }
+}
+
+@internal
+fun slot_has_news(slot: &ChanSlot) -> bool {
+    if !slot.active {
+        return false;
+    }
+    if slot.is_sender {
+        if tx := @opt_borrow(&slot.tx) {
+            if slot.waiting && ring.can_reserve(tx, slot.wait_len) {
+                return true;
+            }
+            if !slot.closed_reported && ring.is_receiver_closed(tx) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if rx := @opt_borrow(&slot.rx) {
+        if ring.has_message(rx) {
+            return true;
+        }
+        if !slot.closed_reported && ring.is_sender_closed(rx) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether any channel has something to report.
+@internal
+pub fun has_chan_news(chans: &VecBuffer[ChanSlot]) -> bool {
+    n := vec.len[ChanSlot](chans);
+    for i in 0..n {
+        if slot_has_news(&chans[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Queues a `Message` for each channel that has news.
+@internal
+pub fun emit_chan_events(s: &!LoopState, chans: &!VecBuffer[ChanSlot]) {
+    n := vec.len[ChanSlot](chans);
+    for i in 0..n {
+        if !ty.has_event_room(s, 1) {
+            return;
+        }
+        slot := &!chans[i];
+        if !slot.active {
+            continue;
+        }
+        notify := false;
+        if slot.is_sender {
+            if tx := @opt_borrow(&slot.tx) {
+                if slot.waiting && ring.can_reserve(tx, slot.wait_len) {
+                    slot.waiting = false;
+                    slot.wait_len = 0;
+                    notify = true;
+                } else if !slot.closed_reported && ring.is_receiver_closed(tx) {
+                    slot.closed_reported = true;
+                    notify = true;
+                }
+            }
+        } else {
+            if rx := @opt_borrow(&slot.rx) {
+                if ring.has_message(rx) {
+                    notify = true;
+                } else if !slot.closed_reported && ring.is_sender_closed(rx) {
+                    slot.closed_reported = true;
+                    notify = true;
+                }
+            }
+        }
+        if notify {
+            _ok := ty.enqueue_event(
+                s,
+                api.Event.Message(
+                    Chan {
+                        slot = i,
+                        gen = @cast(usize, slot.gen),
+                    }
+                )
+            );
+        }
+    }
+}
+
+// Closes all channel ends.
+@internal
+pub fun drain_and_close_chans(chans: &!VecBuffer[ChanSlot]) {
+    for true {
+        item := vec.pop[ChanSlot](chans) or {
+            return;
+        };
+        ty.close_chan_slot(item);
+    }
+}

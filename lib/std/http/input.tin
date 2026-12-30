@@ -1,0 +1,299 @@
+// What the clients of a network thread have sent so far (docs/HTTP.md, section 5). Every
+// client has room for the head of a request. Only those with a place have room for a whole
+// one, so many clients cost little.
+enable @internals
+
+import by "std/bytes"
+import mem "std/mem"
+import num "std/num"
+import vec "std/vec"
+import ht "std/http/types"
+
+// The loop reads at most this much from one client per turn.
+const PIECE: usize = 16384;
+
+const NONE_PLACE: u32 = 4294967295;
+
+type Held struct {
+    have: usize;
+    place_raw: u32;
+}
+
+// The received bytes of all clients of a thread.
+pub type Input struct {
+    // The rooms of all clients, and then the places.
+    bytes: VecBuffer[u8];
+    room: usize;
+    place: usize;
+    // The start of the places.
+    places_at: usize;
+    held: VecBuffer[Held];
+    free: VecBuffer[u64];
+    free_count: usize;
+    max_places: usize;
+}
+
+// Whole pages for `size` bytes, a piece, and one more that was read before reading stopped.
+@internal
+pub fun pages_for(size: usize) -> ?usize {
+    whole := num.checked_add[usize](size, PIECE * 2)?;
+    return num.align_up[usize](whole, @sys_page_size());
+}
+
+type Sizes struct {
+    room: usize;
+    place: usize;
+    places_at: usize;
+    total: usize;
+}
+
+fun sizes(cfg: &ht.Limits, slots: usize) -> ?Sizes {
+    request := num.checked_add[usize](cfg.max_header_bytes, cfg.max_body_bytes)?;
+    room := pages_for(cfg.max_header_bytes)?;
+    place := pages_for(request)?;
+    places_at := num.checked_mul[usize](room, slots)?;
+    places := num.checked_mul[usize](place, cfg.requests)?;
+    return Sizes {
+        room,
+        place,
+        places_at,
+        total = num.checked_add[usize](places_at, places)?,
+    };
+}
+
+// Only pages that are used cost memory.
+pub fun open(cfg: &ht.Limits, slots: usize) -> Input ! AllocErr {
+    if cfg.requests >= @cast(usize, NONE_PLACE) {
+        return AllocErr.OutOfMemory;
+    }
+    s := sizes(cfg, slots) or {
+        return AllocErr.OutOfMemory;
+    };
+    // Map `bytes` before `held`; keep the tiny `free` bitmap on the heap so it does not claim a 4 KiB arena chunk.
+    bytes := vec.raw_bytes(s.total)?;
+    held := vec.with_cap[Held](slots)?;
+    words := (cfg.requests + 63) / 64;
+    free := vec.alloc[u64](words)<heap>?;
+    for w in 0..words {
+        rem := cfg.requests - w * 64;
+        if rem >= 64 {
+            free[w] = 18446744073709551615;
+        } else {
+            one: usize = 1;
+            free[w] = @cast(u64, (one << rem) - 1);
+        }
+    }
+    return Input {
+        bytes,
+        room = s.room,
+        place = s.place,
+        places_at = s.places_at,
+        held,
+        free,
+        free_count = cfg.requests,
+        max_places = cfg.requests,
+    };
+}
+
+// Prepares the records of the slots up to `slot`.
+@internal
+pub fun ensure(input: &!Input, slot: usize) {
+    nothing := Held {
+        have = 0,
+        place_raw = NONE_PLACE,
+    };
+    for vec.len[Held](&input.held) <= slot {
+        @buf_push_unchecked(&!input.held, nothing);
+    }
+}
+
+fun start_of(input: &Input, slot: usize) -> usize {
+    raw := input.held[slot].place_raw;
+    if raw != NONE_PLACE {
+        return input.places_at + @cast(usize, raw) * input.place;
+    }
+    return slot * input.room;
+}
+
+// How many bytes of the client are held.
+pub fun size(input: &Input, slot: usize) -> usize {
+    return input.held[slot].have;
+}
+
+// The bytes of the client that are held.
+pub fun data(input: &Input, slot: usize) -> &Slice[u8] {
+    start := start_of(input, slot);
+    bytes: &Slice[u8] = &input.bytes;
+    return bytes[start..(start + input.held[slot].have)];
+}
+
+// Mutable view of the bytes of the client that are held (for in-place chunk unpacking).
+pub fun data_mut(input: &!Input, slot: usize) -> &!Slice[u8] {
+    start := start_of(input, slot);
+    bytes: &!Slice[u8] = &!input.bytes;
+    return &!bytes[start..(start + input.held[slot].have)];
+}
+
+// Compacts `data[src..have]` down to `data[dst..]` (`dst <= src`), wipes freed bytes, and updates `have`.
+pub fun compact_range(input: &!Input, slot: usize, dst: usize, src: usize) {
+    if dst >= src {
+        return;
+    }
+    have := input.held[slot].have;
+    start := start_of(input, slot);
+    tail := have - src;
+    move_bytes(input, start + src, start + dst, tail);
+    new_have := dst + tail;
+    wipe(input, start + new_have, start + have);
+    give_back(input, start, new_have, have);
+    held := &!input.held;
+    held[slot].have = new_have;
+}
+
+// Whether another piece fits.
+pub fun has_room(input: &Input, slot: usize) -> bool {
+    held := input.held[slot];
+    size := input.room;
+    if held.place_raw != NONE_PLACE {
+        size = input.place;
+    }
+    return size - held.have >= PIECE;
+}
+
+// Adds a piece to the bytes of a client. The caller checks `has_room` before it reads more.
+pub fun append(input: &!Input, slot: usize, piece: &Slice[u8]) {
+    at := start_of(input, slot) + input.held[slot].have;
+    bytes: &!Slice[u8] = &!input.bytes;
+    by.copy[u8](&!bytes[at..(at + piece.len)], piece);
+    held := &!input.held;
+    held[slot].have = held[slot].have + piece.len;
+}
+
+// Gives whole pages from byte `from` to byte `to` after `start` back to the system.
+@internal
+fun give_back(input: &!Input, start: usize, from: usize, to: usize) {
+    unused := num.align_up[usize](from, @sys_page_size());
+    used := num.align_up[usize](to, @sys_page_size());
+    if unused < used {
+        bytes: &!Slice[u8] = &!input.bytes;
+        @sys_pages_discard(&!bytes[(start + unused)..(start + used)]);
+    }
+}
+
+// The new place may overlap the end of the old one.
+fun move_bytes(input: &!Input, from: usize, to: usize, count: usize) {
+    bytes: &!Slice[u8] = &!input.bytes;
+    for i in 0..count {
+        bytes[to + i] = bytes[from + i];
+    }
+}
+
+// Drops the first `count` bytes.
+pub fun drop_first(input: &!Input, slot: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    have := input.held[slot].have;
+    start := start_of(input, slot);
+    left := have - count;
+    move_bytes(input, start + count, start, left);
+    // What stays after the moved bytes may be a copy of a request, which may hold a password.
+    // Discarding pages doesn't promise zeros and leaves a part page as it is.
+    wipe(input, start + left, start + have);
+    give_back(input, start, left, have);
+    held := &!input.held;
+    held[slot].have = left;
+}
+
+// --- Places ---
+// Whether the client has room for a whole request.
+pub fun has_place(input: &Input, slot: usize) -> bool {
+    return input.held[slot].place_raw != NONE_PLACE;
+}
+
+// Whether another client can get a place.
+pub fun has_free_place(input: &Input) -> bool {
+    return input.free_count > 0;
+}
+
+fun claim_free_place(input: &!Input) -> ?usize {
+    flen := vec.len[u64](&input.free);
+    fb := &!input.free;
+    for w in 0..flen {
+        bits := fb[w];
+        if bits == 0 {
+            continue;
+        }
+        b := num.ctz(@cast(usize, bits));
+        idx := w * 64 + b;
+        if idx >= input.max_places {
+            return none;
+        }
+        one: usize = 1;
+        fb[w] = bits & (18446744073709551615 ^ @cast(u64, one << b));
+        input.free_count = input.free_count - 1;
+        return idx;
+    }
+    return none;
+}
+
+// Moves what a client has sent, after its place in `held` has changed.
+fun move_from(input: &!Input, old: usize, slot: usize) {
+    have := input.held[slot].have;
+    move_bytes(input, old, start_of(input, slot), have);
+    wipe(input, old, old + have);
+    give_back(input, old, 0, have);
+}
+
+fun wipe(input: &!Input, from: usize, to: usize) {
+    bytes: &!Slice[u8] = &!input.bytes;
+    mem.wipe(&!bytes[from..to]);
+}
+
+// Overwrites the client's bytes from `from` to `to`, such as a request's password.
+pub fun wipe_part(input: &!Input, slot: usize, from: usize, to: usize) {
+    start := start_of(input, slot);
+    wipe(input, start + from, start + to);
+}
+
+// Gives the client a place, unless it has one or none is free.
+pub fun take_place(input: &!Input, slot: usize) {
+    if has_place(input, slot) || input.free_count == 0 {
+        return;
+    }
+    place := claim_free_place(input) or {
+        return;
+    };
+    old := start_of(input, slot);
+    held := &!input.held;
+    held[slot].place_raw = @cast(u32, place);
+    move_from(input, old, slot);
+}
+
+// Takes the client's place back, unless it has sent more than fits without one.
+pub fun release_place(input: &!Input, slot: usize) {
+    raw := input.held[slot].place_raw;
+    if raw == NONE_PLACE {
+        return;
+    }
+    if input.held[slot].have + PIECE > input.room {
+        return;
+    }
+    place := @cast(usize, raw);
+    old := start_of(input, slot);
+    held := &!input.held;
+    held[slot].place_raw = NONE_PLACE;
+    move_from(input, old, slot);
+    w := place / 64;
+    b := place % 64;
+    one: usize = 1;
+    fb := &!input.free;
+    fb[w] = fb[w] | @cast(u64, one << b);
+    input.free_count = input.free_count + 1;
+}
+
+// Forgets everything that the client sent, and takes its place back.
+pub fun clear(input: &!Input, slot: usize) {
+    drop_first(input, slot, input.held[slot].have);
+    release_place(input, slot);
+}

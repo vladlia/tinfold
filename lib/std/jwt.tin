@@ -1,0 +1,489 @@
+// JSON Web Tokens (RFC 7515 / RFC 7519 / RFC 8725) for HS256, RS256, and ES256.
+// Enforces caller-pinned algorithms, bounded inputs, duplicate-key rejection on critical fields,
+// and signature verification before returning claims.
+import _drop "std/drop"
+import base64 "std/base64"
+import bytes "std/bytes"
+import digest "std/crypto/digest"
+import ecdsa "std/crypto/ecdsa"
+import hmac "std/crypto/hmac"
+import json "std/json"
+import num "std/num"
+import rsa "std/crypto/rsa"
+import vec "std/vec"
+
+const MAX_TOKEN: usize = 8192;
+
+const MAX_HEADER: usize = 512;
+
+const MAX_SIG_BYTES: usize = 515;
+
+pub type JwtErr error {
+    Malformed;
+    AlgorithmMismatch;
+    BadSignature;
+    Expired;
+    NotYetValid;
+    ClaimMismatch;
+    MissingClaim;
+    SignFailed;
+    OutOfMemory;
+}
+
+// Signing key — algorithm is determined solely by the variant chosen by the caller.
+pub type SignKey enum {
+    Hs256: &hmac.Key;
+    Rs256: &rsa.PrivateKey;
+    Es256: &ecdsa.PrivateKey;
+}
+
+// Verification key — algorithm (and P-256 curve for ES256) is pinned by the caller.
+pub type VerifyKey enum {
+    Hs256: &hmac.Key;
+    Rs256: &rsa.Key;
+    Es256: &ecdsa.Key;
+}
+
+// Explicit claim-validation policy (RFC 8725 §3.9).
+pub type VerifyPolicy struct {
+    issuer: ?&Slice[u8];
+    audience: ?&Slice[u8];
+    require_exp: bool;
+    require_sub: bool;
+    leeway_s: usize;
+}
+
+// Standard verified JWT claims. String slices borrow from the caller's `payload_out` buffer
+// (via the parsed JSON bytes stored there, or copied via `Claims` after verification).
+pub type Claims struct {
+    iss: ?&Slice[u8];
+    sub: ?&Slice[u8];
+    aud: ?&Slice[u8];
+    exp: ?usize;
+    nbf: ?usize;
+    iat: ?usize;
+}
+
+// Default policy requiring `exp` with 60 s clock leeway.
+pub fun default_policy() -> VerifyPolicy {
+    return VerifyPolicy {
+        issuer = none,
+        audience = none,
+        require_exp = true,
+        require_sub = false,
+        leeway_s = 60,
+    };
+}
+
+// Signs `claims_json` with `key` (and optional `kid` header) into `out` as `header.payload.signature`.
+pub fun sign(key: &SignKey, kid: ?&Slice[u8], claims_json: &Slice[u8], out: &!VecBuffer[u8]) -> void ! JwtErr {
+    alg := alg_name_sign(key);
+    // Build minimal JSON header into a small stack buffer.
+    hdr := [u8; _] { 0; MAX_HEADER };
+    hdr_len := build_header(&!hdr[..], alg, kid)?;
+
+    hdr_b64_len := base64.encoded_len(hdr_len, base64.Alphabet.Url);
+    pay_b64_len := base64.encoded_len(claims_json.len, base64.Alphabet.Url);
+    sig_raw_len := sig_len_for(key);
+    sig_b64_len := base64.encoded_len(sig_raw_len, base64.Alphabet.Url);
+    total := hdr_b64_len + 1 + pay_b64_len + 1 + sig_b64_len;
+    if total > MAX_TOKEN {
+        return JwtErr.Malformed;
+    }
+
+    start := vec.len[u8](out);
+    vec.reserve[u8](out, total) or (_e) {
+        return JwtErr.OutOfMemory;
+    };
+    vec.fill[u8](out, 0, total) or (_e) {
+        return JwtErr.OutOfMemory;
+    };
+    buf: &!Slice[u8] = &!out[start..start + total];
+    _h := base64.encode(&!buf[0..hdr_b64_len], hdr[..hdr_len], base64.Alphabet.Url);
+    buf[hdr_b64_len] = b'.';
+    pay_start := hdr_b64_len + 1;
+    _p := base64.encode(&!buf[pay_start..pay_start + pay_b64_len], claims_json, base64.Alphabet.Url);
+    signing_input_end := pay_start + pay_b64_len;
+    buf[signing_input_end] = b'.';
+
+    sig_raw := [u8; _] { 0; MAX_SIG_BYTES };
+    actual_sig_len := compute_sig(key, buf[..signing_input_end], &!sig_raw[..])?;
+    _s := base64.encode(&!buf[signing_input_end + 1..], sig_raw[..actual_sig_len], base64.Alphabet.Url);
+}
+
+// Untrusted lookup hint: decodes the header `kid` into `out` before signature verification.
+// Callers MUST NOT allow unknown `kid` values to trigger unbounded key refreshes.
+pub fun peek_kid(token: &Slice[u8], out: &!Slice[u8]) -> ?usize {
+    if token.len > MAX_TOKEN {
+        return none;
+    }
+    first := bytes.find_byte(token, b'.')?;
+    hdr_b64 := token[..first];
+    if base64.decoded_len(hdr_b64.len) > MAX_HEADER + 3 {
+        return none;
+    }
+    hdr := [u8; _] { 0; MAX_HEADER + 3 };
+    hdr_len := base64.decode(&!hdr[..], hdr_b64, base64.Alphabet.Url)?;
+    if hdr_len > MAX_HEADER {
+        return none;
+    }
+    with arena scratch {
+        doc := json.parse(hdr[..hdr_len]) or (_e) {
+            return none;
+        };
+        top := json.root(&doc);
+        if json.kind(&doc, top) != json.JsonKind.Object {
+            return none;
+        }
+        if has_duplicate_key(&doc, top, b"kid") {
+            return none;
+        }
+        kid := json.as_str(&doc, json.object_get(&doc, top, b"kid")?)?;
+        if kid.len == 0 || kid.len > out.len {
+            return none;
+        }
+        bytes.copy[u8](&!out[..kid.len], kid);
+        return kid.len;
+    }
+}
+
+// Verifies `token` against caller-pinned `key` and `policy` at `now` (Unix seconds).
+// Writes the verified raw payload JSON into `payload_out` (cleared on error).
+pub fun verify(
+    key: &VerifyKey,
+    token: &Slice[u8],
+    policy: &VerifyPolicy,
+    now: usize,
+    payload_out: &!VecBuffer[u8]
+) -> void ! JwtErr {
+    with arena scratch {
+        doc := json.new_doc();
+        verify_with_doc(key, token, policy, now, &!doc, payload_out)?;
+    }
+}
+
+// Steady-state zero-alloc verification reusing a caller-owned `json.JsonDoc` (via `json.parse_into`).
+pub fun verify_with_doc(
+    key: &VerifyKey,
+    token: &Slice[u8],
+    policy: &VerifyPolicy,
+    now: usize,
+    doc: &!json.JsonDoc,
+    payload_out: &!VecBuffer[u8]
+) -> void ! JwtErr {
+    vec.clear[u8](payload_out);
+    if token.len > MAX_TOKEN {
+        return JwtErr.Malformed;
+    }
+    first := bytes.find_byte(token, b'.') or {
+        return JwtErr.Malformed;
+    };
+    second_rel := bytes.find_byte(token[first + 1..], b'.') or {
+        return JwtErr.Malformed;
+    };
+    second := first + 1 + second_rel;
+    // Reject tokens with more than 3 dot-separated segments.
+    if _third := bytes.find_byte(token[second + 1..], b'.') {
+        return JwtErr.Malformed;
+    }
+
+    // 1. Validate header and pinned algorithm (reusing `doc`).
+    verify_header(key, token[..first], doc)?;
+
+    // 2. Verify signature BEFORE trusting or exposing any payload claims.
+    if !verify_sig(key, token[..second], token[second + 1..]) {
+        return JwtErr.BadSignature;
+    }
+
+    // 3. Decode payload into `payload_out`.
+    pay_b64 := token[first + 1..second];
+    need := base64.decoded_len(pay_b64.len);
+    vec.reserve[u8](payload_out, need) or (_e) {
+        return JwtErr.OutOfMemory;
+    };
+    vec.fill[u8](payload_out, 0, need) or (_e) {
+        return JwtErr.OutOfMemory;
+    };
+    pay_len := base64.decode(&!payload_out[..], pay_b64, base64.Alphabet.Url) or {
+        vec.clear[u8](payload_out);
+        return JwtErr.Malformed;
+    };
+    vec.truncate[u8](payload_out, pay_len);
+
+    // 4. Parse payload JSON into `doc` and validate claims against `policy`.
+    json.parse_into(payload_out[..], doc) or (err) {
+        vec.clear[u8](payload_out);
+        if err == JsonErr.AllocFailed {
+            return JwtErr.OutOfMemory;
+        }
+        return JwtErr.Malformed;
+    };
+    validate_claims(doc, policy, now) or (err) {
+        vec.clear[u8](payload_out);
+        return err;
+    };
+}
+
+fun alg_name_sign(key: &SignKey) -> &Slice[u8] {
+    match key {
+        SignKey.Hs256(_k) -> { return b"HS256"; }
+        SignKey.Rs256(_k) -> { return b"RS256"; }
+        SignKey.Es256(_k) -> { return b"ES256"; }
+    }
+}
+
+fun alg_name_verify(key: &VerifyKey) -> &Slice[u8] {
+    match key {
+        VerifyKey.Hs256(_k) -> { return b"HS256"; }
+        VerifyKey.Rs256(_k) -> { return b"RS256"; }
+        VerifyKey.Es256(_k) -> { return b"ES256"; }
+    }
+}
+
+fun sig_len_for(key: &SignKey) -> usize {
+    match key {
+        SignKey.Hs256(_k) -> { return hmac.TAG_LEN; }
+        SignKey.Rs256(k) -> { return rsa.signature_len(*k); }
+        SignKey.Es256(_k) -> { return 64; }
+    }
+}
+
+fun compute_sig(key: &SignKey, input: &Slice[u8], out: &!Slice[u8]) -> usize ! JwtErr {
+    match key {
+        SignKey.Hs256(k) -> {
+            tag := hmac.sign(*k, input);
+            bytes.copy[u8](&!out[..hmac.TAG_LEN], tag[..]);
+            return hmac.TAG_LEN;
+        }
+        SignKey.Rs256(k) -> {
+            n := rsa.sign_pkcs1(*k, digest.Hash.Sha256, input, out) or (_e) {
+                return JwtErr.SignFailed;
+            };
+            return n;
+        }
+        SignKey.Es256(k) -> {
+            sig := ecdsa.sign_p256_fixed(*k, input);
+            bytes.copy[u8](&!out[..64], sig[..]);
+            return 64;
+        }
+    }
+}
+
+fun verify_sig(key: &VerifyKey, input: &Slice[u8], sig_b64: &Slice[u8]) -> bool {
+    if base64.decoded_len(sig_b64.len) > MAX_SIG_BYTES {
+        return false;
+    }
+    sig_raw := [u8; _] { 0; MAX_SIG_BYTES };
+    sig_len := base64.decode(&!sig_raw[..], sig_b64, base64.Alphabet.Url) or {
+        return false;
+    };
+    sig := sig_raw[..sig_len];
+    match key {
+        VerifyKey.Hs256(k) -> {
+            return hmac.verify(*k, input, sig);
+        }
+        VerifyKey.Rs256(k) -> {
+            return rsa.verify_pkcs1(*k, digest.Hash.Sha256, input, sig);
+        }
+        VerifyKey.Es256(k) -> {
+            return ecdsa.verify_p256_fixed(*k, digest.Hash.Sha256, input, sig);
+        }
+    }
+}
+
+fun verify_header(key: &VerifyKey, hdr_b64: &Slice[u8], doc: &!json.JsonDoc) -> void ! JwtErr {
+    if base64.decoded_len(hdr_b64.len) > MAX_HEADER + 3 {
+        return JwtErr.Malformed;
+    }
+    hdr := [u8; _] { 0; MAX_HEADER + 3 };
+    hdr_len := base64.decode(&!hdr[..], hdr_b64, base64.Alphabet.Url) or {
+        return JwtErr.Malformed;
+    };
+    if hdr_len > MAX_HEADER {
+        return JwtErr.Malformed;
+    }
+    json.parse_into(hdr[..hdr_len], doc) or (err) {
+        if err == JsonErr.AllocFailed {
+            return JwtErr.OutOfMemory;
+        }
+        return JwtErr.Malformed;
+    };
+    top := json.root(doc);
+    if json.kind(doc, top) != json.JsonKind.Object {
+        return JwtErr.Malformed;
+    }
+    // RFC 7515 §4.1.11: reject unsupported critical extensions (`crit`).
+    if _crit := json.object_get(doc, top, b"crit") {
+        return JwtErr.Malformed;
+    }
+    if has_duplicate_key(doc, top, b"alg") || has_duplicate_key(doc, top, b"kid") {
+        return JwtErr.Malformed;
+    }
+    alg_val := json.object_get(doc, top, b"alg") or {
+        return JwtErr.Malformed;
+    };
+    alg := json.as_str(doc, alg_val) or {
+        return JwtErr.Malformed;
+    };
+    if !bytes.same[u8](alg, alg_name_verify(key)) {
+        return JwtErr.AlgorithmMismatch;
+    }
+}
+
+fun validate_claims(doc: &json.JsonDoc, policy: &VerifyPolicy, now: usize) -> void ! JwtErr {
+    top := json.root(doc);
+    if json.kind(doc, top) != json.JsonKind.Object {
+        return JwtErr.Malformed;
+    }
+    // Reject duplicate critical claims (`std/json` is last-value-wins).
+    critical := [&Slice[u8]; 6] { b"iss", b"sub", b"aud", b"exp", b"nbf", b"iat" };
+    for name in critical {
+        if has_duplicate_key(doc, top, name) {
+            return JwtErr.Malformed;
+        }
+    }
+    validate_identity_claims(doc, top, policy)?;
+    validate_time_claims(doc, top, policy, now)?;
+}
+
+fun validate_identity_claims(doc: &json.JsonDoc, top: json.JsonVal, policy: &VerifyPolicy) -> void ! JwtErr {
+    if want_iss := policy.issuer {
+        v := json.object_get(doc, top, b"iss") or {
+            return JwtErr.MissingClaim;
+        };
+        got := json.as_str(doc, v) or {
+            return JwtErr.Malformed;
+        };
+        if !bytes.same[u8](got, want_iss) {
+            return JwtErr.ClaimMismatch;
+        }
+    }
+    if want_aud := policy.audience {
+        v := json.object_get(doc, top, b"aud") or {
+            return JwtErr.MissingClaim;
+        };
+        if !match_aud(doc, v, want_aud) {
+            return JwtErr.ClaimMismatch;
+        }
+    }
+    if policy.require_sub {
+        v := json.object_get(doc, top, b"sub") or {
+            return JwtErr.MissingClaim;
+        };
+        got := json.as_str(doc, v) or {
+            return JwtErr.Malformed;
+        };
+        if got.len == 0 {
+            return JwtErr.MissingClaim;
+        }
+    }
+}
+
+fun validate_time_claims(doc: &json.JsonDoc, top: json.JsonVal, policy: &VerifyPolicy, now: usize) -> void ! JwtErr {
+    if v := json.object_get(doc, top, b"exp") {
+        exp := read_timestamp(doc, v)?;
+        limit := num.checked_add[usize](exp, policy.leeway_s) or {
+            return JwtErr.Malformed;
+        };
+        if now >= limit {
+            return JwtErr.Expired;
+        }
+    } else if policy.require_exp {
+        return JwtErr.MissingClaim;
+    }
+    if v := json.object_get(doc, top, b"nbf") {
+        nbf := read_timestamp(doc, v)?;
+        max_now := num.checked_add[usize](now, policy.leeway_s) or {
+            return JwtErr.Malformed;
+        };
+        if nbf > max_now {
+            return JwtErr.NotYetValid;
+        }
+    }
+    if v := json.object_get(doc, top, b"iat") {
+        iat := read_timestamp(doc, v)?;
+        max_now := num.checked_add[usize](now, policy.leeway_s) or {
+            return JwtErr.Malformed;
+        };
+        if iat > max_now {
+            return JwtErr.NotYetValid;
+        }
+    }
+}
+
+fun match_aud(doc: &json.JsonDoc, v: json.JsonVal, want: &Slice[u8]) -> bool {
+    if s := json.as_str(doc, v) {
+        return bytes.same[u8](s, want);
+    }
+    if json.kind(doc, v) == json.JsonKind.Array {
+        n := json.array_len(doc, v);
+        for i in 0..n {
+            elem := json.array_get(doc, v, i) or {
+                continue;
+            };
+            if s := json.as_str(doc, elem) {
+                if bytes.same[u8](s, want) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fun read_timestamp(doc: &json.JsonDoc, v: json.JsonVal) -> usize ! JwtErr {
+    raw := json.as_i64(doc, v) or {
+        return JwtErr.Malformed;
+    };
+    if raw < 0 {
+        return JwtErr.Malformed;
+    }
+    return @cast(usize, raw);
+}
+
+fun has_duplicate_key(doc: &json.JsonDoc, obj: json.JsonVal, name: &Slice[u8]) -> bool {
+    count: usize = 0;
+    n := json.object_len(doc, obj);
+    for i in 0..n {
+        k := json.object_key(doc, obj, i) or {
+            continue;
+        };
+        if bytes.same[u8](k, name) {
+            count = count + 1;
+            if count > 1 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Writes `{"alg":"<alg>","typ":"JWT"}` (with optional `"kid"`), rejecting unsafe bytes in `kid`.
+fun build_header(out: &!Slice[u8], alg: &Slice[u8], kid: ?&Slice[u8]) -> usize ! JwtErr {
+    prefix := b"{\"alg\":\"";
+    mid := b"\",\"typ\":\"JWT\"";
+    pos: usize = 0;
+    pos = append_slice(out, pos, prefix)?;
+    pos = append_slice(out, pos, alg)?;
+    pos = append_slice(out, pos, mid)?;
+    if k := kid {
+        for b in k {
+            if b < 0x20 || b == b'"' || b == b'\\' || b >= 0x7f {
+                return JwtErr.Malformed;
+            }
+        }
+        pos = append_slice(out, pos, b",\"kid\":\"")?;
+        pos = append_slice(out, pos, k)?;
+        pos = append_slice(out, pos, b"\"")?;
+    }
+    pos = append_slice(out, pos, b"}")?;
+    return pos;
+}
+
+fun append_slice(out: &!Slice[u8], pos: usize, s: &Slice[u8]) -> usize ! JwtErr {
+    if s.len > out.len - pos {
+        return JwtErr.Malformed;
+    }
+    bytes.copy[u8](&!out[pos..pos + s.len], s);
+    return pos + s.len;
+}

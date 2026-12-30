@@ -1,0 +1,237 @@
+// Modules that the caller gives as `name=file`, so that a program can import a
+// file it doesn't know in advance.
+import bytes "std/bytes"
+import fs "std/fs"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import rootpaths "driver/paths"
+import importrules "driver/import_rules"
+import manifest "driver/manifest"
+import _module_model "driver/module_model"
+
+// What the caller adds to the files a program can import, and the limits on
+// what its modules import. `roots` are argument indices. `modules`, `rules`
+// and `libs` index `text`. A file in `overlay` has the contents given there,
+// and a module's file can be there alone.
+pub type ImportOptions struct {
+    roots: &Slice[usize];
+    modules: &Slice[NamedModule];
+    rules: &Slice[ImportRule];
+    libs: &Slice[LibOverride];
+    text: &Slice[u8];
+    overlay: ?&SourceOverlay;
+    // What messages call the main file, instead of its path.
+    entry_name: ?&Slice[u8];
+    // Messages show only places in `modules` and the library: the rest of the
+    // program isn't the business of who reads them.
+    hides_program: bool;
+}
+
+// The lists that `ImportOptions` refers to, while they are filled.
+pub type ImportLists struct {
+    roots: VecBuffer[usize];
+    modules: VecBuffer[NamedModule];
+    rules: VecBuffer[ImportRule];
+    libs: VecBuffer[LibOverride];
+}
+
+impl Drop for ImportLists {
+    fun drop(self: Self) {
+        let ImportLists{roots, modules, rules, libs} = self;
+        Drop.drop(libs);
+        Drop.drop(rules);
+        Drop.drop(modules);
+        Drop.drop(roots);
+    }
+}
+
+pub fun new_lists() -> ImportLists {
+    return ImportLists {
+        roots = vec.new[usize](),
+        modules = vec.new[NamedModule](),
+        rules = vec.new[ImportRule](),
+        libs = vec.new[LibOverride](),
+    };
+}
+
+pub fun options(roots: &Slice[usize], modules: &Slice[NamedModule], rules: &Slice[ImportRule], text: &Slice[u8]) -> ImportOptions {
+    return ImportOptions {
+        roots,
+        modules,
+        rules,
+        libs = [],
+        text,
+        overlay = none,
+        entry_name = none,
+        hides_program = false,
+    };
+}
+
+pub fun options_with_libs(
+    roots: &Slice[usize],
+    modules: &Slice[NamedModule],
+    rules: &Slice[ImportRule],
+    libs: &Slice[LibOverride],
+    text: &Slice[u8]
+) -> ImportOptions {
+    return ImportOptions {
+        roots,
+        modules,
+        rules,
+        libs,
+        text,
+        overlay = none,
+        entry_name = none,
+        hides_program = false,
+    };
+}
+
+pub fun rules(given: ImportOptions) -> ImportRules {
+    return ImportRules {
+        items = given.rules,
+        text = given.text,
+    };
+}
+
+// Records `name=file`. `select` checks it, as it checks a library caller's.
+pub fun add(given: &Slice[u8], modules: &!VecBuffer[NamedModule], text: &!VecBuffer[u8]) -> void ! AllocErr {
+    split: usize = 0;
+    for split < given.len && given[split] != b'=' {
+        split = split + 1;
+    }
+    start := text.len;
+    vec.extend[u8](text, given)?;
+    path := start + split;
+    if split < given.len {
+        path = path + 1;
+    }
+    vec.push[NamedModule](
+        modules,
+        NamedModule {
+            name = diag.range(start, start + split),
+            path = diag.range(path, text.len),
+        }
+    )?;
+}
+
+// Fails with `code` about `text`, followed by `=` and `rest` when there is one.
+fun reject(code: DiagCode, text: &Slice[u8], rest: &Slice[u8], arena: &!VecBuffer[u8], pending: &!Pending) -> Fail {
+    d := diag.bare(code);
+    start := arena.len;
+    vec.extend[u8](arena, text) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if rest.len > 0 {
+        vec.extend[u8](arena, b"=") or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        vec.extend[u8](arena, rest) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    d.t = diag.range(start, arena.len);
+    return diag.fail(pending, d);
+}
+
+fun is_file(path: &Slice[u8], canonical: &!VecBuffer[u8]) -> bool {
+    inside := vec.new[u8]();
+    rootpaths.join(path, b".", b"", &!inside) or (_err) {
+        return false;
+    };
+    return fs.canonical_path(path, canonical) && !fs.exists(&inside);
+}
+
+fun copy(path: &Slice[u8], out: &!VecBuffer[u8]) -> void ! AllocErr {
+    vec.clear[u8](out);
+    vec.extend[u8](out, path)?;
+}
+
+// Whether the entry file, the library or a module in `chosen` has this name.
+fun is_taken(
+    name: &Slice[u8],
+    file: &Slice[u8],
+    entry: &Slice[u8],
+    chosen: &Slice[NamedModule],
+    text: &Slice[u8],
+    t: Tables
+) -> bool {
+    if rootpaths.is_library_prefix(name, t) || bytes.starts_with[u8](name, t.names.lib_prefix) {
+        return true;
+    }
+    for i in 0..chosen.len {
+        other := chosen[i].name;
+        if bytes.same[u8](text[other.start..other.end], file) {
+            return true;
+        }
+    }
+    return bytes.same[u8](file, entry);
+}
+
+// Checks what `given` adds. Import roots go to `roots`. Modules go to `chosen`
+// with the logical file name and the canonical path of each. Both are ranges of
+// `text`. `entry` is the logical file name of the program itself. The rules can
+// only be about `entry` and the modules.
+pub fun select(
+    given: ImportOptions,
+    entry: &Slice[u8],
+    t: Tables,
+    text: &!VecBuffer[u8],
+    roots: &!VecBuffer[Span],
+    chosen: &!VecBuffer[NamedModule],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    rootpaths.select_extra(given.roots, text, roots, arena, pending)?;
+    canonical := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    file := vec.new[u8]();
+    for i in 0..given.modules.len {
+        item := given.modules[i];
+        name := given.text[item.name.start..item.name.end];
+        path := given.text[item.path.start..item.path.end];
+        if path.len == 0 || !importrules.is_name(name, t) {
+            return reject(DiagCode.InvalidModule, name, path, arena, pending);
+        }
+        file = vec.new[u8]();
+        vec.extend[u8](&!file, name) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        vec.extend[u8](&!file, t.names.source_ext) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        if is_taken(name, &file, entry, &chosen, &text, t) {
+            return reject(DiagCode.ModuleNameTaken, name, b"", arena, pending);
+        }
+        if rootpaths.overlay_has(given.overlay, path) {
+            copy(path, &!canonical) or (_err) {
+                return diag.fail(pending, diag.bare(DiagCode.Internal));
+            };
+        } else if !is_file(path, &!canonical) {
+            return reject(DiagCode.ReadSource, path, b"", arena, pending);
+        }
+        keep(&file, &canonical, text, chosen) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    return importrules.validate(rules(given), entry, &chosen, &text, t, arena, pending);
+}
+
+fun keep(file: &Slice[u8], path: &Slice[u8], text: &!VecBuffer[u8], out: &!VecBuffer[NamedModule]) -> void ! AllocErr {
+    start := text.len;
+    vec.extend[u8](text, file)?;
+    middle := text.len;
+    vec.extend[u8](text, path)?;
+    vec.push[NamedModule](
+        out,
+        NamedModule {
+            name = diag.range(start, middle),
+            path = diag.range(middle, text.len),
+        }
+    )?;
+}
+
+// What messages call the main file.
+pub fun entry_name(imports: ImportOptions, path: &Slice[u8]) -> &Slice[u8] {
+    return imports.entry_name or path;
+}

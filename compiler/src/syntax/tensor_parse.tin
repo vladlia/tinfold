@@ -1,0 +1,429 @@
+import cur "syntax/cursor"
+import diag "diagnostics/diagnostic"
+import names "tables/tensor"
+import bytes "std/bytes"
+import num "std/num"
+
+pub type TensorAccess struct {
+    name: Span;
+    first: usize;
+    second: usize;
+    position: usize;
+    local: usize;
+}
+
+pub type TensorHeader struct {
+    dest: Span;
+    axes: [
+        Span;
+        3
+    ];
+    rank: usize;
+    scope: Span;
+    body: usize;
+    end: usize;
+    red: usize;
+    close: usize;
+    comma: usize;
+    lanes: usize;
+    rows: usize;
+    cols: usize;
+    depth: usize;
+    pack_a: Span;
+    pack_b: Span;
+    scratch: Span;
+}
+
+pub fun same(p: &Parser, a: Span, b: Span) -> bool {
+    return bytes.same[u8](p.source[a.start..a.end], p.source[b.start..b.end]);
+}
+
+pub fun word(p: &!Parser, i: usize, text: &Slice[u8]) -> bool {
+    return i < p.tokens.len && p.tokens[i].kind == TokenKind.Ident && cur.is_name(p, p.tokens[i], text);
+}
+
+pub fun kind(p: &Parser, i: usize) -> TokenKind {
+    if i >= p.tokens.len {
+        return TokenKind.Eof;
+    }
+    return p.tokens[i].kind;
+}
+
+pub fun starts(p: &!Parser) -> bool {
+    i := p.pos;
+    if !word(p, i, names.keyword()) {
+        return false;
+    }
+    if word(p, i + 1, names.reduction()) && kind(p, i + 2) == TokenKind.LBrace {
+        return true;
+    }
+    write := kind(p, i + 1) == TokenKind.Ident;
+    i = i + 1;
+    if write {
+        i = i + 1;
+    }
+    if kind(p, i) != TokenKind.LBracket || kind(p, i + 1) != TokenKind.Ident {
+        return false;
+    }
+    i = i + 2;
+    if kind(p, i) == TokenKind.Comma && kind(p, i + 1) == TokenKind.Ident {
+        i = i + 2;
+    }
+    if kind(p, i) != TokenKind.RBracket {
+        return false;
+    }
+    scoped := kind(p, i + 2) == TokenKind.Ident && kind(p, i + 3) == TokenKind.Greater;
+    if !write && kind(p, i + 1) == TokenKind.Less && scoped {
+        return kind(p, i + 4) == TokenKind.LBrace;
+    }
+    return kind(p, i + 1) == TokenKind.LBrace && (write || !condition(p));
+}
+
+// A call or index already closed to the left is part of the condition.
+// An unmatched opening delimiter starts a nested expression instead.
+fun condition(p: &Parser) -> bool {
+    scan := p.pos;
+    depth: usize = 0;
+    for scan > 0 {
+        scan = scan - 1;
+        tag := kind(p, scan);
+        if tag is RParen | RBracket {
+            depth = depth + 1;
+        } else if tag is LParen | LBracket {
+            if depth == 0 {
+                return false;
+            }
+            depth = depth - 1;
+        } else if depth == 0 {
+            if tag is KwIf | KwFor | KwMatch {
+                return true;
+            }
+            if tag is LBrace | RBrace | Semi | ColonEqual | Equal {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+fun axis(p: &!Parser, h: &TensorHeader) -> usize ! Fail {
+    tok := cur.peek(p);
+    if tok.kind != TokenKind.Ident {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorBody, tok.span));
+    }
+    _id := cur.advance(p);
+    for i in 0..3 {
+        if same(p, h.axes[i], tok.span) {
+            return i;
+        }
+    }
+    return diag.fail(p.pending, diag.at(DiagCode.TensorUnbound, tok.span));
+}
+
+fun input(p: &!Parser, h: &TensorHeader, pos: usize) -> TensorAccess ! Fail {
+    _left := cur.advance(p);
+    x := axis(p, h)?;
+    y: usize = 3;
+    if cur.peek(p).kind == TokenKind.Comma {
+        _comma := cur.advance(p);
+        y = axis(p, h)?;
+    }
+    if cur.peek(p).kind == TokenKind.Comma {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorRank, cur.peek(p).span));
+    }
+    if cur.peek(p).kind != TokenKind.RBracket {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorBody, cur.peek(p).span));
+    }
+    _end := cur.advance(p);
+    return TensorAccess {
+        name = p.tokens[pos].span,
+        first = x,
+        second = y,
+        position = pos,
+        local = 0,
+    };
+}
+
+fun open_reduction(p: &!Parser, h: &!TensorHeader, pos: usize) -> void ! Fail {
+    if h.red != 0 || !(
+        word(p, pos, names.dot()) || word(p, pos, names.sum()) || word(p, pos, names.maximum()) || word(
+            p,
+            pos,
+            names.minimum()
+        )
+    ) {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorBody, p.tokens[pos].span));
+    }
+    h.red = pos;
+    _lp := cur.advance_as(p, FormatRole.SuffixOpen);
+    id := cur.expect(p, TokenKind.Ident)?;
+    if same(p, id.span, h.axes[0]) || same(p, id.span, h.axes[1]) {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorDuplicate, id.span));
+    }
+    axes := h.axes;
+    axes[2] = id.span;
+    h.axes = axes;
+    _rp := cur.advance(p);
+    _brace := cur.advance(p);
+}
+
+fun operand(p: &!Parser, h: &!TensorHeader, args: &!VecBuffer[TensorAccess], pos: usize) -> bool ! Fail {
+    tok := p.tokens[pos];
+    if cur.peek(p).kind == TokenKind.LBracket {
+        a := input(p, h, pos)?;
+        cur.push_item[TensorAccess](p, args, a);
+    } else if cur.peek(p).kind == TokenKind.LParen {
+        if kind(p, pos + 3) == TokenKind.RParen && kind(p, pos + 4) == TokenKind.LBrace {
+            open_reduction(p, h, pos)?;
+            return true;
+        } else if !(
+            word(p, pos, names.maximum()) || word(p, pos, names.minimum()) || word(p, pos, names.fma()) || word(
+                p,
+                pos,
+                names.sqrt()
+            )
+        ) {
+            return diag.fail(p.pending, diag.at(DiagCode.TensorBody, tok.span));
+        }
+    } else {
+        cur.push_item[TensorAccess](
+            p,
+            args,
+            TensorAccess {
+                name = tok.span,
+                first = 3,
+                second = 3,
+                position = pos,
+                local = 0,
+            }
+        );
+    }
+    return false;
+}
+
+fun separator(p: &!Parser, h: &!TensorHeader, pos: usize, top: bool) -> void ! Fail {
+    if h.red != 0 && h.close == 0 && top {
+        if h.comma != 0 {
+            return diag.fail(p.pending, diag.at(DiagCode.TensorBody, p.tokens[pos].span));
+        }
+        h.comma = pos;
+    }
+}
+
+fun close_brace(p: &!Parser, h: &!TensorHeader, tok: Token, pos: usize, depth: usize, inner: usize) -> bool ! Fail {
+    if h.red == 0 || h.close != 0 {
+        h.end = pos;
+        if depth != 0 || pos == h.body || (h.rank == 0 && h.red == 0) {
+            return diag.fail(p.pending, diag.at(DiagCode.TensorBody, tok.span));
+        }
+        return true;
+    }
+    h.close = pos;
+    if depth != inner || word(p, h.red, names.dot()) != (h.comma != 0) {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorBody, tok.span));
+    }
+    return false;
+}
+
+fun body(p: &!Parser, h: &!TensorHeader, args: &!VecBuffer[TensorAccess]) -> void ! Fail {
+    depth: usize = 0;
+    inner: usize = 0;
+    for cur.peek(p).kind != TokenKind.Eof {
+        pos := p.pos;
+        tok := cur.advance(p);
+        match tok.kind {
+            RBrace -> {
+                if close_brace(p, h, tok, pos, depth, inner)? {
+                    return;
+                }
+            }
+            Ident -> {
+                if operand(p, h, args, pos)? {
+                    inner = depth;
+                }
+            }
+            LParen -> {
+                cur.mark_format(p, pos, FormatRole.SuffixOpen);
+                depth = depth + 1;
+            }
+            RParen -> {
+                if depth == 0 {
+                    return diag.fail(p.pending, diag.at(DiagCode.TensorBody, tok.span));
+                }
+                depth = depth - 1;
+            }
+            Comma -> {
+                separator(p, h, pos, depth == inner)?;
+            }
+            Float | Plus | Minus | Star | Slash -> {}
+            _ -> {
+                return diag.fail(p.pending, diag.at(DiagCode.TensorBody, tok.span));
+            }
+        }
+    }
+    return diag.fail(p.pending, diag.at(DiagCode.TensorBody, cur.peek(p).span));
+}
+
+fun size(p: &!Parser) -> usize ! Fail {
+    t := cur.advance(p);
+    x := num.parse_uint[usize](p.source[t.span.start..t.span.end], 10) or {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorSchedule, t.span));
+    };
+    if x == 0 {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorSchedule, t.span));
+    }
+    return x;
+}
+
+fun packing(p: &!Parser, h: &!TensorHeader, site: Span) -> void ! Fail {
+    operand_name := cur.expect(p, TokenKind.Ident)?;
+    _rp := cur.expect(p, TokenKind.RParen)?;
+    if cur.peek(p).kind != TokenKind.Less || h.pack_b.end != 0 {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorSchedule, site));
+    }
+    _lt := cur.advance_as(p, FormatRole.AngleOpen);
+    scope := cur.expect(p, TokenKind.Ident)?;
+    _gt := cur.expect_as(p, TokenKind.Greater, FormatRole.AngleClose)?;
+    if h.pack_a.end == 0 {
+        h.pack_a = operand_name.span;
+        h.scratch = scope.span;
+    } else {
+        if !same(p, h.scratch, scope.span) || same(p, h.pack_a, operand_name.span) {
+            return diag.fail(p.pending, diag.at(DiagCode.TensorSchedule, site));
+        }
+        h.pack_b = operand_name.span;
+    }
+}
+
+fun tile(p: &!Parser, h: &!TensorHeader) -> void ! Fail {
+    h.rows = size(p)?;
+    _c := cur.expect(p, TokenKind.Comma)?;
+    h.cols = size(p)?;
+    if cur.peek(p).kind == TokenKind.Comma && h.red != 0 {
+        _third := cur.advance(p);
+        h.depth = size(p)?;
+    }
+}
+
+fun schedule(p: &!Parser, h: &!TensorHeader) -> void ! Fail {
+    if cur.peek(p).kind != TokenKind.KwWith {
+        return;
+    }
+    _with := cur.advance(p);
+    seen := false;
+    for true {
+        hint := cur.advance(p);
+        _lp := cur.expect_as(p, TokenKind.LParen, FormatRole.SuffixOpen)?;
+        if cur.is_name(p, hint, names.lanes()) && !seen {
+            seen = true;
+            if word(p, p.pos, names.automatic()) {
+                _auto := cur.advance(p);
+            } else {
+                h.lanes = size(p)?;
+            }
+        } else if cur.is_name(p, hint, names.tile()) && h.rank == 2 && h.rows == 0 {
+            tile(p, h)?;
+        } else if cur.is_name(p, hint, names.pack()) {
+            packing(p, h, hint.span)?;
+            if cur.peek(p).kind != TokenKind.Comma {
+                break;
+            }
+            _more := cur.advance(p);
+            continue;
+        } else {
+            return diag.fail(p.pending, diag.at(DiagCode.TensorSchedule, hint.span));
+        }
+        _rp := cur.expect(p, TokenKind.RParen)?;
+        if cur.peek(p).kind != TokenKind.Comma {
+            break;
+        }
+        _sep := cur.advance(p);
+    }
+}
+
+fun validate(p: &!Parser, h: &TensorHeader, args: &Slice[TensorAccess]) -> void ! Fail {
+    used := [bool; _] { false; 4 };
+    for i in 0..args.len {
+        a := args[i];
+        used[a.first] = true;
+        used[a.second] = true;
+        if (a.first == 2 || a.second == 2) && a.position > h.close {
+            return diag.fail(p.pending, diag.at(DiagCode.TensorUnbound, a.name));
+        }
+        if h.lanes > 1 && h.rank > 0 && a.second != 3 && a.first == h.rank - 1 {
+            return diag.fail(p.pending, diag.at(DiagCode.TensorLanes, a.name));
+        }
+    }
+    if h.lanes > 1 && h.rank == 0 {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorLanes, p.tokens[h.body].span));
+    }
+    if h.red != 0 && !used[2] {
+        return diag.fail(p.pending, diag.at(DiagCode.TensorUnused, h.axes[2]));
+    }
+    if h.dest.end == 0 {
+        for i in 0..h.rank {
+            if !used[i] {
+                return diag.fail(p.pending, diag.at(DiagCode.TensorExtent, h.axes[i]));
+            }
+        }
+    }
+}
+
+pub fun parse(p: &!Parser, args: &!VecBuffer[TensorAccess]) -> TensorHeader ! Fail {
+    _kw := cur.advance(p);
+    empty := diag.range(0, 0);
+    h := TensorHeader {
+        dest = empty,
+        axes = [
+            empty;
+            3
+        ],
+        scope = empty,
+        rank = 0,
+        body = 0,
+        end = 0,
+        red = 0,
+        close = 0,
+        comma = 0,
+        lanes = 0,
+        rows = 0,
+        cols = 0,
+        depth = 0,
+        pack_a = empty,
+        pack_b = empty,
+        scratch = empty,
+    };
+    if cur.peek(p).kind == TokenKind.Ident {
+        h.dest = cur.advance(p).span;
+    }
+    if cur.peek(p).kind == TokenKind.LBracket {
+        _lb := cur.advance(p);
+        axes := h.axes;
+        axes[0] = cur.advance(p).span;
+        h.axes = axes;
+        h.rank = 1;
+        if cur.peek(p).kind == TokenKind.Comma {
+            _sep := cur.advance(p);
+            axes[1] = cur.advance(p).span;
+            h.axes = axes;
+            h.rank = 2;
+            if same(p, h.axes[0], h.axes[1]) {
+                return diag.fail(p.pending, diag.at(DiagCode.TensorDuplicate, h.axes[1]));
+            }
+        }
+        _rb := cur.advance(p);
+        if cur.peek(p).kind == TokenKind.Less {
+            _lt := cur.advance_as(p, FormatRole.AngleOpen);
+            h.scope = cur.advance(p).span;
+            _gt := cur.advance_as(p, FormatRole.AngleClose);
+        }
+    } else {
+        h.dest = empty;
+    }
+    _open := cur.advance(p);
+    h.body = p.pos;
+    body(p, &!h, args)?;
+    schedule(p, &!h)?;
+    validate(p, &h, &args)?;
+    return h;
+}

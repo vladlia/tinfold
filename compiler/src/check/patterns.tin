@@ -1,0 +1,265 @@
+// Variant patterns share one set of locals across all their alternatives.
+// Each successful test fills those slots from its own payload layout.
+import ast "syntax/ast"
+import bytes "std/bytes"
+import chunked "std/chunked"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import checkdiag "check/diagnostics"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import ctype "check/properties"
+import mir "mir"
+import tables "tables"
+import checkvariant "check/variants"
+import placeemit "check/place_emit"
+import typeintern "check/intern"
+import ide_rec "ide/record"
+
+pub type PatternSource struct {
+    tag: TypedPlace;
+    address: ?usize;
+    mutable: bool;
+    payload: usize;
+}
+
+pub type PatternSlot struct {
+    name: Span;
+    ty: TypeId;
+    place: MirPlace;
+    pending: ?usize;
+    seen: ?Span;
+}
+
+pub fun source(c: &!Checker, value: TypedPlace, payload: usize, width: usize) -> PatternSource {
+    if typeintern.is_ref(value.ty) {
+        ty := typeintern.ref_inner(c, value.ty);
+        // A guard may reassign the reference variable. All alternatives
+        // must keep projecting from the address whose tag we tested.
+        address := checkslots.alloc_slot(c, value.ty);
+        placeemit.emit_copy(c, address.offset, value.place);
+        tag := checkslots.alloc_slot(c, mir.prim(TypeKind.Usize));
+        tag.width = width;
+        placeemit.emit_load_ptr(c, tag, address.offset, 0);
+        return PatternSource {
+            tag = TypedPlace {
+                place = tag,
+                ty,
+            },
+            address = address.offset,
+            mutable = value.ty.kind == TypeKind.MutRef,
+            payload,
+        };
+    }
+    return PatternSource {
+        tag = value,
+        address = none,
+        mutable = false,
+        payload = value.place.offset + payload,
+    };
+}
+
+pub fun binds(arm: MatchArm) -> bool {
+    return ast.has_binding(arm) || arm.pattern is Fields;
+}
+
+fun projection_type(c: &!Checker, src: PatternSource, ty: TypeId) -> TypeId {
+    if _addr := src.address {
+        if src.mutable {
+            return typeintern.intern_mut_ref(c, ty);
+        }
+        return typeintern.intern_ref(c, ty);
+    }
+    return ty;
+}
+
+fun slot_index(c: &!Checker, slots: &!VecBuffer[PatternSlot], name: Span, ty: TypeId, first: bool, guarded: bool) -> usize ! Fail {
+    for i in 0..slots.len {
+        s := slots[i];
+        if !bytes.same[u8](checkslots.span_text(c, name), checkslots.span_text(c, s.name)) {
+            continue;
+        }
+        if prev := s.seen {
+            return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, name, prev));
+        }
+        if !mir.same_type(s.ty, ty) {
+            return diag.fail(c.pending, diag.at(DiagCode.IsBindingInOr, name));
+        }
+        if _ide := c.ide {
+            ide_rec.record_ref_to_span(c, name, s.name);
+        }
+        return i;
+    }
+    if !first {
+        return diag.fail(c.pending, diag.at(DiagCode.IsBindingInOr, name));
+    }
+    pending: ?usize = none;
+    if guarded && ctype.is_linear(c, ty) {
+        pending = placeemit.alloc_ptr_slot(c).offset;
+    }
+    s := PatternSlot {
+        name,
+        ty,
+        place = checkslots.alloc_slot(c, ty),
+        pending,
+        seen = none,
+    };
+    vec.push[PatternSlot](slots, s) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    return slots.len - 1;
+}
+
+fun project(
+    c: &!Checker,
+    src: PatternSource,
+    slots: &!VecBuffer[PatternSlot],
+    name: Span,
+    ty: TypeId,
+    offset: usize,
+    first: bool,
+    guarded: bool
+) -> void ! Fail {
+    idx := slot_index(c, slots, name, projection_type(c, src, ty), first, guarded)?;
+    s := slots[idx];
+    s.seen = name;
+    slots[idx] = s;
+    off := src.payload + offset;
+    if addr := src.address {
+        projection := checkslots.dst_inst(MirOp.PtrOffset, s.place.offset, s.place.width, addr);
+        projection.imm = off;
+        projection.callee = mir.ptr_inline_payload();
+        _ptr := checkslots.emit_inst(c, projection);
+    } else if ptr := s.pending {
+        // The guard may fail. Wait until it succeeds to initialize an owning local.
+        placeemit.emit_addr_of_place(c, ptr, off, s.place.width, false, 0);
+    } else {
+        _cp := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Copy, s.place.offset, s.place.width, off));
+    }
+}
+
+fun discard(c: &!Checker, src: PatternSource, ty: TypeId, arm: MatchArm) -> void ! Fail {
+    if _addr := src.address {
+        return;
+    }
+    if ctype.is_linear(c, ty) {
+        return diag.fail(c.pending, diag.named(DiagCode.UnboundOwnedPayload, arm.variant_name));
+    }
+}
+
+fun fields(
+    c: &!Checker,
+    src: PatternSource,
+    slots: &!VecBuffer[PatternSlot],
+    arm: MatchArm,
+    spec: PatternFields,
+    payload: TypeId,
+    first: bool,
+    guarded: bool
+) -> void ! Fail {
+    sd := c.struct_defs[payload.id];
+    if sd.bit_word is Some {
+        return diag.fail(c.pending, diag.at(DiagCode.BitOperation, arm.variant_name));
+    }
+    seen := vec.alloc[usize](sd.fields_len) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    for i in 0..spec.len {
+        fi := c.field_inits[spec.start + i];
+        j := checklookup.find_field(c, payload.id, checkslots.span_text(c, fi.name)) or {
+            return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.UnknownField, fi.name, payload));
+        };
+        if seen[j] > 0 {
+            prev := c.field_inits[spec.start + seen[j] - 1].name;
+            return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicatePatternField, fi.name, prev));
+        }
+        seen[j] = i + 1;
+        f := c.struct_fdefs[sd.fields_start + j];
+        if _ide := c.ide {
+            ide_rec.record_ref_to_span(c, fi.name, f.name);
+        }
+        match chunked.at[Expr](c.exprs, fi.value) {
+            Var(name) -> {
+                project(c, src, slots, name, f.ty, f.offset, first, guarded)?;
+            }
+            _ -> {
+                discard(c, src, f.ty, arm)?;
+            }
+        }
+    }
+    for j in 0..sd.fields_len {
+        if seen[j] != 0 {
+            continue;
+        }
+        f := c.struct_fdefs[sd.fields_start + j];
+        if !spec.has_rest {
+            d := checkdiag.pair(DiagCode.MissingPatternField, arm.variant_name, arm.variant_name, f.name);
+            return diag.fail(c.pending, d);
+        }
+        discard(c, src, f.ty, arm)?;
+    }
+}
+
+fun is_discard(c: &!Checker, name: Span) -> bool {
+    if name.end != name.start + 1 {
+        return false;
+    }
+    kind := tables.find_keyword(c.t, checkslots.span_text(c, name)) or {
+        return false;
+    };
+    return kind == TokenKind.Underscore;
+}
+
+pub fun bind(
+    c: &!Checker,
+    src: PatternSource,
+    slots: &!VecBuffer[PatternSlot],
+    arm: MatchArm,
+    v: ArmVariant,
+    first: bool,
+    guarded: bool,
+    in_is: bool
+) -> void ! Fail {
+    if arm.pattern is Fields(spec) {
+        fields(c, src, slots, arm, spec, v.payload, first, guarded)?;
+    } else if ast.has_binding(arm) && !is_discard(c, arm.binding) {
+        project(c, src, slots, arm.binding, v.payload, 0, first, guarded)?;
+    } else if v.has_payload && !in_is {
+        discard(c, src, v.payload, arm)?;
+    }
+    for i in 0..slots.len {
+        s := slots[i];
+        if _seen := s.seen {
+            s.seen = none;
+            slots[i] = s;
+        } else {
+            return diag.fail(c.pending, diag.at(DiagCode.IsBindingInOr, s.name));
+        }
+    }
+    if in_is && slots.len == 0 && binds(arm) {
+        return diag.fail(c.pending, diag.at(DiagCode.IsDiscard, ast.arm_span(arm)));
+    }
+}
+
+// A guard must not invalidate the active payload, even when no binding
+// happens to be used in its body. Keep a projected borrow live across it.
+pub fun guard_origin(c: &!Checker, src: PatternSource) -> ?usize {
+    if src.tag.ty.kind != TypeKind.PayloadEnum {
+        return none;
+    }
+    base: usize = 0;
+    if addr := src.address {
+        base = addr;
+    } else {
+        if !ctype.is_linear(c, src.tag.ty) {
+            return none;
+        }
+        base = placeemit.alloc_ptr_slot(c).offset;
+        placeemit.emit_addr_of_place(c, base, src.tag.place.offset, src.tag.place.width, false, 0);
+    }
+    ptr := placeemit.alloc_ptr_slot(c);
+    projection := checkslots.dst_inst(MirOp.PtrOffset, ptr.offset, ptr.width, base);
+    projection.callee = mir.ptr_inline_payload();
+    _ptr := checkslots.emit_inst(c, projection);
+    return ptr.offset;
+}

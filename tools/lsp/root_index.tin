@@ -1,0 +1,1751 @@
+import time "std/time"
+import traits "ide/trait_keys"
+import pools "ide/shape_pool"
+import syntax "ide/syntax"
+// Unified workspace and standard-library file registry (`FileRegistry` / `RootIndex`).
+// Replaces full-body syntax parsing with compiler header-only extraction (`skip_bodies = true`),
+// O(1) open-addressed path lookup, per-file owned two-layer storage (Layer 1 raw headers +
+// context-scoped Layer 2 canonical shapes), parallel 128-bit Bloom summaries, and hash-gated
+// transitive freshness tracking.
+import _drop "std/drop"
+import bytes "std/bytes"
+import dir "std/dir"
+import fs "std/fs"
+import projectfiles "ide/project"
+import hash "std/hash"
+import mem "std/mem"
+import map "std/map"
+import num "std/num"
+import set "std/set"
+import vec "std/vec"
+import headers "ide/headers"
+import resolve_shapes "ide/resolve_shapes"
+import importrules "driver/import_rules"
+import manifest "driver/manifest"
+import paths "driver/paths"
+import _module_model "driver/module_model"
+import ide "ide/index"
+import diagnostics "diagnostics"
+import pos "pos"
+import vfs "vfs"
+
+pub type Domain enum[u8] {
+    Workspace = 0;
+    Std = 1;
+    Library = 2;
+}
+
+pub type FileRef struct {
+    id: u32;
+    gen: u32;
+}
+
+pub type RootSymbol struct {
+    kind: DefKind;
+    // Where the name starts in `names` of its file.
+    name: u32;
+    len: u32;
+    line: u32;
+    character: u32;
+}
+
+pub type RootFile struct {
+    domain: Domain;
+    alive: bool;
+    slot_gen: u32;
+    path: VecBuffer[u8];
+    key: usize;
+    stale: bool;
+    disk_stamp: usize;
+    text_hash: u64;
+    // 1-based index into `RootIndex.known_roots` (`0` = unknown).
+    source_root_id: u16;
+    // RootIndex symbol table (kept for workspace/symbol, references, and rename parity).
+    names: VecBuffer[u8];
+    symbols: VecBuffer[RootSymbol];
+    imports: VecBuffer[usize];
+    // Layer 1: raw header declarations & three surface hashes.
+    headers: headers.FileHeaderData;
+    // Layer 2: resolved canonical shapes & checked dependency graph.
+    stale_resolved: bool;
+    deps_verified: bool;
+    context_key: u64;
+    pool: pools.ShapePool;
+    param_shapes: VecBuffer[u32];
+    ret_shapes: VecBuffer[u32];
+    impl_target_shapes: VecBuffer[traits.ImplShape];
+    resolved_imports: VecBuffer[FileRef];
+    reverse_deps: VecBuffer[FileRef];
+}
+
+impl Drop for RootFile {
+    fun drop(self: Self) {
+        let RootFile{
+            domain: _,
+            alive: _,
+            slot_gen: _,
+            path,
+            key: _,
+            stale: _,
+            disk_stamp: _,
+            text_hash: _,
+            source_root_id: _,
+            names,
+            symbols,
+            imports,
+            headers: hdrs,
+            stale_resolved: _,
+            deps_verified: _,
+            context_key: _,
+            pool,
+            param_shapes,
+            ret_shapes,
+            impl_target_shapes,
+            resolved_imports,
+            reverse_deps,
+        } = self;
+        Drop.drop(reverse_deps);
+        Drop.drop(resolved_imports);
+        Drop.drop(impl_target_shapes);
+        Drop.drop(ret_shapes);
+        Drop.drop(param_shapes);
+        Drop.drop(pool);
+        Drop.drop(hdrs);
+        Drop.drop(imports);
+        Drop.drop(symbols);
+        Drop.drop(names);
+        Drop.drop(path);
+    }
+}
+
+pub type Observation struct {
+    path: VecBuffer[u8];
+    domain: Domain;
+    manifest: bool;
+    pinned: bool;
+    stamp: usize;
+}
+
+impl Drop for Observation {
+    fun drop(self: Self) {
+        let Observation{path, domain: _, manifest: _, pinned: _, stamp: _} = self;
+        Drop.drop(path);
+    }
+}
+
+pub type RootIndex struct {
+    root: VecBuffer[u8];
+    std_root: VecBuffer[u8];
+    // Directories waiting to be enumerated (std -> library -> workspace).
+    std_dirs: VecBuffer[u8];
+    std_dir_starts: VecBuffer[usize];
+    lib_dirs: VecBuffer[u8];
+    lib_dir_starts: VecBuffer[usize];
+    seen_lib_roots: VecBuffer[VecBuffer[u8]];
+    dirs: VecBuffer[u8];
+    dir_starts: VecBuffer[usize];
+    // Interned unique source roots (referenced by `RootFile.source_root_id`).
+    known_roots: VecBuffer[VecBuffer[u8]];
+    // Parent directory hashes known to have no ancestor `tinfold.json`.
+    no_manifest_dirs: Set[usize];
+    discovering: bool;
+    observed: VecBuffer[Observation];
+    observed_keys: Map[usize, usize];
+    files: VecBuffer[RootFile];
+    // Parallel contiguous 128-bit Bloom summary array indexed by file_id.
+    summaries: VecBuffer[pools.FileSummary];
+    // Open-addressed `path_hash -> file_id + 1` lookup table (O(1) find).
+    path_map: VecBuffer[usize];
+    live_count: usize;
+    free_slots: VecBuffer[usize];
+    // Cursors for cooperative incremental stepping.
+    next: usize;
+    next_resolve: usize;
+    active_context_key: u64;
+    index_revision: u64;
+}
+
+impl Drop for RootIndex {
+    fun drop(self: Self) {
+        let RootIndex{
+            root,
+            std_root,
+            std_dirs,
+            std_dir_starts,
+            lib_dirs,
+            lib_dir_starts,
+            seen_lib_roots,
+            dirs,
+            dir_starts,
+            known_roots,
+            no_manifest_dirs,
+            discovering: _,
+            observed,
+            observed_keys,
+            files,
+            summaries,
+            path_map,
+            live_count: _,
+            free_slots,
+            next: _,
+            next_resolve: _,
+            active_context_key: _,
+            index_revision: _,
+        } = self;
+        Drop.drop(free_slots);
+        Drop.drop(path_map);
+        Drop.drop(summaries);
+        Drop.drop(observed_keys);
+        Drop.drop(observed);
+        Drop.drop(files);
+        Drop.drop(no_manifest_dirs);
+        Drop.drop(known_roots);
+        Drop.drop(dir_starts);
+        Drop.drop(dirs);
+        Drop.drop(seen_lib_roots);
+        Drop.drop(lib_dir_starts);
+        Drop.drop(lib_dirs);
+        Drop.drop(std_dir_starts);
+        Drop.drop(std_dirs);
+        Drop.drop(std_root);
+        Drop.drop(root);
+    }
+}
+
+pub fun new_index() -> RootIndex {
+    return RootIndex {
+        root = vec.new[u8]()<heap>,
+        std_root = vec.new[u8]()<heap>,
+        std_dirs = vec.new[u8]()<heap>,
+        std_dir_starts = vec.new[usize]()<heap>,
+        lib_dirs = vec.new[u8]()<heap>,
+        lib_dir_starts = vec.new[usize]()<heap>,
+        seen_lib_roots = vec.new[VecBuffer[u8]]()<heap>,
+        dirs = vec.new[u8]()<heap>,
+        dir_starts = vec.new[usize]()<heap>,
+        known_roots = vec.new[VecBuffer[u8]]()<heap>,
+        no_manifest_dirs = set.new[usize]()<heap>,
+        discovering = false,
+        observed = vec.new[Observation]()<heap>,
+        observed_keys = [:]<heap>,
+        files = vec.new[RootFile]()<heap>,
+        summaries = vec.new[pools.FileSummary]()<heap>,
+        path_map = vec.new[usize]()<heap>,
+        live_count = 0,
+        free_slots = vec.new[usize]()<heap>,
+        next = 0,
+        next_resolve = 0,
+        active_context_key = 0,
+        index_revision = 1,
+    };
+}
+
+fun empty_root_file(domain: Domain, gen: u32, key: usize) -> RootFile {
+    return RootFile {
+        domain,
+        alive = true,
+        slot_gen = gen,
+        path = vec.new[u8]()<heap>,
+        key,
+        stale = true,
+        disk_stamp = 0,
+        text_hash = 0,
+        source_root_id = 0,
+        names = vec.new[u8]()<heap>,
+        symbols = vec.new[RootSymbol]()<heap>,
+        imports = vec.new[usize]()<heap>,
+        headers = headers.empty_headers()<heap>,
+        stale_resolved = true,
+        deps_verified = false,
+        context_key = 0,
+        pool = pools.new_pool()<heap>,
+        param_shapes = vec.new[u32]()<heap>,
+        ret_shapes = vec.new[u32]()<heap>,
+        impl_target_shapes = vec.new[traits.ImplShape]()<heap>,
+        resolved_imports = vec.new[FileRef]()<heap>,
+        reverse_deps = vec.new[FileRef]()<heap>,
+    };
+}
+
+fun key_of(path: &Slice[u8]) -> usize {
+    return hash.fnv1a(path);
+}
+
+fun hash_bytes64(text: &Slice[u8]) -> u64 {
+    return @cast(u64, hash.fnv1a(text));
+}
+
+// --- O(1) open-addressed path_map ---
+fun path_map_insert_raw(map: &!VecBuffer[usize], files: &Slice[RootFile], file_id: usize) {
+    cap := vec.len[usize](map);
+    if cap == 0 {
+        return;
+    }
+    mask := cap - 1;
+    f := &files[file_id];
+    slot := f.key & mask;
+    for _step in 0..cap {
+        if map[slot] == 0 {
+            map[slot] = file_id + 1;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fun rebuild_path_map(index: &!RootIndex, new_cap: usize) -> void ! AllocErr {
+    vec.clear[usize](&!index.path_map);
+    for vec.len[usize](&index.path_map) < new_cap {
+        vec.push[usize](&!index.path_map, 0)?;
+    }
+    files: &Slice[RootFile] = &index.files;
+    for i in 0..files.len {
+        f := &files[i];
+        if f.alive {
+            path_map_insert_raw(&!index.path_map, files, i);
+        }
+    }
+}
+
+fun ensure_path_map_capacity(index: &!RootIndex) -> void ! AllocErr {
+    cap := vec.len[usize](&index.path_map);
+    if cap == 0 {
+        return rebuild_path_map(index, 256);
+    }
+    if (index.live_count + 1) * 10 >= cap * 6 {
+        return rebuild_path_map(index, cap * 2);
+    }
+}
+
+pub fun find(index: &RootIndex, path: &Slice[u8]) -> ?usize {
+    cap := vec.len[usize](&index.path_map);
+    if cap == 0 {
+        return none;
+    }
+    files: &Slice[RootFile] = &index.files;
+    map: &Slice[usize] = &index.path_map;
+    key := key_of(path);
+    mask := cap - 1;
+    slot := key & mask;
+    for _step in 0..cap {
+        cur := map[slot];
+        if cur == 0 {
+            return none;
+        }
+        idx := cur - 1;
+        if idx < files.len {
+            f := &files[idx];
+            if f.alive && f.key == key && bytes.same[u8](&f.path, path) {
+                return idx;
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    return none;
+}
+
+fun add_dir(dirs: &!VecBuffer[u8], starts: &!VecBuffer[usize], path: &Slice[u8]) -> void ! AllocErr {
+    vec.push[usize](starts, vec.len[u8](dirs))?;
+    vec.extend[u8](dirs, path)?;
+}
+
+// Starts again with the workspace files under `root` (preserving loaded `Std` partition).
+pub fun read_root(index: &!RootIndex, root: &Slice[u8]) -> void ! AllocErr {
+    std_copy := vec.new[u8]()<heap>;
+    defer Drop.drop(std_copy);
+    vec.extend[u8](&!std_copy, &index.std_root)?;
+    old := mem.replace[RootIndex](index, new_index());
+    Drop.drop(old);
+    vfs.set_bytes(&!index.root, root);
+    if root.len > 0 {
+        add_dir(&!index.dirs, &!index.dir_starts, root)?;
+        parent := paths.parent_end(root);
+        for parent > 0 {
+            observe_project(index, root[0..parent])?;
+            next := paths.parent_end(root[0..parent]);
+            if next >= parent { break; }
+            parent = next;
+        }
+    }
+    if vec.len[u8](&std_copy) > 0 {
+        read_std(index, &std_copy)?;
+    }
+}
+
+// Schedules enumeration of the standard library (`lib/std/`).
+pub fun read_std(index: &!RootIndex, lib_root: &Slice[u8]) -> void ! AllocErr {
+    if lib_root.len == 0 {
+        return;
+    }
+    if bytes.same[u8](&index.std_root, lib_root) {
+        return;
+    }
+    vfs.set_bytes(&!index.std_root, lib_root);
+    with arena scratch(512) {
+        std_dir := vec.new[u8]()<scratch>;
+        paths.join(lib_root, b"std", b"", &!std_dir)?;
+        add_dir(&!index.std_dirs, &!index.std_dir_starts, &std_dir)?;
+    }
+}
+
+// Source roots may be below the project directory. Companion files can
+// appear later without changing any enumerated directory.
+fun observe_project(index: &!RootIndex, folder: &Slice[u8]) -> void ! AllocErr {
+    if folder.len == 0 { return; }
+    with arena scratch(512) {
+        path := vec.new[u8]()<scratch>;
+        names := projectfiles.project_file_names();
+        for i in 0..names.len {
+            vec.clear[u8](&!path);
+            paths.join(folder, names[i], b"", &!path)?;
+            _new := observe(index, &path, Domain.Workspace, true, true);
+        }
+    }
+}
+
+// Schedules enumeration of external libraries from a resolved project manifest (`Library` partition).
+pub fun read_libraries(index: &!RootIndex, project: &ResolvedManifest) -> void ! AllocErr {
+    libs: &Slice[ExternalLib] = &project.libs;
+    text: &Slice[u8] = &project.text;
+    if project.has_manifest {
+        observe_project(index, text[project.manifest_dir.start..project.manifest_dir.end])?;
+    }
+    for i in 0..libs.len {
+        observe_project(index, text[libs[i].pkg_dir.start..libs[i].pkg_dir.end])?;
+        rt := text[libs[i].root.start..libs[i].root.end];
+        if rt.len == 0 {
+            continue;
+        }
+        already := false;
+        seen: &Slice[VecBuffer[u8]] = &index.seen_lib_roots;
+        for j in 0..seen.len {
+            if bytes.same[u8](&seen[j], rt) {
+                already = true;
+                break;
+            }
+        }
+        if already {
+            continue;
+        }
+        copy := vec.new[u8]()<heap>;
+        vec.extend[u8](&!copy, rt)?;
+        vec.push[VecBuffer[u8]](&!index.seen_lib_roots, copy)?;
+        add_dir(&!index.lib_dirs, &!index.lib_dir_starts, rt)?;
+    }
+}
+
+// Invalidates Layer 2 resolutions only (e.g., when a new file is created that may resolve or shadow imports).
+pub fun invalidate_resolved(index: &!RootIndex) {
+    files: &!Slice[RootFile] = &!index.files;
+    for i in 0..files.len {
+        f := &!files[i];
+        if f.alive {
+            f.stale_resolved = true;
+            f.deps_verified = false;
+        }
+    }
+    index.next_resolve = 0;
+    index.index_revision = index.index_revision + 1;
+}
+
+// Starts again with the files that are known, because what their imports mean changed.
+pub fun read_again(index: &!RootIndex) {
+    old_cache := mem.replace[Set[usize]](&!index.no_manifest_dirs, set.new[usize]()<heap>);
+    Drop.drop(old_cache);
+    files: &!Slice[RootFile] = &!index.files;
+    for i in 0..files.len {
+        f := &!files[i];
+        if f.alive && f.domain != Domain.Std {
+            f.stale = true;
+            f.stale_resolved = true;
+            f.deps_verified = false;
+            f.text_hash = 0;
+        }
+    }
+    index.next = 0;
+    index.next_resolve = 0;
+    index.index_revision = index.index_revision + 1;
+}
+
+pub fun covers(index: &RootIndex, path: &Slice[u8]) -> bool {
+    return vec.len[u8](&index.root) > 0 && paths.under(path, &index.root);
+}
+
+pub fun path_of<owner>(file: &<owner>RootFile) -> &<owner>Slice[u8] {
+    return &file.path;
+}
+
+pub fun is_live_ref(index: &RootIndex, r: FileRef) -> bool {
+    files: &Slice[RootFile] = &index.files;
+    id := @cast(usize, r.id);
+    if id >= files.len {
+        return false;
+    }
+    f := &files[id];
+    return f.alive && f.slot_gen == r.gen;
+}
+
+// Centralized provisional invalidation (Invariant III): marks `file_id` stale and sets
+// `deps_verified = false` across transitive reverse dependencies.
+pub fun mark_file_dirty(index: &!RootIndex, file_id: usize) {
+    {
+        files: &!Slice[RootFile] = &!index.files;
+        if file_id >= files.len {
+            return;
+        }
+        f := &!files[file_id];
+        // A burst of edits invalidates each reverse dependency only once.
+        if !f.alive || f.stale {
+            return;
+        }
+        f.stale = true;
+        f.deps_verified = false;
+    }
+    if file_id < index.next {
+        index.next = file_id;
+    }
+    propagate_unverified(index, file_id, false);
+}
+
+// Propagates either provisional (`confirm_stale = false`: sets `deps_verified = false`) or
+// confirmed (`confirm_stale = true`: sets `stale_resolved = true`) invalidation across reverse deps.
+fun propagate_unverified(index: &!RootIndex, root_id: usize, confirm_stale: bool) {
+    n := vec.len[RootFile](&index.files);
+    if root_id >= n {
+        return;
+    }
+    {
+        files: &Slice[RootFile] = &index.files;
+        f := &files[root_id];
+        if vec.is_empty[FileRef](&f.reverse_deps) {
+            return;
+        }
+    }
+    with arena scratch(4096) {
+        queue := vec.new[usize]()<scratch>;
+        seen := vec.alloc[bool](n)<scratch> or (_err) {
+            return;
+        };
+        seen[root_id] = true;
+        vec.push[usize](&!queue, root_id) or (_err) {
+            return;
+        };
+        head: usize = 0;
+        for head < queue.len {
+            cur := queue[head];
+            head = head + 1;
+            rdeps_copy := vec.new[FileRef]()<scratch>;
+            {
+                files: &Slice[RootFile] = &index.files;
+                cf := &files[cur];
+                vec.extend[FileRef](&!rdeps_copy, &cf.reverse_deps) or (_err) {
+                    return;
+                };
+            }
+            for j in 0..rdeps_copy.len {
+                r := rdeps_copy[j];
+                rid := @cast(usize, r.id);
+                if rid >= n || seen[rid] {
+                    continue;
+                }
+                matched := false;
+                {
+                    files: &!Slice[RootFile] = &!index.files;
+                    rf := &!files[rid];
+                    if rf.alive && rf.slot_gen == r.gen {
+                        rf.deps_verified = false;
+                        if confirm_stale {
+                            rf.stale_resolved = true;
+                        }
+                        matched = true;
+                    }
+                }
+                if matched {
+                    seen[rid] = true;
+                    if confirm_stale && rid < index.next_resolve {
+                        index.next_resolve = rid;
+                    }
+                    vec.push[usize](&!queue, rid) or (_err) {
+                        return;
+                    };
+                }
+            }
+        }
+    }
+}
+
+// Restores `deps_verified = true` on reverse dependents whose resolved imports are all clean.
+fun restore_clean_dependents(index: &!RootIndex, file_id: usize) {
+    n := vec.len[RootFile](&index.files);
+    if file_id >= n {
+        return;
+    }
+    {
+        files: &Slice[RootFile] = &index.files;
+        f := &files[file_id];
+        if vec.is_empty[FileRef](&f.reverse_deps) {
+            return;
+        }
+    }
+    with arena scratch(2048) {
+        queue := vec.new[usize]()<scratch>;
+        vec.push[usize](&!queue, file_id) or (_err) {
+            return;
+        };
+        head: usize = 0;
+        for head < queue.len {
+            cur := queue[head];
+            head = head + 1;
+            rdeps_copy := vec.new[FileRef]()<scratch>;
+            {
+                files: &Slice[RootFile] = &index.files;
+                cf := &files[cur];
+                vec.extend[FileRef](&!rdeps_copy, &cf.reverse_deps) or (_err) {
+                    return;
+                };
+            }
+            for j in 0..rdeps_copy.len {
+                r := rdeps_copy[j];
+                rid := @cast(usize, r.id);
+                if rid >= n {
+                    continue;
+                }
+                all_clean := false;
+                {
+                    files: &Slice[RootFile] = &index.files;
+                    rf := &files[rid];
+                    if rf.alive && rf.slot_gen == r.gen && !rf.deps_verified && !rf.stale && !rf.stale_resolved {
+                        all_clean = true;
+                        imps: &Slice[FileRef] = &rf.resolved_imports;
+                        for k in 0..imps.len {
+                            ir := imps[k];
+                            iid := @cast(usize, ir.id);
+                            if iid >= n {
+                                all_clean = false;
+                                break;
+                            }
+                            dep := &files[iid];
+                            if !dep.alive || dep.slot_gen != ir.gen || dep.stale || dep.stale_resolved || !dep.deps_verified {
+                                all_clean = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if all_clean {
+                    files: &!Slice[RootFile] = &!index.files;
+                    rf := &!files[rid];
+                    rf.deps_verified = true;
+                    vec.push[usize](&!queue, rid) or (_err) {
+                        return;
+                    };
+                }
+            }
+        }
+    }
+}
+
+fun register_file(index: &!RootIndex, path: &Slice[u8], domain: Domain) -> usize ! AllocErr {
+    if at := find(index, path) {
+        if domain == Domain.Workspace {
+            files: &!Slice[RootFile] = &!index.files;
+            f := &!files[at];
+            f.domain = Domain.Workspace;
+        }
+        mark_file_dirty(index, at);
+        return at;
+    }
+    ensure_path_map_capacity(index)?;
+    key := key_of(path);
+    id: usize = 0;
+    if recycled := vec.pop[usize](&!index.free_slots) {
+        id = recycled;
+        files: &!Slice[RootFile] = &!index.files;
+        f := &!files[id];
+        next_gen := f.slot_gen + 1;
+        old := mem.replace[RootFile](f, empty_root_file(domain, next_gen, key));
+        Drop.drop(old);
+        vfs.set_bytes(&!f.path, path);
+        sums: &!Slice[pools.FileSummary] = &!index.summaries;
+        sums[id] = pools.empty_summary();
+    } else {
+        id = vec.len[RootFile](&index.files);
+        file := empty_root_file(domain, 1, key);
+        vfs.set_bytes(&!file.path, path);
+        vec.push[RootFile](&!index.files, file)?;
+        vec.push[pools.FileSummary](&!index.summaries, pools.empty_summary())?;
+    }
+    index.live_count = index.live_count + 1;
+    files_ref: &Slice[RootFile] = &index.files;
+    path_map_insert_raw(&!index.path_map, files_ref, id);
+    if id < index.next {
+        index.next = id;
+    }
+    if id < index.next_resolve {
+        index.next_resolve = id;
+    }
+    return id;
+}
+
+// Notes that a file is new, or that its text changed.
+pub fun changed(index: &!RootIndex, path: &Slice[u8], t: Tables) -> void ! AllocErr {
+    in_ws := covers(index, path) || bytes.same[u8](path, &index.root);
+    in_std := vec.len[u8](&index.std_root) > 0 && paths.under(path, &index.std_root);
+    if !in_ws && !in_std {
+        return;
+    }
+    if importrules.stem(path, t).len == path.len {
+        invalidate_resolved(index);
+        return changed_dir(index, path);
+    }
+    domain := if in_ws {
+        Domain.Workspace
+    } else {
+        Domain.Std
+    };
+    // Some clients send Changed for both creates and modifications.
+    if find(index, path) is None && index.files.len > 0 {
+        invalidate_resolved(index);
+    }
+    _id := register_file(index, path, domain)?;
+}
+
+fun open_overlay(store: &vfs.Vfs, path: &Slice[u8]) -> bool {
+    slot := vfs.find_by_path(store, path) or {
+        return false;
+    };
+    return vfs.doc_ref(store, slot).open;
+}
+
+pub fun deleted(index: &!RootIndex, path: &Slice[u8], store: &vfs.Vfs) -> void ! AllocErr {
+    before := index.live_count;
+    if at := find(index, path) {
+        if !open_overlay(store, path) {
+            remove_file(index, at)?;
+        }
+    } else {
+        // A single directory event may remove many files. Rebuild the map once.
+        for i in 0..index.files.len {
+            {
+                files: &Slice[RootFile] = &index.files;
+                f := &files[i];
+                if !f.alive || !paths.under(&f.path, path) || open_overlay(store, &f.path) {
+                    continue;
+                }
+            }
+            remove_file(index, i)?;
+        }
+    }
+    if before != index.live_count {
+        rebuild_path_map(index, index.path_map.len)?;
+        index.index_revision = index.index_revision + 1;
+    }
+}
+
+fun remove_file(index: &!RootIndex, at: usize) -> void ! AllocErr {
+    propagate_unverified(index, at, true);
+    detach_imports(index, at);
+    {
+        files: &!Slice[RootFile] = &!index.files;
+        f := &!files[at];
+        next_gen := f.slot_gen + 1;
+        old := mem.replace[RootFile](f, empty_root_file(f.domain, next_gen, 0));
+        Drop.drop(old);
+        f.alive = false;
+        f.stale = false;
+        f.stale_resolved = false;
+    }
+    sums: &!Slice[pools.FileSummary] = &!index.summaries;
+    sums[at] = pools.empty_summary();
+    if index.live_count > 0 {
+        index.live_count = index.live_count - 1;
+    }
+    vec.push[usize](&!index.free_slots, at)?;
+}
+
+// Reads a directory again, and the files that were in it.
+fun changed_dir(index: &!RootIndex, path: &Slice[u8]) -> void ! AllocErr {
+    n := vec.len[RootFile](&index.files);
+    for i in 0..n {
+        matches := false;
+        {
+            files: &Slice[RootFile] = &index.files;
+            f := &files[i];
+            matches = f.alive && paths.under(path_of(f), path);
+        }
+        if matches {
+            mark_file_dirty(index, i);
+        }
+    }
+    add_dir(&!index.dirs, &!index.dir_starts, path)?;
+}
+
+// Ready for workspace/symbol, references, and rename (Layer 1 workspace discovery + scan complete).
+pub fun is_ready(index: &RootIndex) -> bool {
+    return vec.is_empty[usize](&index.dir_starts) && index.next >= vec.len[RootFile](&index.files);
+}
+
+// Ready for expressionFunctions (all discovery dirs enumerated + Layer 1 and Layer 2 clean).
+pub fun is_all_ready(index: &RootIndex) -> bool {
+    return vec.is_empty[usize](&index.std_dir_starts) && vec.is_empty[usize](&index.lib_dir_starts) && vec.is_empty[
+        usize
+    ](&index.dir_starts) && index.next >= vec.len[RootFile](&index.files) && index.next_resolve >= vec.len[RootFile](
+        &index.files
+    );
+}
+
+// Reads one directory, scans one Layer 1 file, or resolves one Layer 2 file.
+pub fun step(index: &!RootIndex, store: &vfs.Vfs, t: Tables) -> bool {
+    if start := vec.pop[usize](&!index.std_dir_starts) {
+        read_dir_into(index, start, Domain.Std, t) or (_err) {
+            return true;
+        };
+        return true;
+    }
+    if start := vec.pop[usize](&!index.lib_dir_starts) {
+        read_dir_into(index, start, Domain.Library, t) or (_err) {
+            return true;
+        };
+        return true;
+    }
+    if step_workspace(index, store, t) {
+        return true;
+    }
+    n := vec.len[RootFile](&index.files);
+    for index.next_resolve < n {
+        at := index.next_resolve;
+        index.next_resolve = at + 1;
+        needs := false;
+        {
+            files: &Slice[RootFile] = &index.files;
+            f := &files[at];
+            needs = f.alive && !f.stale && (f.stale_resolved || !f.deps_verified);
+        }
+        if needs {
+            resolve_file(index, at, store, t) or (_err) {
+                return true;
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
+// References, rename and symbols need only the shared workspace headers.
+pub fun step_workspace(index: &!RootIndex, store: &vfs.Vfs, t: Tables) -> bool {
+    if start := vec.pop[usize](&!index.dir_starts) {
+        read_dir_into(index, start, Domain.Workspace, t) or (_err) {
+            return true;
+        };
+        return true;
+    }
+    n := vec.len[RootFile](&index.files);
+    for index.next < n {
+        at := index.next;
+        index.next = at + 1;
+        is_stale := false;
+        {
+            files: &Slice[RootFile] = &index.files;
+            f := &files[at];
+            is_stale = f.alive && f.stale;
+        }
+        if is_stale {
+            read_file(index, at, store, t) or (_err) {
+                return true;
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
+// Flushes only dirty open files in Layer 1 + Layer 2 within a bounded step budget.
+pub fun flush_open_files(index: &!RootIndex, store: &vfs.Vfs, t: Tables, budget_ms: usize) {
+    started := time.now();
+    ndocs := vec.len[vfs.OpenDoc](&store.docs);
+    for i in 0..ndocs {
+        d := vfs.doc_ref(store, i);
+        if !d.open {
+            continue;
+        }
+        if at := find(index, &d.canonical_path) {
+            needs_raw := false;
+            {
+                files: &Slice[RootFile] = &index.files;
+                f := &files[at];
+                needs_raw = f.alive && f.stale;
+            }
+            if needs_raw {
+                read_file(index, at, store, t) or (_err) {
+                    continue;
+                };
+            }
+            needs_res := false;
+            {
+                files: &Slice[RootFile] = &index.files;
+                f := &files[at];
+                needs_res = f.alive && (f.stale_resolved || !f.deps_verified);
+            }
+            if needs_raw && time.elapsed_ms(started) >= budget_ms {
+                return;
+            }
+            if needs_res {
+                resolve_file(index, at, store, t) or (_err) {
+                    continue;
+                };
+                if time.elapsed_ms(started) >= budget_ms {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// Observations are append-only until the root changes. Probe through
+// collisions, comparing the complete path before reusing an entry.
+fun observation_key(index: &RootIndex, path: &Slice[u8]) -> ?usize {
+    key := key_of(path);
+    entries: &Slice[Observation] = &index.observed;
+    for true {
+        at := map.get[usize, usize](&index.observed_keys, key) or { return key; };
+        entry := &entries[at];
+        if bytes.same[u8](&entry.path, path) { return none; }
+        key = num.wrapping_add[usize](key, 1);
+    }
+    return none;
+}
+
+fun observe(index: &!RootIndex, path: &Slice[u8], domain: Domain, manifest: bool, pinned: bool) -> bool {
+    key := observation_key(index, path) or { return false; };
+    _old := map.insert[usize, usize](&!index.observed_keys, key, index.observed.len)!;
+    copy := vec.new[u8]()<heap>;
+    vec.extend[u8](&!copy, path)!;
+    item := Observation { path = copy, domain, manifest, pinned, stamp = fs.stamp(path) };
+    vec.push[Observation](&!index.observed, item)!;
+    return true;
+}
+
+// Rebuild once per deletion batch, moving path buffers without copying them.
+// Keep search roots and explicit manifest probes even when absent.
+pub fun prune_observations(index: &!RootIndex) {
+    Drop.drop(mem.replace[Map[usize, usize]](&!index.observed_keys, [:]<heap>));
+    at: usize = 0;
+    for at < index.observed.len {
+        {
+            entries: &Slice[Observation] = &index.observed;
+            entry := &entries[at];
+            if entry.pinned || entry.stamp != 0 {
+                key := observation_key(index, &entry.path) or { @panic("duplicate observation"); return; };
+                _old := map.insert[usize, usize](&!index.observed_keys, key, at)!;
+                at = at + 1;
+                continue;
+            }
+        }
+        last := vec.pop[Observation](&!index.observed) or { break; };
+        if at < index.observed.len {
+            entries: &!Slice[Observation] = &!index.observed;
+            Drop.drop(mem.replace[Observation](&!entries[at], last));
+        }
+    }
+}
+
+fun root_directory(index: &RootIndex, path: &Slice[u8], domain: Domain) -> bool {
+    if domain == Domain.Workspace { return bytes.same[u8](path, &index.root); }
+    if domain == Domain.Std { return paths.parent_end(path) == index.std_root.len; }
+    roots: &Slice[VecBuffer[u8]] = &index.seen_lib_roots;
+    for i in 0..roots.len {
+        if bytes.same[u8](path, &roots[i]) { return true; }
+    }
+    return false;
+}
+
+fun enqueue(index: &!RootIndex, path: &Slice[u8], domain: Domain) -> void ! AllocErr {
+    if domain == Domain.Std {
+        add_dir(&!index.std_dirs, &!index.std_dir_starts, path)?;
+    } else if domain == Domain.Library {
+        add_dir(&!index.lib_dirs, &!index.lib_dir_starts, path)?;
+    } else {
+        add_dir(&!index.dirs, &!index.dir_starts, path)?;
+    }
+}
+
+fun read_dir_into(index: &!RootIndex, start: usize, domain: Domain, t: Tables) -> void ! AllocErr {
+    with arena scratch(4096) {
+        path := vec.new[u8]()<scratch>;
+        if domain == Domain.Std {
+            waiting: &Slice[u8] = &index.std_dirs;
+            vec.extend[u8](&!path, waiting[start..waiting.len])?;
+            for vec.len[u8](&index.std_dirs) > start {
+                _byte := vec.pop[u8](&!index.std_dirs);
+            }
+        } else if domain == Domain.Library {
+            waiting: &Slice[u8] = &index.lib_dirs;
+            vec.extend[u8](&!path, waiting[start..waiting.len])?;
+            for vec.len[u8](&index.lib_dirs) > start {
+                _byte := vec.pop[u8](&!index.lib_dirs);
+            }
+        } else {
+            waiting: &Slice[u8] = &index.dirs;
+            vec.extend[u8](&!path, waiting[start..waiting.len])?;
+            for vec.len[u8](&index.dirs) > start {
+                _byte := vec.pop[u8](&!index.dirs);
+            }
+        }
+        pinned := root_directory(index, &path, domain);
+        _new := observe(index, &path, domain, false, pinned);
+        // A new directory may contain only build products. Invalidate once
+        // when the first new source is actually found in the queued walk.
+        if scan(index, &path, domain, t, false)? && index.discovering {
+            invalidate_resolved(index);
+            index.discovering = false;
+        }
+        if index.dir_starts.len + index.lib_dir_starts.len + index.std_dir_starts.len == 0 {
+            index.discovering = false;
+        }
+    }
+}
+
+pub fun scan(index: &!RootIndex, path: &Slice[u8], domain: Domain, t: Tables, refresh: bool) -> bool ! AllocErr {
+    with arena scratch(4096) {
+        entries := dir.read_dir(path)<scratch> or (_err) { return false; };
+        added := false;
+        full := vec.new[u8]()<scratch>;
+        for i in 0..dir.len(&entries) {
+            entry := dir.get(&entries, i);
+            if entry.name.len == 0 || entry.name[0] == b'.' { continue; }
+            if entry.kind != DirEntryKind.File && entry.kind != DirEntryKind.Dir { continue; }
+            vec.clear[u8](&!full);
+            paths.join(path, entry.name, b"", &!full)?;
+            if entry.kind == DirEntryKind.Dir {
+                if refresh && observation_key(index, &full) is None { continue; }
+                enqueue(index, &full, domain)?;
+                if refresh { index.discovering = true; }
+                continue;
+            } else if entry.kind == DirEntryKind.File && importrules.stem(entry.name, t).len < entry.name.len {
+                if refresh && find(index, &full) is Some { continue; }
+                _id := register_file(index, &full, domain)?;
+            } else if entry.kind == DirEntryKind.File && projectfiles.is_project_file(&full) {
+                if !observe(index, &full, domain, true, false) { continue; }
+                if refresh { read_again(index); }
+            } else {
+                continue;
+            }
+            added = true;
+        }
+        return added;
+    }
+}
+
+// A shared physical module resolves relative imports from the caller's root.
+// Keep extracted headers and unaffected resolutions across context switches.
+pub fun focus(index: &!RootIndex, root: &Slice[u8]) -> void ! AllocErr {
+    id := intern_known_root(index, root)?;
+    if index.active_context_key == @cast(u64, id) {
+        return;
+    }
+    index.active_context_key = @cast(u64, id);
+    files: &!Slice[RootFile] = &!index.files;
+    for i in 0..files.len {
+        f := &!files[i];
+        if !f.alive || f.domain != Domain.Workspace || f.headers.imports.len == 0 || !paths.under(&f.path, root) {
+            continue;
+        }
+        if f.context_key != @cast(u64, id) {
+            f.stale_resolved = true;
+            f.deps_verified = false;
+            if i < index.next_resolve {
+                index.next_resolve = i;
+            }
+        }
+    }
+    index.index_revision = index.index_revision + 1;
+}
+
+fun intern_known_root(index: &!RootIndex, root_path: &Slice[u8]) -> u16 ! AllocErr {
+    if root_path.len == 0 {
+        return 0;
+    }
+    roots: &Slice[VecBuffer[u8]] = &index.known_roots;
+    for i in 0..roots.len {
+        if bytes.same[u8](&roots[i], root_path) {
+            return @cast(u16, i + 1);
+        }
+    }
+    if roots.len >= 65000 {
+        return 0;
+    }
+    copy := vec.new[u8]()<heap>;
+    vec.extend[u8](&!copy, root_path)?;
+    vec.push[VecBuffer[u8]](&!index.known_roots, copy)?;
+    return @cast(u16, vec.len[VecBuffer[u8]](&index.known_roots));
+}
+
+// Checks whether any ancestor directory of `dir` contains a `tinfold.json` manifest.
+fun has_manifest_above(dir_path: &Slice[u8]) -> bool {
+    with arena scratch(paths.capacity() + 64) {
+        cur := vec.new[u8]()<scratch>;
+        vec.extend[u8](&!cur, dir_path) or (_err) {
+            return true;
+        };
+        probe := vec.new[u8]()<scratch>;
+        for cur.len > 0 {
+            vec.clear[u8](&!probe);
+            paths.join(&cur, b"tinfold.json", b"", &!probe) or (_err) {
+                return true;
+            };
+            if fs.exists(&probe) {
+                return true;
+            }
+            parent := paths.parent_end(&cur);
+            if parent >= cur.len {
+                break;
+            }
+            for cur.len > parent {
+                _b := vec.pop[u8](&!cur);
+            }
+        }
+    }
+    return false;
+}
+
+fun find_project_cached(index: &!RootIndex, store: &vfs.Vfs, fpath: &Slice[u8], domain: Domain) -> ResolvedManifest {
+    if domain == Domain.Std {
+        return manifest.empty_resolved();
+    }
+    pend := paths.parent_end(fpath);
+    dir_slice := fpath[0..pend];
+    dir_key := key_of(dir_slice);
+    if set.contains[usize](&index.no_manifest_dirs, dir_key) {
+        return manifest.empty_resolved();
+    }
+    if !has_manifest_above(dir_slice) {
+        _ins := set.insert[usize](&!index.no_manifest_dirs, dir_key) or (_err) {
+            return manifest.empty_resolved();
+        };
+        return manifest.empty_resolved();
+    }
+    return vfs.find_project(store, fpath);
+}
+
+// The text of a file, with its unsaved changes.
+pub fun text_of(store: &vfs.Vfs, path: &Slice[u8]) -> VecBuffer[u8]<out> ! IoErr {
+    if slot := vfs.find_by_path(store, path) {
+        if vfs.doc_ref(store, slot).open {
+            copy := vec.new[u8]()<out>;
+            vec.extend[u8](&!copy, &vfs.doc_ref(store, slot).text) or (_err) {
+                return IoErr.IoFailure;
+            };
+            return copy;
+        }
+    }
+    return fs.read_file(path)<out>;
+}
+
+// Layer 1 refresh using compiler header-only extraction (`skip_bodies = true`) and three-hash gating.
+fun read_file(index: &!RootIndex, file_id: usize, store: &vfs.Vfs, t: Tables) -> void ! AllocErr {
+    with arena scratch(32 * 1024) {
+        fpath := vec.new[u8]()<scratch>;
+        domain := Domain.Workspace;
+        prev_text_hash: u64 = 0;
+        prev_raw_hash: u64 = 0;
+        prev_type_hash: u64 = 0;
+        prev_doc_hash: u64 = 0;
+        {
+            files: &!Slice[RootFile] = &!index.files;
+            f := &!files[file_id];
+            f.stale = false;
+            domain = f.domain;
+            vec.extend[u8](&!fpath, &f.path)?;
+            f.disk_stamp = if open_overlay(store, &fpath) { 0 } else { fs.stamp(&fpath) };
+            prev_text_hash = f.text_hash;
+            prev_raw_hash = f.headers.raw_surface_hash;
+            prev_type_hash = f.headers.type_export_hash;
+            prev_doc_hash = f.headers.doc_hash;
+        }
+        text := text_of(store, &fpath)<scratch> or (_err) {
+            deleted(index, &fpath, store)?;
+            return;
+        };
+        thash := hash_bytes64(&text);
+        if prev_text_hash != 0 && thash == prev_text_hash {
+            files: &!Slice[RootFile] = &!index.files;
+            f := &!files[file_id];
+            if !f.stale_resolved {
+                f.deps_verified = true;
+            }
+            restore_clean_dependents(index, file_id);
+            return;
+        }
+        raw_syms := vec.new[headers.HeaderSymbol]()<scratch>;
+        fresh := syntax.extract_headers(&text, &!raw_syms, t, false)<heap>;
+        lines := vec.new[usize]()<scratch>;
+        pos.build_line_starts(&text, &!lines);
+        root := vec.new[u8]()<scratch>;
+        project := find_project_cached(index, store, &fpath, domain);
+        defer Drop.drop(project);
+        if domain == Domain.Std {
+            vec.extend[u8](&!root, &store.toolchain_lib)?;
+        } else {
+            vfs.source_root_in(store, &fpath, &text, &project, t.names.source_ext, &!root);
+        }
+        root_id := intern_known_root(index, &root)?;
+        roots := vfs.roots_of(store, &root, &project);
+        new_raw_hash := fresh.raw_surface_hash;
+        new_type_hash := fresh.type_export_hash;
+        new_doc_hash := fresh.doc_hash;
+        first_scan := prev_text_hash == 0;
+        raw_changed := first_scan || new_raw_hash != prev_raw_hash;
+        type_changed := first_scan || new_type_hash != prev_type_hash;
+        doc_changed := !first_scan && new_doc_hash != prev_doc_hash;
+        has_api := !vec.is_empty[headers.HeaderImport](&fresh.imports) || !vec.is_empty[headers.HeaderFun](&fresh.funs) || !vec.is_empty[
+            headers.HeaderImpl
+        ](&fresh.impls) || !vec.is_empty[headers.HeaderAlias](&fresh.aliases) || !vec.is_empty[headers.HeaderType](
+            &fresh.types
+        );
+        if !has_api {
+            detach_imports(index, file_id);
+        }
+        {
+            files: &!Slice[RootFile] = &!index.files;
+            file := &!files[file_id];
+            file.text_hash = thash;
+            file.source_root_id = root_id;
+            vec.clear[u8](&!file.names);
+            vec.clear[RootSymbol](&!file.symbols);
+            vec.clear[usize](&!file.imports);
+            syms: &Slice[headers.HeaderSymbol] = &raw_syms;
+            for i in 0..syms.len {
+                s := syms[i];
+                off := @cast(usize, s.offset);
+                nlen := @cast(usize, s.len);
+                if off + nlen > text.len {
+                    continue;
+                }
+                nm := text[off..off + nlen];
+                place := pos.offset_to_pos(&text, &lines, off, store.encoding);
+                start := vec.len[u8](&file.names);
+                vec.extend[u8](&!file.names, nm)?;
+                vec.push[RootSymbol](
+                    &!file.symbols,
+                    RootSymbol {
+                        kind = s.kind,
+                        name = @cast(u32, start),
+                        len = s.len,
+                        line = @cast(u32, place.line),
+                        character = @cast(u32, place.character),
+                    }
+                )?;
+            }
+            imps: &Slice[headers.HeaderImport] = &fresh.imports;
+            for i in 0..imps.len {
+                add_import_key(file, roots, headers.text_of(&fresh, imps[i].path), t)?;
+            }
+            if !has_api {
+                // Files with no pub funs, types, aliases, or impls (e.g. most `evals/` files)
+                // drop their header strings/imports buffers to keep RSS compact.
+                Drop.drop(fresh);
+                compact := headers.empty_headers()<heap>;
+                compact.raw_surface_hash = new_raw_hash;
+                compact.type_export_hash = new_type_hash;
+                compact.doc_hash = new_doc_hash;
+                old_hdrs := mem.replace[headers.FileHeaderData](&!file.headers, compact);
+                Drop.drop(old_hdrs);
+            } else {
+                old_hdrs := mem.replace[headers.FileHeaderData](&!file.headers, fresh);
+                Drop.drop(old_hdrs);
+            }
+            if !has_api {
+                pools.clear_pool(&!file.pool);
+                vec.clear[u32](&!file.param_shapes);
+                vec.clear[u32](&!file.ret_shapes);
+                vec.clear[traits.ImplShape](&!file.impl_target_shapes);
+                file.stale_resolved = false;
+                file.deps_verified = true;
+                sums: &!Slice[pools.FileSummary] = &!index.summaries;
+                sums[file_id] = pools.empty_summary();
+            } else if raw_changed || type_changed {
+                file.stale_resolved = true;
+                file.deps_verified = false;
+                if file_id < index.next_resolve {
+                    index.next_resolve = file_id;
+                }
+            } else if !file.stale_resolved {
+                file.deps_verified = true;
+            }
+        }
+        if type_changed {
+            propagate_unverified(index, file_id, true);
+            index.index_revision = index.index_revision + 1;
+        } else if raw_changed || doc_changed {
+            index.index_revision = index.index_revision + 1;
+            if !raw_changed {
+                restore_clean_dependents(index, file_id);
+            }
+        } else {
+            // Body-only edit: zero Layer 2 re-resolution, restore clean reverse dependents!
+            restore_clean_dependents(index, file_id);
+        }
+    }
+}
+
+// Layer 2 resolution: builds canonical ShapePool, param_shapes, impl_target_shapes, checked edges, and Bloom summary.
+// Never re-reads the source file from disk: uses cached `source_root_id` and `no_manifest_dirs`.
+pub fun resolve_file(index: &!RootIndex, file_id: usize, store: &vfs.Vfs, t: Tables) -> void ! AllocErr {
+    with arena scratch(16 * 1024) {
+        fpath := vec.new[u8]()<scratch>;
+        domain := Domain.Workspace;
+        file_gen: u32 = 0;
+        root_id: u16 = 0;
+        has_api := false;
+        {
+            files: &Slice[RootFile] = &index.files;
+            if file_id >= files.len {
+                return;
+            }
+            f := &files[file_id];
+            if !f.alive || f.stale {
+                return;
+            }
+            has_api = !vec.is_empty[headers.HeaderImport](&f.headers.imports) || !vec.is_empty[headers.HeaderFun](
+                &f.headers.funs
+            ) || !vec.is_empty[headers.HeaderImpl](&f.headers.impls) || !vec.is_empty[headers.HeaderAlias](
+                &f.headers.aliases
+            ) || !vec.is_empty[headers.HeaderType](&f.headers.types);
+            if !has_api {
+                // Fast exit for non-exporting files (zero allocations, zero I/O).
+                // handled outside immutable borrow below.
+            } else {
+                vec.extend[u8](&!fpath, &f.path)?;
+                domain = f.domain;
+                file_gen = f.slot_gen;
+                root_id = f.source_root_id;
+            }
+        }
+        if !has_api {
+            detach_imports(index, file_id);
+            files: &!Slice[RootFile] = &!index.files;
+            f := &!files[file_id];
+            f.stale_resolved = false;
+            f.deps_verified = true;
+            sums: &!Slice[pools.FileSummary] = &!index.summaries;
+            sums[file_id] = pools.empty_summary();
+            return;
+        }
+        active := @cast(u16, index.active_context_key);
+        if domain == Domain.Workspace && active > 0 && paths.under(&fpath, &index.known_roots[@cast(usize, active - 1)]) {
+            root_id = active;
+        }
+        // Build VFS overlay snapshot for origin- and overlay-aware import resolution (Invariant II).
+        ov_bytes := vec.new[u8]()<scratch>;
+        ov_entries := vec.new[OverlaySpan]()<scratch>;
+        diagnostics.overlay_entries(store, &!ov_bytes, &!ov_entries, false);
+        overlay := SourceOverlay {
+            bytes = &ov_bytes,
+            entries = &ov_entries,
+        };
+        root := vec.new[u8]()<scratch>;
+        if domain == Domain.Std {
+            vec.extend[u8](&!root, &store.toolchain_lib)?;
+        } else if root_id > 0 && @cast(usize, root_id - 1) < vec.len[VecBuffer[u8]](&index.known_roots) {
+            kr: &Slice[VecBuffer[u8]] = &index.known_roots;
+            vec.extend[u8](&!root, &kr[@cast(usize, root_id - 1)])?;
+        } else {
+            vec.extend[u8](&!root, fpath[0..paths.parent_end(&fpath)])?;
+        }
+        project := find_project_cached(index, store, &fpath, domain);
+        defer Drop.drop(project);
+        roots := vfs.roots_of(store, &root, &project);
+        // Resolve each import path to its registered FileRef.
+        imp_ids := vec.new[usize]()<scratch>;
+        imp_alias_starts := vec.new[usize]()<scratch>;
+        imp_alias_lens := vec.new[usize]()<scratch>;
+        imp_alias_bytes := vec.new[u8]()<scratch>;
+        resolved_buf := vec.with_cap[u8](paths.capacity())<scratch>?;
+        rel := vec.new[u8]()<scratch>;
+        {
+            files: &Slice[RootFile] = &index.files;
+            f := &files[file_id];
+            hdr := &f.headers;
+            imps: &Slice[headers.HeaderImport] = &hdr.imports;
+            origin := if domain == Domain.Std {
+                ModuleOrigin.Standard
+            } else {
+                ModuleOrigin.Program
+            };
+            for i in 0..imps.len {
+                written := headers.text_of(hdr, imps[i].path);
+                prefix := t.names.lib_prefix;
+                lib_only := bytes.starts_with[u8](written, prefix) || domain == Domain.Std;
+                raw_p := if bytes.starts_with[u8](written, prefix) {
+                    written[prefix.len..written.len]
+                } else {
+                    written
+                };
+                vec.clear[u8](&!rel);
+                if !paths.normalize(raw_p, t.names.source_ext, &!rel) {
+                    continue;
+                }
+                vec.clear[u8](&!resolved_buf);
+                if _r := paths.resolve_with_overlay_origin(
+                    roots,
+                    &rel,
+                    origin,
+                    0,
+                    lib_only,
+                    t,
+                    &overlay,
+                    &!resolved_buf
+                ) {
+                    if tid := find(index, &resolved_buf) {
+                        vec.push[usize](&!imp_ids, tid)?;
+                        al := headers.text_of(hdr, imps[i].alias);
+                        vec.push[usize](&!imp_alias_starts, vec.len[u8](&imp_alias_bytes))?;
+                        vec.push[usize](&!imp_alias_lens, al.len)?;
+                        vec.extend[u8](&!imp_alias_bytes, al)?;
+                    }
+                }
+            }
+        }
+        // Build new Layer 2 structures cleanly (per-file owned, zero cross-file borrows).
+        new_pool := pools.new_pool()<heap>;
+        new_param_shapes := vec.new[u32]()<heap>;
+        new_ret_shapes := vec.new[u32]()<heap>;
+        new_impl_shapes := vec.new[traits.ImplShape]()<heap>;
+        new_resolved_imps := vec.new[FileRef]()<heap>;
+        new_summary := pools.empty_summary();
+        {
+            files: &Slice[RootFile] = &index.files;
+            with arena imp_arena(1024) {
+                targets := vec.new[traits.ImportTarget]()<imp_arena>;
+                ab: &Slice[u8] = &imp_alias_bytes;
+                for i in 0..imp_ids.len {
+                    tid := imp_ids[i];
+                    if tid < files.len {
+                        tf := &files[tid];
+                        if tf.alive && !tf.stale {
+                            a0 := imp_alias_starts[i];
+                            a1 := a0 + imp_alias_lens[i];
+                            vec.push[traits.ImportTarget](
+                                &!targets,
+                                traits.ImportTarget {
+                                    owner = &fpath,
+                                    alias = ab[a0..a1],
+                                    target_path = &tf.path,
+                                    target_headers = &tf.headers,
+                                }
+                            )?;
+                        }
+                        if tf.alive {
+                            vec.push[FileRef](
+                                &!new_resolved_imps,
+                                FileRef {
+                                    id = @cast(u32, tid),
+                                    gen = tf.slot_gen,
+                                }
+                            )?;
+                        }
+                    }
+                }
+                expand_alias_imports(index, &!targets, roots, &overlay, store, t)?;
+                cur_f := &files[file_id];
+                hdr := &cur_f.headers;
+                env := traits.ResolveEnv {
+                    self_path = &cur_f.path,
+                    self_headers = hdr,
+                    imports = &targets,
+                    tables = t,
+                };
+                resolve_shapes.parameters(&env, &!new_pool, &!new_param_shapes, &!new_summary)?;
+                resolve_shapes.returns(&env, &!new_pool, &!new_ret_shapes)?;
+                impls: &Slice[headers.HeaderImpl] = &hdr.impls;
+                for ii in 0..impls.len {
+                    imp := impls[ii];
+                    tshape := resolve_shapes.resolve_raw_shape(
+                        &!new_pool,
+                        &env,
+                        imp.target_shape,
+                        imp.tparams_start,
+                        imp.tparams_len,
+                        b"",
+                        0
+                    );
+                    key := traits.key(&!new_pool, &env, headers.text_of(hdr, imp.trait_name));
+                    vec.push[traits.ImplShape](
+                        &!new_impl_shapes,
+                        traits.ImplShape {
+                            target = tshape,
+                            key,
+                        }
+                    )?;
+                }
+            }
+        }
+        // Publish Layer 2 atomically and update reverse-dependency links.
+        me := FileRef {
+            id = @cast(u32, file_id),
+            gen = file_gen,
+        };
+        detach_imports(index, file_id);
+        {
+            files: &!Slice[RootFile] = &!index.files;
+            f := &!files[file_id];
+            old_pool := mem.replace[pools.ShapePool](&!f.pool, new_pool);
+            Drop.drop(old_pool);
+            old_ps := mem.replace[VecBuffer[u32]](&!f.param_shapes, new_param_shapes);
+            Drop.drop(old_ps);
+            old_rs := mem.replace[VecBuffer[u32]](&!f.ret_shapes, new_ret_shapes);
+            Drop.drop(old_rs);
+            old_is := mem.replace[VecBuffer[traits.ImplShape]](&!f.impl_target_shapes, new_impl_shapes);
+            Drop.drop(old_is);
+            old_ri := mem.replace[VecBuffer[FileRef]](&!f.resolved_imports, new_resolved_imps);
+            Drop.drop(old_ri);
+            f.stale_resolved = false;
+            f.deps_verified = true;
+            f.context_key = @cast(u64, root_id);
+            sums: &!Slice[pools.FileSummary] = &!index.summaries;
+            if f.impl_target_shapes.len > 0 {
+                new_summary.flags = new_summary.flags | pools.SUMMARY_HAS_IMPLS;
+            }
+            sums[file_id] = new_summary;
+            // Register reverse edges on resolved import targets.
+            for i in 0..imp_ids.len {
+                tid := imp_ids[i];
+                if tid < files.len && tid != file_id {
+                    tf := &!files[tid];
+                    if tf.alive {
+                        add_reverse_dep(&!tf.reverse_deps, me)?;
+                    }
+                }
+            }
+        }
+        index.index_revision = index.index_revision + 1;
+        restore_clean_dependents(index, file_id);
+    }
+}
+
+// Remove the old forward edges from their targets before replacing a header.
+fun import_edge(file: &RootFile, i: usize) -> FileRef {
+    return file.resolved_imports[i];
+}
+
+fun detach_imports(index: &!RootIndex, id: usize) {
+    files: &!Slice[RootFile] = &!index.files;
+    count := (&files[id]).resolved_imports.len;
+    for i in 0..count {
+        edge := import_edge(&files[id], i);
+        at := @cast(usize, edge.id);
+        if at == id || at >= files.len || (&files[at]).slot_gen != edge.gen {
+            continue;
+        }
+        target := &!files[at];
+        deps := &!target.reverse_deps;
+        for j in 0..deps.len {
+            if @cast(usize, deps[j].id) == id {
+                last := deps[deps.len - 1];
+                entries: &!Slice[FileRef] = &!target.reverse_deps;
+                entries[j] = last;
+                vec.truncate[FileRef](&!target.reverse_deps, target.reverse_deps.len - 1);
+                break;
+            }
+        }
+    }
+    owner := &!files[id];
+    vec.clear[FileRef](&!owner.resolved_imports);
+}
+
+fun add_reverse_dep(rdeps: &!VecBuffer[FileRef], r: FileRef) -> void ! AllocErr {
+    n := vec.len[FileRef](rdeps);
+    for i in 0..n {
+        if rdeps[i].id == r.id && rdeps[i].gen == r.gen {
+            return;
+        }
+    }
+    vec.push[FileRef](rdeps, r)?;
+}
+
+// The key of an import is that of the file's path. If the import leads nowhere from here, it is
+// the key of the path as written, which may be the end of the path of a file that it means.
+fun add_import_key(file: &!RootFile, roots: SourceRoots, written: &Slice[u8], t: Tables) -> void ! AllocErr {
+    with arena scratch(paths.capacity() + 1024) {
+        found := vec.with_cap[u8](paths.capacity())<scratch>?;
+        rel := vec.new[u8]()<scratch>;
+        prefix := t.names.lib_prefix;
+        library_only := bytes.starts_with[u8](written, prefix);
+        path := if library_only {
+            written[prefix.len..written.len]
+        } else {
+            written
+        };
+        if !paths.normalize(path, t.names.source_ext, &!rel) {
+            return;
+        }
+        if paths.resolve(roots, &rel, library_only, t, &!found) is None {
+            vec.clear[u8](&!found);
+            vec.extend[u8](&!found, &rel)?;
+            vec.extend[u8](&!found, t.names.source_ext)?;
+        }
+        vec.push[usize](&!file.imports, key_of(&found))?;
+    }
+}
+
+// The keys with which an import can mean the file at `path`: the whole path, and what follows
+// each of its slashes.
+fun keys_of(path: &Slice[u8], keys: &!Set[usize]) -> void ! AllocErr {
+    _new := set.insert[usize](keys, key_of(path))?;
+    for i in 0..path.len {
+        if path[i] == b'/' {
+            _end := set.insert[usize](keys, key_of(path[i + 1..path.len]))?;
+        }
+    }
+}
+
+// Fast O(reachable reverse_deps) cycle-detection BFS for `expressionFunctions`.
+pub fun importers_fast(index: &RootIndex, path: &Slice[u8]) -> VecBuffer[bool]<out> ! AllocErr {
+    files: &Slice[RootFile] = &index.files;
+    marks := vec.alloc[bool](files.len)<out>?;
+    start := find(index, path) or {
+        return marks;
+    };
+    marks[start] = true;
+    with arena scratch(4096) {
+        queue := vec.new[usize]()<scratch>;
+        vec.push[usize](&!queue, start)?;
+        head: usize = 0;
+        for head < queue.len {
+            cur := queue[head];
+            head = head + 1;
+            cf := &files[cur];
+            rdeps: &Slice[FileRef] = &cf.reverse_deps;
+            for j in 0..rdeps.len {
+                r := rdeps[j];
+                rid := @cast(usize, r.id);
+                if rid < files.len && !marks[rid] {
+                    rf := &files[rid];
+                    if rf.alive && rf.slot_gen == r.gen {
+                        marks[rid] = true;
+                        vec.push[usize](&!queue, rid)?;
+                    }
+                }
+            }
+        }
+    }
+    return marks;
+}
+
+// Marks the file at `path` and every file that imports it, directly or not.
+pub fun importers(index: &RootIndex, path: &Slice[u8]) -> VecBuffer[bool]<out> ! AllocErr {
+    files: &Slice[RootFile] = &index.files;
+    marks := vec.alloc[bool](files.len)<out>?;
+    with arena scratch(8192) {
+        keys := set.new[usize]()<scratch>;
+        keys_of(path, &!keys)?;
+        if at := find(index, path) {
+            marks[at] = true;
+        }
+        grew := true;
+        for grew {
+            grew = false;
+            for i in 0..files.len {
+                f := &files[i];
+                if f.alive && !marks[i] && imports_any(f, &keys) {
+                    marks[i] = true;
+                    keys_of(path_of(f), &!keys)?;
+                    grew = true;
+                }
+            }
+        }
+    }
+    return marks;
+}
+
+fun imports_any(file: &RootFile, keys: &Set[usize]) -> bool {
+    imports: &Slice[usize] = &file.imports;
+    for i in 0..imports.len {
+        if set.contains[usize](keys, imports[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A forwarded alias is interpreted in the module where it was declared.
+// Store a flat set of edges for this resolution only. The owner disambiguates
+// equal import names, and visiting each alias owner once also bounds cycles.
+pub fun expand_alias_imports(
+    index: &RootIndex,
+    targets: &!VecBuffer[traits.ImportTarget],
+    roots: SourceRoots,
+    overlay: &SourceOverlay,
+    store: &vfs.Vfs,
+    t: Tables
+) -> void ! AllocErr {
+    with arena scratch(512) {
+        seen := set.new[usize]()<scratch>;
+        rel := vec.new[u8]()<scratch>;
+        path := vec.new[u8]()<scratch>;
+        files: &Slice[RootFile] = &index.files;
+        at: usize = 0;
+        for at < targets.len {
+            next := find(index, targets[at].target_path);
+            at = at + 1;
+            id := next or {
+                continue;
+            };
+            f := &files[id];
+            if f.headers.aliases.len == 0 || set.contains[usize](&seen, id) {
+                continue;
+            }
+            _added := set.insert[usize](&!seen, id)?;
+            standard := paths.under(&f.path, &store.toolchain_lib);
+            origin := if standard {
+                ModuleOrigin.Standard
+            } else {
+                ModuleOrigin.Program
+            };
+            for i in 0..f.headers.imports.len {
+                item := f.headers.imports[i];
+                written := headers.text_of(&f.headers, item.path);
+                prefix := t.names.lib_prefix;
+                lib := bytes.starts_with[u8](written, prefix);
+                raw := if lib {
+                    written[prefix.len..written.len]
+                } else {
+                    written
+                };
+                vec.clear[u8](&!rel);
+                vec.clear[u8](&!path);
+                if !paths.normalize(raw, t.names.source_ext, &!rel) {
+                    continue;
+                }
+                // Disk resolution writes a canonical path into caller-provided capacity.
+                vec.reserve[u8](&!path, paths.capacity())?;
+                if _found := paths.resolve_with_overlay_origin(
+                    roots,
+                    &rel,
+                    origin,
+                    0,
+                    standard || lib,
+                    t,
+                    overlay,
+                    &!path
+                ) {
+                    tid := find(index, &path) or {
+                        continue;
+                    };
+                    target := &files[tid];
+                    if target.alive && !target.stale {
+                        vec.push[traits.ImportTarget](
+                            targets,
+                            traits.ImportTarget {
+                                owner = &f.path,
+                                alias = headers.text_of(&f.headers, item.alias),
+                                target_path = &target.path,
+                                target_headers = &target.headers,
+                            }
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,244 @@
+// Starting and joining threads, and the scopes that hold them.
+import code "interp/code"
+import _code "interp/code"
+import _loop "interp/loop"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _mir "mir"
+import _native "driver/native"
+import _panics "interp/panics"
+import _problem "interp/problem"
+import _recorder "interp/recorder"
+import _thread "interp/thread"
+import heap "interp/heap"
+import machine "interp/machine"
+import mem "interp/memory"
+import problem "interp/problem"
+import threads "interp/threads"
+import vec "std/vec"
+
+// The index that the program holds as `handle`.
+fun index_of(x: &Machine, handle: usize) -> ?usize {
+    all := x.threads.all;
+    if handle == 0 || handle > all.len || (all[handle - 1].status is Free) {
+        return none;
+    }
+    return handle - 1;
+}
+
+// Gives the first function of a thread its argument and arena.
+fun pass(x: &!Machine, f: MirFun, frame: usize, i: MirInst, arena: usize) {
+    params := x.p.params[f.params_start..f.params_start + f.params_len];
+    if i.args_start > 0 {
+        mem.copy(x.m, frame + params[code.first_arg(f)].offset, machine.frame_address(x) + i.lhs_off, i.args_start);
+    }
+    mem.store(x.m, frame + params[params.len - 1].offset, 8, arena);
+}
+
+// Starts the thread that `i` describes, with the function `id`. Returns its
+// handle, or none without memory for it.
+fun start(x: &!Machine, id: usize, i: MirInst) -> ?usize {
+    f := x.p.functions.items[id];
+    // The result needs whole words, and frames start at even ones.
+    base := (i.args_len + 15) / 16 * 2;
+    r := threads.registers(f.insts_start, base, code.words(f));
+    no_room: usize = 0;
+    words := mem.stack_size(base + code.words(f)) or 0;
+    if words == 0 {
+        // The thread starts, and overflows on its first turn.
+        words = mem.stack_size(base)?;
+        r.pc = f.insts_start + 1;
+        r.size = 0;
+        no_room = id + 1;
+    }
+    m := x.m;
+    stack := heap.stack(m, words, i.args_start, i.args_len)?;
+    arena := heap.thread_arena(m) or {
+        heap.release(m, stack);
+        return none;
+    };
+    mem.zero(m, stack, words * 8);
+    if no_room == 0 {
+        pass(x, f, stack + base * 8, i, arena);
+    }
+    t := threads.new_thread(r, arena, stack >> 32);
+    t.no_room = @cast(u32, no_room);
+    at := threads.add(x.threads, t) or (_e) {
+        heap.close_arena(m, mem.load(m, arena, 8));
+        heap.release(m, arena);
+        heap.release(m, stack);
+        return none;
+    };
+    if x.threads.active == 2 {
+        // Later threads don't make this one's turn longer.
+        threads.set_limit(x);
+    }
+    return at + 1;
+}
+
+// Puts a thread at the start of the list of `scope`.
+fun link(x: &!Machine, handle: usize, scope: usize) {
+    all := x.threads.all;
+    next := mem.load(x.m, scope, 8);
+    t := &!all[handle - 1];
+    t.scope = scope;
+    t.next = next;
+    set_prev(x, next, handle);
+    mem.store(x.m, scope, 8, handle);
+}
+
+fun set_prev(x: &!Machine, handle: usize, prev: usize) {
+    if handle == 0 {
+        return;
+    }
+    all := x.threads.all;
+    t := &!all[handle - 1];
+    t.prev = prev;
+}
+
+// Takes thread `k` out of the list of its scope.
+fun unlink(x: &!Machine, k: usize) {
+    next := x.threads.all[k].next;
+    prev := x.threads.all[k].prev;
+    scope := x.threads.all[k].scope;
+    set_prev(x, next, prev);
+    if prev == 0 {
+        mem.store(x.m, scope, 8, next);
+        return;
+    }
+    all := x.threads.all;
+    before := &!all[prev - 1];
+    before.next = next;
+}
+
+fun spawn(x: &!Machine, i: MirInst) -> ?Problem {
+    f := machine.frame_address(x);
+    id := mem.function_at(mem.load(x.m, f + i.rhs_off, 8));
+    if id >= x.p.functions.items.len || !x.p.functions.items[id].addr_taken {
+        return problem.missing(b"a thread of something that isn't a function");
+    }
+    dst := f + i.dst_off;
+    mem.zero(x.m, dst, i.dst_width);
+    handle := start(x, id, i) or {
+        mem.store(x.m, dst, 1, 1);
+        h := x.m.heap;
+        h.refused = h.refused + 1;
+        return none;
+    };
+    if i.op == MirOp.ThreadSpawn {
+        mem.store(x.m, dst + i.imm, 8, handle);
+        return none;
+    }
+    link(x, handle, mem.load(x.m, f + (i.imm >> 8), 8));
+    mem.store(x.m, dst + (i.imm & 255), 8, handle);
+    return none;
+}
+
+// Gives back the stack of a thread that is done.
+fun drop_stack(x: &!Machine, k: usize) {
+    all := x.threads.all;
+    stack := all[k].stack;
+    if stack != 0 {
+        heap.release(x.m, mem.make(stack, 0));
+        t := &!all[k];
+        t.stack = 0;
+    }
+}
+
+fun forget(x: &!Machine, k: usize) {
+    drop_stack(x, k);
+    all := x.threads.all;
+    t := &!all[k];
+    match t.status {
+        Done(charge) -> {
+            h := x.m.heap;
+            h.charged -= charge;
+        }
+        _ -> {}
+    }
+    t.status = ThreadStatus.Free;
+    // Without memory for the list, only the entry is lost.
+    vec.push[usize](x.threads.idle, k) or (_e) {
+        return;
+    };
+}
+
+fun join(x: &!Machine, i: MirInst) -> ?Problem {
+    f := machine.frame_address(x);
+    k := index_of(x, mem.load(x.m, f + i.lhs_off, 8)) or {
+        return problem.missing(b"not a thread");
+    };
+    if !(x.threads.all[k].status is Done) {
+        return threads.wait_for(x, ThreadStatus.Join(k));
+    }
+    dst := f + i.dst_off;
+    mem.zero(x.m, dst, i.dst_width);
+    panic := x.threads.all[k].panic;
+    if panic.panicking {
+        mem.store(x.m, dst, 1, 1);
+        mem.store(x.m, dst + i.imm, 2, panic.code);
+    } else {
+        mem.copy(x.m, dst + i.imm, mem.make(x.threads.all[k].stack, 0), i.args_len);
+    }
+    if i.op == MirOp.ThreadJoinScoped {
+        // Release the VM stack now. Native scope records live until join_all.
+        h := x.m.heap;
+        id := x.threads.all[k].stack;
+        if id < h.charges.len && h.charges[id] != 0 {
+            all := x.threads.all;
+            t := &!all[k];
+            t.status = ThreadStatus.Done(h.charges[id]);
+            h.charges[id] = 0;
+            drop_stack(x, k);
+            return none;
+        }
+        unlink(x, k);
+    }
+    forget(x, k);
+    return none;
+}
+
+fun join_all(x: &!Machine, i: MirInst) -> ?Problem {
+    first := mem.load(x.m, machine.frame_address(x) + i.lhs_off, 8);
+    handle := first;
+    for handle != 0 {
+        // A scope can have many threads.
+        mem.work(x.m, 8);
+        k := index_of(x, handle) or {
+            return problem.missing(b"not a thread");
+        };
+        if !(x.threads.all[k].status is Done) {
+            return threads.wait_for(x, ThreadStatus.Join(k));
+        }
+        handle = x.threads.all[k].next;
+    }
+    for first != 0 {
+        next := x.threads.all[first - 1].next;
+        forget(x, first - 1);
+        first = next;
+    }
+    return none;
+}
+
+pub fun is_thread_op(op: MirOp) -> bool {
+    return op is ThreadSpawn | ThreadSpawnIn | ThreadJoin | ThreadJoinScoped | ThreadScope | ThreadJoinAll;
+}
+
+// Carries out an operation that `is_thread_op` accepts.
+pub fun step(x: &!Machine, i: MirInst) -> ?Problem {
+    match i.op {
+        ThreadSpawn | ThreadSpawnIn -> {
+            return spawn(x, i);
+        }
+        ThreadJoin | ThreadJoinScoped -> {
+            return join(x, i);
+        }
+        ThreadJoinAll -> {
+            return join_all(x, i);
+        }
+        _ -> {
+            mem.store(x.m, machine.frame_address(x) + i.dst_off, 8, 0);
+            return none;
+        }
+    }
+}

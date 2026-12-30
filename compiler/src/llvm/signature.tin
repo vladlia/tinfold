@@ -1,0 +1,158 @@
+// The `define` line of a function: linkage, result, parameters and attributes.
+import calls "llvm/calls"
+import gen "llvm/builder"
+import mem "llvm/memory"
+import mir "mir"
+import t "llvm/text"
+
+// Small closures are exported `available_externally` with `inlinehint` so
+// LLVM can inline them across CGUs after specialization without `alwaysinline` bloat.
+pub fun is_small_closure(f: MirFun) -> bool {
+    return f.has_env && f.insts_len <= 128;
+}
+
+pub fun has_panic_enter(g: &Gen, f: MirFun) -> bool {
+    for pc in 0..f.insts_len {
+        if g.insts[f.insts_start + pc].op == MirOp.PanicEnter {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun put(g: &!Gen, f: MirFun, has_personality: bool, use_ssa: bool) {
+    if g.avail_extern {
+        gen.put(g, b"define available_externally hidden ");
+    } else if g.hidden_defs {
+        gen.put(g, b"define hidden ");
+    } else {
+        gen.put(g, b"define internal ");
+    }
+    calls.direct_ret_type(g, f);
+    gen.put(g, b" @f");
+    gen.num(g, g.fun_idx);
+    gen.put(g, b"(ptr %tls");
+    if calls.hidden_env(f) {
+        gen.put(g, b", ptr %env");
+    }
+    for i in 0..f.params_len {
+        p := g.params[f.params_start + i];
+        if p.width > 0 {
+            gen.put(g, b", ");
+            calls.param_type(g, p);
+            if use_ssa && (p.is_ptr || t.is_scalar(p.width)) {
+                gen.put(g, b" %v");
+                g.tmp = i + 1;
+            } else {
+                gen.put(g, b" %a");
+            }
+            gen.num(g, i);
+        }
+    }
+    if calls.uses_ret_ptr(g, f) {
+        gen.put(g, b", ptr noalias nocapture writeonly %ret");
+    }
+    if g.in_panic_enter {
+        gen.put(g, b") #2");
+    } else if f.is_cold {
+        gen.put(g, b") #3");
+    } else if f.is_inline {
+        gen.put(g, b") #1");
+    } else if is_small_closure(f) {
+        gen.put(g, b") #0 inlinehint");
+    } else {
+        gen.put(g, b") #0");
+    }
+    // Callable headers keep tags in the low 2 bits of a code address.
+    gen.put(g, b" align 4");
+    if has_personality {
+        gen.put(g, b" personality ptr @");
+        gen.put(g, g.rt.fn_personality);
+    }
+    gen.put_sp(g);
+    gen.put(g, b" {");
+    gen.eol(g);
+}
+
+fun can_forward_copy(cp: MirInst, dst_off: usize, ret_w: usize) -> bool {
+    if cp.dst_off <= dst_off || cp.dst_width > ret_w {
+        return false;
+    }
+    if cp.dst_off - dst_off > ret_w - cp.dst_width {
+        return false;
+    }
+    return cp.lhs_off >= dst_off + ret_w || cp.lhs_off + cp.dst_width <= dst_off;
+}
+
+// Marks a tag-only `StoreNone` (plus optional non-overlapping payload `Copy`)
+// feeding a defer-free wide tail `Return` so it writes directly into `%ret`.
+pub fun mark_result_tail(g: &!Gen, f: MirFun, pc: usize, targets: &!Slice[u8], tail_ret: &!Slice[u8]) {
+    inst := mir.unpack(g.insts[f.insts_start + pc]);
+    if inst.callee != mir.store_none_tag_only() || inst.args_len != 0 || inst.dst_width != g.ret_width {
+        return;
+    }
+    k := pc + 1;
+    copy_pc := f.insts_len;
+    if k < f.insts_len && targets[k] == 0 && g.insts[f.insts_start + k].op == MirOp.Copy {
+        if !can_forward_copy(mir.unpack(g.insts[f.insts_start + k]), inst.dst_off, g.ret_width) {
+            return;
+        }
+        copy_pc = k;
+        k = k + 1;
+    }
+    for k < f.insts_len && targets[k] == 0 && calls.is_noop_metadata(g.insts[f.insts_start + k].op) {
+        k = k + 1;
+    }
+    if k >= f.insts_len || targets[k] != 0 || g.insts[f.insts_start + k].op != MirOp.Return {
+        return;
+    }
+    ret := mir.unpack(g.insts[f.insts_start + k]);
+    if ret.lhs_off == inst.dst_off && ret.dst_width == g.ret_width {
+        tail_ret[pc] = 1;
+        if copy_pc < f.insts_len {
+            tail_ret[copy_pc] = 1;
+        }
+        tail_ret[k] = 1;
+    }
+}
+
+pub fun emit_store_none(g: &!Gen, inst: MirInst, forward_ret: bool) {
+    if inst.callee == mir.store_none_tag_only() && inst.dst_width > 0 {
+        if forward_ret {
+            mem.st(
+                g,
+                1,
+                gen.k(inst.imm),
+                Ref {
+                    kind = RefKind.Ret,
+                    n = 0,
+                }
+            );
+        } else {
+            mem.stf(g, 1, gen.k(inst.imm), inst.dst_off);
+        }
+    } else {
+        mem.store_absent(g, inst, inst.dst_width);
+    }
+}
+
+pub fun emit_ret_copy(g: &!Gen, inst: MirInst, rel: usize) {
+    if inst.dst_width == 0 {
+        return;
+    }
+    dst := mem.offset(
+        g,
+        Ref {
+            kind = RefKind.Ret,
+            n = 0,
+        },
+        rel
+    );
+    if mem.slot_is_ptr(g, inst.dst_off, inst.dst_width) && mem.slot_is_ptr(g, inst.lhs_off, inst.dst_width) {
+        mem.stp(g, gen.tmp_ref(mem.ldf_ptr(g, inst.lhs_off)), dst);
+    } else if t.is_scalar(inst.dst_width) {
+        mem.st(g, inst.dst_width, mem.ldf_val(g, inst.dst_width, inst.lhs_off), dst);
+    } else {
+        mem.copy(g, dst, mem.addr(g, inst.lhs_off), inst.dst_width);
+    }
+}

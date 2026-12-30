@@ -1,0 +1,309 @@
+// Owning FP32 matrices and packed BF16 snapshots. Transfers are explicit. No host slice is
+// retained by the runtime, and every product finishes before returning.
+
+import tensor_rt "std/tensor_rt"
+import _drop "std/drop"
+import t "ml/tensor"
+import vec "std/vec"
+import num "std/num"
+import batch "ml/tensor/batch"
+import att "ml/tensor/attention"
+import simd "std/simd"
+import packed "ml/tensor/packed"
+
+const RMS: usize = 280; const SOFTMAX: usize = 281; const SWIGLU: usize = 282;
+const ROPE: usize = 283; const ATTENTION: usize = 284;
+const WRITE_ROWS: usize = 285;
+const UPLOAD_BF16: usize = 286; const PLAN_BF16: usize = 287; const SWIGLU_BF16: usize = 288;
+const READ_ROWS: usize = 291;
+const BF16_CACHE: usize = 295;
+const SHARE: usize = 316;
+
+pub type Matrix struct {
+    priv handle: usize; priv rows: usize; priv cols: usize;
+}
+
+// Product descriptor commands 9..14 are shared with tensor-resident.h.
+// Only readback uses the writable slice. Other commands use an empty view.
+fun request(code: usize, a: usize, b: usize, c: usize, bias: usize, data: &Slice[f32]) -> usize {
+    empty := &Slice[f32] {};
+    inputs := [&Slice[f32]; 3] { data, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    d := [usize; 10] { a, b, c, bias, 0, 0, code, 0, 0, 0 };
+    return tensor_rt.resident(inputs, dst, d);
+}
+
+impl Drop for Matrix {
+    fun drop(self: Self) {
+        let Matrix{handle, rows: _, cols: _} = self;
+        _status := request(12, handle, 0, 0, 0, []);
+    }
+}
+
+fun create(rows: usize, cols: usize, data: &Slice[f32], code: usize) -> Matrix ! t.TensorErr {
+    count := num.checked_mul[usize](rows, cols) or { return t.TensorErr.Overflow; };
+    _bytes := num.checked_mul[usize](count, 4) or { return t.TensorErr.Overflow; };
+    if code == 9 && count != data.len { return t.TensorErr.ShapeMismatch; }
+    handle := request(code, rows, cols, 0, 0, data);
+    if handle == 0 { return t.TensorErr.OutOfMemory; }
+    return Matrix { handle, rows, cols };
+}
+
+pub fun upload(data: &Slice[f32], rows: usize, cols: usize) -> Matrix ! t.TensorErr {
+    return create(rows, cols, data, 9);
+}
+
+pub fun zeros(rows: usize, cols: usize) -> Matrix ! t.TensorErr { return create(rows, cols, [], 10); }
+
+// Packed KV storage for blocks_bf16 only. read_rows_into widens to FP32.
+pub fun zeros_bf16_cache(rows: usize, cols: usize) -> Matrix ! t.TensorErr {
+    if cols == 0 || cols % 2 != 0 { return t.TensorErr.ShapeMismatch; }
+    return create(rows, cols, [], BF16_CACHE);
+}
+
+pub fun rows(m: &Matrix) -> usize { return m.rows; }
+
+pub fun cols(m: &Matrix) -> usize { return m.cols; }
+
+pub fun download(m: &Matrix, dst: &!Slice[f32]) -> void ! t.TensorErr {
+    empty := &Slice[f32] {};
+    inputs := [&Slice[f32]; 3] { empty, empty, empty };
+    d := [usize; 10] { m.handle, 0, 0, 0, 0, 0, 11, 0, 0, 0 };
+    if tensor_rt.resident(inputs, dst, d) != 0 { return t.TensorErr.ShapeMismatch; }
+}
+
+fun run(a: &Matrix, b: &Matrix, c: &!Matrix, bias: usize, code: usize) -> void ! t.TensorErr {
+    batch.result(request(code, a.handle, b.handle, c.handle, bias, []))?;
+}
+
+pub fun matmul(a: &Matrix, b: &Matrix, c: &!Matrix) -> void ! t.TensorErr { run(a, b, c, 0, 13)?; }
+
+// Bias is one row with one entry per output column.
+pub fun matmul_relu(a: &Matrix, b: &Matrix, bias: &Matrix, c: &!Matrix) -> void ! t.TensorErr {
+    run(a, b, c, bias.handle, 14)?;
+}
+
+// Compute tmp = a*b and out = tmp*c. Validate both products before writing.
+pub fun matmul_pair(a: &Matrix, b: &Matrix, c: &Matrix, tmp: &!Matrix, out: &!Matrix) -> void ! t.TensorErr {
+    pair(a,b,c,tmp,out,257)?;
+}
+
+// Preserve the first write if the second shape is invalid.
+pub fun matmul_sequence(a: &Matrix, b: &Matrix, c: &Matrix, tmp: &!Matrix, out: &!Matrix) -> void ! t.TensorErr {
+    if tmp.cols!=c.rows || out.rows!=tmp.rows || out.cols!=c.cols {
+        matmul(a,b,tmp)?;
+        matmul(tmp,c,out)?;
+        return;
+    }
+    pair(a,b,c,tmp,out,272)?;
+}
+
+fun pair(a: &Matrix, b: &Matrix, c: &Matrix, tmp: &!Matrix, out: &!Matrix, code: usize) -> void ! t.TensorErr {
+    empty := &Slice[f32] {};
+    inputs := [&Slice[f32]; 3] { empty, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    d := [usize; 10] { a.handle, b.handle, c.handle, tmp.handle, out.handle, 0, code, 0, 0, 0 };
+    batch.result(tensor_rt.resident(inputs, dst, d))?;
+}
+
+// Update only complete rows. The decoder owns the logical prefix and can
+// overwrite pending rows on retry without changing the committed prefix.
+pub fun write_rows(dst: &!Matrix, start: usize, data: &Slice[f32]) -> void ! t.TensorErr {
+    batch.result(request(WRITE_ROWS,dst.handle,start,0,0,data))?;
+}
+
+fun decoder(plan: &[usize;10]) -> void ! t.TensorErr {
+    status := block_plan(plan);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+}
+
+pub fun rms_norm_into(x: &Matrix, gain: &Matrix, epsilon: f32, dst: &!Matrix) -> void ! t.TensorErr {
+    bits := @cast(usize,simd.to_bits(simd.splat(epsilon))[0]);
+    plan := [usize; 10] { x.handle, gain.handle, 0, dst.handle, 0, 0, RMS, bits, 0, 0 };
+    decoder(&plan)?;
+}
+
+pub fun softmax_into(x: &Matrix, dst: &!Matrix) -> void ! t.TensorErr {
+    plan := [usize; 10] { x.handle, 0, 0, dst.handle, 0, 0, SOFTMAX, 0, 0, 0 };
+    decoder(&plan)?;
+}
+
+pub fun swiglu_into(gate: &Matrix, up: &Matrix, dst: &!Matrix) -> void ! t.TensorErr {
+    plan := [usize; 10] { gate.handle, up.handle, 0, dst.handle, 0, 0, SWIGLU, 0, 0, 0 };
+    decoder(&plan)?;
+}
+
+pub fun rope_into(
+    x: &Matrix, cos: &Matrix, sin: &Matrix, position: usize, offset: usize, dst: &!Matrix
+) -> void ! t.TensorErr {
+    plan := [usize; 10] { x.handle, cos.handle, sin.handle, dst.handle, 0, 0, ROPE, position, offset, 0 };
+    decoder(&plan)?;
+}
+
+// scores is reusable, with at least min(query rows,2)*heads*visible elements.
+pub fun attention(
+    shape: att.Shape, start: usize, q: &Matrix, keys: &Matrix, values: &Matrix, scores: &!Matrix, dst: &!Matrix
+) -> void ! t.TensorErr {
+    plan := [usize; 10] {
+        q.handle, keys.handle, values.handle, dst.handle, scores.handle,
+        start, ATTENTION, shape.heads, shape.kv_heads, shape.width,
+    };
+    decoder(&plan)?;
+}
+
+// An immutable snapshot of depth-major BF16 weights. Its allocation is
+// accounted in the same resident budget as Matrix, without FP32 expansion.
+pub type BFloat struct { priv handle: usize; }
+
+impl Drop for BFloat {
+    fun drop(self: Self) {
+        let BFloat{handle} = self;
+        _status := request(12, handle, 0, 0, 0, []);
+    }
+}
+
+pub fun upload_bf16(w: &packed.BFloatWeights) -> BFloat ! t.TensorErr {
+    return bf16_snapshot(w, 0, false);
+}
+
+// Immutable DecoderBlock projection. The initial prefill size helps
+// choose a layout shared by later prefill and single-row submissions.
+// Use upload_bf16 for a vocabulary head or a standalone SwiGLU chain.
+pub fun upload_block_bf16(w: &packed.BFloatWeights, rows: usize, compact: bool) -> BFloat ! t.TensorErr {
+    return bf16_snapshot(w, rows, compact);
+}
+
+fun bf16_snapshot(w: &packed.BFloatWeights, rows: usize, compact: bool) -> BFloat ! t.TensorErr {
+    shape := packed.BFloatWeights.rhs_shape(w);
+    if shape[0] == 0 || shape[1] == 0 { return t.TensorErr.ShapeMismatch; }
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { empty, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    d := [usize; 10] { shape[0], shape[1], rows, 0, 0, 0, UPLOAD_BF16, 0, 0, 0 };
+    if compact { d[3] = 1; }
+    handle := tensor_rt.panels(args,dst,d,empty,packed.bf16_blocks(w));
+    if handle == 0 { return t.TensorErr.OutOfMemory; }
+    return BFloat {handle};
+}
+
+// Estimate the complete chain before reserving optional device copies.
+// Execution checks the current policy and actual operands again.
+pub fun plan_swiglu_bf16(rows: usize, inputs: usize, hidden: usize, outputs: usize) -> bool {
+    return request(PLAN_BF16,rows,inputs,hidden,outputs,[]) == 1;
+}
+
+// out = (silu(x * gate) .* (x * up)) * down. All projections accumulate
+// in increasing depth order. No intermediate is visible to the caller.
+pub fun swiglu_bf16(x: &Matrix, gate: &BFloat, up: &BFloat, down: &BFloat, out: &!Matrix) -> void ! t.TensorErr {
+    plan := [usize; 10] { x.handle, gate.handle, up.handle, down.handle, out.handle, 0, SWIGLU_BF16, 0, 0, 0 };
+    decoder(&plan)?;
+}
+
+// Transfer complete rows only. A decoder migrating to host execution can
+// recover the committed KV prefix without touching pending or unused rows.
+pub fun read_rows(m: &Matrix, start: usize, dst: &!Slice[f32]) -> void ! t.TensorErr {
+    if m.cols == 0 || dst.len % m.cols != 0 { return t.TensorErr.ShapeMismatch; }
+    read_rows_into(m, start, dst.len / m.cols, dst, 0)?;
+}
+
+// Offset is measured in FP32 elements of the host destination.
+pub fun read_rows_into(m: &Matrix, start: usize, count: usize, dst: &!Slice[f32], offset: usize) -> void ! t.TensorErr {
+    if start > m.rows || count > m.rows - start { return t.TensorErr.ShapeMismatch; }
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { empty, empty, empty };
+    d := [usize; 10] { m.handle, start, offset, count * m.cols, 0, 0, READ_ROWS, 0, 0, 0 };
+    batch.result(tensor_rt.resident(args, dst, d))?;
+}
+
+fun block_plan(d: &[usize;10]) -> usize {
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { empty, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    return tensor_rt.chain(args, dst, *d);
+}
+
+pub fun id(m: &Matrix) -> usize { return m.handle; }
+
+pub fun bf_id(w: &BFloat) -> usize { return w.handle; }
+
+// Each share owns a reference to the same immutable storage.
+pub fun share(m: &Matrix) -> Matrix ! t.TensorErr {
+    handle := request(SHARE, m.handle, 0, 0, 0, []);
+    if handle == 0 { return t.TensorErr.BackendUnavailable; }
+    return Matrix { handle, rows = m.rows, cols = m.cols };
+}
+
+pub fun share_bf16(m: &BFloat) -> BFloat ! t.TensorErr {
+    handle := request(SHARE, m.handle, 0, 0, 0, []);
+    if handle == 0 { return t.TensorErr.BackendUnavailable; }
+    return BFloat { handle };
+}
+
+fun snapshot(handle: usize, w: &packed.Right[t.Block], start: usize) -> void ! t.TensorErr {
+    shape := projection_shape(w);
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { empty, empty, empty };
+    scratch := vec.new[f32]();
+    d := [usize; 10] { shape[0], shape[1], handle, start, 0, 0, 311, 0, 0, 0 };
+    blocks := packed.rhs_blocks[t.Block](packed.rhs_view[t.Block](w));
+    out: &!Slice[f32] = &!scratch;
+    batch.result(tensor_rt.panels(args,out,d,empty,blocks))?;
+}
+
+pub fun upload_projection(w: &packed.Right[t.Block]) -> Matrix ! t.TensorErr {
+    shape := projection_shape(w);
+    dst := create(shape[0], shape[1], [], 312)?;
+    snapshot(dst.handle, w, 0)?;
+    return dst;
+}
+
+pub fun upload_stack(weights: &Slice[packed.Right[t.Block]]) -> Matrix ! t.TensorErr {
+    if weights.len == 0 { return t.TensorErr.ShapeMismatch; }
+    shape := projection_shape(&weights[0]);
+    rows := num.checked_mul[usize](weights.len, shape[0]) or { return t.TensorErr.Overflow; };
+    dst := create(rows, shape[1], [], 312)?;
+    for i in 0..weights.len {
+        if projection_shape(&weights[i]) != shape { return t.TensorErr.ShapeMismatch; }
+        snapshot(dst.handle, &weights[i], i * shape[0])?;
+    }
+    return dst;
+}
+fun projection_shape[W: RightInput](w: &W) -> [usize;2] { return W.rhs_shape(w); }
+
+// Immutable MoE projections only. The Matrix reports logical dimensions
+// but rejects ordinary row and product operations. Packed FP32 slices round
+// directly into the final BF16 rows. Errors drop the entire pending stack.
+fun pending_bf16(rows: usize, cols: usize, stack: bool) -> Matrix ! t.TensorErr {
+    if rows == 0 || cols == 0 || cols % 4 != 0 { return t.TensorErr.ShapeMismatch; }
+    count := num.checked_mul[usize](rows, cols) or { return t.TensorErr.Overflow; };
+    _bytes := num.checked_mul[usize](count, 2) or { return t.TensorErr.Overflow; };
+    format: usize = 1;
+    if stack { format = 2; }
+    handle := request(312, rows, cols, format, 0, []);
+    if handle == 0 { return t.TensorErr.OutOfMemory; }
+    return Matrix { handle, rows, cols };
+}
+
+pub fun upload_projection_as_bf16(w: &packed.Right[t.Block]) -> Matrix ! t.TensorErr {
+    shape := projection_shape(w);
+    dst := pending_bf16(shape[0], shape[1], false)?;
+    snapshot(dst.handle, w, 0)?;
+    return dst;
+}
+
+pub fun upload_stack_as_bf16(weights: &Slice[packed.Right[t.Block]]) -> Matrix ! t.TensorErr {
+    if weights.len == 0 { return t.TensorErr.ShapeMismatch; }
+    shape := projection_shape(&weights[0]);
+    rows := num.checked_mul[usize](weights.len, shape[0]) or { return t.TensorErr.Overflow; };
+    dst := pending_bf16(rows, shape[1], true)?;
+    for i in 0..weights.len {
+        if projection_shape(&weights[i]) != shape { return t.TensorErr.ShapeMismatch; }
+        snapshot(dst.handle, &weights[i], i * shape[0])?;
+    }
+    return dst;
+}

@@ -1,0 +1,279 @@
+// PEM and DER PKCS#8 private key parsing (RFC 7468, RFC 5958) for RSA and EC P-256.
+// Wipes internal decode scratch buffers on every exit (including error paths).
+import base64 "std/base64"
+import bytes "std/bytes"
+import der "std/crypto/der"
+import mem "std/mem"
+
+const BEGIN_PRIVATE_KEY: &Slice[u8] = b"-----BEGIN PRIVATE KEY-----";
+
+const END_PRIVATE_KEY: &Slice[u8] = b"-----END PRIVATE KEY-----";
+
+// Maximum base64 characters in one PKCS#8 private key (4096-bit RSA DER is ~2.4 KiB -> ~3.3 KiB b64).
+pub const MAX_PEM_B64: usize = 8192;
+
+pub const MAX_DER_BYTES: usize = 6144;
+
+// OID 1.2.840.113549.1.1.1 (rsaEncryption)
+const OID_RSA: [
+    u8;
+    9
+] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+
+// OID 1.2.840.10045.2.1 (id-ecPublicKey)
+const OID_EC_PUBLIC_KEY: [
+    u8;
+    7
+] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+
+// OID 1.2.840.10045.3.1.7 (prime256v1 / secp256r1)
+const OID_P256: [
+    u8;
+    8
+] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+pub type Pkcs8Err error {
+    Malformed;
+    Unsupported;
+    BufferTooSmall;
+    OutOfMemory;
+}
+
+// Borrowed RSA CRT components from a PKCS#8 / PKCS#1 RSAPrivateKey DER buffer.
+pub type RsaParts struct {
+    n: &Slice[u8];
+    e: &Slice[u8];
+    d: &Slice[u8];
+    p: &Slice[u8];
+    q: &Slice[u8];
+    dp: &Slice[u8];
+    dq: &Slice[u8];
+    qinv: &Slice[u8];
+}
+
+// Borrowed EC P-256 private scalar (and optional uncompressed public point) from PKCS#8 DER.
+pub type EcP256Parts struct {
+    d: &Slice[u8];
+    pub_point: ?&Slice[u8];
+}
+
+fun find_marker(text: &Slice[u8], marker: &Slice[u8], from: usize) -> ?usize {
+    if text.len < marker.len || from > text.len - marker.len {
+        return none;
+    }
+    end := text.len - marker.len + 1;
+    for at in from..end {
+        if text[at] == marker[0] && bytes.same[u8](text[at..at + marker.len], marker) {
+            return at;
+        }
+    }
+    return none;
+}
+
+// Decodes a single `-----BEGIN PRIVATE KEY-----` PEM block into `out`, returning the DER length.
+// Wipes internal whitespace-stripped base64 scratch before returning on all paths.
+pub fun decode_pem(pem: &Slice[u8], out: &!Slice[u8]) -> usize ! Pkcs8Err {
+    begin_pos := find_marker(pem, BEGIN_PRIVATE_KEY, 0) or {
+        return Pkcs8Err.Malformed;
+    };
+    body_start := begin_pos + BEGIN_PRIVATE_KEY.len;
+    end_pos := find_marker(pem, END_PRIVATE_KEY, body_start) or {
+        return Pkcs8Err.Malformed;
+    };
+    // Reject multiple PRIVATE KEY blocks in one PEM payload.
+    if _extra := find_marker(pem, BEGIN_PRIVATE_KEY, end_pos + END_PRIVATE_KEY.len) {
+        return Pkcs8Err.Malformed;
+    }
+    clean := [u8; _] { 0; MAX_PEM_B64 };
+    n: usize = 0;
+    for b in pem[body_start..end_pos] {
+        if b is b'\n' | b'\r' | b' ' | b'\t' {
+            continue;
+        }
+        if n == MAX_PEM_B64 {
+            mem.wipe(&!clean[..n]);
+            return Pkcs8Err.Malformed;
+        }
+        clean[n] = b;
+        n = n + 1;
+    }
+    if n == 0 {
+        return Pkcs8Err.Malformed;
+    }
+    need := base64.decoded_len(n);
+    if need > out.len {
+        mem.wipe(&!clean[..n]);
+        return Pkcs8Err.BufferTooSmall;
+    }
+    decoded := base64.decode(out, clean[..n], base64.Alphabet.Standard) or {
+        mem.wipe(&!clean[..n]);
+        return Pkcs8Err.Malformed;
+    };
+    mem.wipe(&!clean[..n]);
+    return decoded;
+}
+
+// Checks DER INTEGER == 0 (single zero byte `0x00`).
+fun expect_version(r: &!der.Reader, expected: u8) -> bool {
+    raw := der.next(r, 0x02) or {
+        return false;
+    };
+    return raw.len == 1 && raw[0] == expected;
+}
+
+// Parses PKCS#8 PrivateKeyInfo outer envelope and returns (alg_oid, alg_params_rest, private_key_octets).
+type Pkcs8Envelope struct {
+    alg_oid: &Slice[u8];
+    alg_rest: &Slice[u8];
+    key_bytes: &Slice[u8];
+}
+
+fun parse_envelope(der_bytes: &Slice[u8]) -> Pkcs8Envelope ! Pkcs8Err {
+    outer := der.read(der_bytes);
+    seq := der.next_sequence(&!outer) or {
+        return Pkcs8Err.Malformed;
+    };
+    if !der.is_done(&outer) {
+        return Pkcs8Err.Malformed;
+    }
+    if !expect_version(&!seq, 0) {
+        return Pkcs8Err.Unsupported;
+    }
+    alg_seq := der.next_sequence(&!seq) or {
+        return Pkcs8Err.Malformed;
+    };
+    alg_oid := der.next(&!alg_seq, 0x06) or {
+        return Pkcs8Err.Malformed;
+    };
+    key_bytes := der.next(&!seq, 0x04) or {
+        return Pkcs8Err.Malformed;
+    };
+    // Optional attributes [0] IMPLICIT Attributes may follow; reject unexpected trailing tags.
+    if !der.is_done(&seq) {
+        _attrs := der.next(&!seq, 0xa0) or {
+            return Pkcs8Err.Malformed;
+        };
+        if !der.is_done(&seq) {
+            return Pkcs8Err.Malformed;
+        }
+    }
+    return Pkcs8Envelope {
+        alg_oid,
+        alg_rest = alg_seq.rest,
+        key_bytes,
+    };
+}
+
+// Parses a DER-encoded PKCS#8 RSA private key (version 0 two-prime RSAPrivateKey).
+pub fun parse_rsa_der(der_bytes: &Slice[u8]) -> RsaParts ! Pkcs8Err {
+    env := parse_envelope(der_bytes)?;
+    if !bytes.same[u8](env.alg_oid, OID_RSA[..]) {
+        return Pkcs8Err.Unsupported;
+    }
+    // AlgorithmIdentifier parameters for rsaEncryption MUST be NULL (or omitted by some encoders).
+    if env.alg_rest.len > 0 {
+        params := der.read(env.alg_rest);
+        null_val := der.next(&!params, 0x05) or {
+            return Pkcs8Err.Malformed;
+        };
+        if null_val.len != 0 || !der.is_done(&params) {
+            return Pkcs8Err.Malformed;
+        }
+    }
+    inner_outer := der.read(env.key_bytes);
+    inner := der.next_sequence(&!inner_outer) or {
+        return Pkcs8Err.Malformed;
+    };
+    if !der.is_done(&inner_outer) || !expect_version(&!inner, 0) {
+        return Pkcs8Err.Malformed;
+    }
+    n := der.next_number(&!inner) or { return Pkcs8Err.Malformed; };
+    e := der.next_number(&!inner) or { return Pkcs8Err.Malformed; };
+    d := der.next_number(&!inner) or { return Pkcs8Err.Malformed; };
+    p := der.next_number(&!inner) or { return Pkcs8Err.Malformed; };
+    q := der.next_number(&!inner) or { return Pkcs8Err.Malformed; };
+    dp := der.next_number(&!inner) or { return Pkcs8Err.Malformed; };
+    dq := der.next_number(&!inner) or { return Pkcs8Err.Malformed; };
+    qinv := der.next_number(&!inner) or { return Pkcs8Err.Malformed; };
+    if !der.is_done(&inner) {
+        return Pkcs8Err.Malformed;
+    }
+    return RsaParts {
+        n,
+        e,
+        d,
+        p,
+        q,
+        dp,
+        dq,
+        qinv,
+    };
+}
+
+// Parses a DER-encoded PKCS#8 EC P-256 (`prime256v1`) private key (RFC 5915 SEC1 inside PKCS#8).
+pub fun parse_ec_p256_der(der_bytes: &Slice[u8]) -> EcP256Parts ! Pkcs8Err {
+    env := parse_envelope(der_bytes)?;
+    if !bytes.same[u8](env.alg_oid, OID_EC_PUBLIC_KEY[..]) {
+        return Pkcs8Err.Unsupported;
+    }
+    params := der.read(env.alg_rest);
+    curve_oid := der.next(&!params, 0x06) or {
+        return Pkcs8Err.Malformed;
+    };
+    if !der.is_done(&params) || !bytes.same[u8](curve_oid, OID_P256[..]) {
+        return Pkcs8Err.Unsupported;
+    }
+    inner_outer := der.read(env.key_bytes);
+    inner := der.next_sequence(&!inner_outer) or {
+        return Pkcs8Err.Malformed;
+    };
+    if !der.is_done(&inner_outer) || !expect_version(&!inner, 1) {
+        return Pkcs8Err.Malformed;
+    }
+    d := der.next(&!inner, 0x04) or {
+        return Pkcs8Err.Malformed;
+    };
+    if d.len == 0 || d.len > 32 {
+        return Pkcs8Err.Malformed;
+    }
+    pub_point := parse_ec_optional_fields(&!inner)?;
+    return EcP256Parts {
+        d,
+        pub_point,
+    };
+}
+
+fun parse_ec_optional_fields(inner: &!der.Reader) -> ?&Slice[u8] ! Pkcs8Err {
+    // Optional [0] EXPLICIT parameters (must match P-256 if present).
+    if inner.rest.len > 0 && inner.rest[0] == 0xa0 {
+        opt_curve := der.next(inner, 0xa0) or {
+            return Pkcs8Err.Malformed;
+        };
+        cr := der.read(opt_curve);
+        coid := der.next(&!cr, 0x06) or {
+            return Pkcs8Err.Malformed;
+        };
+        if !der.is_done(&cr) || !bytes.same[u8](coid, OID_P256[..]) {
+            return Pkcs8Err.Unsupported;
+        }
+    }
+    // Optional [1] EXPLICIT publicKey BIT STRING.
+    pub_point: ?&Slice[u8] = none;
+    if inner.rest.len > 0 && inner.rest[0] == 0xa1 {
+        opt_pub := der.next(inner, 0xa1) or {
+            return Pkcs8Err.Malformed;
+        };
+        pr := der.read(opt_pub);
+        bits := der.next(&!pr, 0x03) or {
+            return Pkcs8Err.Malformed;
+        };
+        if !der.is_done(&pr) || bits.len < 2 || bits[0] != 0 {
+            return Pkcs8Err.Malformed;
+        }
+        pub_point = bits[1..];
+    }
+    if !der.is_done(inner) {
+        return Pkcs8Err.Malformed;
+    }
+    return pub_point;
+}

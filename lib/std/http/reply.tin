@@ -1,0 +1,190 @@
+// The reply of one request, built in a network thread's buffers (docs/HTTP.md).
+enable @internals
+
+import bytes "std/bytes"
+import vec "std/vec"
+import pat "std/http/pattern"
+import wire "std/http/proto"
+import ht "std/http/types"
+
+const HEADERS_BYTES: usize = 1024;
+
+const INITIAL_BODY_BYTES: usize = 512;
+
+// Allocates the buffers for the replies of a thread.
+pub fun open(cfg: &ht.Limits) -> ht.Reply ! AllocErr {
+    return ht.Reply {
+        head = vec.with_cap[u8](cfg.write_buf_bytes)<heap>?,
+        headers = vec.with_cap[u8](HEADERS_BYTES)<heap>?,
+        body = vec.with_cap[u8](ht.least(cfg.write_buf_bytes, INITIAL_BODY_BYTES))<heap>?,
+        rest_at = 0,
+        head_limit = cfg.write_buf_bytes,
+        body_limit = cfg.max_reply_bytes,
+    };
+}
+
+// Empties the buffers for the next reply.
+pub fun clear(r: &!ht.Reply) {
+    vec.clear[u8](&!r.head);
+    vec.clear[u8](&!r.headers);
+    vec.clear[u8](&!r.body);
+    r.rest_at = 0;
+}
+
+// Gives back what one unusually large reply needed.
+pub fun shrink(r: &!ht.Reply) {
+    shrink_buf(&!r.headers, HEADERS_BYTES);
+    shrink_buf(&!r.body, r.head_limit);
+}
+
+fun shrink_buf(buf: &!VecBuffer[u8], usual: usize) {
+    if buf.cap > usual * 4 {
+        *buf = vec.with_cap[u8](usual)<heap> or (_e) {
+            return;
+        };
+    }
+}
+
+// What the request asks of its reply.
+pub type Shape struct {
+    version: wire.Version;
+    keep: bool;
+    head_only: bool;
+}
+
+fun write_head(r: &!ht.Reply, shape: Shape, status: wire.Status, body_len: usize, connection: bool) -> bool {
+    vec.clear[u8](&!r.head);
+    wire.write_framing(&!r.head, shape.version, status, body_len, shape.keep, connection) or (_e) {
+        return false;
+    };
+    if vec.len[u8](&r.head) + vec.len[u8](&r.headers) + 2 > r.head_limit {
+        return false;
+    }
+    append_fitting(&!r.head, &r.headers);
+    append_fitting(&!r.head, b"\r\n");
+    return true;
+}
+
+// `out` has room for `data` and lives in a separate allocation from `data`.
+@internal
+fun append_fitting(out: &!VecBuffer[u8], data: &Slice[u8]) {
+    if data.len > 0 && out.len + data.len <= out.cap {
+        @buf_extend_unchecked(out, data);
+    }
+}
+
+const PLAIN_TEXT: &Slice[u8] = b"Content-Type: text/plain; charset=utf-8\r\n";
+
+const RETRY_AFTER: &Slice[u8] = b"Retry-After: 2\r\n";
+
+// A reply without a handler: its body is the status in words.
+pub fun build_status(r: &!ht.Reply, shape: Shape, status: wire.Status) {
+    build_text(r, shape, status, b"");
+}
+
+// A reply that asks the client to try again in a while.
+pub fun build_retry(r: &!ht.Reply, shape: Shape, status: wire.Status) {
+    build_text(r, shape, status, RETRY_AFTER);
+}
+
+// `more` has whole lines for the head.
+fun build_text(r: &!ht.Reply, shape: Shape, status: wire.Status, more: &Slice[u8]) {
+    clear(r);
+    vec.extend[u8](&!r.headers, PLAIN_TEXT)!;
+    vec.extend[u8](&!r.headers, more)!;
+    vec.extend[u8](&!r.body, wire.status_reason(status))!;
+    _ok := join_parts(r, shape, status, true);
+}
+
+// The last reply to a client that sent `raw`.
+fun closing_shape(raw: &Slice[u8]) -> Shape {
+    return Shape {
+        version = wire.Version.Http11,
+        keep = false,
+        head_only = bytes.starts_with[u8](raw, b"HEAD "),
+    };
+}
+
+// A request has waited too long.
+pub fun build_busy(r: &!ht.Reply, raw: &Slice[u8]) {
+    build_text(r, closing_shape(raw), wire.Status.ServiceUnavailable, RETRY_AFTER);
+}
+
+// Builds a 405 reply that lists the methods in `mask`.
+pub fun build_not_allowed(r: &!ht.Reply, shape: Shape, mask: u8) {
+    clear(r);
+    vec.extend[u8](&!r.headers, PLAIN_TEXT)!;
+    pat.append_allow_header(&!r.headers, mask)!;
+    vec.extend[u8](&!r.body, wire.status_reason(wire.Status.MethodNotAllowed))!;
+    _ok := join_parts(r, shape, wire.Status.MethodNotAllowed, true);
+}
+
+// Builds a 505 reply, which closes the connection.
+pub fun build_bad_version(r: &!ht.Reply, head_only: bool) {
+    clear(r);
+    vec.extend[u8](&!r.head, b"HTTP/1.1 505 HTTP Version Not Supported\r\n")!;
+    vec.extend[u8](&!r.head, PLAIN_TEXT)!;
+    vec.extend[u8](&!r.head, b"Content-Length: 26\r\nConnection: close\r\n\r\n")!;
+    if !head_only {
+        vec.extend[u8](&!r.head, b"HTTP Version Not Supported")!;
+    }
+}
+
+// Builds the reply to a request that can't be parsed. `raw` is what the client sent.
+pub fun build_parse_error(r: &!ht.Reply, raw: &Slice[u8], err: wire.ProtoErr) {
+    shape := closing_shape(raw);
+    if err == wire.ProtoErr.UnsupportedVersion {
+        build_bad_version(r, shape.head_only);
+        return;
+    }
+    status := wire.Status.BadRequest;
+    if err is UnknownMethod | UnsupportedTransferEncoding {
+        status = wire.Status.NotImplemented;
+    } else if err is TooManyHeaders | HeadersTooLarge {
+        status = wire.Status.HeaderFieldsTooLarge;
+    }
+    build_status(r, shape, status);
+}
+
+// Finishes the reply of a handler or program. Returns `false` if it is too large.
+pub fun finish(r: &!ht.Reply, shape: Shape, status: wire.Status, connection: bool) -> bool {
+    return vec.len[u8](&r.body) <= r.body_limit && join_parts(r, shape, status, connection);
+}
+
+// Puts the head in front of the finished headers and body, and joins them if they fit
+// into one send. Returns `false` if the head is too large.
+fun join_parts(r: &!ht.Reply, shape: Shape, status: wire.Status, connection: bool) -> bool {
+    body_len := vec.len[u8](&r.body);
+    if !write_head(r, shape, status, body_len, connection) {
+        return false;
+    }
+    r.rest_at = body_len;
+    if shape.head_only || status is NoContent | NotModified {
+        return true;
+    }
+    room := r.head_limit - vec.len[u8](&r.head);
+    if body_len > room {
+        r.rest_at = room;
+    }
+    body: &Slice[u8] = &r.body;
+    append_fitting(&!r.head, body[0..r.rest_at]);
+    return true;
+}
+
+// Turns `res` into a 405 reply that lists the methods in `mask`. Returns `false` if memory
+// runs out.
+pub fun write_405_into_res(res: &!ht.Response, mask: u8) -> bool {
+    res.status = wire.Status.MethodNotAllowed;
+    if !res.has_content_type {
+        ht.add_response_header(res, b"Content-Type", b"text/plain; charset=utf-8") or (_e) {
+            return false;
+        };
+    }
+    pat.append_allow_header(&!res.out.headers, mask) or (_e) {
+        return false;
+    };
+    vec.extend[u8](&!res.out.body, wire.status_reason(wire.Status.MethodNotAllowed)) or (_e) {
+        return false;
+    };
+    return true;
+}

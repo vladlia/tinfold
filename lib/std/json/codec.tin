@@ -1,0 +1,932 @@
+// lint-allow: max-file-lines
+// Outbound & inbound JSON serialization via `std/meta` reflection.
+// Supports zero-DOM streaming decode into structs with in-place string unescaping,
+// optional fields, lists, maps, raw JSON values, exact 64-bit integers, floats,
+// configurable limits, and compile-time rejection of unsupported types.
+enable @internals
+
+import bufs "std/buf"
+import bytes "std/bytes"
+import json "std/json"
+import emit "std/json/emit"
+import jfloat "std/json/float"
+import reader "std/json/reader"
+import jskip "std/json/skip"
+import map "std/map"
+import meta "std/meta"
+import num "std/num"
+import str "std/str"
+import _strbuf "std/strbuf"
+import vec "std/vec"
+
+const U64_HIGH_BIT: u64 = 1 << 63;
+
+// Lets a type choose how `to_json` writes it.
+pub type JsonEncode trait {
+    fun json_encode(self: &Self, out: &!StrBuf) -> void ! AllocErr;
+}
+
+// Lets a type choose how `from_json_val` reads it.
+pub type JsonDecode trait {
+    fun json_decode(doc: &JsonDoc, val: JsonVal) -> Self ! JsonErr;
+}
+
+// Lets a type choose how `decode` reads it.
+pub type JsonRead trait {
+    fun json_read(buf: &!Slice[u8], st: &!reader.ReadState) -> Self ! JsonErr;
+}
+
+// Lets a type be read into an existing value, which can reuse its memory.
+pub type JsonReadInto trait {
+    fun json_read_into(self: &!Self, buf: &!Slice[u8], st: &!reader.ReadState) -> void ! JsonErr;
+}
+
+// A value that `decode` can start with before it fills in the fields.
+pub type JsonDefault trait {
+    fun json_default() -> Self;
+}
+
+fun reject_encode[T]() -> usize {
+    meta.error("type cannot be written as JSON");
+    return 0;
+}
+
+fun reject_decode[T]() -> usize {
+    meta.error("type cannot be read from JSON");
+    return 0;
+}
+
+fun reject_map_key[K]() -> usize {
+    meta.error("JSON map keys must be byte slices, strings, or integers");
+    return 0;
+}
+
+fun reject_decode_map_key[K]() -> usize {
+    meta.error("JSON map keys for decoding must be &Slice[u8] or integers");
+    return 0;
+}
+
+fun reject_too_many_fields[T]() -> usize {
+    meta.error("JSON struct exceeds 256 fields");
+    return 0;
+}
+
+// --- Built-in Raw / VecBuffer / Map impls ---
+impl JsonEncode for Raw {
+    fun json_encode(self: &Self, out: &!StrBuf) -> void ! AllocErr {
+        return emit.put_bytes(out, self.bytes);
+    }
+}
+
+impl JsonRead for Raw {
+    fun json_read(buf: &!Slice[u8], st: &!reader.ReadState) -> Self ! JsonErr {
+        return jskip.read_raw(buf[..], st);
+    }
+}
+
+impl JsonDefault for Raw {
+    fun json_default() -> Self {
+        return Raw {
+            bytes = b"",
+        };
+    }
+}
+
+impl[T] JsonEncode for VecBuffer[T] {
+    fun json_encode(self: &Self, out: &!StrBuf) -> void ! AllocErr {
+        emit.put_byte(out, b'[')?;
+        s := self[..];
+        for i in 0..s.len {
+            if i > 0 {
+                emit.put_byte(out, b',')?;
+            }
+            to_json[T](&s[i], out)?;
+        }
+        return emit.put_byte(out, b']');
+    }
+}
+
+// Trims legal trailing whitespace (and closing `]`) so whitespace-heavy tails never inflate `available`.
+fun trim_array_end(buf: &Slice[u8], pos: usize) -> usize {
+    end := buf.len;
+    for end > pos && bytes.is_space(buf[end - 1]) {
+        end = end - 1;
+    }
+    if end > pos && buf[end - 1] == b']' {
+        end = end - 1;
+        for end > pos && bytes.is_space(buf[end - 1]) {
+            end = end - 1;
+        }
+    }
+    return end;
+}
+
+// Cold proportional reservation for root arrays using completed elements (`self.len`)
+// against `pos` (before decoding the next element), avoiding nested-array multiplication.
+@cold
+fun reserve_array_est[T](
+    dst: &!VecBuffer[T],
+    buf: &Slice[u8],
+    arr_start: usize,
+    pos: usize,
+    arr_end: &!usize,
+    max_items: usize
+) {
+    if pos <= arr_start || pos >= buf.len {
+        return;
+    }
+    consumed := pos - arr_start;
+    if consumed < 256 {
+        return;
+    }
+    if *arr_end == 0 {
+        *arr_end = trim_array_end(buf, pos);
+    }
+    end := *arr_end;
+    // Skip whitespace before the next element so gaps between elements never inflate `available`.
+    cur := pos;
+    for cur < end && bytes.is_space(buf[cur]) {
+        cur = cur + 1;
+    }
+    if cur >= end {
+        return;
+    }
+    completed := dst.len;
+    rem_bytes := end - cur;
+    available := consumed + rem_bytes;
+    est := num.checked_mul[usize](completed, available) or {
+        return;
+    };
+    est = est / consumed;
+    wanted := num.checked_add[usize](est, est / 16) or {
+        return;
+    };
+    if max_items > 0 && wanted > max_items {
+        wanted = max_items;
+    }
+    // Skip speculative growth when remaining bytes are tighter than `size_of[T]`, cap step
+    // growth at 8x (matching DOM pools), and pick `dst.cap * 2^k` (`k` in 1..=3) so every
+    // buffer keeps its exact original doubling sequence (including non-power-of-two `with_cap`).
+    denom := num.max[usize](meta.size_of[T](), 2);
+    if rem_cap := num.checked_add[usize](completed, rem_bytes / denom) {
+        if wanted > rem_cap {
+            return;
+        }
+    }
+    target := dst.cap;
+    half := wanted / 2;
+    for _step in 0..3 {
+        if target > half {
+            break;
+        }
+        target = target * 2;
+    }
+    if target == dst.cap {
+        return;
+    }
+    bufs.grow(dst, target) or {
+        return;
+    };
+}
+
+impl[T] JsonReadInto for VecBuffer[T] {
+    fun json_read_into(self: &!Self, buf: &!Slice[u8], st: &!reader.ReadState) -> void ! JsonErr {
+        comptime if meta.implements[T, Copy]() {
+            vec.clear[T](self);
+        } else {
+            for vec.len[T](self) > 0 {
+                _old := vec.pop[T](self);
+            }
+        }
+        reader.begin_array(buf[..], st)?;
+        arr_start := st.pos;
+        arr_end: usize = 0;
+        is_root := st.depth == 1;
+        count: usize = 0;
+        for reader.next_array_elem(buf[..], st, &!count)? {
+            if is_root && self.len == self.cap && self.len >= 8 {
+                reserve_array_est[T](self, buf[..], arr_start, st.pos, &!arr_end, st.limits.max_items);
+            }
+            elem := decode_val[T](buf, st)?;
+            vec.push[T](self, elem) or {
+                return JsonErr.AllocFailed;
+            };
+        }
+    }
+}
+
+impl[T] JsonRead for VecBuffer[T] {
+    fun json_read(buf: &!Slice[u8], st: &!reader.ReadState) -> Self ! JsonErr {
+        items := vec.new[T]();
+        JsonReadInto.json_read_into(&!items, buf, st)?;
+        return items;
+    }
+}
+
+impl[T] JsonDefault for VecBuffer[T] {
+    fun json_default() -> Self {
+        return vec.new[T]();
+    }
+}
+
+fun encode_map_key[K](key: &K, out: &!StrBuf) -> void ! AllocErr {
+    comptime if meta.type_id[K]().id == meta.type_id[&Slice[u8]]().id {
+        emit.write_json_str(out, *key)?;
+    } else comptime if meta.type_id[K]().id == meta.type_id[&str]().id {
+        emit.write_json_str(out, str.as_bytes(*key))?;
+    } else comptime if emit.is_uint[K]() {
+        emit.put_byte(out, b'"')?;
+        emit.put_u64(out, @cast(u64, *key))?;
+        emit.put_byte(out, b'"')?;
+    } else comptime if emit.is_sint[K]() {
+        emit.put_byte(out, b'"')?;
+        emit.put_i64(out, @cast(i64, *key))?;
+        emit.put_byte(out, b'"')?;
+    } else {
+        _r := comptime reject_map_key[K]();
+    }
+}
+
+fun parse_map_key[K](raw: &Slice[u8]) -> K ! JsonErr {
+    comptime if meta.type_id[K]().id == meta.type_id[&Slice[u8]]().id {
+        return raw;
+    } else comptime if emit.is_uint[K]() {
+        st := reader.state(json.default_limits());
+        v := reader.read_u64(raw, &!st)?;
+        reader.finish(raw, &!st)?;
+        return emit.narrow_uint[K](v);
+    } else comptime if emit.is_sint[K]() {
+        st := reader.state(json.default_limits());
+        v := reader.read_i64(raw, &!st)?;
+        reader.finish(raw, &!st)?;
+        return emit.narrow_sint[K](v);
+    } else {
+        _r := comptime reject_decode_map_key[K]();
+        return JsonErr.InvalidToken;
+    }
+}
+
+impl[K: Copy + Hash + Eq, V] JsonEncode for Map[K, V] {
+    fun json_encode(self: &Self, out: &!StrBuf) -> void ! AllocErr {
+        emit.put_byte(out, b'{')?;
+        end := map.entry_end[K, V](self);
+        wrote := false;
+        for i in 0..end {
+            if e := map.entry_ref_at[K, V](self, i) {
+                if wrote {
+                    emit.put_byte(out, b',')?;
+                }
+                wrote = true;
+                encode_map_key[K](&e.key, out)?;
+                emit.put_byte(out, b':')?;
+                to_json[V](&e.value, out)?;
+            }
+        }
+        return emit.put_byte(out, b'}');
+    }
+}
+
+impl[K: Copy + Hash + Eq, V] JsonReadInto for Map[K, V] {
+    fun json_read_into(self: &!Self, buf: &!Slice[u8], st: &!reader.ReadState) -> void ! JsonErr {
+        end := map.entry_end[K, V](self);
+        for i in 0..end {
+            _old := map.take_entry_at[K, V](self, i);
+        }
+        reader.begin_object(buf[..], st)?;
+        count: usize = 0;
+        for true {
+            raw_key := reader.next_object_key(buf, st, &!count)? or {
+                break;
+            };
+            key := parse_map_key[K](raw_key)?;
+            val := decode_val[V](buf, st)?;
+            _prev := map.insert[K, V](self, key, val) or {
+                return JsonErr.AllocFailed;
+            };
+        }
+    }
+}
+
+impl[K: Copy + Hash + Eq, V] JsonRead for Map[K, V] {
+    fun json_read(buf: &!Slice[u8], st: &!reader.ReadState) -> Self ! JsonErr {
+        m := Map[K, V] {};
+        JsonReadInto.json_read_into(&!m, buf, st)?;
+        return m;
+    }
+}
+
+impl[K: Copy + Hash + Eq, V] JsonDefault for Map[K, V] {
+    fun json_default() -> Self {
+        return Map[K, V] {};
+    }
+}
+
+// --- Outbound encoding (`to_json`) ---
+@internal
+fun opt_borrow[U]<owner>(val: &<owner>?U) -> ?&<owner>U {
+    return @opt_borrow(val);
+}
+
+fun opt_is_none[U](val: &?U) -> bool {
+    if _inner := opt_borrow[U](val) {
+        return false;
+    }
+    return true;
+}
+
+fun encode_opt[U](val: &?U, out: &!StrBuf) -> void ! AllocErr {
+    if inner := opt_borrow[U](val) {
+        return to_json[U](inner, out);
+    }
+    return emit.put_bytes(out, b"null");
+}
+
+fun encode_slice[U](items: &Slice[U], out: &!StrBuf) -> void ! AllocErr {
+    emit.put_byte(out, b'[')?;
+    for i in 0..items.len {
+        if i > 0 {
+            emit.put_byte(out, b',')?;
+        }
+        to_json[U](&items[i], out)?;
+    }
+    return emit.put_byte(out, b']');
+}
+
+fun field_prefix(name: &Slice[u8]) -> &<static>Slice[u8] {
+    if name.len > 40 {
+        return b"";
+    }
+    buf := [u8; _] { 0; 256 };
+    n: usize = 0;
+    buf[n] = b'"';
+    n = n + 1;
+    for i in 0..name.len {
+        b := name[i];
+        if b == b'"' {
+            buf[n] = b'\\';
+            buf[n + 1] = b'"';
+            n = n + 2;
+        } else if b == b'\\' {
+            buf[n] = b'\\';
+            buf[n + 1] = b'\\';
+            n = n + 2;
+        } else if b < 0x20 {
+            buf[n] = b'\\';
+            buf[n + 1] = b'u';
+            buf[n + 2] = b'0';
+            buf[n + 3] = b'0';
+            hi := (b >> 4) & 0x0f;
+            lo := b & 0x0f;
+            buf[n + 4] = if hi < 10 {
+                b'0' + hi
+            } else {
+                b'a' + (hi - 10)
+            };
+            buf[n + 5] = if lo < 10 {
+                b'0' + lo
+            } else {
+                b'a' + (lo - 10)
+            };
+            n = n + 6;
+        } else {
+            buf[n] = b;
+            n = n + 1;
+        }
+    }
+    buf[n] = b'"';
+    buf[n + 1] = b':';
+    n = n + 2;
+    return meta.publish_slice[u8](buf[0..n]);
+}
+
+@inline
+fun write_field[F](name: &Slice[u8], prefix: &Slice[u8], fp: &F, wrote: &!bool, out: &!StrBuf) -> void ! AllocErr {
+    if *wrote {
+        emit.put_byte(out, b',')?;
+    }
+    *wrote = true;
+    if prefix.len > 0 {
+        emit.put_bytes(out, prefix)?;
+    } else {
+        emit.write_json_str(out, name)?;
+        emit.put_byte(out, b':')?;
+    }
+    return to_json[F](fp, out);
+}
+
+fun encode_struct[T](val: &T, out: &!StrBuf) -> void ! AllocErr {
+    emit.put_byte(out, b'{')?;
+    wrote := false;
+    comptime for f in @fields[T]() {
+        fp := @field_ref(val, f);
+        prefix := comptime field_prefix(f.name);
+        comptime if meta.type_info[f.Type]().kind == meta.TypeKind.Optional {
+            if !opt_is_none(fp) {
+                write_field[f.Type](f.name, prefix, fp, &!wrote, out)?;
+            }
+        } else {
+            write_field[f.Type](f.name, prefix, fp, &!wrote, out)?;
+        }
+    }
+    return emit.put_byte(out, b'}');
+}
+
+fun encode_enum[T](val: &T, out: &!StrBuf) -> void ! AllocErr {
+    match val {
+        comptime for v in @variants[T]() {
+            comptime if v.has_payload {
+                @variant(v)(p) -> {
+                    emit.put_byte(out, b'{')?;
+                    emit.write_json_str(out, v.name)?;
+                    emit.put_byte(out, b':')?;
+                    to_json[v.Payload](p, out)?;
+                    emit.put_byte(out, b'}')?;
+                }
+            } else {
+                @variant(v) -> {
+                    emit.write_json_str(out, v.name)?;
+                }
+            }
+        }
+    }
+}
+
+fun encode_compound[T](val: &T, out: &!StrBuf) -> void ! AllocErr {
+    comptime if meta.type_info[T]().kind == meta.TypeKind.Optional {
+        encode_opt(val, out)?;
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Slice {
+        encode_slice(*val, out)?;
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Struct {
+        encode_struct[T](val, out)?;
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Enum {
+        encode_enum[T](val, out)?;
+    } else {
+        _r := comptime reject_encode[T]();
+    }
+}
+
+fun encode_number_or_compound[T](val: &T, out: &!StrBuf) -> void ! AllocErr {
+    comptime if emit.is_uint[T]() {
+        emit.put_u64(out, @cast(u64, *val))?;
+    } else comptime if emit.is_sint[T]() {
+        emit.put_i64(out, @cast(i64, *val))?;
+    } else comptime if emit.is_float[T]() {
+        ok := false;
+        comptime if meta.type_id[T]().id == meta.type_id[f32]().id {
+            ok = jfloat.write_f32(&!out.buf, *val)?;
+        } else {
+            ok = jfloat.write_f64(&!out.buf, @cast(f64, *val))?;
+        }
+        if !ok {
+            emit.put_bytes(out, b"null")?;
+        }
+    } else {
+        encode_compound[T](val, out)?;
+    }
+}
+
+// Appends `val` as JSON.
+//
+// Structs become objects without their `none` fields. An enum variant becomes its name, or an
+// object with its name and payload. Numbers that JSON can't express, such as NaN, become
+// `null`. A type that can't be written is a compile error.
+//
+// - **Errors:** `AllocErr` if `out` can't grow.
+pub fun to_json[T](val: &T, out: &!StrBuf) -> void ! AllocErr {
+    comptime if meta.type_id[T]().id == meta.type_id[&Slice[u8]]().id {
+        emit.write_json_str(out, *val)?;
+    } else comptime if meta.type_id[T]().id == meta.type_id[&str]().id {
+        emit.write_json_str(out, str.as_bytes(*val))?;
+    } else comptime if meta.implements[T, JsonEncode]() {
+        JsonEncode.json_encode(val, out)?;
+    } else comptime if meta.type_id[T]().id == meta.type_id[bool]().id {
+        if *val {
+            emit.put_bytes(out, b"true")?;
+        } else {
+            emit.put_bytes(out, b"false")?;
+        }
+    } else {
+        encode_number_or_compound[T](val, out)?;
+    }
+}
+
+// --- Zero-DOM streaming decoding (`decode` / `decode_into`) ---
+fun default_enum[T]() -> T ! JsonErr {
+    comptime for i,
+    v in @variants[T]() {
+        comptime if i == 0 {
+            comptime if v.has_payload {
+                return @variant(T, v)(default_val[v.Payload]()?);
+            } else {
+                return @variant(T, v);
+            }
+        }
+    }
+    return JsonErr.InvalidToken;
+}
+
+fun default_compound[T]() -> T ! JsonErr {
+    comptime if meta.type_info[T]().kind == meta.TypeKind.Optional {
+        return none;
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Struct {
+        return T {
+            comptime for f in @fields[T]() {
+                @field(f) = default_val[f.Type]()?;
+            },
+        };
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Enum {
+        return default_enum[T]();
+    } else {
+        _r := comptime reject_decode[T]();
+        return JsonErr.InvalidToken;
+    }
+}
+
+fun default_val[T]() -> T ! JsonErr {
+    comptime if meta.implements[T, JsonDefault]() {
+        return JsonDefault.json_default[T]();
+    } else comptime if meta.type_id[T]().id == meta.type_id[bool]().id {
+        return false;
+    } else comptime if meta.type_id[T]().id == meta.type_id[&Slice[u8]]().id {
+        return b"";
+    } else comptime if emit.is_uint[T]() || emit.is_sint[T]() {
+        z: u64 = 0;
+        return @cast(T, z);
+    } else comptime if emit.is_float[T]() {
+        zf: f64 = 0.0;
+        return @cast(T, zf);
+    } else {
+        return default_compound[T]();
+    }
+}
+
+fun decode_opt_slot[U](slot: &!?U, buf: &!Slice[u8], st: &!reader.ReadState) -> void ! JsonErr {
+    *slot = decode_val[U](buf, st)?;
+}
+
+@inline
+fun mark_seen(
+    seen: &![
+        u64;
+        4
+    ],
+    idx: usize
+) {
+    one: u64 = 1;
+    seen[idx >> 6] = seen[idx >> 6] | (one << @cast(u64, idx & 63));
+}
+
+@inline
+fun is_seen(
+    seen: &[
+        u64;
+        4
+    ],
+    idx: usize
+) -> bool {
+    one: u64 = 1;
+    return (seen[idx >> 6] & (one << @cast(u64, idx & 63))) != 0;
+}
+
+fun struct_field_count[T]() -> usize {
+    if meta.type_info[T]().detail is meta.TypeDetail.Struct(s) {
+        return s.fields.len;
+    }
+    return 0;
+}
+
+@inline
+fun decode_field_val[F](fm: &!F, buf: &!Slice[u8], st: &!reader.ReadState) -> void ! JsonErr {
+    comptime if meta.implements[F, JsonReadInto]() {
+        JsonReadInto.json_read_into(fm, buf, st)?;
+    } else comptime if (meta.type_info[F]().kind == meta.TypeKind.Struct && !meta.implements[F, JsonRead]()) {
+        decode_struct_into[F](fm, buf, st)?;
+    } else {
+        *fm = decode_val[F](buf, st)?;
+    }
+}
+
+// Keeps `seen` in a single `u64` register for structs with at most 64 fields.
+fun decode_struct_small[T](dst: &!T, buf: &!Slice[u8], st: &!reader.ReadState) -> void ! JsonErr {
+    reader.begin_object(buf[..], st)?;
+    seen: u64 = 0;
+    one: u64 = 1;
+    count: usize = 0;
+    'fields: for true {
+        key := reader.next_object_key(buf, st, &!count)? or {
+            break;
+        };
+        comptime for i,
+        f in @fields[T]() {
+            if bytes.same[u8](key, f.name) {
+                decode_field_val[f.Type](@field_mut(dst, f), buf, st)?;
+                seen = seen | (one << @cast(u64, i));
+                continue 'fields;
+            }
+        }
+        jskip.skip_value(buf[..], st)?;
+    }
+    comptime for i,
+    f in @fields[T]() {
+        if (seen & (one << @cast(u64, i))) == 0 {
+            comptime if meta.type_info[f.Type]().kind == meta.TypeKind.Optional {
+                *@field_mut(dst, f) = none;
+            } else {
+                return JsonErr.MissingField;
+            }
+        }
+    }
+}
+
+fun decode_struct_wide[T](dst: &!T, buf: &!Slice[u8], st: &!reader.ReadState) -> void ! JsonErr {
+    reader.begin_object(buf[..], st)?;
+    seen := [u64; _] { 0; 4 };
+    count: usize = 0;
+    'fields: for true {
+        key := reader.next_object_key(buf, st, &!count)? or {
+            break;
+        };
+        comptime for i,
+        f in @fields[T]() {
+            comptime if i >= 256 {
+                _r := comptime reject_too_many_fields[T]();
+            }
+            if bytes.same[u8](key, f.name) {
+                decode_field_val[f.Type](@field_mut(dst, f), buf, st)?;
+                mark_seen(&!seen, i);
+                continue 'fields;
+            }
+        }
+        jskip.skip_value(buf[..], st)?;
+    }
+    comptime for i,
+    f in @fields[T]() {
+        if !is_seen(&seen, i) {
+            comptime if meta.type_info[f.Type]().kind == meta.TypeKind.Optional {
+                *@field_mut(dst, f) = none;
+            } else {
+                return JsonErr.MissingField;
+            }
+        }
+    }
+}
+
+fun decode_struct_into[T](dst: &!T, buf: &!Slice[u8], st: &!reader.ReadState) -> void ! JsonErr {
+    comptime if struct_field_count[T]() <= 64 {
+        return decode_struct_small[T](dst, buf, st);
+    } else {
+        return decode_struct_wide[T](dst, buf, st);
+    }
+}
+
+fun decode_enum_stream[T](buf: &!Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
+    b := reader.peek(buf[..], st)?;
+    if b == b'"' {
+        s := reader.read_string(buf, st)?;
+        comptime for v in @variants[T]() {
+            comptime if !v.has_payload {
+                if bytes.same[u8](s, v.name) {
+                    return @variant(T, v);
+                }
+            }
+        }
+        return JsonErr.InvalidToken;
+    }
+    if b == b'{' {
+        reader.begin_object(buf[..], st)?;
+        count: usize = 0;
+        key := reader.next_object_key(buf, st, &!count)? or {
+            return JsonErr.InvalidToken;
+        };
+        comptime for v in @variants[T]() {
+            comptime if v.has_payload {
+                if bytes.same[u8](key, v.name) {
+                    payload := decode_val[v.Payload](buf, st)?;
+                    if _extra := reader.next_object_key(buf, st, &!count)? {
+                        return JsonErr.InvalidToken;
+                    }
+                    return @variant(T, v)(payload);
+                }
+            }
+        }
+        return JsonErr.InvalidToken;
+    }
+    return JsonErr.InvalidToken;
+}
+
+@inline
+fun decode_float[T](buf: &Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
+    comptime if meta.type_id[T]().id == meta.type_id[f32]().id {
+        return reader.read_f32(buf, st);
+    }
+    return reader.read_f64(buf, st);
+}
+
+fun decode_struct_val[T](buf: &!Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
+    result: T = default_val[T]()?;
+    decode_struct_into[T](&!result, buf, st)?;
+    return result;
+}
+
+fun decode_compound[T](buf: &!Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
+    comptime if meta.type_info[T]().kind == meta.TypeKind.Optional {
+        if reader.read_null(buf[..], st)? {
+            return none;
+        }
+        slot: T = none;
+        decode_opt_slot(&!slot, buf, st)?;
+        return slot;
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Struct {
+        return decode_struct_val[T](buf, st);
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Enum {
+        return decode_enum_stream[T](buf, st);
+    } else {
+        _r := comptime reject_decode[T]();
+        return JsonErr.InvalidToken;
+    }
+}
+
+@inline
+fun decode_number_or_compound[T](buf: &!Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
+    comptime if emit.is_uint[T]() {
+        v := reader.read_u64(buf[..], st)?;
+        return emit.narrow_uint[T](v);
+    } else comptime if emit.is_sint[T]() {
+        v := reader.read_i64(buf[..], st)?;
+        return emit.narrow_sint[T](v);
+    } else comptime if emit.is_float[T]() {
+        return decode_float[T](buf[..], st);
+    } else {
+        return decode_compound[T](buf, st);
+    }
+}
+
+// Reads the next value of `buf`, for an implementation of `JsonRead`.
+//
+// - **Errors:** `JsonErr`.
+@inline
+pub fun decode_val[T](buf: &!Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
+    comptime if meta.implements[T, JsonRead]() {
+        return JsonRead.json_read[T](buf, st);
+    } else comptime if meta.type_id[T]().id == meta.type_id[bool]().id {
+        return reader.read_bool(buf[..], st);
+    } else comptime if meta.type_id[T]().id == meta.type_id[&Slice[u8]]().id {
+        return reader.read_string(buf, st);
+    } else {
+        return decode_number_or_compound[T](buf, st);
+    }
+}
+
+// Like `decode_into`, with other limits.
+pub fun decode_into_with[T](dst: &!T, buf: &!Slice[u8], limits: json.Limits) -> void ! JsonErr {
+    st := reader.state(limits);
+    reader.check_input_len(buf[..], &st)?;
+    comptime if meta.implements[T, JsonReadInto]() {
+        JsonReadInto.json_read_into(dst, buf, &!st)?;
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Struct && !meta.implements[T, JsonRead]() {
+        decode_struct_into[T](dst, buf, &!st)?;
+    } else {
+        *dst = decode_val[T](buf, &!st)?;
+    }
+    reader.finish(buf[..], &!st)?;
+}
+
+// Reads a whole document into `dst`. After an error, `dst` may be partly changed.
+//
+// - **Errors:** as `decode`.
+pub fun decode_into[T](dst: &!T, buf: &!Slice[u8]) -> void ! JsonErr {
+    return decode_into_with[T](dst, buf, json.default_limits());
+}
+
+// Like `decode`, with other limits.
+pub fun decode_with[T](buf: &!Slice[u8], limits: json.Limits) -> T ! JsonErr {
+    st := reader.state(limits);
+    reader.check_input_len(buf[..], &st)?;
+    val := decode_val[T](buf, &!st)?;
+    reader.finish(buf[..], &!st)?;
+    return val;
+}
+
+// Reads a whole document as a `T`.
+//
+// Strings are unescaped in place, so this changes `buf`, and the result borrows from it.
+// Unknown fields are skipped, and a missing optional field is `none`.
+//
+// - **Errors:** `JsonErr` if the text isn't valid JSON for a `T`, a field is missing, or a
+//   limit is exceeded.
+pub fun decode[T](buf: &!Slice[u8]) -> T ! JsonErr {
+    return decode_with[T](buf, json.default_limits());
+}
+
+// --- Legacy DOM-based decoding (kept for existing callers) ---
+fun decode_field_dom[F](doc: &JsonDoc, obj: JsonVal, name: &Slice[u8]) -> F ! JsonErr {
+    fv := json.object_get(doc, obj, name) or {
+        return JsonErr.MissingField;
+    };
+    return from_json_val[F](doc, fv);
+}
+
+fun decode_enum_dom[T](doc: &JsonDoc, val: JsonVal) -> T ! JsonErr {
+    s := json.as_str(doc, val) or {
+        return JsonErr.InvalidToken;
+    };
+    comptime for v in @variants[T]() {
+        if bytes.same[u8](s, v.name) {
+            comptime if v.has_payload {
+                return JsonErr.InvalidToken;
+            } else {
+                return @variant(T, v);
+            }
+        }
+    }
+    return JsonErr.InvalidToken;
+}
+
+fun decode_struct_dom[T](doc: &JsonDoc, val: JsonVal) -> T ! JsonErr {
+    if json.kind(doc, val) != JsonKind.Object {
+        return JsonErr.InvalidToken;
+    }
+    return T {
+        comptime for f in @fields[T]() {
+            @field(f) = decode_field_dom[f.Type](doc, val, f.name)?;
+        },
+    };
+}
+
+fun decode_u64_dom(doc: &JsonDoc, val: JsonVal) -> u64 ! JsonErr {
+    if n := json.as_i64(doc, val) {
+        if n < 0 {
+            return JsonErr.InvalidNumber;
+        }
+        return @cast(u64, n);
+    }
+    f := json.as_f64(doc, val) or {
+        return JsonErr.InvalidNumber;
+    };
+    if f != f || f < 9223372036854775808.0 || f >= 18446744073709551616.0 {
+        return JsonErr.InvalidNumber;
+    }
+    offset := @cast(u64, f - 9223372036854775808.0);
+    return U64_HIGH_BIT + offset;
+}
+
+fun decode_uint_dom[T](doc: &JsonDoc, val: JsonVal) -> T ! JsonErr {
+    comptime if meta.type_id[T]().id == meta.type_id[u64]().id || meta.type_id[T]().id == meta.type_id[usize]().id {
+        u := decode_u64_dom(doc, val)?;
+        return @cast(T, u);
+    }
+    n := json.as_i64(doc, val) or {
+        return JsonErr.InvalidNumber;
+    };
+    if n < 0 {
+        return JsonErr.InvalidNumber;
+    }
+    return emit.narrow_uint[T](@cast(u64, n));
+}
+
+fun decode_other_dom[T](doc: &JsonDoc, val: JsonVal) -> T ! JsonErr {
+    comptime if emit.is_uint[T]() {
+        return decode_uint_dom[T](doc, val);
+    } else comptime if emit.is_sint[T]() {
+        n := json.as_i64(doc, val) or {
+            return JsonErr.InvalidNumber;
+        };
+        return emit.narrow_sint[T](n);
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Enum {
+        return decode_enum_dom[T](doc, val);
+    } else comptime if meta.type_info[T]().kind == meta.TypeKind.Struct {
+        return decode_struct_dom[T](doc, val);
+    } else {
+        return JsonErr.InvalidToken;
+    }
+}
+
+// Converts a value of a parsed document. Strings borrow from the document.
+//
+// - **Errors:** `JsonErr` if the value doesn't fit `T` or a field is missing.
+pub fun from_json_val[T](doc: &JsonDoc, val: JsonVal) -> T ! JsonErr {
+    comptime if meta.implements[T, JsonDecode]() {
+        return JsonDecode.json_decode(doc, val);
+    } else comptime if meta.type_id[T]().id == meta.type_id[bool]().id {
+        return json.as_bool(doc, val) or {
+            return JsonErr.InvalidToken;
+        };
+    } else comptime if meta.type_id[T]().id == meta.type_id[&Slice[u8]]().id {
+        return json.as_str(doc, val) or {
+            return JsonErr.InvalidToken;
+        };
+    } else {
+        return decode_other_dom[T](doc, val);
+    }
+}
+
+// Parses `input` as a `T`, which can't hold borrowed strings. `decode` is faster and can.
+//
+// - **Errors:** as `json.parse` and `from_json_val`.
+pub fun from_json[T](input: &Slice[u8]) -> T ! JsonErr {
+    with arena scratch(4096) {
+        doc := json.parse(input)<scratch>?;
+        defer Drop.drop(doc);
+        return from_json_val[T](&doc, json.root(&doc));
+    }
+}

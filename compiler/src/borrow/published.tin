@@ -1,0 +1,366 @@
+// Text that a function stores behind one of its parameters. It stays in use after
+// the function has finished with it, until something replaces it there.
+import facts "borrow/facts"
+import flow "borrow/flow"
+import mir "mir"
+import pointers "borrow/pointers"
+import queue "std/queue"
+import textfacts "borrow/summary/text"
+import vec "std/vec"
+
+// The instruction that stores the text, and the slot it comes from: one that
+// holds the text, or bytes that the callee makes text of.
+pub type StoredText struct {
+    pc: usize;
+    slot: usize;
+    bytes: bool;
+}
+
+// Text that an instruction stores through the pointer in slot `target`.
+pub type TextStore struct {
+    text: StoredText;
+    target: usize;
+}
+
+fun holds_text(program: &!BorrowProgram, mf: MirFun, slot: usize) -> bool {
+    if slot >= mf.slots_len {
+        return false;
+    }
+    held := mir.unpack_slot(program.slots[mf.slots_start + slot]);
+    return held.has_closure || mir.holds_text(held.text);
+}
+
+fun names_param(regs: &RowTable, slot: usize) -> bool {
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        cur = node.next;
+        if facts.is_param(node.val) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a store through `slot` can reach what a parameter points to, itself or
+// through a local.
+fun leads_out(mf: MirFun, regs: &RowTable, slot: usize) -> bool {
+    if slot >= mf.slots_len {
+        return false;
+    }
+    if names_param(regs, slot) {
+        return true;
+    }
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        cur = node.next;
+        inner := facts.reg_id(node.val);
+        if facts.is_local(node.val) && inner < mf.slots_len && names_param(regs, inner) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A store of `value` through `target`. `viewed` says that the callee making it
+// also uses the value's bytes as text.
+type Store struct {
+    pc: usize;
+    value: usize;
+    target: usize;
+    viewed: bool;
+}
+
+fun add(program: &!BorrowProgram, mf: MirFun, store: Store, found: &!VecBuffer[TextStore]) -> void ! AllocErr {
+    slot := facts.slot_of(program.slots, mf, store.value);
+    target := facts.slot_of(program.slots, mf, store.target);
+    if slot >= mf.slots_len {
+        return;
+    }
+    bytes := store.viewed && holds_text(program, mf, target);
+    if !bytes && !holds_text(program, mf, slot) {
+        return;
+    }
+    vec.push[TextStore](
+        found,
+        TextStore {
+            text = StoredText {
+                pc = store.pc,
+                slot,
+                bytes,
+            },
+            target,
+        }
+    )?;
+}
+
+fun call_store(sums: &!Summaries, inst: MirInst, pc: usize, i: usize, value: MirPlace, place: MirPlace) -> Store {
+    return Store {
+        pc,
+        value = value.offset,
+        target = place.offset,
+        viewed = textfacts.is_viewed(sums, inst, i),
+    };
+}
+
+fun direct(pc: usize, value: usize, target: usize) -> Store {
+    return Store {
+        pc,
+        value,
+        target,
+        viewed = false,
+    };
+}
+
+fun add_call(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    sums: &!Summaries,
+    pc: usize,
+    inst: MirInst,
+    found: &!VecBuffer[TextStore]
+) -> void ! AllocErr {
+    cur := facts.row_head(sums.stores, inst.callee);
+    for cur != 0 {
+        node := facts.row_node(sums.stores, cur);
+        cur = node.next;
+        source := facts.store_source(node.val);
+        target := facts.store_target(node.val);
+        if source >= inst.args_len || target >= inst.args_len {
+            continue;
+        }
+        value := program.call_args[inst.args_start + source];
+        place := program.call_args[inst.args_start + target];
+        if value.width != 0 && place.width != 0 {
+            add(program, mf, call_store(sums, inst, pc, source, value, place), found)?;
+        }
+    }
+}
+
+fun add_indirect(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    sums: &!Summaries,
+    pc: usize,
+    inst: MirInst,
+    found: &!VecBuffer[TextStore]
+) -> void ! AllocErr {
+    for i in 0..inst.args_len {
+        value := program.call_args[inst.args_start + i];
+        if value.width == 0 {
+            continue;
+        }
+        for j in 1..inst.args_len {
+            place := program.call_args[inst.args_start + j];
+            slot := facts.slot_of(program.slots, mf, place.offset);
+            if place.width != 0 && facts.indirect_arg_can_store(
+                program.slots,
+                mf.slots_start,
+                mf.slots_len,
+                inst,
+                i,
+                j,
+                slot
+            ) {
+                add(program, mf, call_store(sums, inst, pc, i, value, place), found)?;
+            }
+        }
+    }
+}
+
+// Collects what the instruction at `pc` stores as text.
+pub fun stores_at(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    sums: &!Summaries,
+    pc: usize,
+    found: &!VecBuffer[TextStore]
+) -> void ! AllocErr {
+    inst := mir.unpack(program.insts[mf.insts_start + pc]);
+    if !mir.stores_borrows(inst) {
+        return;
+    }
+    match inst.op {
+        StorePtr -> {
+            add(program, mf, direct(pc, inst.lhs_off, inst.dst_off), found)?;
+        }
+        SliceStore -> {
+            add(program, mf, direct(pc, inst.callee, inst.lhs_off), found)?;
+        }
+        HeapPush | HeapExtend -> {
+            add(program, mf, direct(pc, inst.rhs_off, inst.lhs_off), found)?;
+        }
+        Call -> {
+            add_call(program, mf, sums, pc, inst, found)?;
+        }
+        CallIndirect -> {
+            add_indirect(program, mf, sums, pc, inst, found)?;
+        }
+        _ -> {}
+    }
+}
+
+// Collects every point where `mf` stores text behind a parameter.
+pub fun collect(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regs: &RowTable,
+    sums: &!Summaries,
+    found: &!VecBuffer[StoredText]
+) -> void ! AllocErr {
+    stores := vec.new[TextStore]();
+    for pc in 0..mf.insts_len {
+        stores_at(program, mf, sums, pc, &!stores)?;
+    }
+    for i in 0..stores.len {
+        if leads_out(mf, regs, stores[i].target) {
+            vec.push[StoredText](found, stores[i].text)?;
+        }
+    }
+}
+
+// The bytes that a store writes: how far they start past parameter `param`.
+type WrittenPlace struct {
+    param: usize;
+    start: usize;
+    end: usize;
+}
+
+fun written_place(program: &!BorrowProgram, mf: MirFun, inst: MirInst) -> ?WrittenPlace {
+    if inst.op != MirOp.StorePtr {
+        return none;
+    }
+    pointer := pointers.param_place(program, mf, inst.dst_off) or {
+        return none;
+    };
+    start := pointer.end + inst.imm;
+    for i in 0..mf.params_len {
+        if program.params[mf.params_start + i].offset == pointer.start {
+            return WrittenPlace {
+                param = i,
+                start,
+                end = start + inst.dst_width,
+            };
+        }
+    }
+    return none;
+}
+
+// Whether `inst` replaces everything in `place`: it writes there, or a struct
+// around it.
+fun replaces(program: &!BorrowProgram, mf: MirFun, place: WrittenPlace, inst: MirInst) -> bool {
+    after := written_place(program, mf, inst) or {
+        return false;
+    };
+    return after.param == place.param && after.start <= place.start && place.end <= after.end;
+}
+
+fun comes_from(regs: &RowTable, slot: usize, param: usize) -> bool {
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        cur = node.next;
+        if facts.is_param(node.val) && facts.reg_id(node.val) == param {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Where stored text may have been copied to. Text read back from a parameter
+// is recorded as the parameter's, so a copy of it has to be looked for.
+pub type TextCopies struct {
+    regs: &RowTable;
+    live: &!Slice[usize];
+    // Words of `live` for each instruction.
+    words: usize;
+}
+
+// Whether the function stores something that comes from `param`.
+fun stores_copy(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    sums: &!Summaries,
+    regs: &RowTable,
+    param: usize
+) -> bool ! AllocErr {
+    stores := vec.new[TextStore]();
+    for pc in 0..mf.insts_len {
+        stores_at(program, mf, sums, pc, &!stores)?;
+    }
+    for i in 0..stores.len {
+        if comes_from(regs, stores[i].text.slot, param) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a slot in use after `pc` holds text that comes from `param`.
+fun has_live_copy(program: &!BorrowProgram, mf: MirFun, copies: TextCopies, pc: usize, param: usize) -> bool {
+    for slot in 0..mf.slots_len {
+        hold := mir.unpack_slot(program.slots[mf.slots_start + slot]).text;
+        if !hold.direct && !hold.owned {
+            continue;
+        }
+        live := copies.live;
+        word := live[pc * copies.words + slot / 64];
+        if ((word >> (slot % 64)) & 1) != 0 && comes_from(copies.regs, slot, param) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The place that text stored at `from` leaves once something replaces it, or
+// none when that cannot be told or a copy is stored elsewhere.
+fun only_place(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    sums: &!Summaries,
+    regs: &RowTable,
+    from: usize
+) -> ?WrittenPlace ! AllocErr {
+    place := written_place(program, mf, mir.unpack(program.insts[mf.insts_start + from])) or {
+        return none;
+    };
+    if stores_copy(program, mf, sums, regs, place.param)? {
+        return none;
+    }
+    return place;
+}
+
+// Whether the text in `place` is gone after `pc`.
+fun is_gone(program: &!BorrowProgram, mf: MirFun, copies: TextCopies, place: ?WrittenPlace, pc: usize) -> bool {
+    at := place or {
+        return false;
+    };
+    inst := mir.unpack(program.insts[mf.insts_start + pc]);
+    return replaces(program, mf, at, inst) && !has_live_copy(program, mf, copies, pc, at.param);
+}
+
+// Marks in `seen` the instructions that run while the text stored at `from` is
+// still where it was put, or in a copy.
+pub fun follow(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    sums: &!Summaries,
+    copies: TextCopies,
+    from: usize,
+    seen: &!VecBuffer[u8]
+) -> void ! AllocErr {
+    place := only_place(program, mf, sums, copies.regs, from)?;
+    first := mir.unpack(program.insts[mf.insts_start + from]);
+    q := queue.with_cap[usize](mf.insts_len, 0)?;
+    flow.enqueue(flow.successors(first, from, mf.insts_len), seen, &!q)?;
+    for !queue.is_empty[usize](&!q) {
+        pc := queue.pop_front[usize](&!q) or {
+            return;
+        };
+        inst := mir.unpack(program.insts[mf.insts_start + pc]);
+        if pc != from && !is_gone(program, mf, copies, place, pc) {
+            flow.enqueue(flow.successors(inst, pc, mf.insts_len), seen, &!q)?;
+        }
+    }
+}

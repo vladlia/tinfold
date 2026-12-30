@@ -1,0 +1,492 @@
+// Structural storage contracts for undeclared, partially-tied, and named-override structs.
+import asttype "syntax/asttype"
+import backing "check/backing"
+import bytes "std/bytes"
+import callscope "check/callscope"
+import ctype "check/properties"
+import diag "diagnostics/diagnostic"
+import identity "check/identity"
+import lookup "check/lookup"
+import astdecl "syntax/astdecl"
+import slots "check/slots"
+import storage "check/storage"
+import tables "tables"
+import typeintern "check/intern"
+
+pub fun selected(c: &!Checker, name: Span) -> usize ! Fail {
+    if f := astdecl.current_fun_at(c.funs, c.traits.impl_funs, c.current_fun) {
+        names := StorageArgs {
+            start = f.storage_names_start,
+            len = f.storage_names_len,
+        };
+        if i := backing.index(c, names, name) {
+            return identity.symbolic(i);
+        }
+    }
+    dest := callscope.named_destination(c, name, true)?;
+    return identity.allocator(dest.is_heap, dest.place.offset);
+}
+
+pub fun is_whole_wild(c: &!Checker, args: StorageArgs) -> bool {
+    return args.len == 1 && backing.target_span(c, args.start).end == 0 && backing.is_wildcard(
+        c,
+        c.decl_param_names[args.start]
+    );
+}
+
+fun resolve_arg(c: &!Checker, tag: Span, out_id: usize) -> usize ! Fail {
+    if backing.is_wildcard(c, tag) {
+        return 0;
+    }
+    if backing.is_heap_pin(c, tag) {
+        return 1;
+    }
+    if st := tables.find_return_storage(slots.span_text(c, tag)) {
+        if st == ReturnStorage.Out {
+            if out_id != 0 {
+                return out_id;
+            }
+            return selected(c, tag)?;
+        }
+    }
+    return selected(c, tag)?;
+}
+
+fun positional_count(c: &!Checker, args: StorageArgs) -> usize {
+    n: usize = 0;
+    for i in 0..args.len {
+        if backing.target_span(c, args.start + i).end == 0 {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+fun find_named_override(c: &!Checker, args: StorageArgs, name: &Slice[u8]) -> ?Span {
+    for i in 0..args.len {
+        target := backing.target_span(c, args.start + i);
+        if target.end != 0 && bytes.same[u8](slots.span_text(c, target), name) {
+            return c.decl_param_names[args.start + i];
+        }
+    }
+    return none;
+}
+
+fun enforce(
+    c: &!Checker,
+    off: usize,
+    key: usize,
+    req_id: usize,
+    req_span: Span,
+    check_only: bool,
+    span: Span,
+    err_code: DiagCode
+) -> void ! Fail {
+    if req_id == 0 {
+        return;
+    }
+    if check_only {
+        if identity.get(c, off, key) != req_id {
+            return diag.fail(c.pending, diag.at(err_code, span));
+        }
+        return;
+    }
+    identity.record(c, off, key, req_id, req_span);
+}
+
+fun apply_declared(
+    c: &!Checker,
+    off: usize,
+    base_key: usize,
+    sd: StructDecl,
+    args: StorageArgs,
+    pos_count: usize,
+    out_id: usize,
+    uniform_id: usize,
+    check_only: bool,
+    span: Span,
+    err_code: DiagCode
+) -> void ! Fail {
+    for p in 0..sd.backing.len {
+        pname := c.decl_param_names[sd.backing.start + p];
+        req_id := uniform_id;
+        req_span := pname;
+        if p < pos_count {
+            req_span = c.decl_param_names[args.start + p];
+            req_id = resolve_arg(c, req_span, out_id)?;
+        } else if ov := find_named_override(c, args, slots.span_text(c, pname)) {
+            req_span = ov;
+            req_id = resolve_arg(c, ov, out_id)?;
+        }
+        enforce(c, off, base_key + p, req_id, req_span, check_only, span, err_code)?;
+    }
+}
+
+fun is_untied_owning_field(c: &!Checker, sd: StructDecl, fdecl: FieldDecl, fdef: StructFieldDef) -> bool {
+    if !ctype.owns_buffer(c, fdef.ty) || backing.field_pinned_heap(c, fdecl.ty) {
+        return false;
+    }
+    if tag := backing.field_tag(c, fdecl.ty) {
+        if _tied := backing.index(c, sd.backing, tag) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun apply_fields(
+    c: &!Checker,
+    off: usize,
+    base_key: usize,
+    def: StructDef,
+    sd: StructDecl,
+    args: StorageArgs,
+    out_id: usize,
+    uniform_id: usize,
+    check_only: bool,
+    span: Span,
+    err_code: DiagCode
+) -> void ! Fail {
+    for fi in 0..def.fields_len {
+        fdecl := c.struct_fields[sd.fields_start + fi];
+        fdef := c.struct_fdefs[def.fields_start + fi];
+        if !is_untied_owning_field(c, sd, fdecl, fdef) {
+            continue;
+        }
+        req_id := uniform_id;
+        req_span := fdecl.name;
+        if ov := find_named_override(c, args, slots.span_text(c, fdecl.name)) {
+            req_span = ov;
+            req_id = resolve_arg(c, ov, out_id)?;
+        }
+        enforce(c, off, base_key + identity.field_key(fi), req_id, req_span, check_only, span, err_code)?;
+    }
+}
+
+pub fun apply(
+    c: &!Checker,
+    off: usize,
+    base_key: usize,
+    ty: TypeId,
+    args: StorageArgs,
+    out_id: usize,
+    default_id: usize,
+    check_only: bool,
+    span: Span,
+    err_code: DiagCode
+) -> void ! Fail {
+    if ty.kind != TypeKind.Struct {
+        return;
+    }
+    def := c.struct_defs[ty.id];
+    if def.is_tuple || is_whole_wild(c, args) {
+        return;
+    }
+    sd := c.struct_decls[def.decl];
+    pos_count := positional_count(c, args);
+    uniform_id := default_id;
+    if pos_count == 1 && sd.backing.len <= 1 {
+        uniform_id = resolve_arg(c, c.decl_param_names[args.start], out_id)?;
+    }
+    apply_declared(c, off, base_key, sd, args, pos_count, out_id, uniform_id, check_only, span, err_code)?;
+    apply_fields(c, off, base_key, def, sd, args, out_id, uniform_id, check_only, span, err_code)?;
+}
+
+fun ok_ref(c: &!Checker, ty: TypeRef) -> TypeRef {
+    if ty is TypeRef.Result(r) {
+        return c.type_refs[r.ok];
+    }
+    return ty;
+}
+
+fun elem_args(c: &!Checker, ty: TypeRef) -> StorageArgs {
+    base := ok_ref(c, ty);
+    if asttype.is_container(base, ContainerKind.Buffer) {
+        return backing.arguments(c, base);
+    }
+    return StorageArgs {
+        start = 0,
+        len = 0,
+    };
+}
+
+fun current_out_id(c: &!Checker) -> usize ! Fail {
+    if f := astdecl.current_fun_at(c.funs, c.traits.impl_funs, c.current_fun) {
+        if rt := f.return_tag {
+            if rt.storage == ReturnStorage.Out {
+                return selected(c, rt.span)?;
+            }
+        }
+    }
+    return 0;
+}
+
+pub fun returned(c: &!Checker, f: &FunDecl, off: usize, val_ty: TypeId) -> void ! Fail {
+    ty := val_ty;
+    if ty.kind == TypeKind.Result {
+        ty = c.result_defs[ty.id].ok;
+    }
+    if ty.kind == TypeKind.Buffer {
+        elem_ty := c.buffers[ty.id];
+        args := elem_args(c, f.ret_ty);
+        out_id := identity.get(c, off, 0);
+        if elem_ty.kind == TypeKind.Struct && ctype.owns_buffer(c, elem_ty) {
+            apply(
+                c, off, identity.element_key(), elem_ty, args, out_id, out_id, false, f.name, DiagCode.StorageConflict
+            )?;
+            return;
+        }
+        for i in 0..args.len {
+            tag := c.decl_param_names[args.start + i];
+            if st := tables.find_return_storage(slots.span_text(c, tag)) {
+                if st == ReturnStorage.Out {
+                    identity.record(c, off, identity.element_key() + i, out_id, tag);
+                }
+            } else if bytes.same[u8](slots.span_text(c, tag), c.t.names.heap_word) {
+                identity.record(c, off, identity.element_key() + i, 1, tag);
+            }
+        }
+        return;
+    }
+    if ty.kind == TypeKind.Struct && ctype.owns_buffer(c, ty) {
+        base := ok_ref(c, f.ret_ty);
+        args := backing.arguments(c, base);
+        out_id := identity.get(c, off, 0);
+        if args.len > 0 {
+            apply(c, off, 0, ty, args, out_id, 0, false, f.name, DiagCode.StorageConflict)?;
+        } else if f.return_tag is Some(rt) && rt.storage == ReturnStorage.Out {
+            apply(c, off, 0, ty, args, out_id, out_id, false, f.name, DiagCode.StorageConflict)?;
+        }
+    }
+}
+
+pub fun constructed(c: &!Checker, val: TypedPlace, off: usize, args: StorageArgs, span: Span) -> void ! Fail {
+    ty := val.ty;
+    if ty.kind == TypeKind.Result {
+        ty = c.result_defs[ty.id].ok;
+    }
+    if ty.kind == TypeKind.Buffer {
+        elem_ty := c.buffers[ty.id];
+        out_id := identity.get(c, off, 0);
+        if elem_ty.kind == TypeKind.Struct && ctype.owns_buffer(c, elem_ty) {
+            apply(c, off, identity.element_key(), elem_ty, args, 0, out_id, false, span, DiagCode.StorageConflict)?;
+            return;
+        }
+        for i in 0..args.len {
+            tag := c.decl_param_names[args.start + i];
+            if !backing.is_wildcard(c, tag) {
+                id := selected(c, tag)?;
+                identity.record(c, off, identity.element_key() + i, id, tag);
+            }
+        }
+    }
+}
+
+pub fun result_buffer(c: &!Checker, off: usize, elem_ty: TypeId, ret_ty: TypeRef, span: Span) -> void ! Fail {
+    if identity.get(c, off, identity.empty_buffer_key()) != 0 && !identity.has_element_constraint(c, off) {
+        return;
+    }
+    args := elem_args(c, ret_ty);
+    if elem_ty.kind == TypeKind.Struct && ctype.owns_buffer(c, elem_ty) {
+        default_id := current_out_id(c)?;
+        apply(
+            c, off, identity.element_key(), elem_ty, args, default_id, default_id, true, span, DiagCode.OutReturn
+        )?;
+        return;
+    }
+    for i in 0..args.len {
+        tag := c.decl_param_names[args.start + i];
+        if !backing.is_wildcard(c, tag) && identity.get(c, off, identity.element_key() + i) != selected(c, tag)? {
+            return diag.fail(c.pending, diag.at(DiagCode.OutReturn, span));
+        }
+    }
+}
+
+pub fun result_struct(c: &!Checker, off: usize, ty: TypeId, ret_ty: TypeRef, span: Span) -> void ! Fail {
+    args := backing.arguments(c, ok_ref(c, ret_ty));
+    out_id := current_out_id(c)?;
+    if args.len > 0 {
+        apply(c, off, 0, ty, args, out_id, 0, true, span, DiagCode.OutReturn)?;
+        return;
+    }
+    if out_id != 0 {
+        if f := astdecl.current_fun_at(c.funs, c.traits.impl_funs, c.current_fun) {
+            if storage.has_heap_fields(c, f, ty) {
+                apply(c, off, 0, ty, args, out_id, out_id, true, span, DiagCode.OutReturn)?;
+            }
+        }
+    }
+}
+
+pub fun unwrap_struct_param(c: &!Checker, pty: TypeId) -> (TypeId, usize) {
+    inner := pty;
+    base_key: usize = 0;
+    if inner.kind is Ref | MutRef {
+        inner = typeintern.ref_inner(c, inner);
+    }
+    if inner.kind == TypeKind.Buffer {
+        inner = c.buffers[inner.id];
+        base_key = identity.element_key();
+    }
+    return (inner, base_key);
+}
+
+pub fun has_concrete_or_wild(c: &!Checker, args: StorageArgs) -> bool {
+    for j in 0..args.len {
+        if backing.is_concrete_or_wild(c, c.decl_param_names[args.start + j]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun check_concrete_input(
+    c: &!Checker,
+    sig: FunSig,
+    param_idx: usize,
+    args: StorageArgs,
+    off: usize,
+    span: Span
+) -> bool ! Fail {
+    if args.len == 0 || param_idx >= sig.params_len || !has_concrete_or_wild(c, args) {
+        return false;
+    }
+    unwrapped := unwrap_struct_param(c, c.sig_params[sig.params_start + param_idx]);
+    pty := unwrapped.0;
+    if pty.kind == TypeKind.Struct && ctype.owns_buffer(c, pty) {
+        apply(c, off, unwrapped.1, pty, args, 0, 0, true, span, DiagCode.StorageConflict)?;
+        return true;
+    }
+    return false;
+}
+
+pub fun record_param(
+    c: &!Checker,
+    f: &FunDecl,
+    pty: TypeId,
+    args: StorageArgs,
+    off: usize
+) -> bool ! Fail {
+    if args.len == 0 {
+        return false;
+    }
+    unwrapped := unwrap_struct_param(c, pty);
+    inner := unwrapped.0;
+    if inner.kind == TypeKind.Struct && ctype.owns_buffer(c, inner) {
+        apply(c, off, unwrapped.1, inner, args, 0, 0, false, f.name, DiagCode.StorageConflict)?;
+        return true;
+    }
+    return false;
+}
+
+fun referent(c: &!Checker, ty: TypeRef) -> TypeRef {
+    if ty is TypeRef.Container(t) && (t.kind is Ref | MutRef) && t.inner is Some(i) {
+        return c.type_refs[i];
+    }
+    return ty;
+}
+
+pub fun generic_buffer(c: &!Checker, f: &FunDecl, ty: TypeRef) -> ?Span {
+    if !asttype.is_container(ty, ContainerKind.MutRef) {
+        return none;
+    }
+    if referent(c, ty) is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.inner is None {
+        names := StorageArgs {
+            start = f.tparams_start,
+            len = f.tparams_len,
+        };
+        if _param := backing.index(c, names, t.name) {
+            return t.name;
+        }
+    }
+    return none;
+}
+
+pub fun is_payload(c: &!Checker, ty: TypeRef, name: Span) -> bool {
+    if asttype.is_container(ty, ContainerKind.MutRef) {
+        ty = referent(c, ty);
+        if !(ty is TypeRef.Opt) {
+            return false;
+        }
+    }
+    if !(ty is TypeRef.Bare) && !(ty is TypeRef.Opt) {
+        return false;
+    }
+    return bytes.same[u8](slots.span_text(c, asttype.name(ty)), slots.span_text(c, name));
+}
+
+pub fun check_explicit_struct(
+    c: &!Checker,
+    f: &FunDecl,
+    start: usize,
+    args: StorageArgs,
+    ety: TypeId,
+    span: Span
+) -> void ! Fail {
+    for j in 0..f.params_len {
+        ty := c.params[f.params_start + j].ty;
+        off := c.out_call_args[start + j].offset;
+        if is_payload(c, ty, c.decl_param_names[f.tparams_start]) {
+            apply(c, off, 0, ety, args, 0, 0, true, span, DiagCode.StorageConflict)?;
+        }
+        if _buf := generic_buffer(c, f, ty) {
+            if identity.has_element_constraint(c, off) {
+                apply(c, off, identity.element_key(), ety, args, 0, 0, true, span, DiagCode.StorageConflict)?;
+            }
+        }
+    }
+}
+
+pub fun check_local_contract(
+    c: &!Checker,
+    declared_ref: TypeRef,
+    val_off: usize,
+    val_ty: TypeId,
+    span: Span
+) -> void ! Fail {
+    if c.no_emit {
+        return;
+    }
+    if declared_ref is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.storage.end != 0 {
+        expected_id := resolve_arg(c, t.storage, current_out_id(c)?)?;
+        if expected_id != 0 && identity.get(c, val_off, 0) != expected_id {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+        }
+        return;
+    }
+    args := backing.arguments(c, declared_ref);
+    if args.len > 0 && val_ty.kind == TypeKind.Struct {
+        apply(c, val_off, 0, val_ty, args, current_out_id(c)?, 0, true, span, DiagCode.StorageConflict)?;
+    }
+}
+
+pub fun projection(c: &!Checker, base: PlaceAddr, ty: TypeId, field: Span) -> ?BackingProjection {
+    if !slots.parameterized(c, ty) {
+        return none;
+    }
+    sd := c.struct_decls[c.struct_defs[ty.id].decl];
+    fi := lookup.find_field(c, ty.id, slots.span_text(c, field)) or {
+        return none;
+    };
+    if sd.backing.len != 0 {
+        ft := c.struct_fields[sd.fields_start + fi].ty;
+        if backing.field_tag(c, ft) is None && backing.arguments(c, ft).len == 0 {
+            return none;
+        }
+    } else {
+        if c.struct_fdefs[c.struct_defs[ty.id].fields_start + fi].ty.kind != TypeKind.Buffer {
+            return none;
+        }
+        if slots.backing_policy(c, base.off) != BackingPolicy.Preserve
+            && identity.get(c, base.off, 0) == 0
+            && identity.get(c, base.off, identity.field_key(fi)) == 0
+        {
+            return none;
+        }
+    }
+    return BackingProjection {
+        base = base.off,
+        field = fi,
+        span = field,
+    };
+}

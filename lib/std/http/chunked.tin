@@ -1,0 +1,80 @@
+// Server-side in-place chunked request body decoding (RFC 9112 §7.1).
+import chunks "std/http/chunks"
+import cs "std/http/conns"
+import input "std/http/input"
+import net "std/net/loop"
+import reply "std/http/reply"
+import request "std/http/request"
+import wire "std/http/proto"
+
+// Decoded and wire byte offsets for a completed chunked request.
+pub type ReadyRange struct {
+    req_end: usize;
+    wire_used: usize;
+}
+
+// Outcome of one in-place chunked pump step.
+pub type PumpResult enum {
+    NeedMore;
+    Ready: ReadyRange;
+    Failed: wire.Status;
+}
+
+// Initializes chunked body state after pre-body screening passes.
+pub fun begin(h: &!cs.Http, conn: net.Conn, step: request.Step) {
+    slot := conn.slot;
+    input.take_place(&!h.input, slot);
+    h.clients[slot].started = true;
+    h.clients[slot].need = 0;
+    h.clients[slot].chunk = chunks.ServerState {
+        active = true,
+        body_start = step.body_at,
+        end = step.body_at,
+        raw = step.body_at,
+        head_only = step.head_only,
+        dec = chunks.new(),
+    };
+    if step.kind == request.StepKind.NeedPermission {
+        net.send(&!h.loop, conn, b"HTTP/1.1 100 Continue\r\n\r\n") or (_e) {
+            return;
+        };
+    }
+}
+
+// Builds a closing error reply for a malformed or oversized chunked request.
+pub fun build_failure(h: &!cs.Http, slot: usize, status: wire.Status) {
+    shape := reply.Shape {
+        version = wire.Version.Http11,
+        keep = false,
+        head_only = h.clients[slot].chunk.head_only,
+    };
+    h.clients[slot].chunk.active = false;
+    reply.build_status(&!h.out, shape, status);
+}
+
+// Unpacks newly received chunk bytes in place, enforcing `max_body_bytes` continuously.
+pub fun pump(h: &!cs.Http, slot: usize) -> PumpResult {
+    have := input.size(&h.input, slot);
+    st := h.clients[slot].chunk;
+    if have > st.raw {
+        unpacked := chunks.unpack(&!st.dec, input.data_mut(&!h.input, slot), st.end, st.raw, have) or (_e) {
+            return PumpResult.Failed(wire.Status.BadRequest);
+        };
+        decoded := unpacked.end - st.body_start;
+        if decoded > h.limits.max_body_bytes || chunks.remaining(&st.dec) > h.limits.max_body_bytes - decoded {
+            return PumpResult.Failed(wire.Status.PayloadTooLarge);
+        }
+        if chunks.is_done(&st.dec) {
+            h.clients[slot].chunk.active = false;
+            return PumpResult.Ready(ReadyRange { req_end = unpacked.end, wire_used = unpacked.used });
+        }
+        input.compact_range(&!h.input, slot, unpacked.end, unpacked.used);
+        st.end = unpacked.end;
+        st.raw = unpacked.end;
+        h.clients[slot].chunk = st;
+    }
+    if h.clients[slot].ended {
+        return PumpResult.Failed(wire.Status.BadRequest);
+    }
+    return PumpResult.NeedMore;
+}

@@ -1,0 +1,382 @@
+// What text can reach through stored borrows. One walk serves every place that an
+// instruction writes: it lists each borrow under what the borrow names, in the
+// order that it finds them, so a write only looks at the borrows of its target.
+import closurecalls "borrow/closure_calls"
+import facts "borrow/facts"
+import flow "borrow/flow"
+import lifetimes "borrow/lifetimes"
+import mir "mir"
+import origins "borrow/regions"
+import rowset "borrow/rowset"
+import textfacts "borrow/summary/text"
+import vec "std/vec"
+
+// Region `region` of slot `slot`, reached from `view`. `next` is the next step with
+// the same target, plus one.
+pub type TextStep struct {
+    slot: usize;
+    region: usize;
+    view: usize;
+    next: usize;
+    // Whether the slot borrows this target only here, once a write has asked.
+    single: ?bool;
+}
+
+pub type TextWalk<s> struct {
+    // The first and last step, plus one, to each local and then to any parameter.
+    heads: VecBuffer[usize]<s>;
+    tails: VecBuffer[usize]<s>;
+    steps: VecBuffer[TextStep]<s>;
+    searched: VecBuffer[usize]<s>;
+    // Where the walk began, if it is still valid.
+    ready: bool;
+    start: usize;
+    failed: bool;
+}
+
+// The captured borrows that a call was checked for, by reader.
+pub type CheckedBorrows<s> struct {
+    readers: VecBuffer[u32]<s>;
+    regions: VecBuffer[usize]<s>;
+    // An entry counts only if it is of generation `gen`.
+    gens: VecBuffer[u32]<s>;
+    gen: u32;
+    count: usize;
+    failed: bool;
+}
+
+pub fun new_checked() -> CheckedBorrows<out> {
+    return CheckedBorrows {
+        readers = vec.new[u32]()<out>,
+        regions = vec.new[usize]()<out>,
+        gens = vec.new[u32]()<out>,
+        gen = 1,
+        count = 0,
+        failed = false,
+    };
+}
+
+// Adds region `r` for `reader`; false when it was there or memory ran out.
+pub fun add_checked(set: &!CheckedBorrows, reader: usize, r: usize) -> bool {
+    return rowset.insert(&!set.readers, &!set.regions, &!set.gens, &!set.gen, &!set.count, reader, r) or {
+        set.failed = true;
+        return false;
+    };
+}
+
+// What the checks of one function's text share.
+pub type TextSearch struct {
+    // What any text borrows: each local, and then whether any parameter.
+    borrowed: &Slice[usize];
+    checked: &!CheckedBorrows;
+    // From the live views, and from the argument or stored text that is checked.
+    view_walk: &!TextWalk;
+    walk: &!TextWalk;
+}
+
+pub fun new_walk(slots: usize, words: usize) -> TextWalk<out> ! AllocErr {
+    return TextWalk {
+        heads = vec.alloc[usize](slots + 1)<out>?,
+        tails = vec.alloc[usize](slots + 1)<out>?,
+        steps = vec.new[TextStep]()<out>,
+        searched = vec.alloc[usize](words)<out>?,
+        ready = false,
+        start = 0,
+        failed = false,
+    };
+}
+
+// The local that another slot's region `r` names, if there is one.
+pub fun named_local(f: &!BorrowFn, r: usize) -> ?usize {
+    if facts.is_local(r) && facts.reg_id(r) < f.function.slots_len {
+        return facts.reg_id(r);
+    }
+    return none;
+}
+
+pub fun text_of(f: &!BorrowFn, slot: usize) -> TextHold {
+    return mir.unpack_slot(f.program.slots[f.function.slots_start + slot]).text;
+}
+
+// A frame copy points to a slot with its concrete type. An arena copy
+// keeps the payload's loans on the holder itself.
+fun holder_text(f: &!BorrowFn, slot: usize) -> TextHold {
+    hold := text_of(f, slot);
+    if !hold.borrowed || hold.owned || facts.row_len(f.regions.table, slot) < 2 {
+        return hold;
+    }
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        if lifetimes.is_arena_dest_region(f, node.val) {
+            hold.owned = true;
+            break;
+        }
+        cur = node.next;
+    }
+    return hold;
+}
+
+// Whether `f` holds a view, or makes a call that may view one argument as
+// text while it writes another.
+pub fun has_work(f: &!BorrowFn) -> bool {
+    if !f.summaries.text.any {
+        return false;
+    }
+    for pc in 0..f.function.insts_len {
+        inst := mir.unpack(f.program.insts[f.function.insts_start + pc]);
+        if inst.op == MirOp.Call && inst.callee < f.program.funs.len {
+            if inst.args_len > 64 || textfacts.viewed_params(f.summaries.text, inst.callee) != 0 {
+                return true;
+            }
+        }
+        // The callee, two user arguments and the arena.
+        if inst.op == MirOp.CallIndirect && inst.args_len >= 4 {
+            return true;
+        }
+    }
+    for slot in 0..f.function.slots_len {
+        if mir.holds_text(text_of(f, slot)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun mark_views(f: &!BorrowFn, views: &!Slice[usize]) {
+    for slot in 0..f.function.slots_len {
+        if mir.holds_text(text_of(f, slot)) {
+            flow.bit_set(views, 0, slot);
+        }
+    }
+}
+
+// Whether held region `r` of `slot` was copied up from a local that `slot`
+// points to. The walk checks it there, where the borrow is stored.
+pub fun is_copied_up(f: &!BorrowFn, slot: usize, r: usize) -> bool {
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        cur = node.next;
+        inner := named_local(f, node.val) or {
+            continue;
+        };
+        if inner != slot && facts.reg_held(node.val) == 0 && origins.records_target(f.regions.table, inner, r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Ends what the checks of one instruction share.
+pub fun forget(search: TextSearch) {
+    view_walk := search.view_walk;
+    view_walk.ready = false;
+    walk := search.walk;
+    walk.ready = false;
+}
+
+// Ends what depends on the argument that a call writes through.
+pub fun forget_views(search: TextSearch) {
+    view_walk := search.view_walk;
+    view_walk.ready = false;
+    checked := search.checked;
+    gs := &!checked.gens;
+    checked.gen = rowset.advance_gen(&!gs[0..gs.len], checked.gen);
+    checked.count = 0;
+}
+
+// Forgets the last walk to begin one at `start`. False when that was the last one.
+pub fun begin(walk: &!TextWalk, slots: usize, start: usize) -> bool {
+    if walk.ready && walk.start == start {
+        return false;
+    }
+    walk.ready = true;
+    walk.start = start;
+    steps := &!walk.steps;
+    heads := &!walk.heads;
+    for i in 0..steps.len {
+        target := target_of(slots, steps[i].region);
+        heads[target] = 0;
+    }
+    vec.clear[TextStep](steps);
+    searched := &!walk.searched;
+    for i in 0..searched.len {
+        searched[i] = 0;
+    }
+    return true;
+}
+
+fun was_searched(walk: &!TextWalk, slot: usize) -> bool {
+    searched := &walk.searched;
+    return ((searched[slot / 64] >> (slot % 64)) & 1) != 0;
+}
+
+// Marks `slot` as searched; false when it was already.
+pub fun visit(walk: &!TextWalk, slot: usize) -> bool {
+    if was_searched(walk, slot) {
+        return false;
+    }
+    searched := &!walk.searched;
+    word := slot / 64;
+    searched[word] = searched[word] | (1 << (slot % 64));
+    return true;
+}
+
+// Which list holds the steps to what `r` names, in a function with `slots` slots.
+fun target_of(slots: usize, r: usize) -> usize {
+    if facts.is_local(r) {
+        return facts.reg_id(r);
+    }
+    return slots;
+}
+
+fun note(f: &!BorrowFn, walk: &!TextWalk, view: usize, slot: usize, r: usize) {
+    if !facts.is_param(r) && named_local(f, r) is None {
+        return;
+    }
+    vec.push[TextStep](
+        &!walk.steps,
+        TextStep {
+            slot,
+            region = r,
+            view,
+            next = 0,
+            single = none,
+        }
+    ) or {
+        walk.failed = true;
+        return;
+    };
+    steps := &!walk.steps;
+    last := steps.len;
+    heads := &!walk.heads;
+    tails := &!walk.tails;
+    target := target_of(f.function.slots_len, r);
+    if heads[target] == 0 {
+        heads[target] = last;
+    } else {
+        before := &!steps[tails[target] - 1];
+        before.next = last;
+    }
+    tails[target] = last;
+}
+
+// The first step to what `effect` writes, plus one, or zero.
+pub fun first_step(f: &!BorrowFn, walk: &!TextWalk, effect: Invalidated) -> usize {
+    heads := &walk.heads;
+    if effect.param is Some {
+        return heads[f.function.slots_len];
+    }
+    if effect.root >= f.function.slots_len {
+        return 0;
+    }
+    return heads[effect.root];
+}
+
+// Whether region `r` of holder `slot` names bytes that a view in it borrows.
+fun is_frozen(r: usize, hold: TextHold) -> bool {
+    if (facts.reg_excl(r) != 0 && !hold.only) || facts.reg_text(r) {
+        return false;
+    }
+    // A view stored through a pointer is held even when the value is inline.
+    return hold.direct || (facts.reg_held(r) != 0 && hold.owned);
+}
+
+// Whether text anywhere in the function may borrow what `effect` writes.
+pub fun may_borrow(f: &!BorrowFn, borrowed: &Slice[usize], effect: Invalidated) -> bool {
+    target := effect.root;
+    if effect.param is Some {
+        target = f.function.slots_len;
+    }
+    return target <= f.function.slots_len && ((borrowed[target / 64] >> (target % 64)) & 1) != 0;
+}
+
+// Marks each local whose bytes text in some slot borrows, and after them whether
+// text borrows from a parameter.
+pub fun mark_borrowed(f: &!BorrowFn, borrowed: &!Slice[usize]) {
+    for slot in 0..f.function.slots_len {
+        hold := holder_text(f, slot);
+        if !hold.direct && !hold.owned {
+            continue;
+        }
+        cur := facts.row_head(f.regions.table, slot);
+        for cur != 0 {
+            r := facts.row_node(f.regions.table, cur).val;
+            cur = facts.row_node(f.regions.table, cur).next;
+            if is_frozen(r, hold) && (facts.is_param(r) || named_local(f, r) is Some) {
+                flow.bit_set(borrowed, 0, target_of(f.function.slots_len, r));
+            }
+        }
+    }
+}
+
+// Lists the bytes that text in `slot`, or in what it points to, borrows.
+pub fun follow_holder(f: &!BorrowFn, walk: &!TextWalk, view: usize, slot: usize) {
+    hold := holder_text(f, slot);
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        cur = node.next;
+        if is_frozen(node.val, hold) {
+            note(f, walk, view, slot, node.val);
+        }
+        if !hold.borrowed {
+            continue;
+        }
+        inner := named_local(f, node.val) or {
+            continue;
+        };
+        if visit(walk, inner) {
+            follow_holder(f, walk, view, inner);
+        }
+    }
+}
+
+// Lists the bytes that argument slot `slot`, or a local it points to, borrows.
+pub fun follow_argument(f: &!BorrowFn, walk: &!TextWalk, view: usize, slot: usize) {
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_text(r) {
+            continue;
+        }
+        note(f, walk, view, slot, r);
+        inner := named_local(f, r) or {
+            continue;
+        };
+        // Most regions lead nowhere new, so look for the copy last.
+        if was_searched(walk, inner) || (facts.reg_held(r) != 0 && is_copied_up(f, slot, r)) {
+            continue;
+        }
+        if visit(walk, inner) {
+            follow_argument(f, walk, view, inner);
+        }
+    }
+}
+
+// Whether the slot of step `at` holds one borrow of its target.
+pub fun is_single(f: &!BorrowFn, walk: &!TextWalk, at: usize) -> bool {
+    steps := &!walk.steps;
+    step := steps[at];
+    if known := step.single {
+        return known;
+    }
+    single := origins.borrows_once(f.regions.table, step.slot, facts.without_held(step.region));
+    asked := &!steps[at];
+    asked.single = single;
+    return single;
+}
+
+// The slice made for argument slot `arg`, or the slot itself.
+pub fun is_whole(f: &!BorrowFn, arg: usize, slot: usize) -> bool {
+    if arg == slot {
+        return true;
+    }
+    view := closurecalls.buffer_view(f, arg) or {
+        return false;
+    };
+    return view == slot;
+}

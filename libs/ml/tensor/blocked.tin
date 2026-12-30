@@ -1,0 +1,476 @@
+
+// Ordered reduction blocking and optional scratch panels.
+import tensor_rt "std/tensor_rt"
+import simd "std/simd"
+import t "ml/tensor"
+import packed "ml/tensor/packed"
+import meta "std/meta"
+import num "std/num"
+import vec "std/vec"
+
+type Plan struct {
+    m: usize;
+    n: usize;
+    k: usize;
+    rows: usize;
+    cols: usize;
+    depth: usize;
+    flags: usize;
+    pack: usize;
+    scalar: bool;
+    split: usize;
+    size: usize;
+}
+
+fun step(limit: usize, remaining: usize) -> usize {
+    if limit == 0 || limit > remaining {
+        return remaining;
+    }
+    return limit;
+}
+
+fun plan[A: LeftInput, B: RightInput](
+    a: &A,
+    b: &B,
+    bias: &Slice[f32],
+    flags: usize,
+    dims: [usize; 5]
+) -> Plan ! TensorErr {
+    l := A.lhs_shape(a);
+    r := B.rhs_shape(b);
+    if l[1] != r[0] || ((flags & 1) != 0 && bias.len != r[1]) {
+        return TensorErr.ShapeMismatch;
+    }
+    m := l[0];
+    n := r[1];
+    k := l[1];
+    rows := step(dims[1], m);
+    cols := step(dims[2], n);
+    depth := step(dims[3], k);
+    pack := dims[4];
+    split: usize = 0;
+    size: usize = 0;
+    if m != 0 && n != 0 && k != 0 {
+        if (pack & 1) != 0 {
+            split = packed.count[t.Block](rows, depth)?;
+        }
+        size = split;
+        if (pack & 2) != 0 {
+            right := packed.count[t.Block](cols, depth)?;
+            size = num.checked_add[usize](split, right) or {
+                return TensorErr.Overflow;
+            };
+        }
+        _bytes := packed.mul(size, 16)?;
+    }
+    return Plan {
+        m,
+        n,
+        k,
+        rows,
+        cols,
+        depth,
+        flags,
+        pack,
+        scalar = dims[0] == 1,
+        split,
+        size,
+    };
+}
+
+fun reserve(p: Plan) -> VecBuffer[t.Block]<out> ! TensorErr {
+    if p.size == 0 {
+        return vec.new[t.Block]();
+    }
+    data := vec.alloc[t.Block](p.size)<out> or (err) {
+        return TensorErr.OutOfMemory;
+    };
+    return data;
+}
+
+type Panel struct {
+    row: usize;
+    col: usize;
+    start: usize;
+    height: usize;
+    width: usize;
+    depth: usize;
+}
+
+fun fill[A: LeftInput, B: RightInput](a: &A, b: &B, p: Plan, q: Panel, buf: &!Slice[t.Block]) {
+    x: t.Block = [
+        0.0;
+        4
+    ];
+    for d in 0..q.depth {
+        if (p.pack & 1) != 0 {
+            for g in 0..packed.groups(q.height) {
+                x = [
+                    0.0;
+                    4
+                ];
+                for lane in 0..step(4, q.height - g * 4) {
+                    x[lane] = A.lhs_read(a, q.row + g * 4 + lane, q.start + d);
+                }
+                buf[d * packed.groups(q.height) + g] = x;
+            }
+        }
+        if (p.pack & 2) != 0 {
+            for g in 0..packed.groups(q.width) {
+                x = [
+                    0.0;
+                    4
+                ];
+                for lane in 0..step(4, q.width - g * 4) {
+                    x[lane] = B.rhs_read(b, q.col + g * 4 + lane, q.start + d);
+                }
+                buf[p.split + d * packed.groups(q.width) + g] = x;
+            }
+        }
+    }
+}
+
+// Use the portable four-value block for complete aligned groups. Carry
+// rounded FP32 accumulators through the output across consecutive panels.
+fun full_groups[A: LeftInput, B: RightInput](
+    dst: MutView2[f32],
+    a: &A,
+    b: &B,
+    bias: &Slice[f32],
+    p: Plan,
+    q: Panel,
+    buf: &Slice[t.Block]
+) {
+    prev: t.Block = [
+        0.0;
+        4
+    ];
+    acc := [simd.F32x4; _] { simd.splat(0.0); 4 };
+    for g in 0..(q.height / 4) {
+        for h in 0..(q.width / 4) {
+            row := q.row + 4 * g;
+            col := q.col + 4 * h;
+            acc = [
+                simd.splat(0.0);
+                4
+            ];
+            if q.start != 0 {
+                old := t.shared(&dst);
+                for r in 0..4 {
+                    for c in 0..4 {
+                        prev[c] = t.read(old, row + r, col + c);
+                    }
+                    acc[r] = simd.from_array(prev);
+                }
+            }
+            for d in 0..q.depth {
+                x := simd.splat(0.0);
+                y := simd.splat(0.0);
+                if (p.pack & 1) != 0 {
+                    x = simd.from_array(buf[d * packed.groups(q.height) + g]);
+                } else {
+                    x = simd.from_array(A.lhs_group(a, row, q.start + d));
+                }
+                if (p.pack & 2) != 0 {
+                    y = simd.from_array(buf[p.split + d * packed.groups(q.width) + h]);
+                } else {
+                    y = simd.from_array(B.rhs_group(b, col, q.start + d));
+                }
+                comptime for r in 0..4 {
+                    acc[r] = simd.fma(simd.broadcast[r](x), y, acc[r]);
+                }
+            }
+            for r in 0..4 {
+                prev = simd.to_array(acc[r]);
+                for c in 0..4 {
+                    t.write(dst, row + r, col + c, finish(p, q, bias, col + c, prev[c]));
+                }
+            }
+        }
+    }
+}
+
+fun finish(p: Plan, q: Panel, bias: &Slice[f32], col: usize, value: f32) -> f32 {
+    acc := value;
+    if q.start + q.depth == p.k {
+        if (p.flags & 1) != 0 {
+            acc = bias[col] + acc;
+        }
+        if (p.flags & 2) != 0 {
+            acc = t.maximum(0.0, acc);
+        }
+    }
+    return acc;
+}
+
+fun remaining_rows[A: LeftInput, B: RightInput](
+    dst: MutView2[f32],
+    a: &A,
+    b: &B,
+    bias: &Slice[f32],
+    p: Plan,
+    q: Panel,
+    buf: &Slice[t.Block]
+) {
+    // Matrix-vector inference often has just one row. Decode the right
+    // group once for four independent columns, even on partial row tiles.
+    prev: t.Block = [
+        0.0;
+        4
+    ];
+    for i in q.height - q.height % 4..q.height {
+        row := q.row + i;
+        for h in 0..(q.width / 4) {
+            col := q.col + h * 4;
+            acc := simd.splat(0.0);
+            if q.start != 0 {
+                old := t.shared(&dst);
+                for c in 0..4 {
+                    prev[c] = t.read(old, row, col + c);
+                }
+                acc = simd.from_array(prev);
+            }
+            for d in 0..q.depth {
+                x: f32 = 0.0;
+                if (p.pack & 1) != 0 {
+                    x = buf[d * packed.groups(q.height) + i / 4][i % 4];
+                } else {
+                    x = A.lhs_read(a, row, q.start + d);
+                }
+                y := simd.splat(0.0);
+                if (p.pack & 2) != 0 {
+                    y = simd.from_array(buf[p.split + d * packed.groups(q.width) + h]);
+                } else {
+                    y = simd.from_array(B.rhs_group(b, col, q.start + d));
+                }
+                acc = simd.fma(simd.splat(x), y, acc);
+            }
+            prev = simd.to_array(acc);
+            for c in 0..4 {
+                t.write(dst, row, col + c, finish(p, q, bias, col + c, prev[c]));
+            }
+        }
+    }
+}
+
+fun update[A: LeftInput, B: RightInput](
+    dst: MutView2[f32],
+    a: &A,
+    b: &B,
+    bias: &Slice[f32],
+    p: Plan,
+    q: Panel,
+    buf: &Slice[t.Block]
+) {
+    wide := !p.scalar && q.row % 4 == 0 && q.col % 4 == 0;
+    if wide {
+        full_groups[A, B](dst, a, b, bias, p, q, buf);
+        remaining_rows[A, B](dst, a, b, bias, p, q, buf);
+    }
+    for i in 0..q.height {
+        start: usize = 0;
+        if wide {
+            start = q.width - q.width % 4;
+        }
+        for j in start..q.width {
+            acc: f32 = 0.0;
+            if q.start != 0 {
+                acc = t.read(t.shared(&dst), q.row + i, q.col + j);
+            }
+            for d in 0..q.depth {
+                x: f32 = 0.0;
+                y: f32 = 0.0;
+                if (p.pack & 1) != 0 {
+                    x = buf[d * packed.groups(q.height) + i / 4][i % 4];
+                } else {
+                    x = A.lhs_read(a, q.row + i, q.start + d);
+                }
+                if (p.pack & 2) != 0 {
+                    y = buf[p.split + d * packed.groups(q.width) + j / 4][j % 4];
+                } else {
+                    y = B.rhs_read(b, q.col + j, q.start + d);
+                }
+                acc = t.fused(x, y, acc);
+            }
+            t.write(dst, q.row + i, q.col + j, finish(p, q, bias, q.col + j, acc));
+        }
+    }
+}
+
+fun run[A: LeftInput, B: RightInput](
+    dst: MutView2[f32],
+    a: &A,
+    b: &B,
+    bias: &Slice[f32],
+    p: Plan,
+    buf: &!Slice[t.Block]
+) {
+    if p.m == 0 || p.n == 0 {
+        return;
+    }
+    row: usize = 0;
+    for row < p.m {
+        height := step(p.rows, p.m - row);
+        col: usize = 0;
+        for col < p.n {
+            width := step(p.cols, p.n - col);
+            start: usize = 0;
+            for true {
+                depth := step(p.depth, p.k - start);
+                q := Panel {
+                    row,
+                    col,
+                    start,
+                    height,
+                    width,
+                    depth,
+                };
+                if p.size != 0 {
+                    fill[A, B](a, b, p, q, buf);
+                }
+                update[A, B](dst, a, b, bias, p, q, buf[..]);
+                start = start + depth;
+                if start == p.k {
+                    break;
+                }
+            }
+            col = col + width;
+        }
+        row = row + height;
+    }
+}
+
+pub fun product[A: LeftInput, B: RightInput](
+    dst: MutView2[f32],
+    a: &A,
+    b: &B,
+    bias: &Slice[f32],
+    flags: usize,
+    dims: [usize; 5]
+) -> void ! TensorErr {
+    comptime if meta.type_id[A]().id == meta.type_id[t.View2[f32]]().id && meta.type_id[B]().id == meta.type_id[
+        t.View2[f32]
+    ]().id {
+        if dims[3] == 0 && dims[4] == 0 {
+            return t.product(dst, *a, *b, bias, flags, dims[0], dims[1], dims[2]);
+        }
+    }
+    p := plan[A, B](a, b, bias, flags, dims)?;
+    if t.rows(&dst) != p.m || t.cols(&dst) != p.n {
+        return TensorErr.ShapeMismatch;
+    }
+    target := t.occupied(t.shared(&dst));
+    comptime if meta.type_id[A]().id == meta.type_id[t.View2[f32]]().id {
+        t.disjoint(target, t.occupied(*a), false)?;
+    }
+    comptime if meta.type_id[B]().id == meta.type_id[t.View2[f32]]().id {
+        t.disjoint(target, t.occupied(*b), false)?;
+    }
+    if (flags & 1) != 0 {
+        t.disjoint(target, bias, false)?;
+    }
+    if accelerated(dst, a, b, bias, p, dims)? {
+        return;
+    }
+    buf := reserve(p)?;
+    run[A, B](dst, a, b, bias, p, &!buf);
+}
+
+pub fun fresh_product[A: LeftInput, B: RightInput](
+    a: &A,
+    b: &B,
+    bias: &Slice[f32],
+    flags: usize,
+    dims: [usize; 5]
+) -> Mat[f32]<out> ! TensorErr {
+    comptime if meta.type_id[A]().id == meta.type_id[t.View2[f32]]().id && meta.type_id[B]().id == meta.type_id[
+        t.View2[f32]
+    ]().id {
+        if dims[3] == 0 && dims[4] == 0 {
+            return t.fresh_product(*a, *b, bias, flags, dims[0], dims[1], dims[2])<out>?;
+        }
+    }
+    p := plan[A, B](a, b, bias, flags, dims)?;
+    _bytes := packed.mul(packed.mul(p.m, p.n)?, 4)?;
+    buf := reserve(p)?;
+    mat := t.matrix(p.m, p.n)<out>?;
+    dst := t.mat_mut_view[f32](&!mat);
+    if !accelerated(dst, a, b, bias, p, dims)? {
+        run[A, B](dst, a, b, bias, p, &!buf);
+    }
+    return mat;
+}
+
+pub fun scratch_product(
+    dst: MutView2[f32],
+    a: &View2[f32],
+    b: &View2[f32],
+    bias: &Slice[f32],
+    flags: usize,
+    dims: [usize; 5]
+) -> void ! TensorErr {
+    product(dst, a, b, bias, flags, dims)?;
+}
+
+pub fun scratch_fresh_product(
+    a: &View2[f32],
+    b: &View2[f32],
+    bias: &Slice[f32],
+    flags: usize,
+    dims: [usize; 5]
+) -> Mat[f32]<out> ! TensorErr {
+    return fresh_product(a, b, bias, flags, dims)<out>?;
+}
+
+// Logical intermediates obey the same byte-count limits as stored matrices.
+pub fun check_count(rows: usize, cols: usize) -> void ! TensorErr {
+    _bytes := packed.mul(packed.mul(rows, cols)?, 4)?;
+}
+
+fun accelerated[A: LeftInput, B: RightInput](
+    dst: MutView2[f32],
+    a: &A,
+    b: &B,
+    bias: &Slice[f32],
+    p: Plan,
+    dims: [usize; 5]
+) -> bool ! TensorErr {
+    if p.pack != 0 || p.m == 0 || p.n == 0 || p.k == 0 {
+        return false;
+    }
+    comptime if meta.type_id[A]().id == meta.type_id[t.View2[f32]]().id && meta.type_id[B]().id == meta.type_id[
+        t.View2[f32]
+    ]().id {
+        return false;
+    }
+    d := [usize; 10] { p.m, p.n, p.k, 0, 0, t.stride(&dst), p.flags, dims[0], p.depth, 0 };
+    status := packed.native(a, b, t.destination(dst), bias, &d);
+    return panel_completed(status);
+}
+
+pub fun panel_completed(status: usize) -> bool ! TensorErr {
+    if status == 4 {return TensorErr.BackendUnavailable;}
+    if status == 2 {
+        return TensorErr.AliasingConflict;
+    }
+    if status == 1 {
+        return TensorErr.InvalidLayout;
+    }
+    return status == 0;
+}
+
+// Keep scale separate from add. This is an ordered multiply, add and ReLU.
+pub fun scale_bias_relu(x: &Slice[f32], scale: f32, bias: &Slice[f32], dst: &!Slice[f32]) -> void ! TensorErr {
+    factor := &Slice[f32] { scale };
+    args := [&Slice[f32]; 3] { x, bias, factor };
+    d := [usize; 10] { x.len, 0, 0, 0, 0, 0, 256, 0, 0, 0 };
+    status:=tensor_rt.chain(args,dst,d);
+    if status==4 {return TensorErr.BackendUnavailable;}
+    if status!=0 {
+        return TensorErr.ShapeMismatch;
+    }
+}
+
+pub fun batching() -> bool {
+    return tensor_rt.batching() != 0;
+}

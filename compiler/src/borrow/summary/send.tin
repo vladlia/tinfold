@@ -1,0 +1,453 @@
+// Propagation of thread and send effects in summaries.
+import bslots "borrow/slots"
+import facts "borrow/facts"
+import mir "mir"
+import origins "borrow/regions"
+
+pub fun record_param_mask(masks: &!Slice[usize], fi: usize, pid: usize, changed: &!Changed) {
+    if pid >= 64 {
+        return;
+    }
+    one: usize = 1;
+    bit := one << pid;
+    if (masks[fi] & bit) == 0 {
+        masks[fi] = masks[fi] | bit;
+        changed.sum = true;
+    }
+}
+
+pub fun record_send_slot(regs: &!RowTable, sums: &!Summaries, fi: usize, slot: usize, changed: &!Changed) {
+    if slot == facts.no_slot() {
+        return;
+    }
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if !facts.is_param(r) {
+            continue;
+        }
+        record_param_mask(sums.send_masks, fi, facts.reg_id(r), changed);
+    }
+}
+
+fun record_work_slot(
+    params: &Slice[MirPlace],
+    mf: &!MirFun,
+    insts: &Slice[MirCell],
+    sums: &!Summaries,
+    fi: usize,
+    off: usize,
+    changed: &!Changed
+) {
+    cur := off;
+    for step in 0..4 {
+        for p in 0..mf.params_len {
+            if params[mf.params_start + p].offset == cur {
+                record_param_mask(sums.work_masks, fi, p, changed);
+                return;
+            }
+        }
+        moved := false;
+        for i in 0..mf.insts_len {
+            ins := mir.unpack(insts[mf.insts_start + i]);
+            if ins.op == MirOp.Copy && ins.dst_off == cur {
+                cur = ins.lhs_off;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            return;
+        }
+    }
+}
+
+pub fun record_param_write(regs: &!RowTable, sums: &!Summaries, fi: usize, slot: usize, changed: &!Changed) {
+    if slot == facts.no_slot() {
+        return;
+    }
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 || facts.reg_unwrap(r) != 0 || !facts.is_param(r) {
+            continue;
+        }
+        record_param_mask(sums.write_masks, fi, facts.reg_id(r), changed);
+    }
+}
+
+fun find_param_origin(params: &Slice[MirPlace], mf: &!MirFun, insts: &Slice[MirCell], off: usize) -> ?usize {
+    cur := off;
+    for _step in 0..4 {
+        for p in 0..mf.params_len {
+            if params[mf.params_start + p].offset == cur {
+                return p;
+            }
+        }
+        moved := false;
+        for i in 0..mf.insts_len {
+            ins := mir.unpack(insts[mf.insts_start + i]);
+            if ins.op == MirOp.Copy && ins.dst_off == cur {
+                cur = ins.lhs_off;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            return none;
+        }
+    }
+    return none;
+}
+
+fun record_param_origins(
+    params: &Slice[MirPlace],
+    mf: &!MirFun,
+    insts: &Slice[MirCell],
+    regs: &!RowTable,
+    slot: usize,
+    off: usize,
+    masks: &!Slice[usize],
+    fi: usize,
+    changed: &!Changed
+) {
+    if p := find_param_origin(params, mf, insts, off) {
+        record_param_mask(masks, fi, p, changed);
+    }
+    if slot == facts.no_slot() {
+        return;
+    }
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.is_param(r) {
+            record_param_mask(masks, fi, facts.reg_id(r), changed);
+        }
+    }
+}
+
+pub fun collect_slot_params(
+    params: &Slice[MirPlace],
+    mf: &!MirFun,
+    insts: &Slice[MirCell],
+    regs: &!RowTable,
+    slot: usize,
+    off: usize
+) -> usize {
+    mask: usize = 0;
+    one: usize = 1;
+    if p := find_param_origin(params, mf, insts, off) {
+        if p < 64 {
+            mask = mask | (one << p);
+        }
+    }
+    if slot == facts.no_slot() {
+        return mask;
+    }
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.is_param(r) && facts.reg_id(r) < 64 {
+            mask = mask | (one << facts.reg_id(r));
+        }
+    }
+    return mask;
+}
+
+pub fun record_shared_spawn_mask(sums: &!Summaries, fi: usize, mask: usize, changed: &!Changed) {
+    if mask == 0 {
+        return;
+    }
+    next := sums.spawn_shared_args[fi] | mask;
+    if next != sums.spawn_shared_args[fi] {
+        sums.spawn_shared_args[fi] = next;
+        changed.sum = true;
+    }
+}
+
+pub fun record_concurrent_spawn_mask(sums: &!Summaries, fi: usize, mask: usize, changed: &!Changed) {
+    if mask == 0 {
+        return;
+    }
+    next := sums.spawn_concurrent_args[fi] | mask;
+    if next != sums.spawn_concurrent_args[fi] {
+        sums.spawn_concurrent_args[fi] = next;
+        changed.sum = true;
+    }
+}
+
+fun propagate_spawn_in_call(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    inst: MirInst,
+    fi: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    changed: &!Changed
+) {
+    smask := sums.spawn_in_scopes[inst.callee];
+    amask := sums.spawn_in_args[inst.callee];
+    shmask := sums.spawn_shared_args[inst.callee];
+    ccmask := sums.spawn_concurrent_args[inst.callee];
+    if smask == 0 && amask == 0 && shmask == 0 && ccmask == 0 {
+        return;
+    }
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    offsets := offs[0..offs.len];
+    for i in 0..inst.args_len {
+        if i >= 64 {
+            break;
+        }
+        ap := program.call_args[inst.args_start + i];
+        slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, ap.offset);
+        if ((smask >> i) & 1) != 0 {
+            record_param_origins(
+                program.params,
+                mf,
+                program.insts,
+                regs,
+                slot,
+                ap.offset,
+                sums.spawn_in_scopes,
+                fi,
+                changed
+            );
+        }
+        if ((amask >> i) & 1) != 0 {
+            record_param_origins(
+                program.params,
+                mf,
+                program.insts,
+                regs,
+                slot,
+                ap.offset,
+                sums.spawn_in_args,
+                fi,
+                changed
+            );
+        }
+        if ((shmask >> i) & 1) != 0 {
+            record_param_origins(
+                program.params,
+                mf,
+                program.insts,
+                regs,
+                slot,
+                ap.offset,
+                sums.spawn_shared_args,
+                fi,
+                changed
+            );
+        }
+        if ((ccmask >> i) & 1) != 0 {
+            record_param_origins(
+                program.params,
+                mf,
+                program.insts,
+                regs,
+                slot,
+                ap.offset,
+                sums.spawn_concurrent_args,
+                fi,
+                changed
+            );
+        }
+    }
+}
+
+// Summary masks cover the first 64 parameters. Later ones count as written
+// when they can be.
+fun propagate_wide_args(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    inst: MirInst,
+    fi: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    changed: &!Changed
+) {
+    if inst.args_len <= 64 {
+        return;
+    }
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    offsets := offs[0..offs.len];
+    for i in 64..inst.args_len {
+        ap := program.call_args[inst.args_start + i];
+        slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, ap.offset);
+        if slot >= mf.slots_len {
+            continue;
+        }
+        if bslots.is_mut_borrow(program.slots[mf.slots_start + slot]) {
+            record_param_write(regs, sums, fi, slot, changed);
+        }
+    }
+}
+
+pub fun propagate_send_call(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    inst: MirInst,
+    fi: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    changed: &!Changed
+) {
+    propagate_spawn_in_call(program, mf, inst, fi, sums, regs, changed);
+    mask := sums.send_masks[inst.callee];
+    wmask := sums.work_masks[inst.callee];
+    wrmask := sums.write_masks[inst.callee];
+    propagate_wide_args(program, mf, inst, fi, sums, regs, changed);
+    if (mask | wmask | wrmask) == 0 {
+        return;
+    }
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    offsets := offs[0..offs.len];
+    for i in 0..inst.args_len {
+        if i >= 64 {
+            break;
+        }
+        ap := program.call_args[inst.args_start + i];
+        if ((mask >> i) & 1) != 0 {
+            slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, ap.offset);
+            record_send_slot(regs, sums, fi, slot, changed);
+        }
+        if ((wmask >> i) & 1) != 0 {
+            record_work_slot(program.params, mf, program.insts, sums, fi, ap.offset, changed);
+        }
+        if ((wrmask >> i) & 1) != 0 {
+            slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, ap.offset);
+            record_param_write(regs, sums, fi, slot, changed);
+        }
+    }
+}
+
+pub fun propagate_thread_spawn(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    inst: MirInst,
+    fi: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    changed: &!Changed
+) {
+    if inst.args_start > 0 {
+        found := sums.loans;
+        offs := &found.slot_offsets;
+        slot := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+        record_send_slot(regs, sums, fi, slot, changed);
+    }
+    record_work_slot(program.params, mf, program.insts, sums, fi, inst.rhs_off, changed);
+}
+
+fun union_scope_regs(program: &!BorrowProgram, mf: &!MirFun, regions: &!FnRegions, dst: usize, src: usize) -> bool {
+    if dst >= mf.slots_len || src >= mf.slots_len || !mir.unpack_slot(program.slots[mf.slots_start + dst]).has_borrow {
+        return false;
+    }
+    added := false;
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := facts.without_excl(node.val);
+        cur = node.next;
+        if facts.set_add(regions.table, dst, r) {
+            added = true;
+        }
+    }
+    return added;
+}
+
+pub fun propagate_thread_spawn_in_local(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    span: Span,
+    changed: &!Changed
+) {
+    dst := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.dst_off);
+    if inst.args_start > 0 {
+        arg_slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.lhs_off);
+        if origins.union_regs(program.slots, mf, regions.table, dst, arg_slot) {
+            changed.local = true;
+        }
+        origins.copy_span(regions.spans, dst, arg_slot, span);
+    }
+    sc_off := inst.imm >> 8;
+    sc_slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, sc_off);
+    if union_scope_regs(program, mf, regions, dst, sc_slot) {
+        changed.local = true;
+    }
+    origins.copy_span(regions.spans, dst, sc_slot, span);
+}
+
+pub fun propagate_thread_spawn_in_summary(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    fi: usize,
+    sums: &!Summaries,
+    changed: &!Changed
+) {
+    record_work_slot(program.params, mf, program.insts, sums, fi, inst.rhs_off, changed);
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    offsets := offs[0..offs.len];
+    sc_off := inst.imm >> 8;
+    sc_slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, sc_off);
+    record_param_origins(
+        program.params,
+        mf,
+        program.insts,
+        regions.table,
+        sc_slot,
+        sc_off,
+        sums.spawn_in_scopes,
+        fi,
+        changed
+    );
+    if inst.args_start > 0 {
+        arg_slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.lhs_off);
+        record_param_origins(
+            program.params,
+            mf,
+            program.insts,
+            regions.table,
+            arg_slot,
+            inst.lhs_off,
+            sums.spawn_in_args,
+            fi,
+            changed
+        );
+    }
+}
+
+pub fun propagate_thread_spawn_in(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    span: Span,
+    fi: usize,
+    sums: &!Summaries,
+    changed: &!Changed
+) {
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    propagate_thread_spawn_in_local(program, offs[0..offs.len], mf, regions, inst, span, changed);
+    propagate_thread_spawn_in_summary(program, mf, regions, inst, fi, sums, changed);
+}

@@ -1,0 +1,481 @@
+// What a client knows about its requests and connections (docs/HTTP-CLIENT.md, docs/TLS13-SPEC.md §7).
+enable @internals
+
+import bufs "std/buf"
+import bytes "std/bytes"
+import chunks "std/http/chunks"
+import message "std/http/client/message"
+import net "std/net/loop"
+import num "std/num"
+import record "std/tls/record"
+import thread "std/thread"
+import tls "std/tls"
+import tls_core "std/tls/core"
+import url "std/url"
+import vec "std/vec"
+import wire "std/http/proto"
+
+// Room after a reply: the loop reads up to 16 KiB per turn, and `std/http/chunks` may
+// leave an incomplete line of 8 KiB before that.
+pub const SPARE: usize = 24576;
+
+pub const A_DAY_MS: usize = 86400000;
+
+pub const MOST_HOST: usize = 256;
+
+pub const REDIRECT_URL_CAP: usize = 8192;
+
+// Why a request failed or a client can't open.
+pub type ClientErr error {
+    BadAddress;
+    BadRequest;
+    Unsupported;
+    UnknownName;
+    TooLarge;
+    Full;
+    Connect;
+    Closed;
+    Damaged;
+    TimedOut;
+    Stopped;
+    InvalidConfig;
+    OutOfMemory;
+    TlsCertificate;
+    TlsHandshake;
+    TooManyRedirects;
+}
+
+// The limits of a client. Sizes are in bytes. `connections` run at once, and `waiting` more
+// requests can wait for one.
+pub type Config struct {
+    connections: usize;
+    waiting: usize;
+    max_request: usize;
+    max_head: usize;
+    max_reply: usize;
+    connect_ms: usize;
+    timeout_ms: usize;
+    idle_ms: usize;
+    redirects: usize;
+}
+
+// Names one request. An old one never reaches another request.
+pub type Call struct {
+    slot: usize;
+    gen: usize;
+}
+
+// Where a request is between `start` and its end.
+pub type CallPhase enum[u8] {
+    Free = 0;
+    Waiting = 1;
+    Running = 2;
+    Finished = 3;
+    Lent = 4;
+}
+
+// The scheme, host slot index in `Client.hosts`, length, and port.
+pub type Server struct {
+    scheme: url.Scheme;
+    host_slot: u16;
+    len: u16;
+    port: u16;
+}
+
+// What the client knows about one request.
+pub type CallSlot struct {
+    gen: usize;
+    phase: CallPhase;
+    order: usize;
+    method: wire.Method;
+    size: usize;
+    target_start: usize;
+    target_end: usize;
+    user_hdr_start: usize;
+    user_hdr_end: usize;
+    body_start: usize;
+    body_end: usize;
+    redirects: u8;
+    server: Server;
+    lane: u16;
+    timer: net.Timer;
+    until_ms: usize;
+    retried: bool;
+    streaming: bool;
+    stream_chunked: bool;
+    stream_has_body: bool;
+    stream_rem: usize;
+    stream_done: bool;
+    err: ?ClientErr;
+}
+
+// What a connection is doing.
+pub type LanePhase enum[u8] {
+    Free = 0;
+    Connecting = 1;
+    Head = 2;
+    Body = 3;
+    Holding = 4;
+    Idle = 5;
+    Closing = 6;
+    Resolving = 7;
+    Handshaking = 8;
+}
+
+// One connection, with the reply that it receives. Stays small and `Copy`.
+pub type Lane struct {
+    phase: LanePhase;
+    conn: net.Conn;
+    server: Server;
+    call: u16;
+    idle_since_ms: usize;
+    connect_until_ms: usize;
+    resolve_buf: [
+        u8;
+        34
+    ];
+    resolve_len: u8;
+    addrs: [
+        u8;
+        32
+    ];
+    addr_count: u8;
+    addr_idx: u8;
+    is_tls: bool;
+    tls_active: bool;
+    sent: usize;
+    have: usize;
+    head_len: usize;
+    body_end: usize;
+    head: message.ResponseHead;
+    chunks: chunks.Chunks;
+    answered: bool;
+    reused: bool;
+    keep: bool;
+    gone: bool;
+}
+
+pub const ONESHOT_START_BYTES: usize = 4096;
+
+// All requests and connections of a client, with their memory.
+pub type Client struct {
+    cfg: Config;
+    growable: bool;
+    has_tls: bool;
+    roots: tls.Roots;
+    calls: VecBuffer[CallSlot];
+    lanes: VecBuffer[Lane];
+    requests: VecBuffer[u8];
+    request_stride: usize;
+    replies: VecBuffer[u8];
+    reply_stride: usize;
+    hosts: VecBuffer[u8];
+    // Pooled TLS storage (allocated only when `has_tls` is true).
+    tls_cores: VecBuffer[tls_core.TlsCore];
+    tls_steady: VecBuffer[u8];
+    tls_hs: VecBuffer[u8];
+    tls_hs_stride: usize;
+    // Non-overlapping redirect buffers (allocated only when `cfg.redirects > 0`).
+    redirect_url: VecBuffer[u8];
+    redirect_scratch: VecBuffer[u8];
+    next_order: usize;
+    lent: ?usize;
+    priv must_close: ?Thread[u8];
+}
+
+pub type ClientBufs struct {
+    calls: VecBuffer[CallSlot];
+    lanes: VecBuffer[Lane];
+    requests: VecBuffer[u8];
+    replies: VecBuffer[u8];
+    hosts: VecBuffer[u8];
+    tls_cores: VecBuffer[tls_core.TlsCore];
+    tls_steady: VecBuffer[u8];
+    tls_hs: VecBuffer[u8];
+    tls_hs_stride: usize;
+    redirect_url: VecBuffer[u8];
+    redirect_scratch: VecBuffer[u8];
+}
+
+pub fun build_client(
+    cfg: Config,
+    growable: bool,
+    has_tls: bool,
+    roots: tls.Roots,
+    request_stride: usize,
+    reply_stride: usize,
+    b: ClientBufs,
+) -> Client {
+    let ClientBufs{
+        calls,
+        lanes,
+        requests,
+        replies,
+        hosts,
+        tls_cores,
+        tls_steady,
+        tls_hs,
+        tls_hs_stride,
+        redirect_url,
+        redirect_scratch
+    } = b;
+    return Client {
+        cfg,
+        growable,
+        has_tls,
+        roots,
+        calls,
+        lanes,
+        requests,
+        request_stride,
+        replies,
+        reply_stride,
+        hosts,
+        tls_cores,
+        tls_steady,
+        tls_hs,
+        tls_hs_stride,
+        redirect_url,
+        redirect_scratch,
+        next_order = 0,
+        lent = none,
+        must_close = none,
+    };
+}
+
+// A lane for a connection that starts to open.
+pub fun new_lane(conn: net.Conn, server: Server) -> Lane {
+    return Lane {
+        phase = LanePhase.Connecting,
+        conn,
+        server,
+        call = 0,
+        idle_since_ms = 0,
+        connect_until_ms = 0,
+        resolve_buf = [
+            0;
+            34
+        ],
+        resolve_len = 0,
+        addrs = [
+            0;
+            32
+        ],
+        addr_count = 0,
+        addr_idx = 0,
+        is_tls = server.scheme == url.Scheme.Https,
+        tls_active = false,
+        sent = 0,
+        have = 0,
+        head_len = 0,
+        body_end = 0,
+        head = message.no_head(),
+        chunks = chunks.new(),
+        answered = false,
+        reused = false,
+        keep = true,
+        gone = false,
+    };
+}
+
+// Whether `ms` can be a time limit: more than 0 and at most a day.
+pub fun is_limit(ms: usize) -> bool {
+    return ms > 0 && ms <= A_DAY_MS;
+}
+
+pub fun min_u(a: usize, b: usize) -> usize {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+// Makes room for `needed` bytes of a reply.
+pub fun ensure_reply(c: &!Client, needed: usize) -> void ! ClientErr {
+    if needed <= c.reply_stride {
+        return;
+    }
+    limit := c.cfg.max_head + c.cfg.max_reply + SPARE;
+    if !c.growable || needed > limit {
+        return ClientErr.TooLarge;
+    }
+    doubled := num.max[usize](c.reply_stride * 2, ONESHOT_START_BYTES);
+    next := min_u(limit, num.max[usize](needed, doubled));
+    cur := vec.len[u8](&c.replies);
+    bufs.grow(&!c.replies, next) or (_e) {
+        return ClientErr.OutOfMemory;
+    };
+    vec.fill[u8](&!c.replies, 0, next - cur) or (_e) {
+        return ClientErr.OutOfMemory;
+    };
+    c.reply_stride = next;
+}
+
+pub fun is_current(c: &Client, call: Call) -> bool {
+    return call.slot < vec.len[CallSlot](&c.calls) && c.calls[call.slot].gen == call.gen;
+}
+
+pub fun take_order(c: &!Client) -> usize {
+    c.next_order = c.next_order + 1;
+    return c.next_order;
+}
+
+pub fun first_call(c: &Client, phase: CallPhase) -> ?usize {
+    best: ?usize = none;
+    least: usize = 0;
+    for i in 0..vec.len[CallSlot](&c.calls) {
+        call := &c.calls[i];
+        if call.phase == phase && (best is None || call.order < least) {
+            best = i;
+            least = call.order;
+        }
+    }
+    return best;
+}
+
+pub fun first_lane(c: &Client, phase: LanePhase) -> ?usize {
+    best: ?usize = none;
+    least: usize = 0;
+    for i in 0..vec.len[Lane](&c.lanes) {
+        lane := &c.lanes[i];
+        if lane.phase == phase && (best is None || lane.idle_since_ms < least) {
+            best = i;
+            least = lane.idle_since_ms;
+        }
+    }
+    return best;
+}
+
+pub fun count_resolving(c: &Client) -> usize {
+    n: usize = 0;
+    for i in 0..vec.len[Lane](&c.lanes) {
+        if c.lanes[i].phase == LanePhase.Resolving {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+pub fun lane_of(c: &Client, conn: net.Conn) -> ?usize {
+    for i in 0..vec.len[Lane](&c.lanes) {
+        lane := &c.lanes[i];
+        if lane.phase != LanePhase.Free && !lane.gone && lane.conn.slot == conn.slot && lane.conn.gen == conn.gen {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun call_of(c: &Client, timer: net.Timer) -> ?usize {
+    for i in 0..vec.len[CallSlot](&c.calls) {
+        call := &c.calls[i];
+        if call.phase != CallPhase.Free && call.timer.slot == timer.slot && call.timer.gen == timer.gen {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun keep_server(c: &!Client, index: usize, scheme: url.Scheme, host: &Slice[u8], port: usize) -> Server {
+    at := index * MOST_HOST;
+    bytes.copy[u8](&!c.hosts[at..(at + MOST_HOST)], host);
+    return Server {
+        scheme,
+        host_slot = @cast(u16, index),
+        len = @cast(u16, host.len),
+        port = @cast(u16, port),
+    };
+}
+
+pub fun lend_server(c: &!Client, s: Server, lane: usize) -> Server {
+    dst_slot := vec.len[CallSlot](&c.calls) + lane;
+    to := dst_slot * MOST_HOST;
+    from := @cast(usize, s.host_slot) * MOST_HOST;
+    slen := @cast(usize, s.len);
+    hosts: &!Slice[u8] = &!c.hosts;
+    for i in 0..slen {
+        hosts[to + i] = hosts[from + i];
+    }
+    return Server {
+        scheme = s.scheme,
+        host_slot = @cast(u16, dst_slot),
+        len = s.len,
+        port = s.port,
+    };
+}
+
+pub fun host(c: &Client, s: Server) -> &Slice[u8] {
+    at := @cast(usize, s.host_slot) * MOST_HOST;
+    return c.hosts[at..(at + @cast(usize, s.len))];
+}
+
+pub fun is_same(c: &Client, a: Server, b: Server) -> bool {
+    return a.scheme == b.scheme && a.port == b.port && bytes.same[u8](host(c, a), host(c, b));
+}
+
+pub fun reply_memory(c: &!Client, lane: usize) -> &!Slice[u8] {
+    base := lane * c.reply_stride;
+    return &!c.replies[base..(base + c.reply_stride)];
+}
+
+pub fun lane_bytes(c: &Client, lane: usize, from: usize, to: usize) -> &Slice[u8] {
+    base := lane * c.reply_stride;
+    return c.replies[(base + from)..(base + to)];
+}
+
+// Reclaims handshake scratch pages for TLS lane `at` after reaching `Open` / `Failed` / close.
+@internal
+pub fun discard_tls_hs(c: &!Client, at: usize) {
+    if c.has_tls && c.tls_hs_stride > 0 {
+        base := at * c.tls_hs_stride;
+        @sys_pages_discard(&!c.tls_hs[base..base + c.tls_hs_stride]);
+    }
+}
+
+pub fun tls_out_slice(c: &Client, at: usize) -> &Slice[u8] {
+    base := at * record.STEADY_CAP + record.RECV_CAP;
+    return tls_core.outgoing(&c.tls_cores[at], c.tls_steady[base..base + record.OUT_CAP]);
+}
+
+pub fun tls_recv_slice(c: &Client, at: usize) -> &Slice[u8] {
+    base := at * record.STEADY_CAP;
+    return tls_core.received(&c.tls_cores[at], c.tls_steady[base..base + record.RECV_CAP]);
+}
+
+// Frees a client whose connections are closed already, wiping active TLS sessions and roots.
+pub fun discard(c: Client) {
+    let Client{
+        cfg: _,
+        growable: _,
+        has_tls,
+        roots,
+        calls: _calls,
+        lanes: _lanes,
+        requests: _requests,
+        request_stride: _,
+        replies: _replies,
+        reply_stride: _,
+        hosts: _hosts,
+        tls_cores,
+        tls_steady: _steady,
+        tls_hs: _hs,
+        tls_hs_stride: _,
+        redirect_url: _rurl,
+        redirect_scratch: _rscr,
+        next_order: _,
+        lent: _,
+        must_close
+    } = c;
+    if has_tls {
+        cores := tls_cores;
+        for i in 0..vec.len[tls_core.TlsCore](&cores) {
+            tls_core.wipe(&!cores[i]);
+        }
+    }
+    tls.close_roots(roots);
+    if t := must_close {
+        _x := thread.join(t) or (_p) {
+            return;
+        };
+    }
+}

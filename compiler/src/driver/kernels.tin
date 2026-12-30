@@ -1,0 +1,331 @@
+import tensorwords "tables/tensor"
+import vec "std/vec"
+import fmt "std/fmt"
+import fs "std/fs"
+import process "std/process"
+import rootpaths "driver/paths"
+import cachekey "driver/cache_key"
+import workfiles "driver/cgu_cache"
+import tensorcache "driver/tensor_cache"
+import cachewords "tables/cache"
+import mir "mir"
+import _toolchain "driver/toolchain"
+import _tables "tables"
+
+fun push_arg(argv: &!VecBuffer[u8], part: &Slice[u8]) {
+    fmt.push_slice[u8](argv, part);
+    fmt.push_byte(argv, 0);
+}
+
+// The raw descriptor entry can request any operation. Typed std entries
+// constrain the optional families without restricting hardware dispatch.
+fun family(op: Builtin) -> usize {
+    match op {
+        TensorProduct -> {
+            return 15;
+        }
+        TensorDense -> {
+            return 1;
+        }
+        TensorPanels -> {
+            return 2;
+        }
+        TensorChain -> {
+            return 4;
+        }
+        TensorResident -> {
+            return 8;
+        }
+        _ -> {
+            return 0;
+        }
+    }
+}
+
+pub fun features(funs: &Slice[MirFun], live: &Slice[usize], insts: &Slice[MirCell], t: Tables) -> usize {
+    mask: usize = 0;
+    for i in 0..funs.len {
+        if live[i] != 0 {
+            f := funs[i];
+            for j in f.insts_start..f.insts_start + f.insts_len {
+                if insts[j].op == MirOp.Sys {
+                    mask = mask | family(t.builtins[@cast(usize, insts[j].callee)].op);
+                }
+            }
+        }
+    }
+    return mask;
+}
+
+fun specialize(argv: &!VecBuffer[u8], mask: usize) {
+    if (mask & 2) == 0 {
+        push_arg(argv, tensorwords.omit_panels());
+    }
+    if (mask & 4) == 0 {
+        push_arg(argv, tensorwords.omit_chain());
+    }
+    if (mask & 8) == 0 {
+        push_arg(argv, tensorwords.omit_resident());
+    }
+}
+
+// Compiles the shader library that the operations in `mask` need.
+pub fun compile_shader(mask: usize, lib: &Slice[u8], out: &!VecBuffer[u8], tool: &Toolchain, t: Tables) -> ?RuntimePart {
+    source := vec.new[u8]();
+    rootpaths.join(lib, tensorwords.shader_source(), b"", &!source) or (err) {
+        return none;
+    };
+    command := vec.new[u8]();
+    push_arg(&!command, tensorwords.xcrun());
+    push_arg(&!command, tensorwords.metal_compiler());
+    push_arg(&!command, tensorwords.precise_math());
+    push_arg(&!command, tensorwords.expand_modules());
+    specialize(&!command, mask);
+    flags := vec.new[u8]();
+    push_arg(&!flags, tensorwords.language());
+    push_arg(&!flags, tensorwords.preprocessed_metal());
+    return tensorcache.compile(
+        RuntimeSource {
+            command = &command,
+            flags = &flags,
+            source = &source,
+            leaf = cachewords.tensor_leaf(),
+            suffix = tensorwords.shader_suffix(),
+        },
+        lib,
+        out,
+        tool,
+        t
+    );
+}
+
+pub type KernelBuild struct {
+    mask: usize;
+    test: bool;
+    shared: bool;
+}
+
+// Compiles the host side of the tensor runtime for the operations in `build`.
+pub fun compile_runtime(b: KernelBuild, lib: &Slice[u8], o: &!VecBuffer[u8], tc: &Toolchain, t: Tables) -> ?RuntimePart {
+    host := tc.target.tensor;
+    source := vec.new[u8]();
+    rootpaths.join(lib, host.source, b"", &!source) or (err) {
+        return none;
+    };
+    command := vec.new[u8]();
+    push_tool(&!command, tc);
+    if b.shared {
+        fmt.push_slice[u8](&!command, host.shared_flags);
+        push_arg(&!command, tensorwords.shared_define());
+    } else {
+        fmt.push_slice[u8](&!command, host.flags);
+    }
+    if b.test {
+        push_arg(&!command, tensorwords.test_policy());
+    }
+    specialize(&!command, b.mask);
+    flags := vec.new[u8]();
+    push_arg(&!flags, t.names.compile_flag);
+    push_arg(&!flags, tensorwords.language());
+    push_arg(&!flags, host.language);
+    return tensorcache.compile(
+        RuntimeSource {
+            command = &command,
+            flags = &flags,
+            source = &source,
+            leaf = cachewords.tensor_leaf(),
+            suffix = tensorwords.object_suffix(),
+        },
+        lib,
+        o,
+        tc,
+        t
+    );
+}
+
+// The tensor runtime's share of the link. `shader` is empty without Metal.
+pub fun link(argv: &!VecBuffer[u8], object: &Slice[u8], shader: &Slice[u8], tool: &Toolchain) {
+    if object.len == 0 {
+        return;
+    }
+    if shader.len > 0 {
+        push_arg(argv, tensorwords.metal_section());
+        push_arg(argv, tensorwords.linker_arg());
+        push_arg(argv, shader);
+    }
+    push_arg(argv, object);
+    fmt.push_slice[u8](argv, tool.target.tensor.libraries);
+}
+
+fun push_shared_link(argv: &!VecBuffer[u8], object: &Slice[u8], shader: &Slice[u8], tool: &Toolchain) {
+    push_tool(argv, tool);
+    fmt.push_slice[u8](argv, tool.target.tensor.shared_link);
+    link(argv, object, shader, tool);
+}
+
+fun link_shared_to(argv: &Slice[u8], out: &Slice[u8]) -> bool {
+    full := vec.new[u8]();
+    fmt.push_slice[u8](&!full, argv);
+    push_arg(&!full, tensorwords.output_flag());
+    push_arg(&!full, out);
+    return workfiles.run(&full);
+}
+
+fun link_shared_cached(av: &Slice[u8], lib: &Slice[u8], p: &!VecBuffer[u8], tc: &Toolchain, t: Tables) -> ?RuntimePart {
+    workfiles.find_cache_dir(tc, lib, p, t);
+    if p.len == 0 {
+        return none;
+    }
+    key := cachekey.add_field(cachekey.new_key(), tc.target.name);
+    key = cachekey.add_field(key, av);
+    fmt.push_slice[u8](p, cachewords.tensor_leaf());
+    cachekey.push_key(p, key);
+    fmt.push_slice[u8](p, tc.target.tensor.shared_suffix);
+    if fs.exists(&p) {
+        return RuntimePart {
+            path = &p,
+            temporary = false,
+        };
+    }
+    partial := vec.new[u8]();
+    workfiles.partial_path(&!partial, &p);
+    if !workfiles.write_file_ok(&partial, b"") {
+        return none;
+    }
+    if !link_shared_to(av, &partial) {
+        left := vec.new[u8]();
+        push_arg(&!left, &partial);
+        workfiles.remove_files(&left, t);
+        return none;
+    }
+    if workfiles.move_file(&partial, &p, t) {
+        return RuntimePart {
+            path = &p,
+            temporary = false,
+        };
+    }
+    vec.clear[u8](p);
+    fmt.push_slice[u8](p, &partial);
+    return RuntimePart {
+        path = &p,
+        temporary = true,
+    };
+}
+
+fun link_shared_runtime(
+    object: RuntimePart,
+    shader_path: &Slice[u8],
+    cacheable: bool,
+    library: &Slice[u8],
+    path: &!VecBuffer[u8],
+    tool: &Toolchain,
+    t: Tables
+) -> ?RuntimePart {
+    argv := vec.new[u8]();
+    push_shared_link(&!argv, object.path, shader_path, tool);
+    if cacheable {
+        if cached := link_shared_cached(&argv, library, path, tool, t) {
+            return cached;
+        }
+    }
+    vec.clear[u8](path);
+    workfiles.temp_path(path, tool, tool.target.tensor.shared_suffix);
+    if link_shared_to(&argv, &path) {
+        return RuntimePart {
+            path = &path,
+            temporary = true,
+        };
+    }
+    left := vec.new[u8]();
+    push_arg(&!left, &path);
+    workfiles.remove_files(&left, t);
+    return none;
+}
+
+// Builds a loadable shared tensor library for the interpreter.
+pub fun compile_shared_runtime(
+    mask: usize,
+    test: bool,
+    library: &Slice[u8],
+    path: &!VecBuffer[u8],
+    tool: &Toolchain,
+    t: Tables
+) -> ?RuntimePart {
+    shader_path := vec.new[u8]();
+    shader: ?RuntimePart = none;
+    if tool.target.metal {
+        shader = compile_shader(mask, library, &!shader_path, tool, t) or {
+            return none;
+        };
+    }
+    obj_path := vec.new[u8]();
+    build := KernelBuild {
+        mask,
+        test,
+        shared = true,
+    };
+    object := compile_runtime(build, library, &!obj_path, tool, t) or {
+        if s := shader {
+            tensorcache.release(s, t);
+        }
+        return none;
+    };
+    cacheable := !object.temporary;
+    sp: &Slice[u8] = b"";
+    if s := shader {
+        sp = s.path;
+        cacheable = cacheable && !s.temporary;
+    }
+    result := link_shared_runtime(object, sp, cacheable, library, path, tool, t);
+    tensorcache.release(object, t);
+    if s := shader {
+        tensorcache.release(s, t);
+    }
+    return result;
+}
+
+pub fun run_dsymutil(bin_path: &Slice[u8], t: Tables) -> bool {
+    dsym := vec.with_cap[u8](t.limits.argv_bytes) or (err) {
+        return false;
+    };
+    fmt.push_slice[u8](&!dsym, bin_path);
+    fmt.push_slice[u8](&!dsym, t.names.dsym_suffix);
+    argv := vec.with_cap[u8](t.limits.argv_bytes) or (err) {
+        return false;
+    };
+    push_arg(&!argv, t.names.dsymutil);
+    push_arg(&!argv, bin_path);
+    push_arg(&!argv, t.names.out_flag);
+    push_arg(&!argv, &dsym);
+    status := process.spawn(&argv) or {
+        return false;
+    };
+    return status == 0;
+}
+
+// The C compiler and the flags that select its target.
+pub fun push_tool(argv: &!VecBuffer[u8], tool: &Toolchain) {
+    push_arg(argv, tool.cc);
+    fmt.push_slice[u8](argv, tool.target.machine);
+}
+
+// Everything on an IR compile's command line except its files.
+pub fun push_ir_options(argv: &!VecBuffer[u8], tool: &Toolchain, opt: &Slice[u8], t: Tables) {
+    push_tool(argv, tool);
+    push_arg(argv, opt);
+    fmt.push_slice[u8](argv, tool.target.ir_flags);
+    push_arg(argv, t.names.quiet_triple);
+    push_arg(argv, t.names.compile_flag);
+}
+
+// Starts compiling the IR in `ir_path`. Returns a handle for `process.wait`.
+pub fun start_ir_object(ir: &Slice[u8], obj: &Slice[u8], tc: &Toolchain, opt: &Slice[u8], t: Tables) -> ?usize {
+    argv := vec.with_cap[u8](t.limits.argv_bytes) or (err) {
+        return none;
+    };
+    push_ir_options(&!argv, tc, opt, t);
+    push_arg(&!argv, t.names.out_flag);
+    push_arg(&!argv, obj);
+    push_arg(&!argv, ir);
+    return process.spawn_start(&argv);
+}

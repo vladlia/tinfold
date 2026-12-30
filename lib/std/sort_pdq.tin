@@ -1,0 +1,349 @@
+// Pattern-defeating quicksort (pdqsort) over `&!Slice[T]` using `Ord`.
+// Pairs a proven-in-bounds branchless Lomuto partition (`cinc`, zero inner bounds/overflow checks)
+// with an already-partitioned pre-scan, `partial_insertion_sort`, `partition_left` for equal keys,
+// and deterministic `break_patterns` + `heapsort` worst-case fallback.
+// Structured-input fast paths (`try_presorted`, `try_counting_uint`, `try_drop_merge`) live in
+// `std/sort_fast.tin`, and the 2-level zero-allocation integer MSD radix fast path lives in
+// `std/sort_radix.tin`.
+import _cmp "std/cmp"
+import num "std/num"
+import network "std/sort_network"
+
+const INSERTION_SORT_THRESHOLD: usize = 16;
+
+const NINTHER_THRESHOLD: usize = 128;
+
+const PARTIAL_INSERTION_SORT_LIMIT: usize = 8;
+
+const PRESCAN_THRESHOLD: usize = 256;
+
+type Partition struct {
+    pos: usize;
+    already_partitioned: bool;
+}
+
+@inline
+pub fun floor_log2(n: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    return 63 - num.clz(n);
+}
+
+@inline
+fun place_pivot[T: Copy](items: &!Slice[T], lo: usize, end: usize, pivot: T) -> usize {
+    if end <= lo || end > items.len {
+        return lo;
+    }
+    p := end - 1;
+    items[lo] = items[p];
+    items[p] = pivot;
+    return p;
+}
+
+fun sift_down[T: Copy + Ord](items: &!Slice[T], lo: usize, start: usize, len: usize) {
+    root := start;
+    for true {
+        child := root * 2 + 1;
+        if child >= len {
+            return;
+        }
+        best := child;
+        if child + 1 < len && T.less(items[lo + child], items[lo + child + 1]) {
+            best = child + 1;
+        }
+        if !T.less(items[lo + root], items[lo + best]) {
+            return;
+        }
+        network.swap[T](items, lo + root, lo + best);
+        root = best;
+    }
+}
+
+@cold
+fun heapsort[T: Copy + Ord](items: &!Slice[T], lo: usize, hi: usize) {
+    len := hi - lo;
+    start := len / 2;
+    for start > 0 {
+        start = start - 1;
+        sift_down[T](items, lo, start, len);
+    }
+    end := len;
+    for end > 1 {
+        end = end - 1;
+        network.swap[T](items, lo, lo + end);
+        sift_down[T](items, lo, 0, end);
+    }
+}
+
+// Returns the index among `{a, b, c}` holding the median value (branchless, read-only).
+@inline
+fun median3_idx[T: Copy + Ord](items: &!Slice[T], a: usize, b: usize, c: usize) -> usize {
+    va := items[a];
+    vb := items[b];
+    vc := items[c];
+    ab := T.less(va, vb);
+    ac := T.less(va, vc);
+    bc := T.less(vb, vc);
+    res := b;
+    if ab != bc {
+        res = c;
+    }
+    if ab != ac {
+        res = a;
+    }
+    return res;
+}
+
+fun ninther_idx[T: Copy + Ord](items: &!Slice[T], base: usize, s: usize) -> usize {
+    m0 := median3_idx[T](items, base, base + s, base + s * 2);
+    m1 := median3_idx[T](items, base + s * 3, base + s * 4, base + s * 5);
+    m2 := median3_idx[T](items, base + s * 6, base + s * 7, base + s * 8);
+    return median3_idx[T](items, m0, m1, m2);
+}
+
+@inline
+fun pivot_idx[T: Copy + Ord](items: &!Slice[T], lo: usize, hi: usize) -> usize {
+    len := hi - lo;
+    mid := lo + len / 2;
+    hi_last := hi - 1;
+    if len >= 4096 {
+        s := (len - 1) / 26;
+        m0 := ninther_idx[T](items, lo, s);
+        m1 := ninther_idx[T](items, mid - s * 4, s);
+        m2 := ninther_idx[T](items, hi_last - s * 8, s);
+        return median3_idx[T](items, m0, m1, m2);
+    }
+    if len >= NINTHER_THRESHOLD {
+        return ninther_idx[T](items, lo, (len - 1) / 8);
+    }
+    return median3_idx[T](items, lo + 1, mid, hi_last - 1);
+}
+
+// Selects pivot (median-of-3 / ninther / pseudomedian-of-27), places at `items[lo]`, returns it.
+@inline
+fun choose_pivot[T: Copy + Ord](items: &!Slice[T], lo: usize, hi: usize) -> T {
+    p_idx := pivot_idx[T](items, lo, hi);
+    pivot := items[p_idx];
+    if p_idx != lo {
+        items[p_idx] = items[lo];
+        items[lo] = pivot;
+    }
+    return pivot;
+}
+
+// Tries insertion sort on `items[lo..hi]`, aborting mid-shift after > `PARTIAL_INSERTION_SORT_LIMIT` shifts.
+fun partial_insertion_sort[T: Copy + Ord](items: &!Slice[T], lo: usize, hi: usize) -> bool {
+    if hi > items.len || hi <= lo + 1 {
+        return true;
+    }
+    limit: usize = 0;
+    for cur in (lo + 1)..hi {
+        key := items[cur];
+        prev := items[cur - 1];
+        if T.less(key, prev) {
+            sift := cur;
+            items[sift] = prev;
+            sift = sift - 1;
+            limit = limit + 1;
+            if limit > PARTIAL_INSERTION_SORT_LIMIT {
+                items[sift] = key;
+                return false;
+            }
+            for sift > lo {
+                p := items[sift - 1];
+                if !T.less(key, p) {
+                    break;
+                }
+                items[sift] = p;
+                sift = sift - 1;
+                limit = limit + 1;
+                if limit > PARTIAL_INSERTION_SORT_LIMIT {
+                    items[sift] = key;
+                    return false;
+                }
+            }
+            items[sift] = key;
+        }
+    }
+    return true;
+}
+
+// Breaks degenerate pivot patterns deterministically when partitions are highly unbalanced.
+@cold
+fun break_patterns[T: Copy](items: &!Slice[T], lo: usize, hi: usize) {
+    if hi > items.len || hi <= lo + 1 {
+        return;
+    }
+    len := hi - lo;
+    if len < 8 {
+        return;
+    }
+    mid := lo + len / 2;
+    q := len / 4;
+    network.swap[T](items, lo, lo + q);
+    network.swap[T](items, hi - 1, hi - q);
+    if len > NINTHER_THRESHOLD {
+        network.swap[T](items, lo + 1, lo + q + 1);
+        network.swap[T](items, lo + 2, lo + q + 2);
+        network.swap[T](items, hi - 2, hi - q - 1);
+        network.swap[T](items, hi - 3, hi - q - 2);
+        network.swap[T](items, mid, mid - 1);
+    }
+}
+
+// Partitions `items[lo..hi]` into `<= pivot` (`lo..eq`) and `> pivot` (`eq..hi`).
+// Called when `pivot == items[lo - 1]` (a lower bound on `items[lo..hi]`); performs no writes itself
+// when every element equals `pivot` (caller `choose_pivot` skips self-swaps when `p_idx == lo`).
+fun partition_left[T: Copy + Ord](items: &!Slice[T], lo: usize, hi: usize, pivot: T) -> usize {
+    if hi > items.len || lo >= hi {
+        return lo;
+    }
+    first := lo;
+    last := hi;
+    for first < last && !T.less(pivot, items[first]) {
+        first = first + 1;
+    }
+    for first < last && T.less(pivot, items[last - 1]) {
+        last = last - 1;
+    }
+    if first >= last {
+        return first;
+    }
+    network.swap[T](items, first, last - 1);
+    first = first + 1;
+    last = last - 1;
+    // Branchless Lomuto on the mixed range avoids branch mispredicts on few-unique inputs.
+    // `eq = eq + 1` keeps the prover's `eq <= i < last` invariant (zero bounds/overflow checks, `cinc`).
+    eq := first;
+    for i in first..last {
+        x := items[i];
+        y := items[eq];
+        items[i] = y;
+        items[eq] = x;
+        if !T.less(pivot, x) {
+            eq = eq + 1;
+        }
+    }
+    return eq;
+}
+
+// Branchless Lomuto partition on `[first, last)` for pivot at `items[lo]`.
+// `lt = lt + 1` preserves the prover's `lt <= i < last` invariant (zero bounds/overflow checks, `cinc`).
+@inline
+fun lomuto_tail[T: Copy + Ord](items: &!Slice[T], lo: usize, first: usize, last: usize, pivot: T) -> usize {
+    if last > items.len || first >= last || first <= lo {
+        return lo;
+    }
+    lt := first;
+    for i in first..last {
+        x := items[i];
+        y := items[lt];
+        items[i] = y;
+        items[lt] = x;
+        if T.less(x, pivot) {
+            lt = lt + 1;
+        }
+    }
+    return place_pivot[T](items, lo, lt, pivot);
+}
+
+// Branchless partition on `[lo, hi)` with pivot at `items[lo]`.
+// Places `< pivot` in `lo..p`, `pivot` at `p`, `>= pivot` in `(p+1)..hi`.
+// Runs an already-partitioned pre-scan on larger slices (`>= PRESCAN_THRESHOLD`) so sorted
+// subranges skip swaps and trigger `partial_insertion_sort`, while smaller slices go straight
+// to the zero-check 8-instruction branchless Lomuto loop.
+@inline
+fun partition_right[T: Copy + Ord](items: &!Slice[T], lo: usize, hi: usize, pivot: T) -> Partition {
+    if hi > items.len || hi <= lo + 1 {
+        return Partition {
+            pos = lo,
+            already_partitioned = true,
+        };
+    }
+    first := lo + 1;
+    last := hi;
+    if hi - lo >= PRESCAN_THRESHOLD {
+        for first < last && T.less(items[first], pivot) {
+            first = first + 1;
+        }
+        for first < last && !T.less(items[last - 1], pivot) {
+            last = last - 1;
+        }
+        if first >= last {
+            return Partition {
+                pos = place_pivot[T](items, lo, first, pivot),
+                already_partitioned = true,
+            };
+        }
+        network.swap[T](items, first, last - 1);
+        first = first + 1;
+        last = last - 1;
+        if first >= last {
+            return Partition {
+                pos = place_pivot[T](items, lo, first, pivot),
+                already_partitioned = false,
+            };
+        }
+    }
+    return Partition {
+        pos = lomuto_tail[T](items, lo, first, last, pivot),
+        already_partitioned = false,
+    };
+}
+
+pub fun pdqsort[T: Copy + Ord](items: &!Slice[T], start: usize, end: usize, max_bad: usize, left_pred: bool) {
+    lo := start;
+    hi := end;
+    bad_allowed := max_bad;
+    has_pred := left_pred;
+    was_balanced := true;
+    for hi - lo > INSERTION_SORT_THRESHOLD {
+        if bad_allowed == 0 {
+            heapsort[T](items, lo, hi);
+            return;
+        }
+        pivot := choose_pivot[T](items, lo, hi);
+        // Equal-elements fast path: if pivot == items[lo - 1], pivot is the minimum in [lo, hi).
+        if has_pred && lo > 0 && !T.less(items[lo - 1], pivot) {
+            eq := partition_left[T](items, lo, hi, pivot);
+            lo = eq;
+            has_pred = false;
+            continue;
+        }
+        part := partition_right[T](items, lo, hi, pivot);
+        p := part.pos;
+        l_size := p - lo;
+        r_size := hi - (p + 1);
+        len := hi - lo;
+        highly_unbalanced := l_size < len / 8 || r_size < len / 8;
+        if highly_unbalanced {
+            bad_allowed = bad_allowed - 1;
+            if bad_allowed == 0 {
+                heapsort[T](items, lo, hi);
+                return;
+            }
+            if l_size >= INSERTION_SORT_THRESHOLD {
+                break_patterns[T](items, lo, p);
+            }
+            if r_size >= INSERTION_SORT_THRESHOLD {
+                break_patterns[T](items, p + 1, hi);
+            }
+        } else if was_balanced && part.already_partitioned {
+            if partial_insertion_sort[T](items, lo, p) && partial_insertion_sort[T](items, p + 1, hi) {
+                return;
+            }
+        }
+        was_balanced = !highly_unbalanced;
+        // Pivot is in final position at `p`. Recurse on smaller side, loop on larger: O(log N) stack.
+        if l_size < r_size {
+            pdqsort[T](items, lo, p, bad_allowed, has_pred);
+            lo = p + 1;
+            has_pred = true;
+        } else {
+            pdqsort[T](items, p + 1, hi, bad_allowed, true);
+            hi = p;
+        }
+    }
+    network.small_sort[T](items, lo, hi);
+}

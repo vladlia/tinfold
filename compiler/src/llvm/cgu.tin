@@ -1,0 +1,394 @@
+// Codegen-unit partitioning and cross-CGU LLVM IR declarations.
+import vec "std/vec"
+import t "llvm/text"
+import mir "mir"
+import gen "llvm/builder"
+import calls "llvm/calls"
+import sig "llvm/signature"
+import specialize "mir/specialize"
+import codegen "llvm/emit"
+import entry_ir "llvm/entry"
+import thr "llvm/threads"
+import irdata "llvm/data"
+import _tablerows "tables/rows"
+
+pub fun choose_count(funs: &Slice[MirFun], live: &Slice[usize]) -> usize {
+    total: usize = 0;
+    for i in 0..funs.len {
+        if live[i] != 0 {
+            total = total + funs[i].insts_len;
+        }
+    }
+    if total < 8000 {
+        return 1;
+    }
+    if total < 60000 {
+        return 8;
+    }
+    if total < 300000 {
+        return 10;
+    }
+    return 24;
+}
+
+// Super-linear weight accounts for super-linear Clang `-O2` cost on large functions.
+pub fun fun_weight(insts: usize) -> usize {
+    return insts + (insts * insts) / 2048;
+}
+
+// Contiguous balanced partitioning by super-linear function weight, keeping
+// functions from the same module together for intra-module inlining.
+pub fun partition(funs: &Slice[MirFun], live: &Slice[usize], n: usize, cgu_of: &!Slice[usize]) {
+    total: usize = 0;
+    for i in 0..funs.len {
+        if live[i] != 0 {
+            total = total + fun_weight(funs[i].insts_len);
+        }
+    }
+    cur_cgu: usize = 0;
+    cur_load: usize = 0;
+    for i in 0..funs.len {
+        if live[i] == 0 {
+            cgu_of[i] = 0;
+            continue;
+        }
+        if cur_cgu + 1 < n && cur_load > 0 {
+            target := (total * (cur_cgu + 1)) / n;
+            if cur_load >= target {
+                cur_cgu = cur_cgu + 1;
+            }
+        }
+        cgu_of[i] = cur_cgu;
+        cur_load = cur_load + fun_weight(funs[i].insts_len);
+    }
+}
+
+// Orders CGU ids `0..n` heaviest-first (ties broken by ascending id) so Clang
+// starts the slowest `-O2` units first without changing host determinism.
+pub fun order_by_weight(
+    funs: &Slice[MirFun],
+    live: &Slice[usize],
+    cgu_of: &Slice[usize],
+    n: usize,
+    order: &!Slice[usize]
+) -> void ! AllocErr {
+    with arena scratch {
+        weights := vec.alloc[usize](n)?;
+        for k in 0..n {
+            weights[k] = 0;
+            order[k] = k;
+        }
+        for i in 0..funs.len {
+            if live[i] != 0 {
+                k := cgu_of[i];
+                weights[k] = weights[k] + fun_weight(funs[i].insts_len);
+            }
+        }
+        for i in 1..n {
+            id := order[i];
+            w := weights[id];
+            j := i;
+            for j > 0 && (weights[order[j - 1]] < w || (weights[order[j - 1]] == w && order[j - 1] > id)) {
+                order[j] = order[j - 1];
+                j = j - 1;
+            }
+            order[j] = id;
+        }
+    }
+}
+
+// External declarations for program data defined in CGU 0.
+pub fun emit_extern_data(o: &!VecBuffer[u8], d: &DataView) {
+    t.put(o, d.rt.rodata);
+    t.ln(o, b" = external hidden constant i8");
+    for i in 0..d.static_blobs.len {
+        if d.live_blobs[i] != 0 {
+            t.put_n(o, b"@tf_sdata_", i);
+            t.ln(o, b" = external hidden constant i8");
+        }
+    }
+    for i in 0..d.funs.len {
+        if d.funs[i].addr_taken && !d.funs[i].has_env {
+            t.put_n(o, b"@f", i);
+            t.ln(o, b".obj = external hidden constant i8");
+        }
+    }
+    t.put(o, d.rt.tls);
+    t.ln(o, b" = external thread_local global i8");
+    t.put(o, d.rt.pframes);
+    t.ln(o, b" = external global i8");
+    t.put(o, d.rt.stack_code);
+    t.ln(o, b" = external constant i64");
+    t.put(o, d.rt.site_table);
+    t.ln(o, b" = external constant i8");
+    irdata.metadata(o);
+}
+
+fun emit_trampoline_decls(g: &!Gen, tramps: &Slice[TrampKey]) {
+    for i in 0..tramps.len {
+        k := tramps[i];
+        t.put_n(g.out, b"declare hidden void @tf_thr_tramp_", k.arg_w);
+        t.put_n(g.out, b"_", k.ret_w);
+        t.put_n(g.out, b"_", k.flags);
+        t.ln(g.out, b"(ptr, ptr, ptr, ptr)");
+    }
+}
+
+fun emit_fun_decl(g: &!Gen, fun_idx: usize) {
+    f := g.funs[fun_idx];
+    gen.put(g, b"declare hidden ");
+    calls.direct_ret_type(g, f);
+    gen.put(g, b" @f");
+    gen.num(g, fun_idx);
+    gen.put(g, b"(ptr");
+    if calls.hidden_env(f) {
+        gen.put(g, b", ptr");
+    }
+    for i in 0..f.params_len {
+        p := g.params[f.params_start + i];
+        if p.width > 0 {
+            gen.put(g, b", ");
+            calls.param_type(g, p);
+        }
+    }
+    if calls.uses_ret_ptr(g, f) {
+        gen.put(g, b", ptr noalias nocapture writeonly");
+    }
+    gen.put(g, b")");
+    gen.eol(g);
+}
+
+fun has_panic_enter_in(insts: &Slice[MirCell], f: MirFun) -> bool {
+    for pc in 0..f.insts_len {
+        if insts[f.insts_start + pc].op == MirOp.PanicEnter {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun is_inline_candidate_in(insts: &Slice[MirCell], f: MirFun) -> bool {
+    return (f.is_inline || sig.is_small_closure(f)) && !f.is_cold && !has_panic_enter_in(insts, f);
+}
+
+fun is_inline_candidate(g: &Gen, f: MirFun) -> bool {
+    return is_inline_candidate_in(g.insts, f);
+}
+
+// Functions marked needed for the first time, each pushed once, so `items` holds them all.
+type Needed struct {
+    marks: &!Slice[u8];
+    items: &!Slice[usize];
+    count: usize;
+}
+
+fun need(n: &!Needed, fi: usize) {
+    if n.marks[fi] == 0 {
+        n.marks[fi] = 1;
+        n.items[n.count] = fi;
+        n.count = n.count + 1;
+    }
+}
+
+fun mark_fun_refs(g: &Gen, fi: usize, n: &!Needed) {
+    mark_fun_refs_in(g.funs, g.insts, g.slots, g.params, g.call_args, fi, false, [], n);
+}
+
+fun mark_cgu0_roots(g: &Gen, entry: usize, n: &!Needed) {
+    if entry < g.funs.len {
+        need(n, entry);
+    }
+    for i in 0..g.funs.len {
+        if g.funs[i].addr_taken && !g.funs[i].has_env {
+            need(n, i);
+        }
+    }
+}
+
+fun collect_inline_copies(
+    g: &Gen,
+    live: &Slice[usize],
+    cgu_of: &Slice[usize],
+    cgu_id: usize,
+    n: &!Needed,
+    inline_copy: &!Slice[u8]
+) {
+    // A copy can need further copies, which join the end of the list.
+    next: usize = 0;
+    for next < n.count {
+        i := n.items[next];
+        next = next + 1;
+        if live[i] != 0 && cgu_of[i] != cgu_id && inline_copy[i] == 0 && is_inline_candidate(g, g.funs[i]) {
+            inline_copy[i] = 1;
+            mark_fun_refs(g, i, n);
+        }
+    }
+}
+
+fun emit_needed_decls(
+    g: &!Gen,
+    sc: &!EmitScratch,
+    entry: usize,
+    live: &Slice[usize],
+    cgu_of: &Slice[usize],
+    inline_copy: &!Slice[u8],
+    cgu_id: usize,
+    emit_inline: bool
+) {
+    with arena scratch {
+        needed := vec.alloc[u8](g.funs.len) or {
+            dw := g.dwarf;
+            dw.alloc_failed = true;
+            return;
+        };
+        items := vec.alloc[usize](g.funs.len) or {
+            dw := g.dwarf;
+            dw.alloc_failed = true;
+            return;
+        };
+        n := Needed {
+            marks = &!needed,
+            items = &!items,
+            count = 0,
+        };
+        if cgu_id == 0 {
+            mark_cgu0_roots(g, entry, &!n);
+        }
+        for fi in 0..g.funs.len {
+            if live[fi] != 0 && cgu_of[fi] == cgu_id {
+                mark_fun_refs(g, fi, &!n);
+            }
+        }
+        if emit_inline {
+            collect_inline_copies(g, live, cgu_of, cgu_id, &!n, inline_copy);
+        }
+        for i in 0..g.funs.len {
+            if n.marks[i] != 0 && live[i] != 0 && cgu_of[i] != cgu_id && inline_copy[i] == 0 {
+                emit_fun_decl(g, i);
+            }
+        }
+        if emit_inline {
+            g.avail_extern = true;
+            for i in 0..g.funs.len {
+                if inline_copy[i] != 0 {
+                    codegen.emit_fun(g, sc, i);
+                }
+            }
+            g.avail_extern = false;
+        }
+    }
+}
+
+fun mark_fun_refs_in(
+    funs: &Slice[MirFun],
+    insts: &Slice[MirCell],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    call_args: &Slice[MirPlace],
+    fi: usize,
+    only_cross: bool,
+    cgu_of: &Slice[usize],
+    n: &!Needed
+) {
+    f := funs[fi];
+    caller_cgu: usize = 0;
+    if only_cross {
+        caller_cgu = cgu_of[fi];
+    }
+    for pc in 0..f.insts_len {
+        op := insts[f.insts_start + pc].op;
+        if op is Call | FunAddr {
+            callee := @cast(usize, insts[f.insts_start + pc].callee);
+            if callee < funs.len && (!only_cross || cgu_of[callee] != caller_cgu) {
+                need(n, callee);
+            }
+        } else if op == MirOp.CallIndirect {
+            inst := mir.unpack(insts[f.insts_start + pc]);
+            targets := specialize.find_indirect_targets(funs, slots, params, f, inst, call_args);
+            if targets.count == 2 {
+                if !only_cross || cgu_of[targets.fn0] != caller_cgu {
+                    need(n, targets.fn0);
+                }
+                if !only_cross || cgu_of[targets.fn1] != caller_cgu {
+                    need(n, targets.fn1);
+                }
+            }
+        }
+    }
+}
+
+// Marks functions referenced across CGU boundaries (including CGU 0 roots and
+// transitive callees of exported inline candidates) in a single pass. Unmarked
+// functions are emitted `internal`, unlocking LLVM IPSCCP and dead-arg elimination.
+pub fun mark_external_refs(
+    funs: &Slice[MirFun],
+    insts: &Slice[MirCell],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    call_args: &Slice[MirPlace],
+    entry: usize,
+    live: &Slice[usize],
+    cgu_of: &Slice[usize],
+    emit_inline: bool,
+    ext: &!Slice[u8]
+) -> void ! AllocErr {
+    with arena scratch {
+        items := vec.alloc[usize](funs.len)?;
+        n := Needed {
+            marks = ext,
+            items = &!items,
+            count = 0,
+        };
+        if entry < funs.len && cgu_of[entry] != 0 {
+            need(&!n, entry);
+        }
+        for i in 0..funs.len {
+            if live[i] != 0 && funs[i].addr_taken && !funs[i].has_env && cgu_of[i] != 0 {
+                need(&!n, i);
+            }
+        }
+        for fi in 0..funs.len {
+            if live[fi] != 0 {
+                mark_fun_refs_in(funs, insts, slots, params, call_args, fi, true, cgu_of, &!n);
+            }
+        }
+        if emit_inline {
+            next: usize = 0;
+            for next < n.count {
+                i := n.items[next];
+                next = next + 1;
+                if live[i] != 0 && is_inline_candidate_in(insts, funs[i]) {
+                    mark_fun_refs_in(funs, insts, slots, params, call_args, i, false, cgu_of, &!n);
+                }
+            }
+        }
+    }
+}
+
+pub fun emit_cgu_functions(
+    g: &!Gen,
+    sc: &!EmitScratch,
+    entry: usize,
+    live: &Slice[usize],
+    cgu_of: &Slice[usize],
+    external_ref: &Slice[u8],
+    inline_copy: &!Slice[u8],
+    tramps: &Slice[TrampKey],
+    cgu_id: usize,
+    emit_inline: bool
+) {
+    emit_needed_decls(g, sc, entry, live, cgu_of, inline_copy, cgu_id, emit_inline);
+    if cgu_id == 0 {
+        thr.emit_trampolines_list(g.out, g.rt, tramps);
+        entry_ir.emit_main(g, entry);
+    } else {
+        emit_trampoline_decls(g, tramps);
+    }
+    for i in 0..g.funs.len {
+        if live[i] != 0 && cgu_of[i] == cgu_id {
+            g.hidden_defs = external_ref[i] != 0;
+            codegen.emit_fun(g, sc, i);
+        }
+    }
+    g.hidden_defs = true;
+}

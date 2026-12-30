@@ -1,0 +1,514 @@
+// Standalone pure-Tinfold `tinfold-lib` binary for GitHub/lockfile operations.
+// Kept separate from the compiler binary so TLS/HTTP/ZIP never enter the compiler bootstrap graph.
+import bytes "std/bytes"
+import dir "std/dir"
+import env "std/env"
+import fmt "std/fmt"
+import fs "std/fs"
+import io "std/io"
+import json "std/json"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import _flow_sites "driver/flow_sites"
+import rootpaths "driver/paths"
+import manifest "driver/manifest"
+import treehash "tree_hash"
+import testcmd "test_cmd"
+import evalcmd "eval_cmd"
+
+fun write_err(msg: &Slice[u8]) {
+    io.write_stderr(msg) or (_err) {
+        return;
+    };
+}
+
+fun find_flag_value(prefix: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    count := env.arg_count();
+    for i in 0..count {
+        a := env.arg(i) or (_err) {
+            continue;
+        };
+        if bytes.starts_with[u8](&a, prefix) {
+            s: &Slice[u8] = &a;
+            val := s[prefix.len..s.len];
+            if val.len > 0 {
+                vec.clear[u8](out);
+                vec.extend[u8](out, val) or (_err) {
+                    return false;
+                };
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fun resolve_home_dir(out: &!VecBuffer[u8]) -> bool {
+    cli_home := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    if find_flag_value(b"--home=", &!cli_home) {
+        return fs.canonical_path(&cli_home, out);
+    }
+    h_res := env.get(b"TINFOLD_HOME") or (_err) {
+        return false;
+    };
+    if h_opt := h_res {
+        if h_opt.len > 0 && fs.canonical_path(&h_opt, out) {
+            return true;
+        }
+    }
+    exe := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    if fs.canonical_path(b"", &!exe) {
+        s := &exe;
+        parent := rootpaths.parent_end(s);
+        if parent > 0 {
+            grand := rootpaths.parent_end(s[0..parent]);
+            if grand > 0 {
+                vec.extend[u8](out, s[0..grand]) or (_err) {
+                    return false;
+                };
+                return true;
+            }
+        }
+    }
+    home_res := env.get(b"HOME") or (_err) {
+        return false;
+    };
+    if home_opt := home_res {
+        if home_opt.len > 0 {
+            vec.extend[u8](out, &home_opt) or (_err) {
+                return false;
+            };
+            vec.extend[u8](out, b"/.tinfold") or (_err) {
+                return false;
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
+// Single transport seam for remote GitHub downloads (wired to `std/http/client` + `std/tls` + `std/zip`
+// once those modules land in `lib/std/`).
+fun fetch_remote_snapshot(github: &Slice[u8], ref_str: &Slice[u8], dest_dir: &Slice[u8]) -> bool {
+    _d := dest_dir;
+    out := vec.new[u8]();
+    fmt.push_slice[u8](&!out, b"tinfold-lib: remote HTTPS fetch for `");
+    fmt.push_slice[u8](&!out, github);
+    fmt.push_byte(&!out, b'@');
+    fmt.push_slice[u8](&!out, ref_str);
+    fmt.push_slice[u8](
+        &!out,
+        b"` requires `std/tls`, `std/http/client` Phases 2-4, and `std/zip` (use a local `path` or pre-populated `$TINFOLD_HOME/deps/` snapshot)\n"
+    );
+    write_err(&out);
+    return false;
+}
+
+fun has_flag(flag: &Slice[u8]) -> bool {
+    count := env.arg_count();
+    for i in 1..count {
+        a := env.arg(i) or (_err) {
+            continue;
+        };
+        if bytes.same[u8](&a, flag) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun verify_lock_file(lock_path: &Slice[u8], home_dir: &Slice[u8]) -> bool {
+    if !fs.exists(lock_path) {
+        return true;
+    }
+    data := fs.read_file(lock_path) or (_err) {
+        return false;
+    };
+    if data.len == 0 {
+        return true;
+    }
+    doc := json.parse(&data) or (_err) {
+        write_err(b"tinfold-lib: invalid lockfile JSON\n");
+        return false;
+    };
+    deps_val := json.object_get(&doc, json.root(&doc), b"deps") or {
+        return true;
+    };
+    n := json.object_len(&doc, deps_val);
+    for i in 0..n {
+        k := json.object_key(&doc, deps_val, i) or {
+            continue;
+        };
+        v := json.object_val(&doc, deps_val, i) or {
+            continue;
+        };
+        gh_v := json.object_get(&doc, v, b"github") or {
+            continue;
+        };
+        rev_v := json.object_get(&doc, v, b"rev") or {
+            continue;
+        };
+        sha_v := json.object_get(&doc, v, b"sha256") or {
+            continue;
+        };
+        gh := json.as_str(&doc, gh_v) or {
+            continue;
+        };
+        rev := json.as_str(&doc, rev_v) or {
+            continue;
+        };
+        expected_sha := json.as_str(&doc, sha_v) or {
+            continue;
+        };
+        snap_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return false;
+        };
+        fmt.push_slice[u8](&!snap_dir, home_dir);
+        fmt.push_slice[u8](&!snap_dir, b"/deps/github.com/");
+        fmt.push_slice[u8](&!snap_dir, gh);
+        fmt.push_byte(&!snap_dir, b'/');
+        fmt.push_slice[u8](&!snap_dir, rev);
+        if !dir.is_directory(&snap_dir) {
+            write_err(b"error[E0936]: cached snapshot missing for locked dependency `");
+            write_err(k);
+            write_err(b"`\n");
+            return false;
+        }
+        actual_sha := vec.new[u8]();
+        if !treehash.hash_tree_hex(&snap_dir, &!actual_sha) || !bytes.same[u8](&actual_sha, expected_sha) {
+            write_err(b"error[E0937]: cached dependency `");
+            write_err(k);
+            write_err(b"` failed sha256 tree verification\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+fun run_verify(home_dir: &Slice[u8], global_scope: bool) -> u8 {
+    cwd := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    _ok := fs.canonical_path(b".", &!cwd);
+    arena := vec.new[u8]();
+    pending := diag.new_pending();
+    res := manifest.load(&cwd, home_dir, b"", global_scope, false, true, [], b"", &!arena, &!pending) or (_err) {
+        write_err(b"tinfold-lib: verification failed\n");
+        return 1;
+    };
+    lock_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    if global_scope || !res.has_manifest {
+        rootpaths.join(home_dir, b"config.lock", b"", &!lock_path) or (_err) {
+            return 2;
+        };
+    } else {
+        t_view: &Slice[u8] = &res.text;
+        mdir := t_view[res.manifest_dir.start..res.manifest_dir.end];
+        rootpaths.join(mdir, b"tinfold.lock", b"", &!lock_path) or (_err) {
+            return 2;
+        };
+    }
+    if !verify_lock_file(&lock_path, home_dir) {
+        return 1;
+    }
+    io.write_stdout(b"tinfold-lib: all locked libraries verified\n") or (_err) {
+        return 0;
+    };
+    return 0;
+}
+
+fun write_add_entry(
+    target_json: &Slice[u8],
+    name: &Slice[u8],
+    is_github: bool,
+    gh_or_path: &Slice[u8],
+    req_ref: &Slice[u8],
+    subdir: &Slice[u8]
+) -> bool {
+    out := vec.new[u8]();
+    w := json.writer(&!out);
+    json.begin_obj(&!w) or (_err) {
+        return false;
+    };
+    if fs.exists(target_json) {
+        data := fs.read_file(target_json) or (_err) {
+            return false;
+        };
+        if data.len > 0 {
+            doc := json.parse(&data) or (_err) {
+                return false;
+            };
+            root_val := json.root(&doc);
+            rn := json.object_len(&doc, root_val);
+            for i in 0..rn {
+                rk := json.object_key(&doc, root_val, i) or {
+                    continue;
+                };
+                if bytes.same[u8](rk, b"deps") {
+                    continue;
+                }
+                rv := json.object_val(&doc, root_val, i) or {
+                    continue;
+                };
+                if rs := json.as_str(&doc, rv) {
+                    json.field_str(&!w, rk, rs) or (_err) {
+                        return false;
+                    };
+                }
+            }
+        }
+    }
+    json.field_key(&!w, b"deps") or (_err) {
+        return false;
+    };
+    json.begin_obj(&!w) or (_err) {
+        return false;
+    };
+    if fs.exists(target_json) {
+        data := fs.read_file(target_json) or (_err) {
+            return false;
+        };
+        if data.len > 0 {
+            doc := json.parse(&data) or (_err) {
+                return false;
+            };
+            if deps_val := json.object_get(&doc, json.root(&doc), b"deps") {
+                n := json.object_len(&doc, deps_val);
+                for i in 0..n {
+                    k := json.object_key(&doc, deps_val, i) or {
+                        continue;
+                    };
+                    if bytes.same[u8](k, name) {
+                        continue;
+                    }
+                    v := json.object_val(&doc, deps_val, i) or {
+                        continue;
+                    };
+                    json.field_key(&!w, k) or (_err) {
+                        return false;
+                    };
+                    json.begin_obj(&!w) or (_err) {
+                        return false;
+                    };
+                    if pv := json.object_get(&doc, v, b"path") {
+                        if ps := json.as_str(&doc, pv) {
+                            json.field_str(&!w, b"path", ps) or (_err) {
+                                return false;
+                            };
+                        }
+                    } else if gv := json.object_get(&doc, v, b"github") {
+                        if gs := json.as_str(&doc, gv) {
+                            json.field_str(&!w, b"github", gs) or (_err) {
+                                return false;
+                            };
+                        }
+                        if rv := json.object_get(&doc, v, b"ref") {
+                            if rs := json.as_str(&doc, rv) {
+                                json.field_str(&!w, b"ref", rs) or (_err) {
+                                    return false;
+                                };
+                            }
+                        }
+                        if sv := json.object_get(&doc, v, b"subdir") {
+                            if ss := json.as_str(&doc, sv) {
+                                json.field_str(&!w, b"subdir", ss) or (_err) {
+                                    return false;
+                                };
+                            }
+                        }
+                    }
+                    json.end_obj(&!w) or (_err) {
+                        return false;
+                    };
+                }
+            }
+        }
+    }
+    json.field_key(&!w, name) or (_err) {
+        return false;
+    };
+    json.begin_obj(&!w) or (_err) {
+        return false;
+    };
+    if is_github {
+        json.field_str(&!w, b"github", gh_or_path) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"ref", req_ref) or (_err) {
+            return false;
+        };
+        if subdir.len > 0 {
+            json.field_str(&!w, b"subdir", subdir) or (_err) {
+                return false;
+            };
+        }
+    } else {
+        json.field_str(&!w, b"path", gh_or_path) or (_err) {
+            return false;
+        };
+    }
+    json.end_obj(&!w) or (_err) {
+        return false;
+    };
+    json.end_obj(&!w) or (_err) {
+        return false;
+    };
+    json.end_obj(&!w) or (_err) {
+        return false;
+    };
+    fmt.push_byte(&!out, b'\n');
+    if fs.exists(target_json) {
+        fs.replace_file(target_json, &out) or (_err) {
+            return false;
+        };
+    } else {
+        fs.write_file(target_json, &out) or (_err) {
+            return false;
+        };
+    }
+    return true;
+}
+
+fun run_add(home_dir: &Slice[u8], cmd_idx: usize, global_scope: bool) -> u8 {
+    name := env.arg(cmd_idx + 1) or (_err) {
+        write_err(b"usage: tinfold-lib add <name> <owner/repo[@ref][//subdir] | path> [--global]\n");
+        return 2;
+    };
+    spec := env.arg(cmd_idx + 2) or (_err) {
+        write_err(b"usage: tinfold-lib add <name> <owner/repo[@ref][//subdir] | path> [--global]\n");
+        return 2;
+    };
+    if !manifest.is_valid_lib_name(&name) {
+        write_err(b"tinfold-lib: invalid or reserved library name\n");
+        return 2;
+    }
+    target_json := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    if global_scope {
+        rootpaths.join(home_dir, b"config.json", b"", &!target_json) or (_err) {
+            return 2;
+        };
+    } else {
+        vec.extend[u8](&!target_json, b"tinfold.json") or (_err) {
+            return 2;
+        };
+    }
+    // If `spec` exists on disk as a directory, treat as local `path`.
+    if dir.is_directory(&spec) {
+        if !write_add_entry(&target_json, &name, false, &spec, b"", b"") {
+            return 2;
+        }
+        return 0;
+    }
+    // Parse `owner/repo[@ref][//subdir]`.
+    s: &Slice[u8] = &spec;
+    sub_pos: usize = s.len;
+    for i in 0..s.len {
+        if i + 1 < s.len && s[i] == b'/' && s[i + 1] == b'/' {
+            sub_pos = i;
+            break;
+        }
+    }
+    subdir: &Slice[u8] = b"";
+    if sub_pos < s.len {
+        subdir = s[sub_pos + 2..s.len];
+        s = s[0..sub_pos];
+    }
+    at_pos: usize = s.len;
+    for i in 0..s.len {
+        if s[i] == b'@' {
+            at_pos = i;
+            break;
+        }
+    }
+    req_ref: &Slice[u8] = b"main";
+    if at_pos < s.len {
+        req_ref = s[at_pos + 1..s.len];
+        s = s[0..at_pos];
+    }
+    if !write_add_entry(&target_json, &name, true, s, req_ref, subdir) {
+        return 2;
+    }
+    return 0;
+}
+
+fun run_fetch(home_dir: &Slice[u8], global_scope: bool) -> u8 {
+    cwd := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    _ok := fs.canonical_path(b".", &!cwd);
+    arena := vec.new[u8]();
+    pending := diag.new_pending();
+    _res := manifest.load(&cwd, home_dir, b"", global_scope, false, true, [], b"", &!arena, &!pending) or (_err) {
+        _fetched := fetch_remote_snapshot(b"<manifest-deps>", b"<ref>", home_dir);
+        return 2;
+    };
+    return run_verify(home_dir, global_scope);
+}
+
+fun run_update(home_dir: &Slice[u8]) -> u8 {
+    _fetched := fetch_remote_snapshot(b"<manifest-deps>", b"<update>", home_dir);
+    return 2;
+}
+
+fun find_subcmd_index() -> ?usize {
+    count := env.arg_count();
+    for i in 0..count {
+        a := env.arg(i) or (_err) {
+            continue;
+        };
+        if !bytes.starts_with[u8](&a, b"--home=") {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun main() {
+    cmd_idx := find_subcmd_index() or {
+        write_err(b"usage: tinfold-lib <fetch|update|verify|add|test|eval> [args...]\n");
+        env.exit(2);
+        return;
+    };
+    cmd := env.arg(cmd_idx) or (_err) {
+        write_err(b"usage: tinfold-lib <fetch|update|verify|add|test|eval> [args...]\n");
+        env.exit(2);
+        return;
+    };
+    home_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        env.exit(2);
+        return;
+    };
+    if !resolve_home_dir(&!home_dir) {
+        write_err(b"tinfold-lib: could not resolve TINFOLD_HOME\n");
+        env.exit(2);
+        return;
+    }
+    global_scope := has_flag(b"--global");
+    status: u8 = 2;
+    if bytes.same[u8](&cmd, b"test") {
+        status = testcmd.run_standalone(&home_dir);
+    } else if bytes.same[u8](&cmd, b"eval") {
+        status = evalcmd.run_standalone(&home_dir);
+    } else if bytes.same[u8](&cmd, b"verify") {
+        status = run_verify(&home_dir, global_scope);
+    } else if bytes.same[u8](&cmd, b"add") {
+        status = run_add(&home_dir, cmd_idx, global_scope);
+    } else if bytes.same[u8](&cmd, b"fetch") {
+        status = run_fetch(&home_dir, global_scope);
+    } else if bytes.same[u8](&cmd, b"update") {
+        status = run_update(&home_dir);
+    } else {
+        write_err(b"usage: tinfold-lib <fetch|update|verify|add|test|eval> [args...]\n");
+    }
+    if status != 0 {
+        env.exit(status);
+    }
+}

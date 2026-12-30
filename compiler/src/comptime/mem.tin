@@ -1,0 +1,499 @@
+// Tagged virtual address space and scratch allocator for the comptime MIR evaluator.
+import bytes "std/bytes"
+import vec "std/vec"
+import _mir "mir"
+
+pub fun tag_rodata() -> usize {
+    return 1;
+}
+
+pub fun tag_frame() -> usize {
+    return 2;
+}
+
+pub fun tag_alloc() -> usize {
+    return 3;
+}
+
+pub fun tag_static() -> usize {
+    return 4;
+}
+
+pub fun make_ptr(tag: usize, id: usize, off: usize) -> usize {
+    return (tag << 60) | ((id & 0x0fffffff) << 32) | (off & 0xffffffff);
+}
+
+pub fun ptr_tag(p: usize) -> usize {
+    return (p >> 60) & 0xf;
+}
+
+pub fun ptr_id(p: usize) -> usize {
+    return (p >> 32) & 0x0fffffff;
+}
+
+pub fun ptr_off(p: usize) -> usize {
+    return p & 0xffffffff;
+}
+
+pub fun ptr_add(p: usize, delta: usize) -> usize {
+    return make_ptr(ptr_tag(p), ptr_id(p), ptr_off(p) + delta);
+}
+
+pub type FrameRange struct {
+    base: usize;
+    size: usize;
+}
+
+pub type AllocBlock struct {
+    data_start: usize;
+    cap: usize;
+    alive: bool;
+    arena_id: usize;
+}
+
+pub type VmMem struct {
+    rodata: &Slice[u8];
+    frames_bytes: &!VecBuffer[u8];
+    frame_ranges: &!VecBuffer[FrameRange];
+    blocks: &!VecBuffer[AllocBlock];
+    heap_bytes: &!VecBuffer[u8];
+    static_bytes: &!VecBuffer[u8];
+    static_blobs: &!VecBuffer[StaticBlob];
+    static_relocs: &!VecBuffer[StaticReloc];
+    live_bytes: usize;
+    mem_limit: usize;
+    pub_item_max: usize;
+    pub_total_max: usize;
+    next_arena_id: usize;
+    mem_exceeded: bool;
+}
+
+pub fun read_u64(buf: &Slice[u8], off: usize, width: usize) -> usize {
+    if width == 0 || off + width > buf.len {
+        return 0;
+    }
+    v: usize = 0;
+    for i in 0..width {
+        v = v | (@cast(usize, buf[off + i]) << (i * 8));
+    }
+    return v;
+}
+
+pub fun read_frame_u64(m: &VmMem, off: usize, width: usize) -> usize {
+    fb := m.frames_bytes;
+    return read_u64(&fb, off, width);
+}
+
+pub fun write_u64(buf: &!VecBuffer[u8], off: usize, width: usize, val: usize) {
+    if width == 0 || off + width > buf.len {
+        return;
+    }
+    for i in 0..width {
+        buf[off + i] = @cast(u8, (val >> (i * 8)) & 0xff);
+    }
+}
+
+pub fun push_zeros(buf: &!VecBuffer[u8], count: usize) -> bool {
+    vec.fill[u8](buf, 0, count) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+pub fun push_frame(m: &!VmMem, size: usize) -> ?usize {
+    if size > m.mem_limit || m.live_bytes > m.mem_limit - size {
+        m.mem_exceeded = true;
+        return none;
+    }
+    base := m.frames_bytes.len;
+    if !push_zeros(m.frames_bytes, size) {
+        m.mem_exceeded = true;
+        return none;
+    }
+    id := m.frame_ranges.len;
+    vec.push[FrameRange](
+        m.frame_ranges,
+        FrameRange {
+            base,
+            size,
+        }
+    ) or (_e) {
+        m.mem_exceeded = true;
+        return none;
+    };
+    m.live_bytes = m.live_bytes + size;
+    return id;
+}
+
+pub fun pop_frame(m: &!VmMem) {
+    if m.frame_ranges.len == 0 {
+        return;
+    }
+    fr := vec.pop[FrameRange](m.frame_ranges) or {
+        return;
+    };
+    if m.live_bytes >= fr.size {
+        m.live_bytes = m.live_bytes - fr.size;
+    }
+    vec.truncate[u8](m.frames_bytes, fr.base);
+}
+
+pub fun alloc_block(m: &!VmMem, bytes: usize, arena_id: usize) -> ?usize {
+    if bytes > m.mem_limit || m.live_bytes > m.mem_limit - bytes {
+        m.mem_exceeded = true;
+        return none;
+    }
+    start := m.heap_bytes.len;
+    if !push_zeros(m.heap_bytes, bytes) {
+        m.mem_exceeded = true;
+        return none;
+    }
+    id := m.blocks.len;
+    vec.push[AllocBlock](
+        m.blocks,
+        AllocBlock {
+            data_start = start,
+            cap = bytes,
+            alive = true,
+            arena_id,
+        }
+    ) or (_e) {
+        m.mem_exceeded = true;
+        return none;
+    };
+    m.live_bytes = m.live_bytes + bytes;
+    return id;
+}
+
+pub fun grow_block(m: &!VmMem, id: usize, new_bytes: usize) -> bool {
+    if id >= m.blocks.len {
+        return false;
+    }
+    blk := m.blocks[id];
+    if !blk.alive {
+        return false;
+    }
+    old_cap := blk.cap;
+    if new_bytes <= old_cap {
+        return true;
+    }
+    delta := new_bytes - old_cap;
+    if delta > m.mem_limit || m.live_bytes > m.mem_limit - delta {
+        m.mem_exceeded = true;
+        return false;
+    }
+    new_start := m.heap_bytes.len;
+    if !push_zeros(m.heap_bytes, new_bytes) {
+        m.mem_exceeded = true;
+        return false;
+    }
+    for i in 0..old_cap {
+        m.heap_bytes[new_start + i] = m.heap_bytes[blk.data_start + i];
+    }
+    blk.data_start = new_start;
+    blk.cap = new_bytes;
+    m.blocks[id] = blk;
+    m.live_bytes = m.live_bytes + delta;
+    return true;
+}
+
+pub fun free_block(m: &!VmMem, id: usize) -> bool {
+    if id >= m.blocks.len {
+        return false;
+    }
+    blk := m.blocks[id];
+    if !blk.alive {
+        return false;
+    }
+    blk.alive = false;
+    if m.live_bytes >= blk.cap {
+        m.live_bytes = m.live_bytes - blk.cap;
+    }
+    m.blocks[id] = blk;
+    return true;
+}
+
+pub fun close_arena(m: &!VmMem, arena_id: usize) {
+    if arena_id == 0 {
+        return;
+    }
+    for i in 0..m.blocks.len {
+        blk := m.blocks[i];
+        if blk.alive && blk.arena_id == arena_id {
+            blk.alive = false;
+            if m.live_bytes >= blk.cap {
+                m.live_bytes = m.live_bytes - blk.cap;
+            }
+            m.blocks[i] = blk;
+        }
+    }
+}
+
+fun resolve_read(m: &VmMem, ptr: usize, width: usize) -> ?usize {
+    tag := ptr_tag(ptr);
+    id := ptr_id(ptr);
+    off := ptr_off(ptr);
+    if tag == tag_rodata() {
+        if off + width <= m.rodata.len {
+            return off;
+        }
+        return none;
+    }
+    if tag == tag_frame() {
+        if id < m.frame_ranges.len && off + width <= m.frame_ranges[id].size {
+            return m.frame_ranges[id].base + off;
+        }
+        return none;
+    }
+    if tag == tag_alloc() {
+        if id < m.blocks.len {
+            blk := m.blocks[id];
+            if blk.alive && off + width <= blk.cap {
+                return blk.data_start + off;
+            }
+        }
+        return none;
+    }
+    if tag == tag_static() && id < m.static_blobs.len {
+        sb := m.static_blobs[id];
+        if off + width <= sb.bytes_len {
+            return sb.bytes_start + off;
+        }
+    }
+    return none;
+}
+
+fun resolve_write(m: &VmMem, ptr: usize, width: usize) -> ?usize {
+    tag := ptr_tag(ptr);
+    id := ptr_id(ptr);
+    off := ptr_off(ptr);
+    if tag == tag_frame() {
+        if id < m.frame_ranges.len && off + width <= m.frame_ranges[id].size {
+            return m.frame_ranges[id].base + off;
+        }
+        return none;
+    }
+    if tag == tag_alloc() && id < m.blocks.len {
+        blk := m.blocks[id];
+        if blk.alive && off + width <= blk.cap {
+            return blk.data_start + off;
+        }
+    }
+    return none;
+}
+
+fun copy_within(buf: &!VecBuffer[u8], dst_off: usize, src_off: usize, width: usize) {
+    if dst_off == src_off || width == 0 {
+        return;
+    }
+    if dst_off > src_off && dst_off < src_off + width {
+        i := width;
+        for i > 0 {
+            i = i - 1;
+            buf[dst_off + i] = buf[src_off + i];
+        }
+        return;
+    }
+    for i in 0..width {
+        buf[dst_off + i] = buf[src_off + i];
+    }
+}
+
+fun copy_from(dst: &!Slice[u8], src: &Slice[u8], src_off: usize) {
+    bytes.copy[u8](dst, src[src_off..(src_off + dst.len)]);
+}
+
+fun copy_to(dst: &!VecBuffer[u8], dst_off: usize, src: &Slice[u8], src_off: usize, width: usize) {
+    bytes.copy[u8](&!dst[dst_off..(dst_off + width)], src[src_off..(src_off + width)]);
+}
+
+pub fun read_ptr_bytes(m: &VmMem, ptr: usize, width: usize, dst: &!VecBuffer[u8], dst_off: usize) -> bool {
+    if width == 0 {
+        return true;
+    }
+    src_off := resolve_read(m, ptr, width) or {
+        return false;
+    };
+    tag := ptr_tag(ptr);
+    out := &!dst[dst_off..(dst_off + width)];
+    if tag == tag_rodata() {
+        copy_from(out, m.rodata, src_off);
+        return true;
+    }
+    if tag == tag_frame() {
+        fb := m.frames_bytes;
+        copy_from(out, &fb, src_off);
+        return true;
+    }
+    if tag == tag_alloc() {
+        hb := m.heap_bytes;
+        copy_from(out, &hb, src_off);
+        return true;
+    }
+    sb := m.static_bytes;
+    copy_from(out, &sb, src_off);
+    return true;
+}
+
+pub fun write_ptr_bytes(m: &!VmMem, ptr: usize, width: usize, src: &Slice[u8], src_off: usize) -> bool {
+    if width == 0 {
+        return true;
+    }
+    dst_off := resolve_write(m, ptr, width) or {
+        return false;
+    };
+    if ptr_tag(ptr) == tag_frame() {
+        copy_to(m.frames_bytes, dst_off, src, src_off, width);
+        return true;
+    }
+    copy_to(m.heap_bytes, dst_off, src, src_off, width);
+    return true;
+}
+
+pub fun read_ptr_u64(m: &VmMem, ptr: usize, width: usize) -> ?usize {
+    if width == 0 {
+        return 0;
+    }
+    src_off := resolve_read(m, ptr, width)?;
+    tag := ptr_tag(ptr);
+    if tag == tag_rodata() {
+        return read_u64(m.rodata, src_off, width);
+    }
+    if tag == tag_frame() {
+        return read_frame_u64(m, src_off, width);
+    }
+    if tag == tag_alloc() {
+        hb := m.heap_bytes;
+        return read_u64(&hb, src_off, width);
+    }
+    sb := m.static_bytes;
+    return read_u64(&sb, src_off, width);
+}
+
+pub fun write_ptr_u64(m: &!VmMem, ptr: usize, width: usize, val: usize) -> bool {
+    if width == 0 {
+        return true;
+    }
+    dst_off := resolve_write(m, ptr, width) or {
+        return false;
+    };
+    if ptr_tag(ptr) == tag_frame() {
+        write_u64(m.frames_bytes, dst_off, width, val);
+        return true;
+    }
+    write_u64(m.heap_bytes, dst_off, width, val);
+    return true;
+}
+
+pub fun copy_ptr_to_frame(m: &!VmMem, dst_off: usize, src_ptr: usize, width: usize) -> bool {
+    if width == 0 {
+        return true;
+    }
+    if dst_off + width > m.frames_bytes.len {
+        return false;
+    }
+    src_off := resolve_read(m, src_ptr, width) or {
+        return false;
+    };
+    tag := ptr_tag(src_ptr);
+    if tag == tag_frame() {
+        copy_within(m.frames_bytes, dst_off, src_off, width);
+        return true;
+    }
+    if tag == tag_rodata() {
+        copy_to(m.frames_bytes, dst_off, m.rodata, src_off, width);
+        return true;
+    }
+    if tag == tag_alloc() {
+        hb := m.heap_bytes;
+        copy_to(m.frames_bytes, dst_off, &hb, src_off, width);
+        return true;
+    }
+    sb := m.static_bytes;
+    copy_to(m.frames_bytes, dst_off, &sb, src_off, width);
+    return true;
+}
+
+pub fun copy_frame_to_ptr(m: &!VmMem, dst_ptr: usize, src_off: usize, width: usize) -> bool {
+    if width == 0 {
+        return true;
+    }
+    if src_off + width > m.frames_bytes.len {
+        return false;
+    }
+    dst_off := resolve_write(m, dst_ptr, width) or {
+        return false;
+    };
+    if ptr_tag(dst_ptr) == tag_frame() {
+        copy_within(m.frames_bytes, dst_off, src_off, width);
+        return true;
+    }
+    fb := m.frames_bytes;
+    copy_to(m.heap_bytes, dst_off, &fb, src_off, width);
+    return true;
+}
+
+pub fun copy_ptr_to_static(m: &!VmMem, dst_off: usize, src_ptr: usize, width: usize) -> bool {
+    if width == 0 {
+        return true;
+    }
+    if dst_off + width > m.static_bytes.len {
+        return false;
+    }
+    src_off := resolve_read(m, src_ptr, width) or {
+        return false;
+    };
+    tag := ptr_tag(src_ptr);
+    if tag == tag_static() {
+        copy_within(m.static_bytes, dst_off, src_off, width);
+        return true;
+    }
+    if tag == tag_rodata() {
+        copy_to(m.static_bytes, dst_off, m.rodata, src_off, width);
+        return true;
+    }
+    if tag == tag_frame() {
+        fb := m.frames_bytes;
+        copy_to(m.static_bytes, dst_off, &fb, src_off, width);
+        return true;
+    }
+    hb := m.heap_bytes;
+    copy_to(m.static_bytes, dst_off, &hb, src_off, width);
+    return true;
+}
+
+fun copy_ptr_to_alloc(m: &!VmMem, dst_off: usize, src_ptr: usize, width: usize) -> bool {
+    src_off := resolve_read(m, src_ptr, width) or {
+        return false;
+    };
+    tag := ptr_tag(src_ptr);
+    if tag == tag_alloc() {
+        copy_within(m.heap_bytes, dst_off, src_off, width);
+        return true;
+    }
+    if tag == tag_rodata() {
+        copy_to(m.heap_bytes, dst_off, m.rodata, src_off, width);
+        return true;
+    }
+    if tag == tag_frame() {
+        fb := m.frames_bytes;
+        copy_to(m.heap_bytes, dst_off, &fb, src_off, width);
+        return true;
+    }
+    sb := m.static_bytes;
+    copy_to(m.heap_bytes, dst_off, &sb, src_off, width);
+    return true;
+}
+
+pub fun copy_ptr_to_ptr(m: &!VmMem, dst_ptr: usize, src_ptr: usize, width: usize) -> bool {
+    if width == 0 {
+        return true;
+    }
+    dst_off := resolve_write(m, dst_ptr, width) or {
+        return false;
+    };
+    if ptr_tag(dst_ptr) == tag_frame() {
+        return copy_ptr_to_frame(m, dst_off, src_ptr, width);
+    }
+    return copy_ptr_to_alloc(m, dst_off, src_ptr, width);
+}

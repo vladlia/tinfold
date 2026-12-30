@@ -1,0 +1,289 @@
+// Whether a write to one field of a local can reach bytes that text borrows from
+// another part of it.
+import bitset "std/bitset"
+import facts "borrow/facts"
+import flow "borrow/flow"
+import mir "mir"
+import pointers "borrow/pointers"
+import queue "std/queue"
+import vec "std/vec"
+
+// The strings in use at the instruction `pc`: bit sets of slots from `base` on.
+pub type LiveText struct {
+    slots: &!Slice[usize];
+    base: usize;
+    pc: usize;
+    // Every string counts as in use.
+    all: bool;
+}
+
+// The strings that a write at `pc` is checked against. What a callee reads from
+// its argument `arg` is in use whether or not the caller reads it again.
+pub fun live_text(slots: &!Slice[usize], base: usize, pc: usize, arg: ?usize) -> LiveText {
+    text := LiveText {
+        slots,
+        base,
+        pc,
+        all = false,
+    };
+    if _reader := arg {
+        text.all = true;
+    }
+    return text;
+}
+
+type Reach struct {
+    // The slots the address may have been copied into.
+    slots: &!Slice[usize];
+    // The slots one instruction reads.
+    uses: &!Slice[usize];
+    grew: bool;
+    text: LiveText;
+}
+
+fun may_hold_text(program: &!BorrowProgram, mf: MirFun, slot: usize) -> bool {
+    held := mir.unpack_slot(program.slots[mf.slots_start + slot]);
+    return held.has_closure || mir.holds_text(held.text);
+}
+
+// Whether `inst` reads a slot the address has reached.
+fun reads_reached(program: &!BorrowProgram, mf: MirFun, inst: MirInst, reach: &!Reach) -> bool {
+    uses := reach.uses;
+    for i in 0..uses.len {
+        uses[i] = 0;
+    }
+    flow.mark_inst_uses(program.slots, mf, program.call_args, inst, uses, 0);
+    if inst.op == MirOp.AddrOf {
+        flow.bit_set(uses, 0, facts.slot_of(program.slots, mf, inst.lhs_off));
+    }
+    for i in 0..uses.len {
+        if (uses[i] & reach.slots[i]) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether `inst` may put an address it reads anywhere but in its result.
+fun stores_address(program: &!BorrowProgram, mf: MirFun, sums: &!Summaries, inst: MirInst) -> bool {
+    if inst.op == MirOp.Call && inst.callee < program.funs.len {
+        return facts.row_head(sums.stores, inst.callee) != 0;
+    }
+    if inst.op is StorePtr | SliceStore {
+        if !mir.stores_borrows(inst) {
+            return false;
+        }
+        value := facts.slot_of(program.slots, mf, inst.lhs_off);
+        if inst.op == MirOp.SliceStore {
+            value = facts.slot_of(program.slots, mf, inst.callee);
+        }
+        return value >= mf.slots_len || mir.unpack_slot(program.slots[mf.slots_start + value]).has_borrow;
+    }
+    if inst.op is WrapSome | UnwrapSome {
+        return false;
+    }
+    return !(inst.op is AddrOf | Copy | PtrOffset | LoadPtr | SubSlice | SliceLen | SliceIndex | SliceElemAddr);
+}
+
+// Whether the value that the instruction at `from` puts in `slot` can still be
+// there at `to`.
+fun value_reaches(program: &!BorrowProgram, mf: MirFun, slot: usize, from: usize, to: usize) -> bool ! AllocErr {
+    with arena scratch {
+        seen := vec.alloc[u8](mf.insts_len)?;
+        q := queue.with_cap[usize](mf.insts_len, 0)?;
+        flow.enqueue(
+            flow.successors(mir.unpack(program.insts[mf.insts_start + from]), from, mf.insts_len),
+            &!seen,
+            &!q
+        )?;
+        for !queue.is_empty[usize](&!q) {
+            pc := queue.pop_front[usize](&!q) or {
+                break;
+            };
+            if pc == to {
+                return true;
+            }
+            inst := mir.unpack(program.insts[mf.insts_start + pc]);
+            if flow.full_def_slot(program.slots, mf, inst) != slot {
+                flow.enqueue(flow.successors(inst, pc, mf.insts_len), &!seen, &!q)?;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether `slot`, set at `pc`, holds text that is in use at the write.
+fun in_use(program: &!BorrowProgram, mf: MirFun, slot: usize, pc: usize, text: LiveText) -> bool {
+    if text.all {
+        return true;
+    }
+    live := text.slots;
+    if ((live[text.base + slot / 64] >> (slot % 64)) & 1) == 0 {
+        return false;
+    }
+    return value_reaches(program, mf, slot, pc, text.pc) or (_e) {
+        return true;
+    };
+}
+
+// Follows the address through the instruction at `pc`. True when it may be in
+// text that is in use.
+fun follow(program: &!BorrowProgram, mf: MirFun, sums: &!Summaries, pc: usize, reach: &!Reach) -> bool {
+    inst := mir.unpack(program.insts[mf.insts_start + pc]);
+    if !reads_reached(program, mf, inst, reach) {
+        return false;
+    }
+    if stores_address(program, mf, sums, inst) {
+        return true;
+    }
+    if inst.dst_width == 0 || inst.op is StorePtr | SliceStore {
+        return false;
+    }
+    dst := facts.slot_of(program.slots, mf, inst.dst_off);
+    if dst >= mf.slots_len {
+        return true;
+    }
+    if may_hold_text(program, mf, dst) && in_use(program, mf, dst, pc, reach.text) {
+        return true;
+    }
+    word := dst / 64;
+    slots := reach.slots;
+    if mir.unpack_slot(program.slots[mf.slots_start + dst]).has_borrow && ((slots[word] >> (dst % 64)) & 1) == 0 {
+        flow.bit_set(slots, 0, dst);
+        reach.grew = true;
+    }
+    return false;
+}
+
+fun follow_all(program: &!BorrowProgram, mf: MirFun, sums: &!Summaries, reach: &!Reach) -> bool {
+    for reach.grew {
+        reach.grew = false;
+        for pc in 0..mf.insts_len {
+            if follow(program, mf, sums, pc, reach) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether the address stored at `offset` can be in text, or in a callable, that is
+// in use. Without memory to follow it, it counts as one that can.
+fun reaches_text(program: &!BorrowProgram, mf: MirFun, sums: &!Summaries, offset: usize, text: LiveText) -> bool {
+    start := facts.slot_of(program.slots, mf, offset);
+    if start >= mf.slots_len || may_hold_text(program, mf, start) {
+        return true;
+    }
+    words := bitset.words_for(mf.slots_len);
+    with arena scratch {
+        slots := vec.alloc[usize](words) or (_e) {
+            return true;
+        };
+        uses := vec.alloc[usize](words) or (_e) {
+            return true;
+        };
+        flow.bit_set(&!slots, 0, start);
+        reach := Reach {
+            slots = &!slots,
+            uses = &!uses,
+            grew = true,
+            text,
+        };
+        return follow_all(program, mf, sums, &!reach);
+    }
+}
+
+// The end of the top-level field of `slot` that byte `off` lies in.
+fun field_end(slot: MirSlot, off: usize) -> usize {
+    word := off / 8 + 1;
+    for word < 64 && word * 8 < slot.width {
+        if ((slot.fields >> word) & 1) != 0 {
+            return word * 8;
+        }
+        word = word + 1;
+    }
+    return slot.width;
+}
+
+// Whether the address `inst` takes covers bytes of `slot` in `start..end`. An
+// unknown width covers the rest of the field, or all of `slot` from its start.
+fun covers(slot: MirSlot, inst: MirInst, start: usize, end: usize) -> bool {
+    first := inst.lhs_off - slot.offset;
+    last := first + inst.rhs_off;
+    if inst.rhs_off == 0 {
+        if first == 0 {
+            return true;
+        }
+        last = field_end(slot, first);
+    }
+    return first < end && start < last;
+}
+
+// Whether text may borrow the bytes `start..end` of the slot `root`. They are not
+// lent when no address that covers them can end up in text.
+fun range_lent(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    sums: &!Summaries,
+    root: usize,
+    start: usize,
+    end: usize,
+    text: LiveText
+) -> bool {
+    slot := mir.unpack_slot(program.slots[mf.slots_start + root]);
+    if slot.fields == 0 || end - start >= slot.width {
+        return true;
+    }
+    for pc in 0..mf.insts_len {
+        taken := mir.unpack(program.insts[mf.insts_start + pc]);
+        if taken.op != MirOp.AddrOf || facts.slot_of(program.slots, mf, taken.lhs_off) != root {
+            continue;
+        }
+        if covers(slot, taken, start, end) && reaches_text(program, mf, sums, taken.dst_off, text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether text may borrow the bytes that `inst` writes in its own slot.
+pub fun writes_lent(program: &!BorrowProgram, mf: MirFun, sums: &!Summaries, inst: MirInst, text: LiveText) -> bool {
+    root := facts.slot_of(program.slots, mf, inst.dst_off);
+    if root >= mf.slots_len {
+        return true;
+    }
+    start := inst.dst_off - mir.unpack_slot(program.slots[mf.slots_start + root]).offset;
+    return range_lent(program, mf, sums, root, start, start + inst.dst_width, text);
+}
+
+// The address of the part of a local that the pointer in slot `pointer` stays in.
+fun known_place(program: &!BorrowProgram, mf: MirFun, pointer: usize) -> ?MirInst {
+    offset := mir.unpack_slot(program.slots[mf.slots_start + pointer]).offset;
+    if taken := pointers.local_address(program, mf, offset) {
+        return taken;
+    }
+    if taken := pointers.element_array(program, mf, offset) {
+        return taken;
+    }
+    return pointers.array_address(program, mf, pointer);
+}
+
+// Whether a callee given the pointer in slot `pointer` can only write bytes of
+// `root` that no text borrows. That needs a pointer to a known part of `root`.
+pub fun pointer_spares(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    sums: &!Summaries,
+    pointer: usize,
+    root: usize,
+    text: LiveText
+) -> bool {
+    taken := known_place(program, mf, pointer) or {
+        return false;
+    };
+    if taken.rhs_off == 0 || facts.slot_of(program.slots, mf, taken.lhs_off) != root {
+        return false;
+    }
+    start := taken.lhs_off - mir.unpack_slot(program.slots[mf.slots_start + root]).offset;
+    return !range_lent(program, mf, sums, root, start, start + taken.rhs_off, text);
+}

@@ -1,0 +1,444 @@
+// Boolean, result and cast expressions.
+import constraints "check/constraints"
+import closures "check/closure"
+import checkemit "check/emit"
+import nullable "check/nullable"
+import _lowering "check/lowering"
+import chunked "std/chunked"
+import callscope "check/callscope"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import tables "tables"
+import vec "std/vec"
+import checkslots "check/slots"
+import avail "check/availability"
+import checklookup "check/lookup"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import ownership "check/ownership"
+import placeemit "check/place_emit"
+import ide_rec "ide/record"
+import astdecl "syntax/astdecl"
+import coerce "check/coerce"
+import callvalues "check/callvalues"
+import system "check/system"
+
+pub fun lower_short_circuit[L: Lowering](c: &!Checker, bin: BinExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    lhs := Lowering.expression[L](c, bin.left, mir.prim(TypeKind.Bool))?;
+    res := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+    _cp := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Copy,
+            bin_op = BinOp.Add,
+            dst_off = res.offset,
+            dst_width = 1,
+            lhs_off = lhs.place.offset,
+            rhs_off = 0,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    cond_off := res.offset;
+    if bin.op == BinOp.Or {
+        inv := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+        _n := checkslots.emit_inst(
+            c,
+            MirInst {
+                op = MirOp.Not,
+                bin_op = BinOp.Add,
+                dst_off = inv.offset,
+                dst_width = 1,
+                lhs_off = res.offset,
+                rhs_off = 0,
+                imm = 0,
+                callee = 0,
+                args_start = 0,
+                args_len = 0,
+            }
+        );
+        cond_off = inv.offset;
+    }
+    br_idx := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.BranchFalse,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = 0,
+            lhs_off = cond_off,
+            rhs_off = 0,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    before := vec.with_cap[LocalSlot](c.local_count) or (alloc_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    ownership.snapshot_moves(c, &!before);
+    rhs := Lowering.expression[L](c, bin.right, mir.prim(TypeKind.Bool))?;
+    ownership.check_same_moves(c, &before)?;
+    _cp2 := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Copy,
+            bin_op = BinOp.Add,
+            dst_off = res.offset,
+            dst_width = 1,
+            lhs_off = rhs.place.offset,
+            rhs_off = 0,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    checkemit.patch_target(c, br_idx, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, cond_off));
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = res,
+            ty = mir.prim(TypeKind.Bool),
+        },
+        expected,
+        bin.span
+    );
+}
+
+pub fun is_cmp_op(op: BinOp) -> bool {
+    return op is Eq | Ne | Lt | Le | Gt | Ge;
+}
+
+pub fun lower_must_expr[L: Lowering](c: &!Checker, u: UnaryExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    val := Lowering.expression[L](c, u.operand, map_hint(c, u.operand, expected))?;
+    val = nullable.convert_optional[L](c, val, u.span)?;
+    is_res := val.ty.kind == TypeKind.Result;
+    is_opt := val.ty.kind == TypeKind.Optional;
+    if !is_res && !is_opt {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.BangNotFallible, u.span, val.ty));
+    }
+    cond_off := val.place.offset;
+    msg := b"unwrapped error";
+    if is_opt {
+        present := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+        _is := checkslots.emit_inst(c, checkslots.optional_inst(c, val.ty, MirOp.IsSome, present, val.place.offset));
+        inv := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+        _n := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Not, inv.offset, 1, present.offset));
+        cond_off = inv.offset;
+        msg = b"unwrapped none";
+    }
+    br := checkslots.dst_inst(MirOp.BranchFalse, 0, 0, cond_off);
+    br_ok := checkslots.emit_inst(c, br);
+    ms := coerce.lower_string_bytes(c, msg)?;
+    c.cur_span = u.span;
+    _p := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Panic, 0, 0, ms.offset));
+    br.imm = c.fn_inst_count;
+    checkemit.patch_inst(c, br_ok, br);
+    ok_ty := mir.prim(TypeKind.Void);
+    payload_off: usize = 0;
+    if is_res {
+        rdef := c.result_defs[val.ty.id];
+        ok_ty = rdef.ok;
+        payload_off = rdef.payload_offset;
+    } else {
+        ok_ty = c.optionals[val.ty.id];
+        payload_off = typeintern.opt_layout(c, val.ty).payload_offset;
+    }
+    if ok_ty.kind == TypeKind.Void {
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = MirPlace {
+                    offset = 0,
+                    width = 0,
+                    is_ptr = false,
+                },
+                ty = ok_ty,
+            },
+            expected,
+            u.span
+        );
+    }
+    dst := checkslots.alloc_slot(c, ok_ty);
+    _cp := checkslots.emit_inst(
+        c,
+        checkslots.dst_inst(MirOp.Copy, dst.offset, dst.width, val.place.offset + payload_off)
+    );
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = ok_ty,
+        },
+        expected,
+        u.span
+    );
+}
+
+pub fun ide_fn_start(c: &Checker, fallback: usize) -> usize {
+    if env := c.closure {
+        return env.span.end;
+    }
+    if cur_fn := astdecl.current_fun_at(c.funs, c.traits.impl_funs, c.current_fun) {
+        return cur_fn.name.end;
+    }
+    return fallback;
+}
+
+pub fun record_binding_local(c: &!Checker, name: Span, ty: TypeId) {
+    if _ide := c.ide {
+        fn_start := ide_fn_start(c, name.start);
+        scope_end := ide_rec.enclosing_scope_end(c.source, fn_start, c.root_len, name.start);
+        ide_rec.record_local(c, DefKind.Local, name, ty, name.start, scope_end);
+    }
+}
+
+fun lower_or_fallback[L: Lowering](c: &!Checker, ov: OrValueExpr, expected: TypeId, err_ty: ?TypeId, err_src: usize) -> TypedPlace ! Fail {
+    saved := c.local_count;
+    before := vec.with_cap[LocalSlot](saved) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    ownership.snapshot_moves(c, &!before);
+    joined := vec.with_cap[LocalSlot](saved) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    fell := ownership.end_branch(c, &!joined, false, false)?;
+    if ety := err_ty {
+        if ov.has_binding {
+            if existing := checklookup.find_local(c, ov.binding) {
+                return diag.fail(
+                    c.pending,
+                    diag.duplicate(DiagCode.DuplicateLocal, ov.binding, c.locals[existing].name)
+                );
+            }
+            err_place := checkslots.alloc_slot(c, ety);
+            _cp := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Copy, err_place.offset, err_place.width, err_src));
+            checklookup.push_local(c, avail.live_slot(ov.binding, ety, err_place));
+            record_binding_local(c, ov.binding, ety);
+        }
+    }
+    fb := Lowering.expression[L](c, ov.fallback, expected)?;
+    checklookup.truncate_locals(c, saved);
+    _fell := ownership.end_branch(c, &!joined, fell, false)?;
+    ownership.restore_moves(c, &joined);
+    return fb;
+}
+
+pub fun lower_or_value[L: Lowering](c: &!Checker, ov: OrValueExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    val := Lowering.expression[L](c, ov.expr, map_hint(c, ov.expr, expected))?;
+    val = nullable.convert_optional[L](c, val, ov.span)?;
+    if inner_ty := typeintern.unwrap_optional(c, val.ty) {
+        if ov.has_binding {
+            return diag.fail(c.pending, diag.at(DiagCode.OrOptionalBinding, ov.binding));
+        }
+        dst := checkslots.alloc_slot(c, inner_ty);
+        is_some := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+        _is := checkslots.emit_inst(c, checkslots.optional_inst(c, val.ty, MirOp.IsSome, is_some, val.place.offset));
+        bn := checkslots.dst_inst(MirOp.BranchFalse, 0, 0, is_some.offset);
+        br_none := checkslots.emit_inst(c, bn);
+        uw := checkslots.optional_inst(c, val.ty, MirOp.UnwrapSome, dst, val.place.offset);
+        _uw := checkslots.emit_inst(c, uw);
+        j := checkslots.bare_inst(MirOp.Jump, 0, 0);
+        jmp_end := checkslots.emit_inst(c, j);
+        bn.imm = c.fn_inst_count;
+        checkemit.patch_inst(c, br_none, bn);
+        fb := lower_or_fallback[L](c, ov, inner_ty, none, 0)?;
+        placeemit.emit_copy(c, dst.offset, fb.place);
+        j.imm = c.fn_inst_count;
+        checkemit.patch_inst(c, jmp_end, j);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = inner_ty,
+            },
+            expected,
+            ov.span
+        );
+    }
+    if val.ty.kind == TypeKind.Result {
+        rdef := c.result_defs[val.ty.id];
+        dst := checkslots.alloc_slot(c, rdef.ok);
+        br := checkslots.dst_inst(MirOp.BranchFalse, 0, 0, val.place.offset);
+        br_ok := checkslots.emit_inst(c, br);
+        fb := lower_or_fallback[L](c, ov, rdef.ok, rdef.err, val.place.offset + rdef.payload_offset)?;
+        placeemit.emit_copy(c, dst.offset, fb.place);
+        j := checkslots.bare_inst(MirOp.Jump, 0, 0);
+        jmp_end := checkslots.emit_inst(c, j);
+        br.imm = c.fn_inst_count;
+        checkemit.patch_inst(c, br_ok, br);
+        if dst.width > 0 {
+            _cp := checkslots.emit_inst(
+                c,
+                checkslots.dst_inst(MirOp.Copy, dst.offset, dst.width, val.place.offset + rdef.payload_offset)
+            );
+        }
+        j.imm = c.fn_inst_count;
+        checkemit.patch_inst(c, jmp_end, j);
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = rdef.ok,
+            },
+            expected,
+            ov.span
+        );
+    }
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.OrNotOptional, ov.span, val.ty));
+}
+
+// The word has the same representation, but cannot establish a field relation.
+fun word_cast(c: &!Checker, src: TypedPlace, dst: TypeId, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    if dst.kind == TypeKind.Struct && constraints.constrained(c, dst.id) {
+        return diag.fail(c.pending, diag.at(DiagCode.UnprovedConstraint, span));
+    }
+    src.ty = dst;
+    return coerce.wrap_if_needed(c, src, expected, span);
+}
+
+pub fun lower_cast_expr[L: Lowering](c: &!Checker, cast_e: CastExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    if name := cast_e.scope {
+        _arena := callvalues.result_arena_for_call(c, name, true, cast_e.span)?;
+    }
+    dst_ty := Lowering.value_type[L](c, c.type_refs[cast_e.ty])?;
+    if dst_ty.kind == TypeKind.Struct && c.struct_defs[dst_ty.id].bit_word is Some(kind) {
+        src := Lowering.expression[L](c, cast_e.value, mir.prim(kind))?;
+        return word_cast(c, src, dst_ty, expected, cast_e.span);
+    }
+    if dst_ty.kind == TypeKind.Char {
+        return diag.fail(c.pending, diag.at(DiagCode.CastToChar, cast_e.span));
+    }
+    if !mir.is_int(dst_ty) && !mir.is_float(dst_ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.CastNonInteger, cast_e.span, dst_ty));
+    }
+    src := Lowering.expression[L](c, cast_e.value, none)?;
+    if src.ty.kind == TypeKind.Struct && c.struct_defs[src.ty.id].bit_word is Some(kind) && kind == dst_ty.kind {
+        return word_cast(c, src, dst_ty, expected, cast_e.span);
+    }
+    if src.ty.kind == TypeKind.PayloadEnum {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.CastPayloadEnum, cast_e.span, src.ty));
+    }
+    if !mir.is_ordinal(src.ty) && !mir.is_float(src.ty) && src.ty.kind != TypeKind.Enum {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.CastNonInteger, cast_e.span, src.ty));
+    }
+    if src.ty.kind == TypeKind.Char && !mir.is_int(dst_ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.CastNonInteger, cast_e.span, src.ty));
+    }
+    c.cur_span = cast_e.span;
+    return coerce.wrap_if_needed(c, emit_cast(c, src, dst_ty), expected, cast_e.span);
+}
+
+pub fun emit_cast(c: &!Checker, src: TypedPlace, ty: TypeId) -> TypedPlace {
+    dst := checkslots.alloc_slot(c, ty);
+    sflags: usize = 0;
+    if mir.is_signed(src.ty) {
+        sflags = sflags | 1;
+    }
+    if mir.is_signed(ty) {
+        sflags = sflags | 2;
+    }
+    if mir.is_float(src.ty) {
+        sflags = sflags | 4;
+    }
+    if mir.is_float(ty) {
+        sflags = sflags | 8;
+    }
+    inst := checkslots.dst_inst(MirOp.Cast, dst.offset, dst.width, src.place.offset);
+    inst.rhs_off = src.place.width;
+    inst.callee = sflags;
+    // Names the target type when the cast panics.
+    inst.args_start = tables.prim_row(c.t.prims, ty.kind);
+    _idx := checkslots.emit_inst(c, inst);
+    return TypedPlace {
+        place = dst,
+        ty,
+    };
+}
+
+pub fun lower_print_call[L: Lowering](c: &!Checker, start: usize, count: usize, span: Span) -> TypedPlace ! Fail {
+    dest := callscope.destination(c, start, count);
+    if callscope.positional_len(count, dest) != 1 {
+        return diag.fail(c.pending, diag.named(DiagCode.NotCallable, span));
+    }
+    if name := dest {
+        _scope := callvalues.result_arena_for_call(c, name, true, span)?;
+    }
+    id := c.arg_ids[start];
+    match chunked.at[Expr](c.exprs, id) {
+        Borrow(name) -> {
+            emit_print_local(c, name)?;
+            return TypedPlace {
+                place = checkslots.alloc_slot(c, mir.prim(TypeKind.Void)),
+                ty = mir.prim(TypeKind.Void),
+            };
+        }
+        _ -> {}
+    }
+    arg := Lowering.expression[L](c, id, none)?;
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.PrintInvalid, span, arg.ty));
+}
+
+fun emit_print_local(c: &!Checker, arg: Span) -> void ! Fail {
+    idx := checklookup.find_local(c, arg) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, arg));
+    };
+    slot := c.locals[idx];
+    _idx := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.PrintBytes,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = slot.place.width,
+            lhs_off = slot.place.offset,
+            rhs_off = 0,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+}
+
+pub fun return_expr_span(c: &!Checker, expr: usize) -> Span {
+    if _out := c.out_place {
+        match chunked.at[Expr](c.exprs, expr) {
+            Field(field) -> {
+                return field.span;
+            }
+            _ -> {}
+        }
+    }
+    return coerce.expr_span(c, expr);
+}
+
+pub fun is_thread_scope_call(c: &!Checker, eid: usize) -> bool {
+    match chunked.at[Expr](c.exprs, eid) {
+        Call(call) -> {
+            bidx := system.builtin_row(c, call.callee) or {
+                return false;
+            };
+            return c.t.builtins[bidx].op == Builtin.ThreadScope;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Unwrapping or handling a failure supplies the successful type, not the result wrapper.
+pub fun map_hint(c: &!Checker, id: usize, expected: ?TypeId) -> ?TypeId {
+    ty := coerce.value_expected(c, expected)?;
+    if ty.kind != TypeKind.Struct {
+        return none;
+    }
+    if chunked.at[Expr](c.exprs, id) is Expr.ArrayLit(al) && al.is_map && al.elems_len > 0 {
+        return typeintern.intern_result(c, ty, closures.alloc_err_type());
+    }
+    return none;
+}

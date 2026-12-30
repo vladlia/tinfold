@@ -1,0 +1,201 @@
+// Type recovery for a lookup in incomplete code or a generic function.
+// Only a search asks for this. No check, code generation or implicit monomorphization.
+import bytes "std/bytes"
+import lexemes "syntax/lexemes"
+import literals "check/literals"
+import mir "mir"
+import _span "span"
+import _token "syntax/token"
+import _model "ide/shape_model"
+import ide "ide/index"
+import lookup "ide/lookup"
+import matching "ide/match"
+import headers "ide/headers"
+import resolve "ide/resolve_shapes"
+import traits "ide/trait_keys"
+import pools "ide/shape_pool"
+import recovery "ide/recover_target"
+
+fun simple<s>(pool: &!ShapePool<s>, kind: IdeShapeKind, tag: u8, a: u32, b: u32) -> u32 {
+    empty := Span {
+        start = 0,
+        end = 0,
+    };
+    return pools.pool_add_node(
+        pool,
+        ShapeNode {
+            kind,
+            tag,
+            a,
+            b,
+            copyable = true,
+            mod_path = empty,
+            decl_name = empty,
+        }
+    );
+}
+
+// An untyped integer takes its type from the selected function's parameter.
+// Use the checker's limits, including for binary and hexadecimal literals.
+fun integer<s>(pool: &!ShapePool<s>, text: &Slice[u8], t: Tables) -> u32 {
+    radix: usize = 10;
+    negative := text.len > 0 && text[0] == b'-';
+    start: usize = 0;
+    if negative {
+        start = 1;
+        for start < text.len && text[start] is b' ' | b'\t' {
+            start = start + 1;
+        }
+    }
+    digits := text[start..text.len];
+    if bytes.starts_with[u8](digits, t.names.hex_prefix) {
+        radix = 16;
+        digits = text[start + t.names.hex_prefix.len..text.len];
+    } else if bytes.starts_with[u8](digits, t.names.bin_prefix) {
+        radix = 2;
+        digits = text[start + t.names.bin_prefix.len..text.len];
+    }
+    value := lexemes.parse_int_literal(digits, radix) or {
+        return NO_SHAPE;
+    };
+    base := @cast(u32, pool.args.len);
+    for i in 0..t.prims.len {
+        kind := t.prims[i].kind;
+        if limit := literals.type_max_uint(kind) {
+            if negative {
+                if !mir.is_signed(mir.prim(kind)) {
+                    continue;
+                }
+                limit = limit + 1;
+            }
+            if value <= limit {
+                _arg := pools.pool_push_arg(pool, @cast(u32, kind));
+            }
+        }
+    }
+    return simple(pool, IdeShapeKind.IntegerLiteral, 0, base, @cast(u32, pool.args.len) - base);
+}
+
+fun literal<s>(pool: &!ShapePool<s>, kind: TokenKind, text: &Slice[u8], t: Tables) -> u32 {
+    if kind == TokenKind.Integer {
+        return integer(pool, text, t);
+    }
+    k := TypeKind.Bool;
+    if kind is String | RawString {
+        k = TypeKind.Str;
+    } else if kind is ByteString | ByteLiteral {
+        k = TypeKind.U8;
+    } else if kind == TokenKind.CharLiteral {
+        k = TypeKind.Char;
+    } else if kind == TokenKind.Float {
+        k = TypeKind.F64;
+    } else if !(kind is KwTrue | KwFalse) {
+        return NO_SHAPE;
+    }
+    id := simple(pool, IdeShapeKind.Prim, @cast(u8, k), 0, 0);
+    if kind is String | RawString | ByteString {
+        return simple(pool, IdeShapeKind.Slice, 0, id, 0);
+    }
+    return id;
+}
+
+fun local(idx: &IdeIndex, name: &Slice[u8], at: usize) -> ?usize {
+    for i in 0..idx.scopes.len {
+        s := idx.scopes[i];
+        if s.file_id == 0 && s.scope_start <= at && at < s.scope_end {
+            d := idx.defs[s.def_id];
+            if d.name_span.end <= at && bytes.same[u8](ide.str_of(idx, d.name), name) {
+                return s.def_id;
+            }
+        }
+    }
+    return none;
+}
+
+// Resolution builds a fresh graph. Only this graph's variables are rigid.
+// The candidate graph still uses bindable TypeParam nodes.
+fun declared<s>(pool: &!ShapePool<s>, env: &ResolveEnv, target: recovery.Target) -> u32 {
+    h := env.self_headers;
+    for i in 0..h.funs.len {
+        f := h.funs[i];
+        if @cast(usize, f.name_offset) != target.owner {
+            continue;
+        }
+        id := resolve.resolve_raw_shape(pool, env, target.raw_shape, f.tparams_start, f.tparams_len, b"", 0);
+        for j in 0..pool.nodes.len {
+            node := pool.nodes[j];
+            if node.kind == IdeShapeKind.TypeParam {
+                tp := h.tparams[@cast(usize, f.tparams_start + node.a)];
+                node.kind = IdeShapeKind.CallerTypeParam;
+                node.b = f.name_offset;
+                node.copyable = matching.has_bound(pools.pool_str(pool, node.mod_path), env.tables.names.copy_bound);
+                node.decl_name = pools.pool_push_str(pool, headers.text_of(h, tp.name));
+            } else {
+                node.copyable = node.kind is Prim | Ref | Slice;
+            }
+            pool.nodes[j] = node;
+        }
+        return id;
+    }
+    return NO_SHAPE;
+}
+
+pub fun integer_facts<s>(pool: &!ShapePool<s>, text: &Slice[u8], t: Tables) -> ?matching.ExprFacts {
+    id := integer(pool, text, t);
+    if id == NO_SHAPE {
+        return none;
+    }
+    return matching.ExprFacts {
+        shape = id,
+        borrow_forms = BorrowForms.Neither,
+        flags = 0,
+        ownership = OwnershipKind.Copy,
+    };
+}
+
+pub fun recover<s>(
+    pool: &!ShapePool<s>,
+    idx: &IdeIndex,
+    source: &Slice[u8],
+    env: &ResolveEnv,
+    target: recovery.Target,
+) -> ?matching.ExprFacts {
+    text := headers.span_bytes(source, target.span);
+    id := NO_SHAPE;
+    ownership := OwnershipKind.Unknown;
+    if target.kind != TokenKind.Ident {
+        id = literal(pool, target.kind, text, env.tables);
+    } else if def := local(idx, text, target.span.start) {
+        id = pools.copy_from_ide(pool, idx, lookup.def_shape_of(idx, def), 0);
+        if id != NO_SHAPE {
+            ownership = idx.defs[def].ownership;
+        }
+    }
+    if id == NO_SHAPE && target.raw_shape != NO_SHAPE {
+        id = declared(pool, env, target);
+    }
+    if id == NO_SHAPE && target.initializer is Some(value) {
+        id = literal(pool, value.kind, headers.span_bytes(source, value.span), env.tables);
+    }
+    if id == NO_SHAPE {
+        return none;
+    }
+    node := pool.nodes[@cast(usize, id)];
+    if node.copyable {
+        ownership = OwnershipKind.Copy;
+    }
+    forms := BorrowForms.Neither;
+    if target.kind == TokenKind.Ident && !target.declaration {
+        forms = if node.kind is Ref | MutRef | Slice | MutSlice {
+            BorrowForms.Shared
+        } else {
+            BorrowForms.SharedAndMutable
+        };
+    }
+    return matching.ExprFacts {
+        shape = id,
+        borrow_forms = forms,
+        flags = 0,
+        ownership,
+    };
+}

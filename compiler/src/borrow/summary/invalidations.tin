@@ -1,0 +1,234 @@
+// Join direct call effects with argument regions. The invalidation pool
+// assigns increasing one-based IDs, so the tail bounds this visit even
+// when a recursive call appends to the row being traversed.
+import facts "borrow/facts"
+import bslots "borrow/slots"
+import backing "borrow/backing"
+import mir "mir"
+import projection "borrow/projection"
+import words "borrow/words"
+
+fun tail(t: &RowTable, row: usize) -> usize {
+    tails := &t.tails;
+    return @cast(usize, tails[row]);
+}
+
+// Records effect `iv` on the parameters that local `holder` holds. A held one with
+// a word lies behind a pointer in it, and counts if `deep`. The arena behind a buffer
+// that a pointer's target owns is no borrow of the caller's.
+fun record_held_params(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    holder: usize,
+    iv: usize,
+    deep: bool,
+    ch: &!Changed
+) {
+    param_lens := &regs.param_lens;
+    if param_lens[holder] == 0 {
+        return;
+    }
+    op := facts.effect_operation(iv);
+    cur := facts.row_head(regs, holder);
+    for cur != 0 {
+        q := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        if facts.reg_kind(q) != 1 || (facts.reg_held(q) != 0 && (!deep || words.of(q) == 0)) {
+            continue;
+        }
+        if deep && backing.is_backing_region(slots, mf, q) {
+            continue;
+        }
+        key := facts.pack_inv(
+            facts.reg_id(q),
+            facts.reg_field(q),
+            facts.reg_depth(q) + facts.inv_depth(iv),
+            facts.inv_exact(iv)
+        );
+        if facts.inv_add(sums, fi, backing.through(q, op, facts.preserve_reason(key, iv))) {
+            ch.sum = true;
+        }
+    }
+}
+
+// Whether the pointer in field `field` of local `holder` can be the one that
+// region `q` of a pointer to it describes. Zero is any field.
+fun is_followed(slots: &Slice[SlotCell], mf: &!MirFun, holder: usize, field: usize, q: usize) -> bool {
+    slot := mir.unpack_slot(slots[mf.slots_start + holder]);
+    if slot.fields == 0 || field == 0 {
+        return true;
+    }
+    return projection.may_share_field(slot, facts.reg_field(q), projection.outer_field(slot, (field - 1) * 8));
+}
+
+// Records effect `iv` on the parameters behind the pointers in field `field` of
+// local `holder`. Slot `aslot` points to it, and lists their targets as held locals.
+fun follow_pointers(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    aslot: usize,
+    holder: usize,
+    field: usize,
+    iv: usize,
+    ch: &!Changed
+) {
+    cur := facts.row_head(regs, aslot);
+    for cur != 0 {
+        q := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        target := facts.reg_id(q);
+        if facts.reg_held(q) == 0 || !facts.is_local(q) || target >= mf.slots_len || target == holder {
+            continue;
+        }
+        if is_followed(slots, mf, holder, field, q) {
+            record_held_params(slots, mf, regs, sums, fi, target, iv, true, ch);
+        }
+    }
+}
+
+// An effect that goes through a field of the struct an argument points to
+// (`inv_field(iv) != 0`) reaches what the parameters stored in that local struct
+// point to, and those behind a pointer stored in that field.
+pub fun record_holder_param_invs(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    aslot: usize,
+    iv: usize,
+    ch: &!Changed
+) {
+    cur := facts.row_head(regs, aslot);
+    for cur != 0 {
+        ar := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        holder := facts.reg_id(ar);
+        if facts.reg_held(ar) != 0 || !facts.is_local(ar) || facts.reg_depth(ar) != 0 {
+            continue;
+        }
+        if holder >= mf.slots_len || holder == aslot {
+            continue;
+        }
+        record_held_params(slots, mf, regs, sums, fi, holder, iv, false, ch);
+        // The argument may point past the start of the local.
+        field := facts.inv_field(iv);
+        if facts.reg_field(ar) != 0 || field == facts.element_field() {
+            field = 0;
+        }
+        follow_pointers(slots, mf, regs, sums, fi, aslot, holder, field, iv, ch);
+    }
+}
+
+// `place` is the part of slot `aslot` that the argument takes.
+fun propagate_arg_inv(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    sums: &!Summaries,
+    fi: usize,
+    aslot: usize,
+    place: MirPlace,
+    iv: usize,
+    ch: &!Changed
+) {
+    if facts.inv_field(iv) != 0 {
+        record_holder_param_invs(slots, mf, regs, sums, fi, aslot, iv, ch);
+    }
+    op := facts.effect_operation(iv);
+    is_closure := op == InvalOp.ClosureCall;
+    acur := facts.row_head(regs, aslot);
+    for acur != 0 {
+        ar := facts.row_val(regs, acur);
+        acur = facts.row_next(regs, acur);
+        if facts.reg_kind(ar) != 1 {
+            continue;
+        }
+        if facts.reg_held(ar) != 0 {
+            if is_closure && facts.reg_excl(ar) != 0 {
+                opt_key := facts.pack_inv(facts.reg_id(ar), facts.reg_field(ar), facts.reg_depth(ar), 0);
+                if facts.inv_add(sums, fi, facts.effect_reason(opt_key, fi, InvalOp.IndirectOptional)) {
+                    ch.sum = true;
+                }
+                buf_f := facts.reg_field(ar);
+                if buf_f == 0 {
+                    buf_f = facts.element_field();
+                }
+                buf_key := facts.pack_inv(facts.reg_id(ar), buf_f, facts.reg_depth(ar) + 1, 0);
+                if facts.inv_add(sums, fi, facts.effect_reason(buf_key, fi, InvalOp.Call)) {
+                    ch.sum = true;
+                }
+            }
+            continue;
+        }
+        if !words.covers(words.of(ar), place.offset, place.width) {
+            continue;
+        }
+        out_f := facts.reg_field(ar);
+        if out_f == 0 {
+            out_f = facts.inv_field(iv);
+        }
+        key := facts.pack_inv(facts.reg_id(ar), out_f, facts.reg_depth(ar) + facts.inv_depth(iv), facts.inv_exact(iv));
+        mv := backing.through(ar, op, facts.preserve_reason(key, iv));
+        if facts.inv_add(sums, fi, mv) {
+            ch.sum = true;
+        }
+    }
+}
+
+pub fun propagate_direct_invs(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    fi: usize,
+    callee: usize,
+    sums: &!Summaries,
+    regs: &!RowTable,
+    ch: &!Changed
+) {
+    ns := mf.slots_len;
+    last := tail(sums.invs, callee);
+    if last <= ch.inv_cursor {
+        return;
+    }
+    cur := facts.row_head(sums.invs, callee);
+    last_ip := inst.args_len;
+    last_aslot := ns;
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    for cur != 0 && cur <= last {
+        if cur <= ch.inv_cursor {
+            cur = facts.row_next(sums.invs, cur);
+            continue;
+        }
+        iv := facts.row_val(sums.invs, cur);
+        cur = facts.row_next(sums.invs, cur);
+        ip := facts.inv_param(iv);
+        if ip >= inst.args_len {
+            continue;
+        }
+        aslot := last_aslot;
+        ap := call_args[inst.args_start + ip];
+        if ip != last_ip {
+            if ap.width == 0 {
+                last_ip = ip;
+                last_aslot = ns;
+                continue;
+            }
+            aslot = bslots.at_fast(slots, offs[0..offs.len], mf.slots_start, ns, ap.offset);
+            last_ip = ip;
+            last_aslot = aslot;
+        } else if aslot >= ns {
+            continue;
+        }
+        ap.offset = ap.offset - @cast(usize, slots[mf.slots_start + aslot].offset);
+        propagate_arg_inv(slots, mf, regs, sums, fi, aslot, ap, iv, ch);
+    }
+}

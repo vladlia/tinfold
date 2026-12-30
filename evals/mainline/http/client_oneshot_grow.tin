@@ -1,0 +1,154 @@
+// One-shot `send_with` grows request and reply buffers on demand, enforces limits,
+// and 1-connection pooled `open` keeps its zero-allocation guarantee.
+import bytes "std/bytes"
+import fmt "std/fmt"
+import http "std/http"
+import client "std/http/client"
+import io "std/io"
+import mem "std/mem"
+import net "std/net/loop"
+import thread "std/thread"
+import vec "std/vec"
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv, router} = args;
+    http.serve(srv, router) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun on_mem(_ev: MemEvent) {
+    _w := io.write_stdout(b"ALLOC\n");
+}
+
+fun make_bytes(len: usize, byte: u8) -> VecBuffer[u8]<out> ! AllocErr {
+    out := vec.with_cap[u8](len)<out>?;
+    vec.fill[u8](&!out, byte, len)?;
+    return out;
+}
+
+fun is_too_large(e: ?client.ClientErr) -> bool {
+    if err := e {
+        return err == client.ClientErr.TooLarge;
+    }
+    return false;
+}
+
+fun send_expect_err(cfg: &client.Config, req: &client.Request) -> ?client.ClientErr {
+    _rep := client.send_with(cfg, req) or (e) {
+        return e;
+    };
+    return none;
+}
+
+fun run_pooled_one(url_ok: &Slice[u8]) -> usize {
+    l := net.open(
+        net.Config {
+            connections = 2,
+            receive = 8192,
+            send = 4096,
+        }
+    )!;
+    defer net.close(l);
+    pool_cfg := client.default_config();
+    pool_cfg.connections = 1;
+    pool_cfg.waiting = 0;
+    c := client.open(pool_cfg)!;
+    defer client.close(c, &!l);
+    req_ok := client.request(client.Method.Get, url_ok);
+    mem.set_hook(on_mem);
+    ok_count: usize = 0;
+    for _i in 0..3 {
+        _call := client.start(&!c, &!l, &req_ok)!;
+        for true {
+            if ev := client.next(&!c, &!l) {
+                if ev is Done {
+                    ok_count = ok_count + 1;
+                }
+                _done := client.next(&!c, &!l);
+                break;
+            }
+            net.wait(&!l)!;
+            for true {
+                ev := net.next(&!l) or {
+                    break;
+                };
+                _u := client.take(&!c, &!l, ev);
+            }
+        }
+    }
+    mem.clear_hook();
+    return ok_count;
+}
+
+fun main() {
+    r := http.router_new();
+    http.post(&!r, b"/echo") |req, res| {
+        http.res_bytes(res, b"application/octet-stream", req.body)?;
+    }!;
+    http.get(&!r, b"/big") |_req, res| {
+        payload := make_bytes(12000, b'x') or (_e) {
+            return http.HttpErr.OutOfMemory;
+        };
+        http.res_bytes(res, b"application/octet-stream", &payload)?;
+    }!;
+    http.get(&!r, b"/ok") |_req, res| {
+        http.res_text(res, b"ok")?;
+    }!;
+    cfg := http.default_config();
+    cfg.host = b"127.0.0.1";
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.max_requests = 4;
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    h := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv,
+            router = &r,
+        },
+        run_server
+    )!;
+    // 1. One-shot POST > 4096 bytes (forces request + reply buffer growth)
+    url_echo := vec.new[u8]();
+    fmt.format(&!url_echo, b"http://127.0.0.1:{}/echo", [port])!;
+    body_6k := make_bytes(6000, b'a')!;
+    req1 := client.request(client.Method.Post, &url_echo);
+    req1.body = &body_6k;
+    rep1 := client.send(&req1)!;
+    io.printlnf(
+        "echo status={} len={} match={}",
+        [rep1.status, vec.len[u8](&rep1.body), bytes.same[u8](&rep1.body, &body_6k)]
+    )!;
+    // 2. One-shot GET > 4096 bytes (forces reply growth across multiple reads)
+    url_big := vec.new[u8]();
+    fmt.format(&!url_big, b"http://127.0.0.1:{}/big", [port])!;
+    rep2 := client.get(&url_big)!;
+    io.printlnf("big status={} len={}", [rep2.status, vec.len[u8](&rep2.body)])!;
+    // 3. One-shot request over max_request returns TooLarge without connecting
+    small_cfg := client.default_config();
+    small_cfg.max_request = 1000;
+    e1 := send_expect_err(&small_cfg, &req1);
+    io.printlnf("req_too_large={}", [is_too_large(e1)])!;
+    // 4. One-shot reply over max_reply returns TooLarge (uses 3rd server connection)
+    small_rep_cfg := client.default_config();
+    small_rep_cfg.max_reply = 5000;
+    req_big := client.request(client.Method.Get, &url_big);
+    e2 := send_expect_err(&small_rep_cfg, &req_big);
+    io.printlnf("rep_too_large={}", [is_too_large(e2)])!;
+    // 5. 1-connection pooled client (connections=1, waiting=0) must stay zero-alloc (uses 4th conn)
+    url_ok := vec.new[u8]();
+    fmt.format(&!url_ok, b"http://127.0.0.1:{}/ok", [port])!;
+    ok_count := run_pooled_one(&url_ok);
+    io.printlnf("pooled_one={}", [ok_count])!;
+    _ok := thread.join_scoped(h)!;
+}

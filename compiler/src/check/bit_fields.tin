@@ -1,0 +1,179 @@
+import constraints "check/constraints"
+import _lowering "check/lowering"
+import checkdiag "check/diagnostics"
+import checklookup "check/lookup"
+import addresses "check/addresses"
+import aggregate "check/aggregate"
+// A projection holds the location of the whole word. Only read it at commit,
+// since evaluating the right hand side may have written through another alias.
+import chunked "std/chunked"
+import mir "mir"
+import diag "diagnostics/diagnostic"
+import slots "check/slots"
+import emit "check/place_emit"
+import operators "check/operators"
+import coerce "check/coerce"
+import variants "check/variants"
+import intern "check/intern"
+
+pub fun location(word: TypeKind, off: usize, in_frame: bool) -> PlaceAddr {
+    return PlaceAddr {
+        ty = mir.prim(word),
+        off,
+        in_frame,
+        via_shared = false,
+        projection = none,
+    };
+}
+
+fun low_mask(field: StructFieldDef) -> usize {
+    all: usize = 0xffffffffffffffff;
+    return all >> (64 - @cast(usize, field.bit_width));
+}
+
+fun load(c: &!Checker, at: PlaceAddr) -> MirPlace {
+    if at.in_frame {
+        return MirPlace {
+            offset = at.off,
+            width = intern.type_width(c, at.ty),
+            is_ptr = false,
+        };
+    }
+    result := slots.alloc_slot(c, at.ty);
+    emit.emit_load_ptr(c, result, at.off, 0);
+    return result;
+}
+
+fun binary(c: &!Checker, op: BinOp, ty: TypeId, value: MirPlace, n: usize) -> MirPlace {
+    rhs := emit.emit_const(c, ty, n);
+    return emit.emit_binary(c, op, ty, value.offset, rhs.offset, 0);
+}
+
+fun convert(c: &!Checker, from: TypeId, to: TypeId, value: MirPlace) -> MirPlace {
+    if value.width == intern.type_width(c, to) {
+        return value;
+    }
+    return operators.emit_cast(
+        c,
+        TypedPlace {
+            ty = from,
+            place = value,
+        },
+        to
+    ).place;
+}
+
+pub fun read(c: &!Checker, at: PlaceAddr, field: StructFieldDef) -> TypedPlace {
+    value := load(c, at);
+    if field.bit_shift != 0 {
+        value = binary(c, BinOp.Shr, at.ty, value, @cast(usize, field.bit_shift));
+    }
+    if @cast(usize, field.bit_width) < value.width * 8 {
+        value = binary(c, BinOp.BitAnd, at.ty, value, low_mask(field));
+    }
+    // A full-width field still has value semantics across a mutating RHS.
+    if value.offset == at.off && at.in_frame {
+        saved := slots.alloc_slot(c, at.ty);
+        emit.emit_copy(c, saved.offset, value);
+        value = saved;
+    }
+    return TypedPlace {
+        ty = field.ty,
+        place = convert(c, at.ty, field.ty, value),
+    };
+}
+
+// Check in the declared type before conversion, even with unchecked arithmetic.
+pub fun check(c: &!Checker, field: StructFieldDef, value: MirPlace, expr: ?usize, span: Span) -> void ! Fail {
+    if field.ty.kind == TypeKind.Bool || @cast(usize, field.bit_width) == value.width * 8 {
+        return;
+    }
+    limit := low_mask(field);
+    if id := expr {
+        if chunked.at[Expr](c.exprs, id) is Int(lit) {
+            if coerce.parse_int_for_type(c, lit, field.ty)? > limit {
+                return diag.fail(c.pending, diag.at(DiagCode.BitLiteral, lit));
+            }
+            return;
+        }
+    }
+    if c.no_emit {
+        return;
+    }
+    c.cur_span = span;
+    max := emit.emit_const(c, field.ty, limit);
+    overflow := emit.emit_cmp(c, BinOp.Gt, value.width, value.offset, max.offset);
+    skip := slots.emit_inst(c, slots.dst_inst(MirOp.BranchFalse, 0, 0, overflow.offset));
+    msg := coerce.lower_string_bytes(c, b"value does not fit in bit field")?;
+    panic := slots.bare_inst(MirOp.Panic, 0, 0);
+    panic.lhs_off = msg.offset;
+    _trap := slots.emit_inst(c, panic);
+    variants.patch_branch_false(c, skip, c.fn_inst_count);
+}
+
+pub fun store(c: &!Checker, at: PlaceAddr, field: StructFieldDef, checked: MirPlace) {
+    value := convert(c, field.ty, at.ty, checked);
+    shift := @cast(usize, field.bit_shift);
+    if shift != 0 {
+        value = binary(c, BinOp.Shl, at.ty, value, shift);
+    }
+    if @cast(usize, field.bit_width) < value.width * 8 {
+        all: usize = 0xffffffffffffffff;
+        keep := (all >> (64 - value.width * 8)) ^ (low_mask(field) << shift);
+        rest := binary(c, BinOp.BitAnd, at.ty, load(c, at), keep);
+        value = emit.emit_binary(c, BinOp.BitOr, at.ty, rest.offset, value.offset, 0);
+    }
+    if at.in_frame {
+        emit.emit_copy(c, at.off, value);
+    } else {
+        emit.emit_store_ptr(c, at.off, value, at.ty, 0, 0);
+    }
+}
+
+pub fun assign[L: Lowering](c: &!Checker, pa: PlaceAddr, field: StructFieldDef, stmt: PlaceAssignStmt) -> void ! Fail {
+    if op := stmt.op {
+        if !mir.is_int(field.ty) {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ArithNonInteger, stmt.span, field.ty));
+        }
+        cur := read(c, pa, field);
+        rhs := Lowering.expression[L](c, stmt.expr, field.ty)?;
+        c.cur_span = stmt.span;
+        res := emit.emit_binary(c, op, field.ty, cur.place.offset, rhs.place.offset, 0);
+        check(c, field, res, none, stmt.span)?;
+        store(c, pa, field, res);
+        return;
+    }
+    val := Lowering.expression[L](c, stmt.expr, field.ty)?;
+    check(c, field, val.place, stmt.expr, coerce.expr_span(c, stmt.expr))?;
+    store(c, pa, field, val.place);
+}
+
+pub fun projection(c: &!Checker, f: FieldExpr, base: PlaceAddr, bit: &!?usize) -> ?PlaceAddr ! Fail {
+    ty := base.ty;
+    if intern.is_ref(ty) {
+        ty = intern.ref_inner(c, ty);
+    }
+    if ty.kind == TypeKind.Struct && c.struct_defs[ty.id].bit_word is Some(word) {
+        constraints.writable(c, ty.id, f.field)?;
+        if base.via_shared || base.ty.kind == TypeKind.Ref {
+            return diag.fail(c.pending, diag.named(DiagCode.AssignThroughSharedRef, f.span));
+        }
+        i := checklookup.find_field(c, ty.id, slots.span_text(c, f.field)) or {
+            return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.UnknownField, f.field, ty));
+        };
+        idx := c.struct_defs[ty.id].fields_start + i;
+        aggregate.use_field(c, ty, c.struct_fdefs[idx], f.field)?;
+        *bit = idx;
+        if base.ty.kind == TypeKind.MutRef {
+            // A previous parallel store can rebind the local reference.
+            if base.in_frame {
+                saved := emit.alloc_provenance_slot(c, base.ty);
+                emit.emit_copy(c, saved.offset, load(c, base));
+                return location(word, saved.offset, false);
+            }
+            return location(word, addresses.place_load_ptr(c, base), false);
+        }
+        return location(word, base.off, base.in_frame);
+    }
+    return none;
+}

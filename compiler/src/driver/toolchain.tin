@@ -1,0 +1,325 @@
+// Chooses the target and its tools once for each invocation. Every setting
+// comes from the invocation, else its environment variable, else a default.
+import _rows "tables/rows"
+import bytes "std/bytes"
+import env "std/env"
+import num "std/num"
+import process "std/process"
+import vec "std/vec"
+import cachewords "tables/cache"
+import diag "diagnostics/diagnostic"
+import interpsettings "interp/settings"
+import recording "interp/recording"
+import capabilities "tables/capabilities"
+import targets "tables/target"
+import _tables "tables"
+
+// The settings an invocation gives explicitly, as ranges of its settings text,
+// in `ToolSetting` order.
+pub type ToolSettings struct {
+    values: [
+        ?Span;
+        16
+    ];
+    // A flag or the caller limits the program, which only the interpreter can do.
+    // An environment variable doesn't count, so that compiled runs ignore it.
+    limited: bool;
+}
+
+pub type Toolchain struct {
+    target: &TargetRow;
+    cc: &Slice[u8];
+    // Empty for `build/cache` beside the library.
+    cache_dir: &Slice[u8];
+    temp_dir: &Slice[u8];
+    // Explicit `--home` or `TINFOLD_HOME` override, empty for default discovery.
+    home: &Slice[u8];
+    // The most compiler processes to run at once.
+    jobs: usize;
+    // Part of every temporary name. Containers that share a directory also
+    // share process numbers, so the time tells their files apart.
+    stamp: usize;
+    limits: RunLimits;
+    grants: Grants;
+    record: ?Recording;
+}
+
+pub fun no_settings() -> ToolSettings {
+    return ToolSettings {
+        values = [none, none, none, none, none, none, none, none, none, none, none, none, none, none, none, none],
+        limited = false,
+    };
+}
+
+// Gives `which` an explicit value. False when it already has one, or when it
+// needs a value and `value` is empty.
+pub fun set(settings: &!ToolSettings, which: ToolSetting, value: &Slice[u8], text: &!VecBuffer[u8]) -> bool {
+    // An empty target is reported as an unsupported one.
+    if value.len == 0 && which != ToolSetting.Target {
+        return false;
+    }
+    at := @cast(usize, which);
+    if _given := settings.values[at] {
+        return false;
+    }
+    start := text.len;
+    vec.extend[u8](text, value) or (err) {
+        return false;
+    };
+    values := &!settings.values;
+    values[at] = diag.range(start, text.len);
+    settings.limited = settings.limited || at >= @cast(usize, ToolSetting.MaxSteps);
+    return true;
+}
+
+// Applies `arg` when it is a `--name=value` setting. `none` when it is not
+// one, and false when the setting is repeated or lacks a value it needs.
+pub fun apply_flag(arg: &Slice[u8], settings: &!ToolSettings, text: &!VecBuffer[u8]) -> ?bool {
+    rows := targets.settings();
+    for i in 0..rows.len {
+        if bytes.starts_with[u8](arg, rows[i].flag) {
+            value := arg[rows[i].flag.len..arg.len];
+            return set(settings, rows[i].setting, value, text);
+        }
+    }
+    return none;
+}
+
+// Gives every setting without an explicit value its nonempty variable.
+pub fun add_environment(settings: &!ToolSettings, text: &!VecBuffer[u8]) -> void ! AllocErr {
+    rows := targets.settings();
+    for i in 0..rows.len {
+        if _given := settings.values[i] {
+            continue;
+        }
+        if rows[i].variable.len == 0 {
+            continue;
+        }
+        found := env.get(rows[i].variable)?;
+        if value := found {
+            if value.len > 0 {
+                start := text.len;
+                vec.extend[u8](text, &value)?;
+                values := &!settings.values;
+                values[i] = diag.range(start, text.len);
+            }
+        }
+    }
+}
+
+fun value_of(settings: &ToolSettings, which: ToolSetting) -> ?Span {
+    return settings.values[@cast(usize, which)];
+}
+
+fun reject(problem: &!Pending, code: DiagCode, about: Span) -> Fail {
+    d := diag.bare(code);
+    d.t = about;
+    return diag.fail(problem, d);
+}
+
+fun find_target(rows: &Slice[TargetRow], name: &Slice[u8]) -> ?usize where result < rows.len {
+    for i in 0..rows.len {
+        if bytes.same[u8](rows[i].name, name) {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun host_target(rows: &Slice[TargetRow]) -> ?usize where result < rows.len {
+    host := env.host_target();
+    for i in 0..rows.len {
+        if @cast(usize, rows[i].target) == host {
+            return i;
+        }
+    }
+    return none;
+}
+
+// The configured target, or the host when none is configured.
+fun choose_target(
+    rows: &Slice[TargetRow],
+    settings: &ToolSettings,
+    text: &Slice[u8],
+    problem: &!Pending
+) -> usize ! Fail {
+    if span := value_of(settings, ToolSetting.Target) {
+        return find_target(rows, text[span.start..span.end]) or {
+            return reject(problem, DiagCode.UnknownTarget, span);
+        };
+    }
+    return host_target(rows) or {
+        return reject(problem, DiagCode.UnknownHost, diag.none_span());
+    };
+}
+
+// Only the host's programs can run, and only a configured compiler is known
+// to have another platform's headers and libraries.
+fun check_cross(cmd: Command, settings: &ToolSettings, target: &TargetRow, problem: &!Pending) -> void ! Fail {
+    if @cast(usize, target.target) == env.host_target() {
+        return;
+    }
+    about := value_of(settings, ToolSetting.Target) or {
+        return;
+    };
+    if cmd == Command.Run {
+        return reject(problem, DiagCode.CrossRun, about);
+    }
+    if cmd == Command.Build {
+        _compiler := value_of(settings, ToolSetting.Cc) or {
+            return reject(problem, DiagCode.CrossBuild, about);
+        };
+    }
+}
+
+fun choose_jobs(settings: &ToolSettings, text: &Slice[u8], problem: &!Pending) -> usize ! Fail {
+    span := value_of(settings, ToolSetting.Jobs) or {
+        return env.cpu_count();
+    };
+    if jobs := num.parse_uint[usize](text[span.start..span.end], 10) {
+        if jobs > 0 {
+            return jobs;
+        }
+    }
+    return reject(problem, DiagCode.BadJobs, span);
+}
+
+fun limit(given: ?Span, text: &Slice[u8], problem: &!Pending, usual: usize) -> usize ! Fail {
+    span := given or {
+        return usual;
+    };
+    if n := num.parse_uint[usize](text[span.start..span.end], 10) {
+        if interpsettings.is_limit(n) {
+            return n;
+        }
+    }
+    return reject(problem, DiagCode.BadLimit, span);
+}
+
+fun choose_limits(settings: &ToolSettings, usual: RunLimits, text: &Slice[u8], problem: &!Pending) -> RunLimits ! Fail {
+    return RunLimits {
+        steps = limit(value_of(settings, ToolSetting.MaxSteps), text, problem, usual.steps)?,
+        memory = limit(value_of(settings, ToolSetting.MaxMemory), text, problem, usual.memory)?,
+        output = limit(value_of(settings, ToolSetting.MaxOutput), text, problem, usual.output)?,
+    };
+}
+
+// Reads a list like `fs,env`.
+fun choose_grants(settings: &ToolSettings, text: &Slice[u8], problem: &!Pending) -> Grants ! Fail {
+    grants := interpsettings.no_grants();
+    span := value_of(settings, ToolSetting.Allow) or {
+        return grants;
+    };
+    start := span.start;
+    for i in span.start..span.end + 1 {
+        if i < span.end && text[i] != b',' {
+            continue;
+        }
+        named := capabilities.capability_named(text[start..i]) or {
+            return reject(problem, DiagCode.BadCapability, diag.range(start, i));
+        };
+        grants = interpsettings.grant(grants, named);
+        start = i + 1;
+    }
+    return grants;
+}
+
+// Whether the invocation allows a sandboxed program anything.
+pub fun has_grants(settings: &ToolSettings) -> bool {
+    if _given := value_of(settings, ToolSetting.Allow) {
+        return true;
+    }
+    return false;
+}
+
+// Whether the invocation records a run that can't be repeated, or says what to
+// record of none.
+pub fun incompatible_record(settings: &ToolSettings, sandbox: bool) -> bool {
+    if _module := value_of(settings, ToolSetting.Record) {
+        return !sandbox || has_grants(settings);
+    }
+    for i in @cast(usize, ToolSetting.From)..settings.values.len {
+        if _given := settings.values[i] {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun choose_record(settings: &ToolSettings, text: &Slice[u8], problem: &!Pending) -> ?Recording ! Fail {
+    module := value_of(settings, ToolSetting.Record) or {
+        return none;
+    };
+    r := recording.new(text[module.start..module.end]);
+    if span := value_of(settings, ToolSetting.From) {
+        r.from = num.parse_uint[usize](text[span.start..span.end], 10) or {
+            return reject(problem, DiagCode.BadStep, span);
+        };
+    }
+    r.count = limit(value_of(settings, ToolSetting.Count), text, problem, r.count)?;
+    if span := value_of(settings, ToolSetting.Until) {
+        r.until = text[span.start..span.end];
+        if !recording.are_lines(r.until) {
+            return reject(problem, DiagCode.BadLines, span);
+        }
+    }
+    if span := value_of(settings, ToolSetting.Expect) {
+        r.expect = num.parse_uint[usize](text[span.start..span.end], 16) or {
+            return reject(problem, DiagCode.BadState, span);
+        };
+    }
+    r.inspect = text_or(settings, ToolSetting.Inspect, text, b"");
+    return r;
+}
+
+fun text_or(settings: &ToolSettings, which: ToolSetting, text: &Slice[u8], fallback: &Slice[u8]) -> &Slice[u8] {
+    if span := value_of(settings, which) {
+        return text[span.start..span.end];
+    }
+    return fallback;
+}
+
+pub fun home_of(settings: &ToolSettings, text: &Slice[u8]) -> &Slice[u8] {
+    return text_or(settings, ToolSetting.Home, text, b"");
+}
+
+// Rejects a target that the commands without a toolchain would ignore.
+pub fun check_target(settings: &ToolSettings, text: &Slice[u8], problem: &!Pending) -> void ! Fail {
+    if _named := value_of(settings, ToolSetting.Target) {
+        _target := choose_target(targets.targets(), settings, text, problem)?;
+    }
+}
+
+// Resolves complete `settings`, whose ranges index `text`. The result borrows
+// `text`, and so does a diagnostic left in `problem`.
+pub fun resolve(
+    cmd: Command,
+    settings: &ToolSettings,
+    interpret: bool,
+    sandbox: bool,
+    text: &Slice[u8],
+    problem: &!Pending
+) -> Toolchain ! Fail {
+    rows := targets.targets();
+    target_idx := choose_target(rows, settings, text, problem)?;
+    target := &rows[target_idx];
+    check_cross(cmd, settings, target, problem)?;
+    jobs := choose_jobs(settings, text, problem)?;
+    limits := interpsettings.default_limits(sandbox);
+    // A compiled program has no limits, whatever the variables say.
+    if interpret {
+        limits = choose_limits(settings, limits, text, problem)?;
+    }
+    return Toolchain {
+        target,
+        cc = text_or(settings, ToolSetting.Cc, text, target.cc),
+        cache_dir = text_or(settings, ToolSetting.CacheDir, text, b""),
+        temp_dir = text_or(settings, ToolSetting.TempDir, text, cachewords.temp_dir()),
+        home = text_or(settings, ToolSetting.Home, text, b""),
+        jobs,
+        stamp = process.clock_us(),
+        limits,
+        grants = choose_grants(settings, text, problem)?,
+        record = choose_record(settings, text, problem)?,
+    };
+}

@@ -1,0 +1,157 @@
+// Proves that checks can't fail, for the ones that `optimize.tin` and
+// `buffers.tin` leave (docs/COMPILER.md). A goal is `a + c <= b`
+// (`prove/bound.tin`), and a proof stays inside one function.
+import facts "mir/constraints"
+import audit_tables "mir/prove/audit_tables"
+import cells "mir/cells"
+import _fnprove "mir/prove/fn_prove"
+import _mir "mir"
+import _ops "mir/ops"
+import tables "mir/prove/tables"
+import vec "std/vec"
+
+comptime if @has_feature("threads") {
+    import prove_par "mainline/prove_par"
+} else {
+    import prove_par "bootstrap/prove_par"
+}
+
+// What to do with a check that is proved.
+pub type ProofUse enum[u8] {
+    // Don't look for proofs.
+    Off = 0;
+    Remove = 1;
+    // Keep the check, and end the program if it fails, because the proof is wrong.
+    Audit = 2;
+}
+
+fun max_live_insts(funs: &Slice[MirFun], live: &Slice[usize]) -> usize {
+    most: usize = 0;
+    for fi in 0..funs.len {
+        if live[fi] != 0 && funs[fi].insts_len > most {
+            most = funs[fi].insts_len;
+        }
+    }
+    return most;
+}
+
+fun fits_limits(funs_len: usize, insts_len: usize) -> bool {
+    return funs_len <= 0xffffffff && insts_len <= 0xffffffff;
+}
+
+// Looks for a proof of each check in the live functions and marks the proved
+// ones in `proven`. `jobs` bounds worker concurrency in mainline builds.
+pub fun run(
+    funs: &Slice[MirFun],
+    live: &Slice[usize],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    jobs: usize,
+    proven: &!Slice[bool]
+) -> ProofCounts ! AllocErr {
+    if !fits_limits(funs.len, insts.len) {
+        return AllocErr.OutOfMemory;
+    }
+    with arena scratch {
+        jump_head := vec.alloc[u32](insts.len + 1)?;
+        jump_next := vec.alloc[u32](insts.len)?;
+        writes_memory := vec.alloc[bool](funs.len)?;
+        addressed := vec.alloc[SlotAddress](slots.len)?;
+        constants := vec.alloc[usize](slots.len)?;
+        with arena prep_scratch {
+            seen := vec.alloc[bool](slots.len)?;
+            builder := ProofTablesBuilder {
+                funs,
+                slots,
+                params,
+                insts,
+                jump_head = &!jump_head,
+                jump_next = &!jump_next,
+                writes_memory = &!writes_memory,
+                addressed = &!addressed,
+                constants = &!constants,
+            };
+            tables.fill_live(&!builder, live, &!seen)?;
+        }
+        pt := ProofTables {
+            funs,
+            slots,
+            params,
+            insts,
+            jump_head = &jump_head,
+            jump_next = &jump_next,
+            writes_memory = &writes_memory,
+            addressed = &addressed,
+            constants = &constants,
+        };
+        // The proofs would rest on them.
+        if !audit_tables.are_right_live(&pt, live) {
+            return ProofCounts {
+                checks = 0,
+                proven = 0,
+                rejected = 1,
+            };
+        }
+        return prove_par.prove_all(pt, live, jobs, max_live_insts(funs, live), proven);
+    }
+}
+
+// Removes the proved checks. This must follow every proof, because it changes
+// the edges that the proofs read. A check whose failure had a cleanup path
+// leaves that path unreachable.
+pub fun remove(funs: &Slice[MirFun], insts: &!Slice[MirCell], proven: &Slice[bool]) -> void ! AllocErr {
+    with arena scratch {
+        targets := vec.alloc[bool](insts.len + 1)?;
+        for fi in 0..funs.len {
+            mark_targets(funs[fi], insts[0..insts.len], &!targets);
+        }
+        for fi in 0..funs.len {
+            remove_in(funs[fi], insts, proven, &targets);
+        }
+    }
+}
+
+fun mark_targets(mf: MirFun, insts: &Slice[MirCell], targets: &!Slice[bool]) {
+    for at in mf.insts_start..mf.insts_start + mf.insts_len {
+        if target := cells.cell_explicit_target(insts[at]) {
+            targets[mf.insts_start + target] = true;
+        }
+    }
+}
+
+fun remove_in(mf: MirFun, insts: &!Slice[MirCell], proven: &Slice[bool], targets: &Slice[bool]) {
+    last := mf.insts_start + mf.insts_len;
+    for at in mf.insts_start..last {
+        if !proven[at] {
+            if insts[at].op == MirOp.SubSlice && insts[at].args_start == 0 {
+                partial_slice(&!insts[at]);
+            }
+            continue;
+        }
+        drop_check(&!insts[at]);
+        next := at + 1;
+        if next < last && insts[next].op == MirOp.UnwindCheck && !targets[next] {
+            skipped := &!insts[next];
+            skipped.op = MirOp.Jump;
+            skipped.imm = next + 1 - mf.insts_start;
+        }
+    }
+}
+
+// Only a full proof makes the unwind edge unreachable.
+fun partial_slice(cell: &!MirCell) {
+    if cell.args_len == @cast(u32, facts.ORDERED) {
+        cell.args_len = @cast(u32, facts.OMIT_ORDER);
+    } else if cell.args_len == @cast(u32, facts.WITHIN) {
+        cell.args_len = @cast(u32, facts.OMIT_UPPER);
+    }
+}
+
+fun drop_check(cell: &!MirCell) {
+    if cell.op is Binary | Cast | SubSlice {
+        cell.imm = 1;
+    } else {
+        cell.args_len = 1;
+    }
+}

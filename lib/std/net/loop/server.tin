@@ -1,0 +1,480 @@
+// Handover queues and multi-threaded `serve` / `join` for std/net/loop (docs/NET.md §8).
+enable @internals
+
+import bytes "std/bytes"
+import accept "std/net/loop/accept"
+import api "std/net/loop/api"
+import arena "std/arena"
+import atomic "std/atomic"
+import chans "std/net/loop/chans"
+import direct_mod "std/net/loop/direct"
+import mem "std/mem"
+import num "std/num"
+import ring "std/ring"
+import thread "std/thread"
+import ty "std/net/loop/types"
+import vec "std/vec"
+import worker "std/worker"
+
+// Hands accepted clients to another thread's loop, and counts how many it has.
+pub type Handover struct {
+    priv tx: ring.RingSender;
+    priv active: usize;
+    priv max_conns: usize;
+    priv next_seq: usize;
+    priv handed: VecBuffer[u64];
+}
+
+// Creates a handover for at most `max_conns` clients at a time.
+//
+// - **Errors:** `OutOfMemory`.
+pub fun handover_open(tx: ring.RingSender, max_conns: usize) -> Handover ! LoopErr {
+    cap := num.max[usize](max_conns, 1);
+    handed := vec.alloc[u64](cap) or (_e) {
+        return LoopErr.OutOfMemory;
+    };
+    return Handover {
+        tx,
+        active = 0,
+        max_conns = cap,
+        next_seq = 0,
+        handed,
+    };
+}
+
+// Hands an accepted socket to another loop's handover ring.
+// Returns `true` on success; on `false` the caller keeps ownership of `conn.fd`.
+@internal
+pub fun hand_over(_l: &!LoopState, conn: AcceptedConn, to: &!Handover) -> bool {
+    if to.active >= to.max_conns {
+        return false;
+    }
+    opt := ring.reserve(&!to.tx, 16) or (_e) {
+        return false;
+    };
+    slot := opt or {
+        return false;
+    };
+    seq := to.next_seq;
+    bytes.write_u64_le(slot, 0, seq);
+    bytes.write_u64_le(slot, 8, conn.fd);
+    handed := &!to.handed;
+    handed[seq % vec.len[u64](handed)] = @cast(u64, conn.fd);
+    to.next_seq = seq + 1;
+    to.active = to.active + 1;
+    ring.commit(&!to.tx);
+    return true;
+}
+
+// Counts one client less.
+pub fun handover_release(to: &!Handover) {
+    if to.active > 0 {
+        to.active = to.active - 1;
+    }
+}
+
+// Closes the queues between a network thread and the main thread.
+pub fun close_handover_state(h: &!HandoverState) {
+    if old_rx := mem.replace[?ring.RingReceiver](&!h.down_rx, none) {
+        r := old_rx;
+        ring.close_receiver(&!r);
+    }
+    if old_tx := mem.replace[?ring.RingSender](&!h.up_tx, none) {
+        t := old_tx;
+        ring.close_sender(&!t);
+    }
+}
+
+// What the program gave to `serve` as `app`.
+pub fun seat_app[App](seat: &Seat[App]) -> &App {
+    return seat.app;
+}
+
+type WorkerFds struct {
+    loop_fd: usize;
+    wake_fd: usize;
+    handed: VecBuffer[u64];
+}
+
+@internal
+fun open_worker_fds(max_conns: usize) -> ?WorkerFds {
+    loop_fd := @sys_loop_open() or {
+        return none;
+    };
+    wake_fd := @sys_loop_wake_open(loop_fd) or {
+        @sys_loop_close(loop_fd, loop_fd);
+        return none;
+    };
+    handed := vec.alloc[u64](max_conns) or (_e) {
+        @sys_loop_close(loop_fd, wake_fd);
+        return none;
+    };
+    return WorkerFds {
+        loop_fd,
+        wake_fd,
+        handed,
+    };
+}
+
+fun wire_worker_wakes(
+    down_tx: &!ring.RingSender,
+    down_rx: &!ring.RingReceiver,
+    up_tx: &!ring.RingSender,
+    up_rx: &!ring.RingReceiver,
+    w_sleeping: &Atomic[bool],
+    w_wake_fd: usize,
+    main_wake: ring.Wakeup
+) {
+    worker_wake := ring.Wakeup {
+        sleeping = w_sleeping,
+        wakes = none,
+        wake = chans.wake_loop_fn,
+        token = w_wake_fd,
+    };
+    ring.set_sender_wakeup(down_tx, worker_wake);
+    ring.set_receiver_wakeup(up_rx, worker_wake);
+    ring.set_receiver_wakeup(down_rx, main_wake);
+    ring.set_release_wake_needed(down_tx, false);
+    ring.set_release_wake_needed(up_tx, false);
+    ring.set_sender_wakeup(up_tx, main_wake);
+}
+
+@internal
+fun fail_worker_start(node: &!accept.WorkerNode) -> ?LoopErr {
+    accept.close_worker_chain(node);
+    accept.close_untaken(node);
+    @sys_loop_close(node.loop_fd, node.wake_fd);
+    return LoopErr.SpawnFailed;
+}
+
+@internal
+fun finish_worker(node: &accept.WorkerNode, h: Scoped[usize], failure: ?LoopErr) -> ?LoopErr {
+    res := thread.join_scoped(h) or (_p) {
+        accept.close_untaken(node);
+        @sys_loop_close(node.loop_fd, node.wake_fd);
+        return LoopErr.SpawnFailed;
+    };
+    accept.close_untaken(node);
+    @sys_loop_close(node.loop_fd, node.wake_fd);
+    if failure is None && res != 0 {
+        return LoopErr.SpawnFailed;
+    }
+    return failure;
+}
+
+fun fail_open(prev: ?&!accept.WorkerNode, reason: LoopErr) -> ?LoopErr {
+    accept.close_worker_chain(prev);
+    return reason;
+}
+
+fun make_worker_node(
+    id: usize,
+    fds: WorkerFds,
+    sleeping: &Atomic[bool],
+    taken_seq: &Atomic[usize],
+    down_tx: ring.RingSender,
+    up_rx: ring.RingReceiver,
+    prev: ?&!accept.WorkerNode
+) -> accept.WorkerNode {
+    return accept.WorkerNode {
+        id,
+        loop_fd = fds.loop_fd,
+        wake_fd = fds.wake_fd,
+        sleeping,
+        taken_seq,
+        down_tx,
+        up_rx,
+        active = 0,
+        next_seq = 0,
+        handed = fds.handed,
+        dead = false,
+        asked = false,
+        next = prev,
+    };
+}
+
+// Handover ring capacities: `down` is capped at 4 KiB so rings + `handed` stay compact;
+// `up` carries only coalesced 8-byte release counts.
+fun down_ring_cap(connections: usize) -> ?usize {
+    scaled := num.checked_mul[usize](connections, 32)?;
+    with_margin := num.checked_add[usize](scaled, 128)?;
+    capped := ty.min_u(with_margin, 4096);
+    return num.max[usize](capped, 512);
+}
+
+// Conservative `handed` bound: floor(down_cap / 24) records fit in the ring (16 B payload +
+// 8 B header), plus 1 record that may sit between `ring.release` and `taken_seq` store.
+fun handed_cap_for(connections: usize, down_cap: usize) -> usize {
+    in_ring := down_cap / 24;
+    bound := if in_ring < connections {
+        in_ring + 1
+    } else {
+        connections
+    };
+    return num.max[usize](bound, 1);
+}
+
+fun rings_arena_chunk_checked(threads: usize, connections: usize) -> ?usize {
+    up_cap: usize = 512;
+    down_raw := down_ring_cap(connections)?;
+    down := if down_raw < (1 << 60) {
+        num.align_up[usize](down_raw, 16)
+    } else {
+        down_raw
+    };
+    handed := num.checked_mul[usize](handed_cap_for(connections, down), 8)?;
+    per_worker := num.checked_add[usize](down, up_cap)?;
+    per_worker = num.checked_add[usize](per_worker, handed)?;
+    // Per-worker ring headers (cache-line padded), wakeups, and alignment slack.
+    per_worker = num.checked_add[usize](per_worker, 384)?;
+    total := num.checked_mul[usize](threads, per_worker)?;
+    pending_bytes := ty.max_accept_per_turn() * 8;
+    return num.checked_add[usize](total, pending_bytes);
+}
+
+// Checked, bounded initial chunk size for the shared handover `rings` arena.
+@internal
+pub fun rings_arena_chunk(threads: usize, connections: usize) -> usize {
+    total := rings_arena_chunk_checked(threads, connections) or {
+        return 65536;
+    };
+    if total < 4096 {
+        return 4096;
+    }
+    // Oversized configs fall back to 64 KiB refill chunks to avoid 1 MiB tail amplification.
+    if total > 1048576 {
+        return 65536;
+    }
+    return total;
+}
+
+fun make_worker_seat[App](
+    app: &App,
+    cfg: api.Config,
+    loop_fd: usize,
+    wake_fd: usize,
+    sleeping: &Atomic[bool],
+    down_rx: ring.RingReceiver,
+    up_tx: ring.RingSender,
+    taken_seq: &Atomic[usize],
+    release_wake: &Atomic[bool]
+) -> Seat[App] {
+    return Seat[App] {
+        app,
+        cfg,
+        loop_fd,
+        wake_fd,
+        sleeping,
+        down_rx,
+        up_tx,
+        taken_seq,
+        rel_wake = release_wake,
+        direct = direct_mod.empty_direct(),
+    };
+}
+
+type WorkerRings struct {
+    down_tx: ring.RingSender;
+    down_rx: ring.RingReceiver;
+    up_tx: ring.RingSender;
+    up_rx: ring.RingReceiver;
+}
+
+fun open_worker_rings(connections: usize) -> ?WorkerRings {
+    down_cap := down_ring_cap(connections) or {
+        return none;
+    };
+    down := ring.open(down_cap) or (_e) {
+        return none;
+    };
+    up := ring.open(512) or (_e) {
+        return none;
+    };
+    down_tx := ring.take_sender(&!down) or {
+        return none;
+    };
+    down_rx := ring.take_receiver(&!down) or {
+        return none;
+    };
+    up_tx := ring.take_sender(&!up) or {
+        return none;
+    };
+    up_rx := ring.take_receiver(&!up) or {
+        return none;
+    };
+    return WorkerRings {
+        down_tx,
+        down_rx,
+        up_tx,
+        up_rx,
+    };
+}
+
+// Starts the remaining network threads one after the other, and then accepts clients. Returns
+// why it failed, or `none`, once all of them have ended.
+@internal
+pub fun spawn_workers[App](
+    remaining: usize,
+    total: usize,
+    worker_cfg: api.Config,
+    app: &App,
+    main_loop: &!LoopState,
+    main_chans: &!VecBuffer[ChanSlot],
+    main_wake: ring.Wakeup,
+    plan: accept.AcceptPlan,
+    scope: &!Scope,
+    prev: ?&!accept.WorkerNode,
+    release_wake: &Atomic[bool],
+    work: fun(Seat[App]) -> usize
+) -> ?LoopErr {
+    if remaining == 0 {
+        return accept.run_main_accept(main_loop, main_chans, plan, prev, release_wake);
+    }
+    rings := open_worker_rings(worker_cfg.connections) or {
+        return fail_open(prev, LoopErr.OutOfMemory);
+    };
+    let WorkerRings{down_tx, down_rx, up_tx, up_rx} = rings;
+    w_sleeping := arena.box(atomic.new[bool](false)) or (_e) {
+        return fail_open(prev, LoopErr.OutOfMemory);
+    };
+    taken_seq := arena.box(atomic.new[usize](0)) or (_e) {
+        return fail_open(prev, LoopErr.OutOfMemory);
+    };
+    fds := open_worker_fds(handed_cap_for(worker_cfg.connections, ring.capacity(&down_tx))) or {
+        return fail_open(prev, LoopErr.SpawnFailed);
+    };
+    loop_fd := fds.loop_fd;
+    wake_fd := fds.wake_fd;
+    wire_worker_wakes(&!down_tx, &!down_rx, &!up_tx, &!up_rx, w_sleeping, wake_fd, main_wake);
+    node := make_worker_node(total - remaining, fds, w_sleeping, taken_seq, down_tx, up_rx, prev);
+    seat := make_worker_seat[App](
+        app,
+        worker_cfg,
+        loop_fd,
+        wake_fd,
+        w_sleeping,
+        down_rx,
+        up_tx,
+        taken_seq,
+        release_wake
+    );
+    h := thread.spawn_in[Seat[App], usize](scope, seat, work) or (_e) {
+        return fail_worker_start(&!node);
+    };
+    failure := spawn_workers[App](
+        remaining - 1,
+        total,
+        worker_cfg,
+        app,
+        main_loop,
+        main_chans,
+        main_wake,
+        plan,
+        scope,
+        &!node,
+        release_wake,
+        work
+    );
+    return finish_worker(&node, h, failure);
+}
+
+@internal
+fun cleanup_direct(
+    loop_fd: usize,
+    wake_fd: usize,
+    listener_fd: usize,
+    listener_closed: &Atomic[bool],
+    stop_watched: &Atomic[bool],
+    pending_fd_slot: &Atomic[usize]
+) {
+    if !atomic.load[bool](listener_closed) {
+        @sys_close(listener_fd);
+    }
+    p := atomic.swap[usize](pending_fd_slot, 0);
+    if p > 0 {
+        @sys_close(p - 1);
+    }
+    if atomic.load[bool](stop_watched) {
+        @sys_loop_unwatch_stop(loop_fd);
+    }
+    @sys_loop_close(loop_fd, wake_fd);
+}
+
+// Single-worker direct accept on the calling thread, under a recovery boundary and lexical arena.
+@internal
+pub fun run_direct[App](fd: usize, on: api.ServeOn, app: &App, work: fun(Seat[App]) -> usize) -> void ! LoopErr {
+    loop_fd := @sys_loop_open() or {
+        @sys_close(fd);
+        return LoopErr.OpenFailed;
+    };
+    wake_fd := @sys_loop_wake_open(loop_fd) or {
+        @sys_loop_close(loop_fd, loop_fd);
+        @sys_close(fd);
+        return LoopErr.OpenFailed;
+    };
+    listener_closed := atomic.new[bool](false);
+    stop_watched := atomic.new[bool](false);
+    pending_fd_slot := atomic.new[usize](0);
+    failed := atomic.new[bool](false);
+    sleeping := atomic.new[bool](false);
+    defer cleanup_direct(loop_fd, wake_fd, fd, &listener_closed, &stop_watched, &pending_fd_slot);
+    seat := Seat[App] {
+        app,
+        cfg = on.loop,
+        loop_fd,
+        wake_fd,
+        sleeping = &sleeping,
+        down_rx = none,
+        up_tx = none,
+        taken_seq = none,
+        rel_wake = none,
+        direct = DirectAccept {
+            enabled = true,
+            listener_fd = fd,
+            readable = true,
+            rest_until_ms = none,
+            max_clients = on.clients,
+            active_clients = 0,
+            accepts_limit = on.accepts,
+            accepted_total = 0,
+            pending_fd = none,
+            asked = false,
+            failed_flag = &failed,
+            listener_closed_flag = &listener_closed,
+            stop_watched_flag = &stop_watched,
+            pending_fd_slot = &pending_fd_slot,
+        },
+    };
+    res: usize = 0;
+    with arena direct_arena {
+        site := PanicSite {
+            file = b"",
+            line = 0,
+            column = 0,
+        };
+        res = worker.run[Seat[App], usize](seat, &!site, work) or (_p) {
+            return LoopErr.SpawnFailed;
+        };
+    }
+    if res != 0 {
+        return LoopErr.SpawnFailed;
+    }
+    if atomic.load[bool](&failed) {
+        return LoopErr.Closed;
+    }
+}
+
+pub fun main_config() -> api.Config {
+    return api.Config {
+        connections = 2,
+        receive = 64,
+        send = 64,
+    };
+}
+
+pub fun check_serve(on: ServeOn) -> void ! LoopErr {
+    c := on.loop;
+    if on.threads == 0 || on.clients == 0 || c.connections < on.clients || c.receive == 0 || c.send == 0 {
+        return LoopErr.InvalidConfig;
+    }
+}

@@ -1,0 +1,298 @@
+// Conditional and match pattern bindings.
+import nullable "check/nullable"
+import _lowering "check/lowering"
+import ast "syntax/ast"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import ctype "check/properties"
+import patterns "check/patterns"
+import checkvariant "check/variants"
+import checkslots "check/slots"
+import avail "check/availability"
+import checklookup "check/lookup"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import ownership "check/ownership"
+import placeemit "check/place_emit"
+import ide_rec "ide/record"
+import descriptors "check/descriptors"
+import meta_info "check/meta_info"
+import typeargs "check/typeargs"
+import operators "check/operators"
+
+pub type IsBinding struct {
+    name: Span;
+    ty: TypeId;
+    payload_src: usize;
+    by_ref: bool;
+}
+
+pub type IsPatTest struct {
+    br_fail: ?usize;
+    binding: ?IsBinding;
+}
+
+pub fun variant_pat_arity(c: &!Checker, ty: TypeId, arm: MatchArm) -> Diagnostic {
+    tname := arm.type_name;
+    if tname.start == tname.end {
+        if ty.kind == TypeKind.Enum {
+            tname = c.enum_defs[ty.id].name;
+        } else if ty.kind == TypeKind.PayloadEnum {
+            tname = c.enum_defs[ty.id].name;
+        } else if ty.kind == TypeKind.Error && ty.id >= c.t.errors.len {
+            tname = c.error_defs[ty.id].name;
+        } else {
+            tname = arm.variant_name;
+        }
+    }
+    d := checkdiag.counted(DiagCode.ArityVariant, arm.binding, tname, 0, 1);
+    d.b = arm.variant_name;
+    return d;
+}
+
+pub fun resolve_any_pat_type[L: Lowering](c: &!Checker, arm: MatchArm, require_binding: bool) -> TypeId ! Fail {
+    if arm.pattern is Typed(idx) {
+        return Lowering.value_type[L](c, c.type_refs[idx]);
+    }
+    if !(arm.pattern is Literal | Range) && arm.type_name.start == arm.type_name.end && (
+        !require_binding || ast.has_binding(arm)
+    ) {
+        return typeargs.resolve_sized_name(c, arm.variant_name);
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.AnyArm, ast.arm_span(arm)));
+}
+
+pub fun pattern_type(c: &!Checker, ty: TypeId) -> TypeId {
+    if typeintern.is_ref(ty) {
+        inner := typeintern.ref_inner(c, ty);
+        if inner.kind is Enum | PayloadEnum {
+            return inner;
+        }
+    }
+    return ty;
+}
+
+pub fun pattern_source(c: &!Checker, value: TypedPlace, ty: TypeId) -> PatternSource {
+    rel: usize = 0;
+    if ty.kind == TypeKind.PayloadEnum {
+        rel = c.enum_defs[ty.id].payload_offset;
+    }
+    if ty.kind == TypeKind.Result {
+        rel = c.result_defs[ty.id].payload_offset;
+    }
+    if ty.kind == TypeKind.Optional {
+        rel = typeintern.opt_layout(c, ty).payload_offset;
+    }
+    return patterns.source(c, value, rel, scrut_tag_width(c, ty));
+}
+
+pub fun push_pattern_slots(c: &!Checker, slots: &Slice[PatternSlot], guarding: bool, in_is: bool) -> void ! Fail {
+    for i in 0..slots.len {
+        s := slots[i];
+        if ptr := s.pending {
+            if guarding {
+                continue;
+            }
+            placeemit.emit_load_ptr(c, s.place, ptr, 0);
+        }
+        if in_is {
+            if idx := checklookup.find_local(c, s.name) {
+                return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, s.name, c.locals[idx].name));
+            }
+        }
+        ty := s.ty;
+        if guarding && ty.kind == TypeKind.MutRef {
+            ty = typeintern.intern_ref(c, typeintern.ref_inner(c, ty));
+        }
+        checklookup.push_local(c, avail.live_slot(s.name, ty, s.place));
+    }
+}
+
+pub fun scrut_tag_width(c: &!Checker, ty: TypeId) -> usize {
+    if ty.kind is Enum | PayloadEnum {
+        return typeintern.type_width(c, c.enum_defs[ty.id].repr);
+    }
+    if ty.kind == TypeKind.Error {
+        return 2;
+    }
+    return 1;
+}
+
+pub fun scrut_payload_offset(c: &!Checker, scrut: TypedPlace, ty: TypeId) -> usize {
+    off := scrut.place.offset;
+    if ty.kind == TypeKind.PayloadEnum {
+        return off + c.enum_defs[ty.id].payload_offset;
+    }
+    if ty.kind == TypeKind.Result {
+        return off + c.result_defs[ty.id].payload_offset;
+    }
+    if ty.kind == TypeKind.Optional {
+        return off + typeintern.opt_layout(c, ty).payload_offset;
+    }
+    return off;
+}
+
+pub fun is_matchable_type(c: &!Checker, ty: TypeId) -> bool {
+    if ty.kind == TypeKind.Any || mir.is_ordinal(ty) || ty.kind == TypeKind.Bool || ctype.is_text(c, ty) {
+        return true;
+    }
+    return ty.kind is Enum | PayloadEnum | Error | Result | Optional;
+}
+
+pub fun check_is_bindings(c: &!Checker, ie: IsExpr, allow_bindings: bool) -> bool ! Fail {
+    has_bind := false;
+    for i in 0..ie.pats_len {
+        pat := c.match_arms[ie.pats_start + i];
+        if patterns.binds(pat) {
+            if !allow_bindings {
+                return diag.fail(c.pending, diag.at(DiagCode.IsBindingContext, pat.binding));
+            }
+            has_bind = true;
+        }
+    }
+    return has_bind;
+}
+
+pub type IsScrut struct {
+    place: TypedPlace;
+    peeked: bool;
+}
+
+pub fun lower_is_scrutinee[L: Lowering](c: &!Checker, expr_id: usize, has_binding: bool) -> IsScrut ! Fail {
+    if !has_binding {
+        match chunked.at[Expr](c.exprs, expr_id) {
+            Var(sp) -> {
+                if idx := checklookup.find_local(c, sp) {
+                    slot := c.locals[idx];
+                    if _ide := c.ide {
+                        ide_rec.record_ref_to_span(c, sp, slot.name);
+                        ide_rec.record_expr_type(c, sp, slot.ty);
+                    }
+                    avail.check_whole_value(c, &slot, sp)?;
+                    if slot.ty.kind == TypeKind.Scope && !c.in_defer && !c.allow_scope_move {
+                        return diag.fail(c.pending, diag.at(DiagCode.ScopeValueMisuse, sp));
+                    }
+                    return IsScrut {
+                        place = TypedPlace {
+                            place = slot.place,
+                            ty = slot.ty,
+                        },
+                        peeked = true,
+                    };
+                }
+            }
+            _ -> {}
+        }
+    }
+    val := Lowering.expression[L](c, expr_id, none)?;
+    return IsScrut {
+        place = val,
+        peeked = false,
+    };
+}
+
+pub fun check_unmatched_linear_variants(c: &!Checker, ty: TypeId, matched_idx: usize, span: Span) -> void ! Fail {
+    if !(ty.kind is PayloadEnum | Optional | Result) {
+        return;
+    }
+    n := checkvariant.variant_count(c, ty);
+    for j in 0..n {
+        if j != matched_idx {
+            other := checkvariant.variant_at(c, ty, j);
+            if other.has_payload && ctype.is_linear(c, other.payload) {
+                return diag.fail(c.pending, diag.at(DiagCode.LinearInWildcard, span));
+            }
+        }
+    }
+}
+
+pub fun cond_has_is_binding(c: &Checker, expr_id: usize) -> bool {
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Clauses(_) | CondBind(_) -> {
+            return true;
+        }
+        Binary(b) -> {
+            if b.op != BinOp.And {
+                return false;
+            }
+            return cond_has_is_binding(c, b.left) || cond_has_is_binding(c, b.right);
+        }
+        Is(ie) -> {
+            for i in 0..ie.pats_len {
+                if patterns.binds(c.match_arms[ie.pats_start + i]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+pub fun push_is_binding(c: &!Checker, b: IsBinding) -> void ! Fail {
+    if existing := checklookup.find_local(c, b.name) {
+        return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, b.name, c.locals[existing].name));
+    }
+    bind_place := checkslots.alloc_slot(c, b.ty);
+    op := MirOp.Copy;
+    if b.by_ref {
+        op = MirOp.LoadPtr;
+    }
+    _cp := checkslots.emit_inst(c, checkslots.dst_inst(op, bind_place.offset, bind_place.width, b.payload_src));
+    checklookup.push_local(c, avail.live_slot(b.name, b.ty, bind_place));
+    operators.record_binding_local(c, b.name, b.ty);
+}
+
+pub fun join_cond_fail(c: &!Checker, saved: usize, fail_joined: &!VecBuffer[LocalSlot], fail_fell: bool) -> bool ! Fail {
+    cur := c.local_count;
+    c.local_count = saved;
+    out := ownership.end_branch(c, fail_joined, fail_fell, false)?;
+    c.local_count = cur;
+    return out;
+}
+
+pub fun resolve_meta_arm_variant(c: &!Checker, ty: TypeId, arm: MatchArm) -> ArmVariant ! Fail {
+    vb := meta_info.find_variant_binding(c, arm.variant_name) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, arm.variant_name));
+    };
+    if !mir.same_type(vb.sum_ty, ty) {
+        d := checkdiag.typed(c, DiagCode.MetaFieldWrongStruct, arm.variant_name, vb.sum_ty);
+        d.a = arm.variant_name;
+        d.u = checkdiag.type_span(c, ty);
+        return diag.fail(c.pending, d);
+    }
+    has_p := descriptors.variant_has_payload(c, ty, vb.variant_idx);
+    pty := mir.prim(TypeKind.Void);
+    if p := descriptors.variant_payload_ty(c, ty, vb.variant_idx) {
+        pty = p;
+    }
+    return ArmVariant {
+        index = vb.variant_idx,
+        disc = descriptors.variant_tag_val(c, ty, vb.variant_idx),
+        has_payload = has_p,
+        payload = pty,
+    };
+}
+
+pub fun nullable_is[L: Lowering](c: &!Checker, original: IsScrut, ie: IsExpr) -> IsScrut ! Fail {
+    value := original.place;
+    if !nullable.optional_patterns(c, value.ty, ie.pats_start, ie.pats_len) {
+        return original;
+    }
+    if original.peeked && (ctype.is_linear(c, value.ty) || ctype.is_move_only(c, value.ty)) {
+        if _im := nullable.nullable_impl[L](c, value.ty, OptionalProtocol.Owned) {
+            value = Lowering.expression[L](c, ie.scrutinee, none)?;
+        }
+    }
+    converted := nullable.convert_optional[L](c, value, ie.span)?;
+    if mir.same_type(value.ty, converted.ty) {
+        return original;
+    }
+    return IsScrut {
+        place = converted,
+        peeked = false,
+    };
+}

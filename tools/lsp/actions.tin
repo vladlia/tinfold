@@ -1,0 +1,356 @@
+// Quick fixes for the diagnostics of a document: remove an unused import, mark an unused local
+// with `_`, and import the module that a name stands for.
+import bytes "std/bytes"
+import json "std/json"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import lexer "syntax/lexer"
+import _token "syntax/token"
+import diagnostics "diagnostics"
+import _ide "ide/index"
+import imports "imports"
+import references "references"
+import vfs "vfs"
+
+const KIND: &Slice[u8] = b"quickfix";
+
+type Fix struct {
+    problem: IdeDiag;
+    // The only fix for its diagnostic.
+    preferred: bool;
+    span: Span;
+    text: &Slice[u8];
+}
+
+pub type Asked struct {
+    start: usize;
+    end: usize;
+}
+
+// Whether the client wants quick fixes. It can ask for only some kinds of actions.
+pub fun wants_fixes(doc: &JsonDoc, params: JsonVal) -> bool {
+    context := json.object_get(doc, params, b"context") or {
+        return true;
+    };
+    only := json.object_get(doc, context, b"only") or {
+        return true;
+    };
+    for i in 0..json.array_len(doc, only) {
+        if kind := json.array_get(doc, only, i) {
+            if bytes.same[u8](json.as_str(doc, kind) or b"", KIND) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fun write_fix(w: &!JsonWriter, title: &Slice[&Slice[u8]], fix: Fix, doc: &vfs.OpenDoc, idx: &IdeIndex, store: &vfs.Vfs) -> void ! JsonErr {
+    with arena scratch(256) {
+        name := vec.new[u8]()<scratch>;
+        for i in 0..title.len {
+            vec.extend[u8](&!name, title[i]) or (_err) {
+                return JsonErr.AllocFailed;
+            };
+        }
+        json.begin_obj(w)?;
+        json.field_str(w, b"title", &name)?;
+    }
+    json.field_str(w, b"kind", KIND)?;
+    json.field_bool(w, b"isPreferred", fix.preferred)?;
+    json.field_key(w, b"diagnostics")?;
+    json.begin_array(w)?;
+    diagnostics.write_single_diag(w, idx, fix.problem, doc, store)?;
+    json.end_array(w)?;
+    json.field_key(w, b"edit")?;
+    write_edit(w, fix, doc, store)?;
+    json.end_obj(w)?;
+}
+
+fun write_edit(w: &!JsonWriter, fix: Fix, doc: &vfs.OpenDoc, store: &vfs.Vfs) -> void ! JsonErr {
+    json.begin_obj(w)?;
+    json.field_key(w, b"changes")?;
+    json.begin_obj(w)?;
+    json.field_key(w, &doc.uri)?;
+    json.begin_array(w)?;
+    site := references.SiteFile {
+        uri = &doc.uri,
+        text = &doc.text,
+        lines = &doc.line_starts,
+        encoding = store.encoding,
+    };
+    references.write_edit(w, site, fix.span, fix.text)?;
+    json.end_array(w)?;
+    json.end_obj(w)?;
+    json.end_obj(w)?;
+}
+
+fun line_start(text: &Slice[u8], at: usize) -> usize {
+    start := at;
+    for start > 0 && text[start - 1] != b'\n' {
+        start = start - 1;
+    }
+    return start;
+}
+
+fun line_end(text: &Slice[u8], at: usize) -> usize {
+    end := at;
+    for end < text.len && text[end] != b'\n' {
+        end = end + 1;
+    }
+    return end;
+}
+
+// The first and the last token of the import whose name is, or is in, the token `at`.
+fun import_tokens(tokens: &Slice[Token], at: usize) -> ?(usize, usize) {
+    if at > 0 && tokens[at - 1].kind == TokenKind.KwImport {
+        if tokens[at].kind == TokenKind.String {
+            return (at - 1, at);
+        }
+        return (at - 1, at + 1);
+    }
+    // `name <= @import("path");`
+    for last in at..tokens.len {
+        if tokens[last].kind == TokenKind.Semi {
+            return (at, last);
+        }
+    }
+    return none;
+}
+
+fun is_blank(text: &Slice[u8]) -> bool {
+    for i in 0..text.len {
+        if !bytes.is_space(text[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether nothing but a comment that ends with the line is left of it.
+fun is_rest(text: &Slice[u8]) -> bool {
+    at: usize = 0;
+    for at < text.len && bytes.is_space(text[at]) {
+        at = at + 1;
+    }
+    return at == text.len || bytes.starts_with[u8](text[at..text.len], b"//");
+}
+
+// The import that declares `name`, with its lines if they hold nothing else.
+fun import_span(text: &Slice[u8], tokens: &Slice[Token], name: Span) -> ?Span {
+    at: usize = 0;
+    for at < tokens.len && tokens[at].span.end < name.end {
+        at = at + 1;
+    }
+    found := import_tokens(tokens, at)?;
+    start := tokens[found.0].span.start;
+    last := tokens[found.1];
+    end := last.span.end;
+    if last.kind == TokenKind.String {
+        // The quote.
+        end = end + 1;
+    }
+    from := line_start(text, start);
+    to := line_end(text, end);
+    if is_blank(text[from..start]) && is_rest(text[end..to]) {
+        start = from;
+        end = if to < text.len {
+            to + 1
+        } else {
+            to
+        };
+    }
+    return Span {
+        start,
+        end,
+    };
+}
+
+fun remove_import(
+    w: &!JsonWriter,
+    problem: IdeDiag,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    tokens: &Slice[Token]
+) -> void ! JsonErr {
+    text: &Slice[u8] = &doc.text;
+    span := import_span(text, tokens, problem.span) or {
+        return;
+    };
+    fix := Fix {
+        problem,
+        preferred = true,
+        span,
+        text = b"",
+    };
+    name := text[problem.span.start..problem.span.end];
+    return write_fix(w, [b"Remove the unused import `", name, b"`"], fix, doc, idx, store);
+}
+
+// A name with `_` in front says that nothing reads it. A local that is written to has other
+// uses, which a rename changes, and so has a name that another one would hide.
+fun mark_unused(w: &!JsonWriter, problem: IdeDiag, doc: &vfs.OpenDoc, idx: &IdeIndex, store: &vfs.Vfs) -> void ! JsonErr {
+    text: &Slice[u8] = &doc.text;
+    old := text[problem.span.start..problem.span.end];
+    with arena scratch(1024) {
+        name := vec.new[u8]()<scratch>;
+        written := vec.new[u8]()<scratch>;
+        vec.push[u8](&!name, b'_') or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        vec.extend[u8](&!name, old) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        target := references.Target {
+            path = &doc.canonical_path,
+            span = problem.span,
+        };
+        found := references.uses(idx, text, target)<scratch> or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        if found.len != 1 || references.has_word(text, &name) {
+            return;
+        }
+        references.replace(idx, found[0], &name, &!written) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        fix := Fix {
+            problem,
+            preferred = true,
+            span = problem.span,
+            text = &written,
+        };
+        return write_fix(w, [b"Rename `", old, b"` to `", &name, b"`"], fix, doc, idx, store);
+    }
+}
+
+// Where a new import goes: before the first one, or after any `module` header and before the
+// first declaration with its comment.
+pub fun import_place(text: &Slice[u8], idx: &IdeIndex) -> usize {
+    defs: &Slice[DefInfo] = &idx.defs;
+    first := text.len;
+    is_import := false;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id != 0 || d.name_span.start >= text.len || (is_import && d.kind != DefKind.Import) {
+            continue;
+        }
+        if d.name_span.start < first || (d.kind == DefKind.Import && !is_import) {
+            first = d.name_span.start;
+            is_import = d.kind == DefKind.Import;
+        }
+    }
+    at := line_start(text, first);
+    if is_import {
+        return at;
+    }
+    for at > 0 && line_start(text, at - 1) < at - 1 {
+        at = line_start(text, at - 1);
+    }
+    if bytes.starts_with[u8](text[at..text.len], b"module ") {
+        le := line_end(text, at);
+        if le < text.len && text[le] == b'\n' {
+            return le + 1;
+        }
+        return le;
+    }
+    return at;
+}
+
+fun add_import(
+    w: &!JsonWriter,
+    problem: IdeDiag,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    cache: &!imports.ImportCache
+) -> void ! JsonErr {
+    text: &Slice[u8] = &doc.text;
+    name := text[problem.span.start..problem.span.end];
+    if problem.span.end >= text.len || text[problem.span.end] != b'.' {
+        return;
+    }
+    with arena scratch(2048) {
+        modules := vec.new[u8]()<scratch>;
+        ends := vec.new[usize]()<scratch>;
+        imports.modules_called(cache, store, doc, name, &!modules, &!ends) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        at := import_place(text, idx);
+        line := vec.new[u8]()<scratch>;
+        start: usize = 0;
+        listed: &Slice[u8] = &modules;
+        for i in 0..ends.len {
+            module := listed[start..ends[i]];
+            start = ends[i];
+            vec.clear[u8](&!line);
+            parts := [b"import ", name, b" \"", module, b"\"\n"];
+            for j in 0..parts.len {
+                vec.extend[u8](&!line, parts[j]) or (_err) {
+                    return JsonErr.AllocFailed;
+                };
+            }
+            if !bytes.starts_with[u8](text[at..text.len], b"import ") {
+                vec.push[u8](&!line, b'\n') or (_err) {
+                    return JsonErr.AllocFailed;
+                };
+            }
+            fix := Fix {
+                problem,
+                preferred = ends.len == 1,
+                span = Span {
+                    start = at,
+                    end = at,
+                },
+                text = &line,
+            };
+            write_fix(w, [b"Import `", module, b"`"], fix, doc, idx, store)?;
+        }
+    }
+}
+
+// Writes the fixes for the diagnostics that touch what the client asked about.
+pub fun write(
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    cache: &!imports.ImportCache,
+    asked: Asked,
+    t: Tables,
+    out: &!VecBuffer[u8]
+) -> void ! JsonErr {
+    w := json.writer(out);
+    json.begin_array(&!w)?;
+    diags: &Slice[IdeDiag] = &idx.diags;
+    with arena scratch(1024) {
+        // Of the document, once a fix needs them.
+        tokens := vec.new[Token]()<scratch>;
+        for i in 0..diags.len {
+            d := diags[i];
+            touches := d.span.start <= asked.end && d.span.end >= asked.start;
+            if d.file_id != 0 || !touches || d.span.end > vec.len[u8](&doc.text) {
+                continue;
+            }
+            match d.code {
+                LintUnusedImport -> {
+                    if tokens.len == 0 {
+                        pending := diag.new_pending();
+                        lexer.lex(&doc.text, &!tokens, t, &!pending) or (_err) {
+                            continue;
+                        };
+                    }
+                    remove_import(&!w, d, doc, idx, store, &tokens)?;
+                }
+                LintUnusedLocal -> {
+                    mark_unused(&!w, d, doc, idx, store)?;
+                }
+                UnknownAlias | UnknownName -> {
+                    add_import(&!w, d, doc, idx, store, cache)?;
+                }
+                _ -> {}
+            }
+        }
+    }
+    json.end_array(&!w)?;
+}

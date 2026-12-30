@@ -1,0 +1,269 @@
+import atomic "std/atomic"
+import bytes "std/bytes"
+import fmt "std/fmt"
+import io "std/io"
+import mem "std/mem"
+import ring "std/ring"
+import thread "std/thread"
+
+fun put_u(n: usize) {
+    b := heap_reserve[u8](32) or (_e) { return; };
+    defer heap_free(b);
+    fmt.push_dec[usize](&!b, n);
+    push_within_cap(&!b, 10);
+    io.write_stdout(&b) or (_e) { return; };
+}
+
+fun send_bytes(tx: &!ring.RingSender, src: &Slice[u8]) -> bool ! ring.RingErr {
+    slot := ring.reserve(tx, src.len)? or {
+        return false;
+    };
+    for i in 0..src.len {
+        slot[i] = src[i];
+    }
+    ring.commit(tx);
+    return true;
+}
+
+fun panicking_sender(tx: ring.RingSender) -> usize {
+    _ok := send_bytes(&!tx, b"before-panic") or (_e) { return 0; };
+    @panic("sender boom");
+    return 1;
+}
+
+fun check_too_large(tx: &!ring.RingSender) -> usize {
+    _opt := ring.reserve(tx, ring.max_record_len(tx) + 1) or (err) {
+        if err == ring.RingErr.TooLarge {
+            return 1;
+        }
+        return 0;
+    };
+    return 0;
+}
+
+fun test_empty_full_wrap_and_large() {
+    with arena rings(4096, 16384) {
+        ends := ring.open(64)<rings> or (_e) { return; };
+        tx := ring.take_sender(&!ends) or { return; };
+        rx := ring.take_receiver(&!ends) or { return; };
+        // Empty ring returns none.
+        empty_ok: usize = 0;
+        if _m := ring.receive(&!rx) {
+            ring.release(&!rx);
+        } else {
+            empty_ok = 1;
+        }
+        put_u(empty_ok);
+
+        // TooLarge error for record > max_record_len(64) == 24.
+        put_u(check_too_large(&!tx));
+
+        // Zero-length record works.
+        z_sent := send_bytes(&!tx, b"") or (_e) { return; };
+        if z_sent {
+            if m := ring.receive(&!rx) {
+                put_u(m.len);
+                ring.release(&!rx);
+            }
+        }
+
+        // Fill ring until full (returns none).
+        sent_count: usize = 0;
+        for _i in 0..10 {
+            ok := send_bytes(&!tx, b"abcdefgh") or (_e) { return; };
+            if !ok {
+                break;
+            }
+            sent_count = sent_count + 1;
+        }
+        put_u(sent_count);
+
+        // Drain all sent records.
+        recv_count: usize = 0;
+        for true {
+            m := ring.receive(&!rx) or { break; };
+            if bytes.same(m, b"abcdefgh") {
+                recv_count = recv_count + 1;
+            }
+            ring.release(&!rx);
+        }
+        put_u(recv_count);
+
+        // Wrap-around + large record after small ones.
+        // Send small records to advance head/tail past the halfway mark, then send a max-size (24-byte) record.
+        big_ok: usize = 0;
+        for _step in 0..8 {
+            _s := send_bytes(&!tx, b"hi") or (_e) { return; };
+            if _m := ring.receive(&!rx) {
+                ring.release(&!rx);
+            }
+        }
+        big := b"0123456789abcdefghijklmn";
+        if send_bytes(&!tx, big) or (_e) { return; } {
+            if m := ring.receive(&!rx) {
+                if bytes.same(m, big) {
+                    big_ok = 1;
+                }
+                ring.release(&!rx);
+            }
+        }
+        put_u(big_ok);
+    }
+}
+
+fun test_close_from_each_end() {
+    // Closing sender lets receiver drain queued records first, then observe closed.
+    with arena rings(4096, 16384) {
+        ends := ring.open(128)<rings> or (_e) { return; };
+        tx := ring.take_sender(&!ends) or { return; };
+        rx := ring.take_receiver(&!ends) or { return; };
+        _ok := send_bytes(&!tx, b"queued") or (_e) { return; };
+        Drop.drop(tx);
+        drained: usize = 0;
+        if m := ring.receive(&!rx) {
+            if bytes.same(m, b"queued") {
+                drained = 1;
+            }
+            ring.release(&!rx);
+        }
+        put_u(drained);
+        closed_seen: usize = 0;
+        if ring.is_sender_closed(&rx) {
+            closed_seen = 1;
+        }
+        put_u(closed_seen);
+    }
+
+    // Closing receiver makes sender reserve fail with RingErr.Closed.
+    with arena rings(4096, 16384) {
+        ends := ring.open(128)<rings> or (_e) { return; };
+        tx := ring.take_sender(&!ends) or { return; };
+        rx := ring.take_receiver(&!ends) or { return; };
+        Drop.drop(rx);
+        rx_closed: usize = 0;
+        _rc := ring.reserve(&!tx, 4) or (err) {
+            if err == ring.RingErr.Closed {
+                rx_closed = 1;
+            }
+            put_u(rx_closed);
+            return;
+        };
+        _unused_rc := _rc;
+        put_u(rx_closed);
+    }
+}
+
+fun test_panic_close_clean() {
+    with arena rings(4096, 16384) {
+        s := thread.scope();
+        defer thread.join_all(s);
+        ends := ring.open(128)<rings> or (_e) { return; };
+        tx := mem.replace[?ring.RingSender](&!ends.sender, none) or { return; };
+        rx := mem.replace[?ring.RingReceiver](&!ends.receiver, none) or { return; };
+        h := thread.spawn_in_with_stack[ring.RingSender, usize](&!s, tx, thread.min_stack_size(), panicking_sender) or (_e) {
+            return;
+        };
+        panicked: usize = 0;
+        _v := thread.join_scoped(h) or (_p) {
+            panicked = 1;
+            put_u(panicked);
+            got_msg: usize = 0;
+            if m := ring.receive(&!rx) {
+                if bytes.same(m, b"before-panic") {
+                    got_msg = 1;
+                }
+                ring.release(&!rx);
+            }
+            put_u(got_msg);
+            closed: usize = 0;
+            if ring.is_sender_closed(&rx) {
+                closed = 1;
+            }
+            put_u(closed);
+            return;
+        };
+        put_u(panicked);
+    }
+}
+
+fun check_reserve_closed(tx: &!ring.RingSender) -> usize {
+    _opt := ring.reserve(tx, 4) or (err) {
+        if err == ring.RingErr.Closed {
+            return 1;
+        }
+        return 0;
+    };
+    return 0;
+}
+
+fun test_regressions() {
+    // ring.open(40): max-size records must fit repeatedly across wraps on an empty ring.
+    with arena rings(4096, 16384) {
+        ends := ring.open(40)<rings> or (_e) { return; };
+        tx := ring.take_sender(&!ends) or { return; };
+        rx := ring.take_receiver(&!ends) or { return; };
+        max_len := ring.max_record_len(&tx);
+        wrap_ok: usize = 1;
+        for _iter in 0..6 {
+            opt := ring.reserve(&!tx, max_len) or (_e) { wrap_ok = 0; break; };
+            slot := opt or { wrap_ok = 0; break; };
+            for j in 0..max_len {
+                slot[j] = @cast(u8, j);
+            }
+            ring.commit(&!tx);
+            m := ring.receive(&!rx) or { wrap_ok = 0; break; };
+            if m.len != max_len {
+                wrap_ok = 0;
+            }
+            ring.release(&!rx);
+        }
+        put_u(wrap_ok);
+
+        // Explicit close_sender rejects further reserve with Closed and does not double-wake on Drop.
+        sleeping := atomic.new[bool](true);
+        wakes := atomic.new[usize](0);
+        ring.set_sender_wakeup(
+            &!tx,
+            ring.Wakeup {
+                sleeping = &sleeping,
+                wakes = &wakes,
+                wake = none,
+                token = 0,
+            }
+        );
+        ring.close_sender(&!tx);
+        put_u(check_reserve_closed(&!tx));
+        atomic.store[bool](&sleeping, true);
+        Drop.drop(tx);
+        put_u(atomic.load[usize](&wakes));
+    }
+
+    // Failed custom-stack spawn drops the moved RingSender, closing the ring.
+    with arena rings(4096, 16384) {
+        s := thread.scope();
+        defer thread.join_all(s);
+        ends := ring.open(64)<rings> or (_e) { return; };
+        tx := ring.take_sender(&!ends) or { return; };
+        rx := ring.take_receiver(&!ends) or { return; };
+        failed: usize = 0;
+        _h := thread.spawn_in_with_stack[ring.RingSender, usize](&!s, tx, 64 * 1024, panicking_sender) or (_e) {
+            failed = 1;
+            put_u(failed);
+            if ring.is_sender_closed(&rx) {
+                put_u(1);
+            } else {
+                put_u(0);
+            }
+            return;
+        };
+        _r := thread.join_scoped(_h) or (_p) { return; };
+        put_u(failed);
+    }
+}
+
+fun main() {
+    test_empty_full_wrap_and_large();
+    test_close_from_each_end();
+    test_panic_close_clean();
+    test_regressions();
+}

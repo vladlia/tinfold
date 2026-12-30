@@ -1,0 +1,294 @@
+import recovery "ide/recover_target"
+import headers "ide/headers"
+import declarations "ide/header_decls"
+import header_lexer "syntax/header_lexer"
+// Index declarations and recover incomplete source during syntax-only analysis.
+import arenas "arena_sizes"
+import ast "syntax/ast"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import ide_flow "ide/flow"
+import ide_index "ide/index"
+import ide_rec "ide/record"
+import lexer "syntax/lexer"
+import parser "syntax/parser"
+import _parsecursor "syntax/cursor"
+import _span "span"
+import _tables "tables"
+import _token "syntax/token"
+import vec "std/vec"
+
+pub fun index_all_ast<s>(idx: &!IdeIndex<s>, source: &Slice[u8], p: &!Parser) {
+    funs := p.funs;
+    structs := p.structs;
+    fields := p.struct_fields;
+    enums := p.enums;
+    variants := p.enum_variants;
+    errors := p.errors;
+    error_variants := p.error_variants;
+    imports := p.imports;
+    ide_rec.index_ast_funs(idx, source, &funs, DefKind.Function);
+    ifuns := p.traits.impl_funs;
+    ide_rec.index_ast_funs(idx, source, &ifuns, DefKind.ImplFun);
+    ide_rec.index_ast_structs(idx, source, &structs, &fields);
+    ide_rec.index_ast_enums(idx, source, &enums, &variants, &structs, &fields);
+    ide_rec.index_ast_errors(idx, source, &errors, &error_variants);
+    ide_rec.index_ast_traits_and_misc(idx, source, p.traits, &imports);
+    ide_flow.index_flows(idx, source, p);
+    index_storage(idx, source, p);
+}
+
+fun binders(idx: &!IdeIndex, src: &Slice[u8], p: &Parser, fid: usize, start: usize, count: usize) {
+    for i in start..start + count {
+        name := p.decl_param_names[i];
+        if ide_index.in_file(idx, fid, name) {
+            _def := ide_rec.add_named_def(idx, src, fid, name, DefKind.StorageParam, false, OwnershipKind.Unknown);
+        }
+    }
+}
+
+fun index_storage(idx: &!IdeIndex, src: &Slice[u8], p: &Parser) {
+    for i in 0..p.structs.len {
+        sd := p.structs[i];
+        binders(idx, src, p, sd.module_id, sd.backing.start, sd.backing.len);
+    }
+    funs := p.funs;
+    for i in 0..funs.len {
+        f := &funs[i];
+        binders(idx, src, p, f.module_id, f.storage_names_start, f.storage_names_len);
+    }
+    for i in 0..p.traits.impl_decls.len {
+        imp := p.traits.impl_decls[i];
+        binders(idx, src, p, imp.module_id, imp.backing.start, imp.backing.len);
+    }
+}
+
+fun lex_for_index(
+    source: &Slice[u8],
+    tokens: &!VecBuffer[Token],
+    t: Tables,
+    pending: &!Pending,
+    errors: &!VecBuffer[Diagnostic],
+    index_defs: bool
+) -> bool {
+    lexer.lex(source, tokens, t, pending) or (_err) {
+        vec.push[Diagnostic](errors, pending.diag) or (_e) {
+            return false;
+        };
+        if !index_defs || pending.diag.code != DiagCode.LexUnterminatedLiteral {
+            return false;
+        }
+        // Preserve preceding declarations while the user types the closing bracket.
+        literal := Token {
+            kind = TokenKind.LexemeLiteral,
+            span = diag.range(pending.diag.span.start, source.len),
+        };
+        eof := Token {
+            kind = TokenKind.Eof,
+            span = diag.range(source.len, source.len),
+        };
+        vec.push[Token](tokens, literal) or (_e) {
+            return false;
+        };
+        vec.push[Token](tokens, eof) or (_e) {
+            return false;
+        };
+        return true;
+    };
+    return true;
+}
+
+pub fun analyze_syntax_impl(path: &Slice[u8], source: &Slice[u8], t: Tables, index_defs: bool) -> IdeIndex<out> {
+    idx := ide_index.new()<out>;
+    _f0 := ide_index.add_file(&!idx, path, path, 0, source.len, false);
+    symbols := vec.new[HeaderSymbol]();
+    parse_file(source, t, &!idx, index_defs, none, &!symbols, false, none);
+    return idx;
+}
+
+pub fun extract_headers(src: &Slice[u8], syms: &!VecBuffer[HeaderSymbol], t: Tables, private: bool) -> FileHeaderData<
+    out
+> {
+    data := headers.empty_headers()<out>;
+    idx := ide_index.new();
+    parse_file(src, t, &!idx, false, &!data, syms, private, none);
+    return data;
+}
+
+pub fun recover(src: &Slice[u8], t: Tables, request: &!recovery.Request) -> FileHeaderData<out> {
+    data := headers.empty_headers()<out>;
+    symbols := vec.new[HeaderSymbol]();
+    idx := ide_index.new();
+    parse_file(src, t, &!idx, false, &!data, &!symbols, true, request);
+    return data;
+}
+
+// Both IDE modes share the same parser storage and recovery setup.
+// lint-allow: max-lines
+fun parse_file(
+    source: &Slice[u8],
+    t: Tables,
+    idx: &!IdeIndex,
+    index_defs: bool,
+    data: ?&!FileHeaderData,
+    symbols: &!VecBuffer[HeaderSymbol],
+    private_funs: bool,
+    request: ?&!recovery.Request
+) {
+    skip := data is Some && request is None;
+    size := if skip {
+        arenas.scaled(source.len, 6, 32 * 1024)
+    } else {
+        arenas.scaled(source.len, 24, 252 * 1024)
+    };
+    with arena scratch(size) {
+        pending := diag.new_pending();
+        syn_errs := vec.new[Diagnostic]()<scratch>;
+        tok_cap := if skip {
+            source.len / 16
+        } else {
+            source.len / 4
+        };
+        if tok_cap < 64 {
+            tok_cap = 64;
+        }
+        tokens := vec.with_cap[Token](tok_cap)<scratch> or (_err) {
+            return;
+        };
+        if skip {
+            header_lexer.lex_headers(source, &!tokens, t, &!pending) or (_err) {
+                return;
+            };
+        } else if !lex_for_index(source, &!tokens, t, &!pending, &!syn_errs, index_defs) {
+            ide_rec.record_diagnostics(idx, source, b"", &syn_errs);
+            return;
+        }
+        exprs := chunked.init[Expr](8)<scratch> or (_err) {
+            return;
+        };
+        arg_ids := vec.new[usize]()<scratch>;
+        field_inits := vec.new[FieldInit]()<scratch>;
+        params := vec.new[ParamDecl]()<scratch>;
+        stmts := chunked.init[Stmt](8)<scratch> or (_err) {
+            return;
+        };
+        match_arms := vec.new[MatchArm]()<scratch>;
+        funs := vec.new[FunDecl]()<scratch>;
+        flows := vec.new[FlowDecl]()<scratch>;
+        flow_rels := vec.new[FlowRelDecl]()<scratch>;
+        flow_indexes := vec.new[FlowIndexDecl]()<scratch>;
+        flow_rules := vec.new[FlowRuleDecl]()<scratch>;
+        flow_body := vec.new[FlowBodyItem]()<scratch>;
+        flow_cols := vec.new[Span]()<scratch>;
+        flow_args := vec.new[FlowArg]()<scratch>;
+        enum_variants := vec.new[EnumVariantDecl]()<scratch>;
+        enums := vec.new[EnumDecl]()<scratch>;
+        struct_fields := vec.new[FieldDecl]()<scratch>;
+        structs := vec.new[StructDecl]()<scratch>;
+        error_variants := vec.new[Span]()<scratch>;
+        asm_pieces := vec.new[AsmPiece]()<scratch>;
+        errors := vec.new[ErrorDecl]()<scratch>;
+        imports := vec.new[ImportDecl]()<scratch>;
+        aliases := vec.new[AliasDecl]()<scratch>;
+        fun_type_decls := vec.new[FunTypeDecl]()<scratch>;
+        type_refs := vec.new[TypeRef]()<scratch>;
+        decl_param_names := vec.new[Span]()<scratch>;
+        decl_param_targets := vec.new[Span]()<scratch>;
+        decl_param_const := vec.new[bool]()<scratch>;
+        tparam_bounds := vec.new[TypeParamBound]()<scratch>;
+        trait_assocs := vec.new[TraitAssocDecl]()<scratch>;
+        trait_funs := vec.new[TraitFunDecl]()<scratch>;
+        trait_decls := vec.new[TraitDecl]()<scratch>;
+        impl_assocs := vec.new[ImplAssocDecl]()<scratch>;
+        impl_funs := vec.new[FunDecl]()<scratch>;
+        impl_decls := vec.new[ImplDecl]()<scratch>;
+        type_aliases := vec.new[TypeAliasDecl]()<scratch>;
+        const_decls := vec.new[ConstDecl]()<scratch>;
+        traits := TraitAst {
+            tparam_bounds = &!tparam_bounds,
+            trait_assocs = &!trait_assocs,
+            trait_funs = &!trait_funs,
+            trait_decls = &!trait_decls,
+            impl_assocs = &!impl_assocs,
+            impl_funs = &!impl_funs,
+            impl_decls = &!impl_decls,
+            type_aliases = &!type_aliases,
+            const_decls = &!const_decls,
+        };
+        prog_ast := ast.empty_ast();
+        pending_fields := vec.new[FieldDecl]();
+        p := Parser {
+            pending_fields = &!pending_fields,
+            flow_origins = none,
+            module_id = 0,
+            source,
+            names = t.names,
+            tokens = &tokens,
+            pos = 0,
+            format_roles = none,
+            allow_struct_lit = true,
+            exprs = &!exprs,
+            expr_ranges = none,
+            arg_ids = &!arg_ids,
+            field_inits = &!field_inits,
+            params = &!params,
+            stmts = &!stmts,
+            match_arms = &!match_arms,
+            funs = &!funs,
+            flows = &!flows,
+            flow_rels = &!flow_rels,
+            flow_indexes = &!flow_indexes,
+            flow_rules = &!flow_rules,
+            flow_body = &!flow_body,
+            flow_cols = &!flow_cols,
+            flow_args = &!flow_args,
+            enum_variants = &!enum_variants,
+            enums = &!enums,
+            struct_fields = &!struct_fields,
+            structs = &!structs,
+            error_variants = &!error_variants,
+            asm_pieces = &!asm_pieces,
+            errors = &!errors,
+            imports = &!imports,
+            aliases = &!aliases,
+            fun_types = &!fun_type_decls,
+            type_refs = &!type_refs,
+            decl_param_names = &!decl_param_names,
+            decl_param_targets = &!decl_param_targets,
+            decl_param_const = &!decl_param_const,
+            traits,
+            prog = &!prog_ast,
+            pending = &!pending,
+            alloc_failed = false,
+            recover = true,
+            skip_bodies = false,
+            syntax_errors = &!syn_errs,
+            suppress_errors = skip,
+        };
+        parser.parse(&!p) or (_err) {
+            vec.push[Diagnostic](&!syn_errs, pending.diag) or (_e) {
+                return;
+            };
+            ide_rec.record_diagnostics(idx, source, b"", &syn_errs);
+            return;
+        };
+        if h := data {
+            declarations.collect_declarations(h, symbols, source, &p, t, private_funs);
+            if q := request {
+                if q.batch_count > 0 {
+                    for bi in 0..q.batch_count {
+                        q.batch_results[bi] = recovery.find(h, &p, q.batch_spans[bi].start, q.batch_spans[bi].end);
+                    }
+                } else {
+                    q.result = recovery.find(h, &p, q.start, q.end);
+                }
+            }
+            return;
+        }
+        if index_defs {
+            index_all_ast(idx, source, &!p);
+        }
+        ide_rec.record_diagnostics(idx, source, b"", &syn_errs);
+    }
+    return;
+}

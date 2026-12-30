@@ -1,0 +1,551 @@
+// lint-allow: max-file-lines
+// Pure-Tinfold IEEE 802.3 CRC-32 (polynomial 0xEDB88320) with arm64 NEON PMULL + `crc32x`
+// and linux-x64 PCLMULQDQ (CPUID-dispatched) acceleration.
+enable @internals
+
+import bytes "std/bytes"
+import env "std/env"
+import meta "std/meta"
+
+// Matches TF_CPU_PCLMUL in lib/runtime/tinfold-os.h.
+const CPU_PCLMUL: usize = 256;
+
+fun build_tables() -> &<static>Slice[u32] {
+    tbl := [u32; _] { 0; 4096 };
+    for i in 0..256 {
+        c: u32 = @cast(u32, i);
+        for _b in 0..8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xedb88320;
+            } else {
+                c = c >> 1;
+            }
+        }
+        tbl[i] = c;
+    }
+    for t in 1..16 {
+        base := t * 256;
+        prev_base := (t - 1) * 256;
+        for i in 0..256 {
+            prev := tbl[prev_base + i];
+            tbl[base + i] = (prev >> 8) ^ tbl[@cast(usize, prev & 0xff)];
+        }
+    }
+    return meta.publish_slice[u32](tbl[0..4096]);
+}
+
+const TABLES: &<static>Slice[u32] = build_tables();
+
+fun reflect33(x: u64) -> u64 {
+    ref33: u64 = 0;
+    for i in 0..33 {
+        if ((x >> @cast(u64, i)) & 1) != 0 {
+            ref33 = ref33 | (1 << @cast(u64, 32 - i));
+        }
+    }
+    return ref33;
+}
+
+// Comptime reflected polynomial fold constants: 33-bit reflection of (x^n mod P_IEEE).
+fun ref_mod_p(n: usize) -> u64 {
+    r: u64 = 1;
+    for _i in 0..n {
+        r = r << 1;
+        if (r & (1 << 32)) != 0 {
+            r = r ^ 0x104c11db7;
+        }
+    }
+    return reflect33(r);
+}
+
+// Comptime reflected Barrett quotient floor(x^64 / P_IEEE) for 64->32 reduction.
+fun barrett_u() -> u64 {
+    q: u64 = 0;
+    r: u64 = 1 << 32;
+    for i in 0..33 {
+        if (r & (1 << 32)) != 0 {
+            q = q | (1 << @cast(u64, 32 - i));
+            r = r ^ 0x104c11db7;
+        }
+        r = r << 1;
+    }
+    return reflect33(q);
+}
+
+// [k1024_lo, k1024_hi, k512_lo, k512_hi, k256_lo, k256_hi, k128_lo, k128_hi,
+//  u_ref, p_ref, k64, 0, k2048_lo, k2048_hi].
+// x86-64 uses [8..11] for Barrett reduction and reuses k128_hi (== ref_mod_p(96)).
+// ARM64 appends k2048 at [12..14] for the 16-stream (256 B/iter) path without shifting x64 offsets.
+fun build_fold_keys() -> &<static>Slice[u64] {
+    keys := [u64; 14] {
+        ref_mod_p(1024 + 32),
+        ref_mod_p(1024 - 32),
+        ref_mod_p(512 + 32),
+        ref_mod_p(512 - 32),
+        ref_mod_p(256 + 32),
+        ref_mod_p(256 - 32),
+        ref_mod_p(128 + 32),
+        ref_mod_p(128 - 32),
+        barrett_u(),
+        reflect33(0x104c11db7),
+        ref_mod_p(64),
+        0,
+        ref_mod_p(2048 + 32),
+        ref_mod_p(2048 - 32),
+    };
+    return meta.publish_slice[u64](keys[0..14]);
+}
+
+const FOLD_KEYS: &<static>Slice[u64] = build_fold_keys();
+
+// Incremental IEEE CRC-32 hasher. Copy it to keep a snapshot in between.
+pub type Hasher struct {
+    priv state: u32;
+}
+
+// Creates a new incremental CRC-32 hasher.
+pub fun new() -> Hasher {
+    return Hasher {
+        state = 0xffffffff,
+    };
+}
+
+@internal
+fun crc32_words(init: u64, data: &Slice[u8]) -> u64 {
+    asm macos-arm64 -> out {
+        mov out, init;
+        cmp data.len, 32;
+        b.lo tail8;
+        loop32:
+        ldp x9, x10, [data], 16;
+        ldp x11, x12, [data], 16;
+        crc32x out, out, x9;
+        crc32x out, out, x10;
+        crc32x out, out, x11;
+        crc32x out, out, x12;
+        sub data.len, data.len, 32;
+        cmp data.len, 32;
+        b.hs loop32;
+        tail8:
+        cmp data.len, 8;
+        b.lo done;
+        loop8:
+        ldr x9, [data], 8;
+        crc32x out, out, x9;
+        sub data.len, data.len, 8;
+        cmp data.len, 8;
+        b.hs loop8;
+        done:
+    }
+    crc := @cast(u32, init & 0xffffffff);
+    tbl := TABLES;
+    n := (data.len >> 3) << 3;
+    pos: usize = 0;
+    for pos + 16 <= n {
+        w0 := bytes.read_word_le(data, pos);
+        w1 := bytes.read_word_le(data, pos + 8);
+        lo0 := @cast(u32, w0 & 0xffffffff) ^ crc;
+        hi0 := @cast(u32, (w0 >> 32) & 0xffffffff);
+        lo1 := @cast(u32, w1 & 0xffffffff);
+        hi1 := @cast(u32, (w1 >> 32) & 0xffffffff);
+        a := (tbl[2816 + @cast(usize, hi0 & 0xff)] ^ tbl[2560 + @cast(usize, (hi0 >> 8) & 0xff)]) ^ (
+            tbl[2304 + @cast(usize, (hi0 >> 16) & 0xff)] ^ tbl[2048 + @cast(usize, (hi0 >> 24) & 0xff)]
+        );
+        b := (tbl[1792 + @cast(usize, lo1 & 0xff)] ^ tbl[1536 + @cast(usize, (lo1 >> 8) & 0xff)]) ^ (
+            tbl[1280 + @cast(usize, (lo1 >> 16) & 0xff)] ^ tbl[1024 + @cast(usize, (lo1 >> 24) & 0xff)]
+        );
+        c := (tbl[768 + @cast(usize, hi1 & 0xff)] ^ tbl[512 + @cast(usize, (hi1 >> 8) & 0xff)]) ^ (
+            tbl[256 + @cast(usize, (hi1 >> 16) & 0xff)] ^ tbl[@cast(usize, (hi1 >> 24) & 0xff)]
+        );
+        d := (tbl[3840 + @cast(usize, lo0 & 0xff)] ^ tbl[3584 + @cast(usize, (lo0 >> 8) & 0xff)]) ^ (
+            tbl[3328 + @cast(usize, (lo0 >> 16) & 0xff)] ^ tbl[3072 + @cast(usize, (lo0 >> 24) & 0xff)]
+        );
+        crc = ((a ^ b) ^ c) ^ d;
+        pos = pos + 16;
+    }
+    for pos + 8 <= n {
+        w := bytes.read_word_le(data, pos);
+        lo := @cast(u32, w & 0xffffffff) ^ crc;
+        hi := @cast(u32, (w >> 32) & 0xffffffff);
+        crc = tbl[1792 + @cast(usize, lo & 0xff)] ^ tbl[1536 + @cast(usize, (lo >> 8) & 0xff)] ^ tbl[
+            1280 + @cast(usize, (lo >> 16) & 0xff)
+        ] ^ tbl[1024 + @cast(usize, (lo >> 24) & 0xff)] ^ tbl[768 + @cast(usize, hi & 0xff)] ^ tbl[
+            512 + @cast(usize, (hi >> 8) & 0xff)
+        ] ^ tbl[256 + @cast(usize, (hi >> 16) & 0xff)] ^ tbl[@cast(usize, (hi >> 24) & 0xff)];
+        pos = pos + 8;
+    }
+    return @cast(u64, crc);
+}
+
+// 8-stream (128 B/iter) x86-64 SSE2/PCLMULQDQ fold + Barrett reduction for
+// `data.len >= 128` (multiple of 128). Caller verifies `CPU_PCLMUL` first.
+@internal
+fun crc32_pclmul8(init: u64, data: &Slice[u8], keys: &Slice[u64]) -> u64 { // lint-allow: max-lines
+    asm linux-x64 -> out {
+        movdqu xmm8, [keys];
+        movq xmm9, init;
+        movdqu xmm0, [data];
+        movdqu xmm1, [data + 16];
+        movdqu xmm2, [data + 32];
+        movdqu xmm3, [data + 48];
+        movdqu xmm4, [data + 64];
+        movdqu xmm5, [data + 80];
+        movdqu xmm6, [data + 96];
+        movdqu xmm7, [data + 112];
+        add data, 128;
+        pxor xmm0, xmm9;
+        sub data.len, 128;
+        cmp data.len, 128;
+        jb halve4;
+        loop128:
+        movdqu xmm9, [data];
+        movdqu xmm10, [data + 16];
+        movdqa xmm11, xmm0;
+        movdqa xmm12, xmm1;
+        pclmulqdq xmm0, xmm8, 0x00;
+        pclmulqdq xmm11, xmm8, 0x11;
+        pclmulqdq xmm1, xmm8, 0x00;
+        pclmulqdq xmm12, xmm8, 0x11;
+        pxor xmm9, xmm11;
+        pxor xmm0, xmm9;
+        pxor xmm10, xmm12;
+        pxor xmm1, xmm10;
+        movdqu xmm9, [data + 32];
+        movdqu xmm10, [data + 48];
+        movdqa xmm11, xmm2;
+        movdqa xmm12, xmm3;
+        pclmulqdq xmm2, xmm8, 0x00;
+        pclmulqdq xmm11, xmm8, 0x11;
+        pclmulqdq xmm3, xmm8, 0x00;
+        pclmulqdq xmm12, xmm8, 0x11;
+        pxor xmm9, xmm11;
+        pxor xmm2, xmm9;
+        pxor xmm10, xmm12;
+        pxor xmm3, xmm10;
+        movdqu xmm9, [data + 64];
+        movdqu xmm10, [data + 80];
+        movdqa xmm11, xmm4;
+        movdqa xmm12, xmm5;
+        pclmulqdq xmm4, xmm8, 0x00;
+        pclmulqdq xmm11, xmm8, 0x11;
+        pclmulqdq xmm5, xmm8, 0x00;
+        pclmulqdq xmm12, xmm8, 0x11;
+        pxor xmm9, xmm11;
+        pxor xmm4, xmm9;
+        pxor xmm10, xmm12;
+        pxor xmm5, xmm10;
+        movdqu xmm9, [data + 96];
+        movdqu xmm10, [data + 112];
+        add data, 128;
+        movdqa xmm11, xmm6;
+        movdqa xmm12, xmm7;
+        pclmulqdq xmm6, xmm8, 0x00;
+        pclmulqdq xmm11, xmm8, 0x11;
+        pclmulqdq xmm7, xmm8, 0x00;
+        pclmulqdq xmm12, xmm8, 0x11;
+        pxor xmm9, xmm11;
+        pxor xmm6, xmm9;
+        pxor xmm10, xmm12;
+        pxor xmm7, xmm10;
+        sub data.len, 128;
+        cmp data.len, 128;
+        jae loop128;
+        halve4:
+        movdqu xmm9, [keys + 16];
+        movdqu xmm10, [keys + 32];
+        movdqu xmm11, [keys + 48];
+        movdqa xmm12, xmm0;
+        pclmulqdq xmm0, xmm9, 0x00;
+        pclmulqdq xmm12, xmm9, 0x11;
+        pxor xmm0, xmm4;
+        pxor xmm0, xmm12;
+        movdqa xmm12, xmm1;
+        pclmulqdq xmm1, xmm9, 0x00;
+        pclmulqdq xmm12, xmm9, 0x11;
+        pxor xmm1, xmm5;
+        pxor xmm1, xmm12;
+        movdqa xmm12, xmm2;
+        pclmulqdq xmm2, xmm9, 0x00;
+        pclmulqdq xmm12, xmm9, 0x11;
+        pxor xmm2, xmm6;
+        pxor xmm2, xmm12;
+        movdqa xmm12, xmm3;
+        pclmulqdq xmm3, xmm9, 0x00;
+        pclmulqdq xmm12, xmm9, 0x11;
+        pxor xmm3, xmm7;
+        pxor xmm3, xmm12;
+        movdqa xmm12, xmm0;
+        pclmulqdq xmm0, xmm10, 0x00;
+        pclmulqdq xmm12, xmm10, 0x11;
+        pxor xmm0, xmm2;
+        pxor xmm0, xmm12;
+        movdqa xmm12, xmm1;
+        pclmulqdq xmm1, xmm10, 0x00;
+        pclmulqdq xmm12, xmm10, 0x11;
+        pxor xmm1, xmm3;
+        pxor xmm1, xmm12;
+        movdqa xmm12, xmm0;
+        pclmulqdq xmm0, xmm11, 0x00;
+        pclmulqdq xmm12, xmm11, 0x11;
+        pxor xmm0, xmm1;
+        pxor xmm0, xmm12;
+        movdqu xmm12, [keys + 64];
+        movdqu xmm13, [keys + 80];
+        mov r8, 0xffffffff;
+        movq xmm14, r8;
+        movdqa xmm1, xmm0;
+        psrldq xmm1, 8;
+        pclmulqdq xmm0, xmm11, 0x10;
+        pxor xmm0, xmm1;
+        movdqa xmm1, xmm0;
+        psrldq xmm1, 4;
+        pand xmm0, xmm14;
+        pclmulqdq xmm0, xmm13, 0x00;
+        pxor xmm0, xmm1;
+        movdqa xmm1, xmm0;
+        pand xmm0, xmm14;
+        pclmulqdq xmm0, xmm12, 0x00;
+        pand xmm0, xmm14;
+        pclmulqdq xmm0, xmm12, 0x10;
+        pxor xmm0, xmm1;
+        psrldq xmm0, 4;
+        pand xmm0, xmm14;
+        movq out, xmm0;
+    }
+    return crc32_words(init, data) | (@cast(u64, keys.len) & 0);
+}
+
+// Returns 1 on native `linux-x64` codegen and 0 in comptime/interpreter/other targets,
+// keeping `env.cpu_features()` (a runtime syscall) out of compile-time CRC-32 evaluation.
+@internal
+fun is_native_x64() -> u64 {
+    asm linux-x64 -> out {
+        mov out, 1;
+    }
+    return 0;
+}
+
+fun crc32_x64_fold8(init: u64, data: &Slice[u8], keys: &Slice[u64]) -> u64 {
+    if is_native_x64() != 0 && (env.cpu_features() & CPU_PCLMUL) != 0 {
+        return crc32_pclmul8(init, data, keys);
+    }
+    return crc32_words(init, data) | (@cast(u64, keys.len) & 0);
+}
+
+// 16-stream (256 B/iter) above threshold, 8-stream (128 B/iter) below for `data.len >= 128` (multiple of 128).
+// arm64 uses caller-saved `v0..v7, v16..v31` only (zero callee-save vector spills).
+@internal
+fun crc32_fold8(init: u64, data: &Slice[u8], keys: &Slice[u64]) -> u64 { // lint-allow: max-lines
+    asm macos-arm64 -> out {
+        ldp q25, q26, [keys];
+        ldp q27, q28, [keys, 32];
+        fmov d29, init;
+        ldp q0, q1, [data];
+        ldp q2, q3, [data, 32];
+        ldp q4, q5, [data, 64];
+        ldp q6, q7, [data, 96];
+        eor v0.16b, v0.16b, v29.16b;
+        cmp data.len, 1024;
+        b.lo start8;
+        ldr q24, [keys, 96];
+        ldp q16, q17, [data, 128];
+        ldp q18, q19, [data, 160];
+        ldp q20, q21, [data, 192];
+        ldp q22, q23, [data, 224];
+        add data, data, 256;
+        sub data.len, data.len, 256;
+        cmp data.len, 256;
+        b.lo fold16_to_8;
+        loop256:
+        ldp q25, q26, [data];
+        ldp q27, q28, [data, 32];
+        pmull v29.1q, v0.1d, v24.1d;
+        pmull2 v30.1q, v0.2d, v24.2d;
+        pmull v31.1q, v1.1d, v24.1d;
+        eor3 v0.16b, v25.16b, v29.16b, v30.16b;
+        pmull2 v29.1q, v1.2d, v24.2d;
+        pmull v30.1q, v2.1d, v24.1d;
+        eor3 v1.16b, v26.16b, v31.16b, v29.16b;
+        pmull2 v31.1q, v2.2d, v24.2d;
+        pmull v29.1q, v3.1d, v24.1d;
+        eor3 v2.16b, v27.16b, v30.16b, v31.16b;
+        pmull2 v30.1q, v3.2d, v24.2d;
+        eor3 v3.16b, v28.16b, v29.16b, v30.16b;
+        ldp q25, q26, [data, 64];
+        ldp q27, q28, [data, 96];
+        pmull v29.1q, v4.1d, v24.1d;
+        pmull2 v30.1q, v4.2d, v24.2d;
+        pmull v31.1q, v5.1d, v24.1d;
+        eor3 v4.16b, v25.16b, v29.16b, v30.16b;
+        pmull2 v29.1q, v5.2d, v24.2d;
+        pmull v30.1q, v6.1d, v24.1d;
+        eor3 v5.16b, v26.16b, v31.16b, v29.16b;
+        pmull2 v31.1q, v6.2d, v24.2d;
+        pmull v29.1q, v7.1d, v24.1d;
+        eor3 v6.16b, v27.16b, v30.16b, v31.16b;
+        pmull2 v30.1q, v7.2d, v24.2d;
+        eor3 v7.16b, v28.16b, v29.16b, v30.16b;
+        ldp q25, q26, [data, 128];
+        ldp q27, q28, [data, 160];
+        pmull v29.1q, v16.1d, v24.1d;
+        pmull2 v30.1q, v16.2d, v24.2d;
+        pmull v31.1q, v17.1d, v24.1d;
+        eor3 v16.16b, v25.16b, v29.16b, v30.16b;
+        pmull2 v29.1q, v17.2d, v24.2d;
+        pmull v30.1q, v18.1d, v24.1d;
+        eor3 v17.16b, v26.16b, v31.16b, v29.16b;
+        pmull2 v31.1q, v18.2d, v24.2d;
+        pmull v29.1q, v19.1d, v24.1d;
+        eor3 v18.16b, v27.16b, v30.16b, v31.16b;
+        pmull2 v30.1q, v19.2d, v24.2d;
+        eor3 v19.16b, v28.16b, v29.16b, v30.16b;
+        ldp q25, q26, [data, 192];
+        ldp q27, q28, [data, 224];
+        add data, data, 256;
+        pmull v29.1q, v20.1d, v24.1d;
+        pmull2 v30.1q, v20.2d, v24.2d;
+        pmull v31.1q, v21.1d, v24.1d;
+        eor3 v20.16b, v25.16b, v29.16b, v30.16b;
+        pmull2 v29.1q, v21.2d, v24.2d;
+        pmull v30.1q, v22.1d, v24.1d;
+        eor3 v21.16b, v26.16b, v31.16b, v29.16b;
+        pmull2 v31.1q, v22.2d, v24.2d;
+        pmull v29.1q, v23.1d, v24.1d;
+        eor3 v22.16b, v27.16b, v30.16b, v31.16b;
+        pmull2 v30.1q, v23.2d, v24.2d;
+        eor3 v23.16b, v28.16b, v29.16b, v30.16b;
+        sub data.len, data.len, 256;
+        cmp data.len, 256;
+        b.hs loop256;
+        fold16_to_8:
+        ldp q25, q26, [keys];
+        ldp q27, q28, [keys, 32];
+        pmull v29.1q, v0.1d, v25.1d;
+        pmull2 v30.1q, v0.2d, v25.2d;
+        pmull v31.1q, v1.1d, v25.1d;
+        eor3 v0.16b, v16.16b, v29.16b, v30.16b;
+        pmull2 v29.1q, v1.2d, v25.2d;
+        pmull v30.1q, v2.1d, v25.1d;
+        eor3 v1.16b, v17.16b, v31.16b, v29.16b;
+        pmull2 v31.1q, v2.2d, v25.2d;
+        pmull v29.1q, v3.1d, v25.1d;
+        eor3 v2.16b, v18.16b, v30.16b, v31.16b;
+        pmull2 v30.1q, v3.2d, v25.2d;
+        eor3 v3.16b, v19.16b, v29.16b, v30.16b;
+        pmull v29.1q, v4.1d, v25.1d;
+        pmull2 v30.1q, v4.2d, v25.2d;
+        pmull v31.1q, v5.1d, v25.1d;
+        eor3 v4.16b, v20.16b, v29.16b, v30.16b;
+        pmull2 v29.1q, v5.2d, v25.2d;
+        pmull v30.1q, v6.1d, v25.1d;
+        eor3 v5.16b, v21.16b, v31.16b, v29.16b;
+        pmull2 v31.1q, v6.2d, v25.2d;
+        pmull v29.1q, v7.1d, v25.1d;
+        eor3 v6.16b, v22.16b, v30.16b, v31.16b;
+        pmull2 v30.1q, v7.2d, v25.2d;
+        eor3 v7.16b, v23.16b, v29.16b, v30.16b;
+        b check128;
+        start8:
+        add data, data, 128;
+        sub data.len, data.len, 128;
+        check128:
+        cmp data.len, 128;
+        b.lo halve4;
+        loop128:
+        ldp q16, q17, [data];
+        ldp q18, q19, [data, 32];
+        pmull v20.1q, v0.1d, v25.1d;
+        pmull2 v21.1q, v0.2d, v25.2d;
+        pmull v22.1q, v1.1d, v25.1d;
+        pmull2 v23.1q, v1.2d, v25.2d;
+        eor3 v0.16b, v16.16b, v20.16b, v21.16b;
+        eor3 v1.16b, v17.16b, v22.16b, v23.16b;
+        pmull v20.1q, v2.1d, v25.1d;
+        pmull2 v21.1q, v2.2d, v25.2d;
+        pmull v22.1q, v3.1d, v25.1d;
+        pmull2 v23.1q, v3.2d, v25.2d;
+        eor3 v2.16b, v18.16b, v20.16b, v21.16b;
+        eor3 v3.16b, v19.16b, v22.16b, v23.16b;
+        ldp q16, q17, [data, 64];
+        ldp q18, q19, [data, 96];
+        add data, data, 128;
+        pmull v20.1q, v4.1d, v25.1d;
+        pmull2 v21.1q, v4.2d, v25.2d;
+        pmull v22.1q, v5.1d, v25.1d;
+        pmull2 v23.1q, v5.2d, v25.2d;
+        eor3 v4.16b, v16.16b, v20.16b, v21.16b;
+        eor3 v5.16b, v17.16b, v22.16b, v23.16b;
+        pmull v20.1q, v6.1d, v25.1d;
+        pmull2 v21.1q, v6.2d, v25.2d;
+        pmull v22.1q, v7.1d, v25.1d;
+        pmull2 v23.1q, v7.2d, v25.2d;
+        eor3 v6.16b, v18.16b, v20.16b, v21.16b;
+        eor3 v7.16b, v19.16b, v22.16b, v23.16b;
+        sub data.len, data.len, 128;
+        cmp data.len, 128;
+        b.hs loop128;
+        halve4:
+        pmull v16.1q, v0.1d, v26.1d;
+        pmull2 v17.1q, v0.2d, v26.2d;
+        pmull v18.1q, v1.1d, v26.1d;
+        pmull2 v19.1q, v1.2d, v26.2d;
+        eor3 v0.16b, v4.16b, v16.16b, v17.16b;
+        eor3 v1.16b, v5.16b, v18.16b, v19.16b;
+        pmull v16.1q, v2.1d, v26.1d;
+        pmull2 v17.1q, v2.2d, v26.2d;
+        pmull v18.1q, v3.1d, v26.1d;
+        pmull2 v19.1q, v3.2d, v26.2d;
+        eor3 v2.16b, v6.16b, v16.16b, v17.16b;
+        eor3 v3.16b, v7.16b, v18.16b, v19.16b;
+        pmull v16.1q, v0.1d, v27.1d;
+        pmull2 v17.1q, v0.2d, v27.2d;
+        pmull v18.1q, v1.1d, v27.1d;
+        pmull2 v19.1q, v1.2d, v27.2d;
+        eor3 v0.16b, v2.16b, v16.16b, v17.16b;
+        eor3 v1.16b, v3.16b, v18.16b, v19.16b;
+        pmull v16.1q, v0.1d, v28.1d;
+        pmull2 v17.1q, v0.2d, v28.2d;
+        eor3 v0.16b, v1.16b, v16.16b, v17.16b;
+        fmov x9, d0;
+        ext v0.16b, v0.16b, v0.16b, 8;
+        fmov x10, d0;
+        mov out, 0;
+        crc32x out, out, x9;
+        crc32x out, out, x10;
+    }
+    return crc32_x64_fold8(init, data, keys);
+}
+
+// Feeds `data` into the hasher.
+pub fun update(h: &!Hasher, data: &Slice[u8]) {
+    crc := h.state;
+    n := data.len;
+    pos: usize = 0;
+    bulk := (n >> 7) << 7;
+    if bulk >= 128 {
+        crc = @cast(u32, crc32_fold8(@cast(u64, crc), data[0..bulk], FOLD_KEYS) & 0xffffffff);
+        pos = bulk;
+    }
+    if n - pos >= 8 {
+        crc = @cast(u32, crc32_words(@cast(u64, crc), data[pos..n]) & 0xffffffff);
+        pos = pos + (((n - pos) >> 3) << 3);
+    }
+    tbl := TABLES;
+    for pos < n {
+        crc = tbl[@cast(usize, (crc ^ @cast(u32, data[pos])) & 0xff)] ^ (crc >> 8);
+        pos = pos + 1;
+    }
+    h.state = crc;
+}
+
+// Finalizes a copy of the hasher and returns the IEEE CRC-32 checksum.
+pub fun finish(h: Hasher) -> u32 {
+    return h.state ^ 0xffffffff;
+}
+
+// Computes the IEEE CRC-32 checksum of `data` in one call.
+pub fun hash(data: &Slice[u8]) -> u32 {
+    h := new();
+    update(&!h, data);
+    return finish(h);
+}

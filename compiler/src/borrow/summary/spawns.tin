@@ -1,0 +1,233 @@
+// CFG-sensitive concurrent scoped-thread parameter tracking.
+// Detects (a) a formal parameter shared concurrently with itself across
+// overlapping scoped threads (`spawn_shared_args`) and (b) parameters spawned
+// concurrently alongside another live scoped thread (`spawn_concurrent_args`),
+// so call sites can reject aliased `&!`-capturing closure holders (E0422).
+import facts "borrow/facts"
+import mir "mir"
+import send "borrow/summary/send"
+import specialize "mir/specialize"
+import vec "std/vec"
+
+// Bit 63 marks that at least one scoped handle is live on entry to a PC.
+fun any_handle_bit() -> usize {
+    one: usize = 1;
+    return one << 63;
+}
+
+fun param_bits_mask() -> usize {
+    return any_handle_bit() - 1;
+}
+
+fun call_takes_scoped_handle(program: &!BorrowProgram, mf: &!MirFun, inst: MirInst) -> bool {
+    if inst.args_len == 0 {
+        return false;
+    }
+    ap := program.call_args[inst.args_start];
+    if ap.width == 0 {
+        return false;
+    }
+    s := facts.slot_at(program.slots, mf.slots_start, mf.slots_len, ap.offset);
+    return s < mf.slots_len && mir.unpack_slot(program.slots[mf.slots_start + s]).is_scoped_handle;
+}
+
+fun call_returns_scoped_handle(program: &!BorrowProgram, mf: &!MirFun, inst: MirInst) -> bool {
+    if inst.dst_width == 0 {
+        return false;
+    }
+    s := facts.slot_at(program.slots, mf.slots_start, mf.slots_len, inst.dst_off);
+    return s < mf.slots_len && mir.unpack_slot(program.slots[mf.slots_start + s]).is_scoped_handle;
+}
+
+fun indirect_arg_mask(program: &!BorrowProgram, caller: MirFun, masks: &!Slice[usize], inst: MirInst) -> usize {
+    if inst.args_len <= 2 {
+        return 0;
+    }
+    mask: usize = 0;
+    // A clone made for a storage proof has no entry. Its original's counts for it.
+    for i in 0..masks.len {
+        mf := program.funs[i];
+        m := masks[i];
+        if !mf.addr_taken || m == 0 {
+            continue;
+        }
+        if !specialize.sig_matches(mf, program.params, program.slots, caller, inst, program.call_args) {
+            continue;
+        }
+        if mf.has_env {
+            mask = mask | m;
+        } else {
+            mask = mask | (m << 1);
+        }
+    }
+    return mask;
+}
+
+fun collect_masked_call_params(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    mask: usize,
+    first: usize,
+    limit: usize
+) -> usize {
+    pmask: usize = 0;
+    for i in first..limit {
+        if i >= 63 || ((mask >> i) & 1) == 0 {
+            continue;
+        }
+        ap := program.call_args[inst.args_start + i];
+        if ap.width == 0 {
+            continue;
+        }
+        slot := facts.slot_at(program.slots, mf.slots_start, mf.slots_len, ap.offset);
+        pmask = pmask | send.collect_slot_params(program.params, mf, program.insts, regions.table, slot, ap.offset);
+    }
+    return pmask & param_bits_mask();
+}
+
+fun apply_spawn_effect(sums: &!Summaries, fi: usize, cur: usize, pmask: usize, add_handle: bool, changed: &!Changed) -> usize {
+    cur_params := cur & param_bits_mask();
+    if (cur_params & pmask) != 0 {
+        send.record_shared_spawn_mask(sums, fi, cur_params & pmask, changed);
+    }
+    if (cur & any_handle_bit()) != 0 {
+        send.record_concurrent_spawn_mask(sums, fi, cur_params | pmask, changed);
+    }
+    if add_handle {
+        return cur | pmask | any_handle_bit();
+    }
+    return cur;
+}
+
+fun apply_join_handle(program: &!BorrowProgram, mf: &!MirFun, regions: &!FnRegions, cur: usize, handle_off: usize) -> usize {
+    hslot := facts.slot_at(program.slots, mf.slots_start, mf.slots_len, handle_off);
+    jmask := send.collect_slot_params(program.params, mf, program.insts, regions.table, hslot, handle_off) & param_bits_mask();
+    if cur == (jmask | any_handle_bit()) {
+        return 0;
+    }
+    return cur;
+}
+
+fun step_spawn_state(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    cur: usize,
+    changed: &!Changed
+) -> usize {
+    match inst.op {
+        CallIndirect -> {
+            if inst.args_len > 2 {
+                sh := indirect_arg_mask(program, program.funs[fi], sums.spawn_shared_args, inst);
+                if sh != 0 {
+                    pmask := collect_masked_call_params(program, mf, regions, inst, sh, 1, inst.args_len - 1);
+                    send.record_shared_spawn_mask(sums, fi, pmask, changed);
+                }
+                cc := indirect_arg_mask(program, program.funs[fi], sums.spawn_concurrent_args, inst);
+                if cc != 0 {
+                    cmask := collect_masked_call_params(program, mf, regions, inst, cc, 1, inst.args_len - 1);
+                    send.record_concurrent_spawn_mask(sums, fi, cmask, changed);
+                }
+            }
+            return cur;
+        }
+        ThreadSpawnIn -> {
+            arg_slot := facts.slot_at(program.slots, mf.slots_start, mf.slots_len, inst.lhs_off);
+            raw := send.collect_slot_params(program.params, mf, program.insts, regions.table, arg_slot, inst.lhs_off);
+            pmask := raw & param_bits_mask();
+            return apply_spawn_effect(sums, fi, cur, pmask, true, changed);
+        }
+        Call -> {
+            if inst.callee < program.funs.len {
+                amask := sums.spawn_in_args[inst.callee];
+                if amask != 0 {
+                    pmask := collect_masked_call_params(program, mf, regions, inst, amask, 0, inst.args_len);
+                    return apply_spawn_effect(
+                        sums,
+                        fi,
+                        cur,
+                        pmask,
+                        call_returns_scoped_handle(program, mf, inst),
+                        changed
+                    );
+                }
+                if call_takes_scoped_handle(program, mf, inst) {
+                    return apply_join_handle(program, mf, regions, cur, program.call_args[inst.args_start].offset);
+                }
+            }
+            return cur;
+        }
+        ThreadJoinScoped -> {
+            return apply_join_handle(program, mf, regions, cur, inst.lhs_off);
+        }
+        ThreadJoinAll -> {
+            return 0;
+        }
+        _ -> {
+            return cur;
+        }
+    }
+}
+
+fun merge_into(live: &!Slice[usize], target: usize, val: usize) -> bool {
+    if target >= live.len {
+        return false;
+    }
+    next := live[target] | val;
+    if next != live[target] {
+        live[target] = next;
+        return true;
+    }
+    return false;
+}
+
+fun propagate_edge(live: &!Slice[usize], pc: usize, inst: MirInst, out: usize) -> bool {
+    if inst.op is Return | Panic {
+        return false;
+    }
+    if inst.op == MirOp.Jump {
+        return merge_into(live, inst.imm, out);
+    }
+    moved := merge_into(live, pc + 1, out);
+    if inst.op == MirOp.BranchFalse && merge_into(live, inst.imm, out) {
+        moved = true;
+    }
+    return moved;
+}
+
+pub fun track_shared_spawns(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    changed: &!Changed
+) {
+    found := sums.loans;
+    if !found.has_scoped_spawns || mf.insts_len == 0 {
+        return;
+    }
+    with arena scratch {
+        live := vec.alloc[usize](mf.insts_len) or (_e) {
+            return;
+        };
+        for _iter in 0..(mf.insts_len + 4) {
+            grew := false;
+            for pc in 0..mf.insts_len {
+                inst := mir.unpack(program.insts[mf.insts_start + pc]);
+                out := step_spawn_state(program, mf, regions, fi, sums, inst, live[pc], changed);
+                if propagate_edge(&!live, pc, inst, out) {
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+}

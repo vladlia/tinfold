@@ -1,0 +1,496 @@
+// A relation's work tree starts each epoch equal to its committed tree.
+// The symmetric difference is both the prospective delta and an undo log.
+// Transaction preparation can fail. Only publish changes committed state.
+import bits "std/bitset"
+import sparse "data/flow/closure_sparse"
+import closure "data/flow/closure_bits"
+import tree "data/flow/tree"
+import sorted "data/flow/sorted"
+import vec "std/vec"
+
+pub type DeltaKind enum[u8] {
+    Add = 1;
+    Remove = 2;
+}
+
+pub type DeltaEntry[R: Copy] struct {
+    kind: DeltaKind;
+    row: R;
+}
+
+type Weight[R: Copy] struct {
+    row: R;
+    value: i64;
+}
+
+pub type State[R: Copy]<s> struct {
+    priv scratch: sparse.Scratch;
+    priv dimension: usize;
+    priv replaced: bool;
+    priv difference: tree.Tree[R]<s>;
+    priv next: VecBuffer[DeltaEntry[R]]<s>;
+    priv support: tree.Tree[Weight[R]]<s>;
+    priv adjustments: tree.Tree[Weight[R]]<s>;
+    priv marked: tree.Tree[R]<s>;
+    priv frontier: VecBuffer[R]<s>;
+}
+
+pub fun new[R: Copy]() -> State[R]<out> {
+    return State[R] {
+        scratch = sparse.Scratch {
+            data = vec.new[usize]()<out>,
+        },
+        dimension = 0,
+        replaced = false,
+        difference = tree.new[R]()<out>,
+        next = vec.new[DeltaEntry[R]]()<out>,
+        support = tree.new[Weight[R]]()<out>,
+        adjustments = tree.new[Weight[R]]()<out>,
+        marked = tree.new[R]()<out>,
+        frontier = vec.new[R]()<out>,
+    };
+}
+
+pub fun width[R: Copy](s: &State[R]) -> usize {
+    return bits.words_for(s.dimension);
+}
+
+pub fun dimension[R: Copy](s: &State[R]) -> usize {
+    return s.dimension;
+}
+
+pub fun matrix[R: Copy](s: &State[R]) -> &Slice[usize] {
+    return &s.scratch.data;
+}
+
+pub fun changes[R: Copy](s: &State[R]) -> &Slice[DeltaEntry[R]] {
+    return &s.next;
+}
+
+// An effective change toggles the difference bit. Reserve both trees
+// first, so insertion into either tree cannot strand a partial update.
+pub fun set[R: Copy]<s, a>(
+    s: &!State[R]<s>, old: &tree.Tree[R], work: &!tree.Tree[R]<a>, row: R, add: bool,
+) -> bool ! AllocErr {
+    // With no committed rows, work itself is the exact change set.
+    if tree.len(old) == 0 {
+        if add {
+            return tree.insert(work, row);
+        }
+        return tree.remove(work, row);
+    }
+    if tree.contains(work, row) == add {
+        return false;
+    }
+    differs := tree.contains(old, row) != add;
+    if differs {
+        tree.reserve(&!s.difference, 1)?;
+    }
+    if add {
+        _added := tree.insert(work, row)?;
+    } else {
+        _removed := tree.remove(work, row);
+    }
+    if differs {
+        _marked := tree.insert(&!s.difference, row)!;
+    } else {
+        _cancelled := tree.remove(&!s.difference, row);
+    }
+    return true;
+}
+
+pub fun clear[R: Copy]<s, a>(
+    s: &!State[R]<s>,
+    stable: &tree.Tree[R],
+    work: &!tree.Tree[R]<a>,
+) -> void ! AllocErr {
+    tree.reserve_total(&!s.difference, tree.len(stable))?;
+    tree.clear(&!s.difference);
+    tree.clear(work);
+    it := tree.cursor(stable, 0);
+    for true {
+        row := tree.next(&!it) or {
+            break;
+        };
+        _added := tree.insert(&!s.difference, row)!;
+    }
+}
+
+// Multiplicities belong to projected rows, not individual rule heads.
+// Accumulate the signed batch before applying the distinct threshold.
+fun weight[R: Copy](t: &tree.Tree[Weight[R]], key: Weight[R]) -> i64 {
+    if w := tree.find_by(t, key, |a, b| sorted.cmp(a.row, b.row)) {
+        return w.value;
+    }
+    return 0;
+}
+
+fun store[R: Copy](t: &!tree.Tree[Weight[R]], key: Weight[R]) -> void ! AllocErr {
+    if key.value == 0 {
+        _removed := tree.remove_by(t, key, |a, b| sorted.cmp(a.row, b.row));
+    } else if !tree.replace_by(t, key, |a, b| sorted.cmp(a.row, b.row)) {
+        _inserted := tree.insert_by(t, key, |a, b| sorted.cmp(a.row, b.row))?;
+    }
+}
+
+pub fun adjust[R: Copy]<s>(s: &!State[R]<s>, row: R, change: i64) -> void ! AllocErr {
+    key := Weight[R] {
+        row,
+        value = change,
+    };
+    key.value = weight[R](&s.adjustments, key) + change;
+    store[R](&!s.adjustments, key)?;
+}
+
+fun distinct[R: Copy](s: &!State[R], stable: &tree.Tree[R], work: &!tree.Tree[R]) -> void ! AllocErr {
+    for i in 0..tree.len(&s.adjustments) {
+        key := tree.get(&s.adjustments, i);
+        before := weight[R](&s.support, key);
+        after := before + key.value;
+        if after < 0 {
+            @panic("negative flow support");
+        }
+        if (before == 0) != (after == 0) {
+            _changed := set(s, stable, work, key.row, after != 0)?;
+        }
+    }
+}
+
+// A full replacement retains the committed tree as its undo image.
+// Both streams are in primary order, so merge them to emit net changes.
+pub fun transitive[R: Copy, E: Copy]<a, b>(
+    s: &!State[R]<a>,
+    stable: &tree.Tree[R],
+    work: &!tree.Tree[R]<b>,
+    edges: &tree.Tree[E],
+    edits: usize,
+    src: &fun(E) -> usize,
+    dst: &fun(E) -> usize,
+    make: &fun(usize, usize) -> R
+) -> bool ! AllocErr {
+    if tree.len(edges) == 0 {
+        tree.prepare_copy(work, stable)?;
+        tree.clear(work);
+        s.replaced = true;
+        return true;
+    }
+    size := closure.compute(&!s.scratch.data, edges, src, dst)?;
+    if size == 0 {
+        paths := tree.len(stable);
+        if sparse.eligible(tree.len(edges), edits, paths) && !sparse.has_join(edges, src, dst) {
+            if paths != 0 {
+                return false;
+            }
+            sparse.load_edges(work, edges, src, dst, make)?;
+            return true;
+        }
+        size = sparse.compute(&!s.scratch, edges, edits, paths, src, dst)?;
+    }
+    if size == 0 {
+        return false;
+    }
+    tree.prepare_copy(work, stable)?;
+    closure.build(&!s.scratch.data, size, work, make)?;
+    s.dimension = size;
+    s.replaced = true;
+    return true;
+}
+
+fun push_delta[R: Copy](delta: &!VecBuffer[DeltaEntry[R]], kind: DeltaKind, row: R) -> void ! AllocErr {
+    return vec.push(delta, DeltaEntry[R] { kind, row });
+}
+
+fun diff[R: Copy](delta: &!VecBuffer[DeltaEntry[R]], stable: &tree.Tree[R], work: &tree.Tree[R]) -> usize ! AllocErr {
+    old := tree.cursor(stable, 0);
+    new_rows := tree.cursor(work, 0);
+    a := tree.next(&!old);
+    b := tree.next(&!new_rows);
+    adds: usize = 0;
+    vec.clear(delta);
+    if tree.len(stable) == 0 {
+        vec.ensure_cap(delta, tree.len(work))?;
+    } else if tree.len(work) == 0 {
+        vec.ensure_cap(delta, tree.len(stable))?;
+    }
+    for true {
+        if x := a {
+            if y := b {
+                order := sorted.cmp(x, y);
+                if order == 0 {
+                    a = tree.next(&!old);
+                    b = tree.next(&!new_rows);
+                    continue;
+                }
+                if order > 0 {
+                    push_delta(delta, DeltaKind.Add, y)?;
+                    adds = adds + 1;
+                    b = tree.next(&!new_rows);
+                    continue;
+                }
+            }
+            push_delta(delta, DeltaKind.Remove, x)?;
+            a = tree.next(&!old);
+        } else if y := b {
+            push_delta(delta, DeltaKind.Add, y)?;
+            adds = adds + 1;
+            b = tree.next(&!new_rows);
+        } else {
+            break;
+        }
+    }
+    return adds;
+}
+
+fun emit_changes[R: Copy](s: &!State[R], old: usize, work: &tree.Tree[R], count: usize) -> usize {
+    // The cardinality change identifies batches with only one sign.
+    pending := tree.len(work);
+    only_add := pending >= old && pending - old == count;
+    only_remove := old >= pending && old - pending == count;
+    adds: usize = 0;
+    it := tree.cursor(&s.difference, 0);
+    if old == 0 {
+        it = tree.cursor(work, 0);
+    }
+    for true {
+        row := tree.next(&!it) or {
+            break;
+        };
+        kind := DeltaKind.Remove;
+        if only_add || !only_remove && tree.contains(work, row) {
+            kind = DeltaKind.Add;
+            adds = adds + 1;
+        }
+        vec.push(
+            &!s.next,
+            DeltaEntry[R] {
+                kind,
+                row,
+            }
+        )!;
+    }
+    return adds;
+}
+
+pub fun finish[R: Copy]<a, b, c>(
+    s: &!State[R]<a>,
+    stable: &!tree.Tree[R]<b>,
+    work: &!tree.Tree[R]<c>,
+    committed_changes: &!VecBuffer[DeltaEntry[R]],
+) -> usize ! AllocErr {
+    if s.replaced {
+        added := diff(&!s.next, stable, work)?;
+        vec.ensure_cap(committed_changes, vec.len(&s.next))?;
+        tree.prepare_copy(stable, work)?;
+        return added;
+    }
+    distinct(s, stable, work)?;
+    initial := tree.len(stable) == 0;
+    count := tree.len(&s.difference);
+    if initial {
+        count = tree.len(work);
+    }
+    vec.ensure_cap(committed_changes, count)?;
+    vec.ensure_cap(&!s.next, count)?;
+    vec.clear(&!s.next);
+    adds := emit_changes(s, tree.len(stable), work, count);
+    if initial || tree.bulk(work, count) {
+        tree.prepare_copy(stable, work)?;
+    } else {
+        tree.reserve(stable, adds)?;
+    }
+    if tree.len(&s.adjustments) > 0 {
+        tree.reserve(&!s.support, adds)?;
+    }
+    return adds;
+}
+
+fun reset[R: Copy](s: &!State[R]) {
+    s.dimension = 0;
+    s.replaced = false;
+    tree.clear(&!s.difference);
+    tree.clear(&!s.adjustments);
+    tree.clear(&!s.marked);
+    vec.clear(&!s.frontier);
+    vec.clear(&!s.next);
+}
+
+pub fun publish[R: Copy]<s, a>(
+    s: &!State[R]<s>,
+    stable: &!tree.Tree[R]<a>,
+    work: &tree.Tree[R],
+    last: &!VecBuffer[DeltaEntry[R]]
+) {
+    vec.clear(last);
+    vec.extend(last, &s.next)!;
+    if s.replaced || tree.len(stable) == 0 || tree.bulk(work, vec.len(last)) {
+        tree.copy_into(stable, work);
+    } else {
+        for i in 0..vec.len(&s.next) {
+            d := item(&s.next, i);
+            if d.kind == DeltaKind.Add {
+                _added := tree.insert(stable, d.row)!;
+            } else {
+                _removed := tree.remove(stable, d.row);
+            }
+        }
+    }
+    for i in 0..tree.len(&s.adjustments) {
+        key := tree.get(&s.adjustments, i);
+        key.value = weight[R](&s.support, key) + key.value;
+        store[R](&!s.support, key)!;
+    }
+    reset(s);
+}
+
+// Remove additions before restoring deletions. The largest work tree
+// needed during undo fits the already allocated high-water mark.
+pub fun abort[R: Copy]<s, a>(s: &!State[R]<s>, stable: &tree.Tree[R], work: &!tree.Tree[R]<a>) {
+    if s.replaced {
+        tree.copy_into(work, stable);
+    } else if tree.len(stable) == 0 {
+        tree.clear(work);
+    }
+    for i in 0..tree.len(&s.difference) {
+        row := tree.get(&s.difference, i);
+        if !tree.contains(stable, row) {
+            _removed := tree.remove(work, row);
+        }
+    }
+    for i in 0..tree.len(&s.difference) {
+        row := tree.get(&s.difference, i);
+        if tree.contains(stable, row) {
+            _restored := tree.insert(work, row)!;
+        }
+    }
+    reset(s);
+}
+
+// DRed marks each old fact at most once. Keep the ordered set separate
+// from the discovery queue so insertion cannot invalidate a frontier.
+pub fun overdelete[R: Copy]<s>(s: &!State[R]<s>, stable: &tree.Tree[R], row: R) -> bool ! AllocErr {
+    if !tree.contains(stable, row) || !tree.insert(&!s.marked, row)? {
+        return false;
+    }
+    vec.push(&!s.frontier, row)?;
+    return true;
+}
+
+pub fun deleted_len[R: Copy](s: &State[R]) -> usize {
+    return vec.len(&s.frontier);
+}
+
+pub fun deleted[R: Copy](s: &State[R], i: usize) -> R {
+    return item(&s.frontier, i);
+}
+
+pub fun survivors[R: Copy]<s, a>(
+    s: &!State[R]<s>,
+    _stable: &tree.Tree[R],
+    work: &!tree.Tree[R]<a>,
+) -> void ! AllocErr {
+    // Every mark is an old row. Copy the complete undo log before
+    // removing any survivor, then reuse the mark tree for proposals.
+    if tree.len(&s.marked) == 0 {
+        return;
+    }
+    tree.reserve_total(work, tree.len(work))?;
+    tree.prepare_copy(&!s.difference, &s.marked)?;
+    tree.copy_into(&!s.difference, &s.marked);
+    it := tree.cursor(&s.marked, 0);
+    for true {
+        row := tree.next(&!it) or {
+            break;
+        };
+        _removed := tree.remove(work, row);
+    }
+    tree.clear(&!s.marked);
+}
+
+pub fun propose[R: Copy]<s>(s: &!State[R]<s>, work: &tree.Tree[R], row: R) -> void ! AllocErr {
+    if !tree.contains(work, row) {
+        _added := tree.insert(&!s.marked, row)?;
+    }
+}
+
+pub fun advance_round[R: Copy]<s, a>(
+    s: &!State[R]<s>,
+    stable: &tree.Tree[R],
+    work: &!tree.Tree[R]<a>,
+) -> bool ! AllocErr {
+    // Rederivation has consumed the deletion queue. All proposals are
+    // distinct and absent from work. A previous deletion cancels here.
+    vec.clear(&!s.frontier);
+    count := tree.len(&s.marked);
+    if count == 0 {
+        return false;
+    }
+    vec.ensure_cap(&!s.frontier, count)?;
+    tree.reserve(work, count)?;
+    tracked := tree.len(stable) != 0;
+    if tracked {
+        tree.reserve(&!s.difference, count)?;
+    }
+    collect(&s.marked, &!s.frontier);
+    for i in 0..count {
+        row := item(&s.frontier, i);
+        _added := tree.insert(work, row)!;
+        if tracked && !tree.remove(&!s.difference, row) {
+            _new := tree.insert(&!s.difference, row)!;
+        }
+    }
+    tree.clear(&!s.marked);
+    return true;
+}
+
+fun collect[R: Copy](marked: &tree.Tree[R], frontier: &!VecBuffer[R]) {
+    it := tree.cursor(marked, 0);
+    for true {
+        row := tree.next(&!it) or {
+            break;
+        };
+        vec.push(frontier, row)!;
+    }
+}
+
+pub fun round_len[R: Copy](s: &State[R]) -> usize {
+    return vec.len(&s.frontier);
+}
+
+pub fun round_get[R: Copy](s: &State[R], i: usize) -> R {
+    return item(&s.frontier, i);
+}
+
+fun item[T: Copy](data: &VecBuffer[T], index: usize) -> T {
+    return data[index];
+}
+
+// Every pair changes in the same direction. Reserve the old size for
+// undo on retraction, and build the sorted undo log without row probes.
+pub fun product[R: Copy]<a, b>(
+    s: &!State[R]<a>,
+    work: &!tree.Tree[R]<b>,
+    left: &Slice[usize],
+    right: &Slice[usize],
+    add: bool,
+    make: &fun(usize, usize) -> R
+) -> void ! AllocErr {
+    count := left.len * right.len;
+    if add {
+        tree.reserve(work, count)?;
+    } else {
+        tree.reserve_total(work, tree.len(work))?;
+    }
+    tree.start_sorted(&!s.difference, count)?;
+    for i in 0..left.len {
+        for j in 0..right.len {
+            row := make(left[i], right[j]);
+            tree.append_sorted(&!s.difference, row);
+            if add {
+                _added := tree.insert(work, row)!;
+            } else {
+                _removed := tree.remove(work, row);
+            }
+        }
+    }
+    tree.end_sorted(&!s.difference);
+}

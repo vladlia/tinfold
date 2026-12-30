@@ -1,0 +1,885 @@
+// Scoped thread lifetime-order (E0423) and data-race (E0422) checks (docs/RUNTIME.md §3).
+import diag "diagnostics/diagnostic"
+import bitset "std/bitset"
+import vec "std/vec"
+import facts "borrow/facts"
+import names "borrow/names"
+import mir "mir"
+
+pub type ScopeLoan struct {
+    scope_slot: usize;
+    root_slot: usize;
+    span: Span;
+}
+
+fun root_key(kind: usize, id: usize) -> usize {
+    return (kind << 32) | id;
+}
+
+// The slot a root key names: a local, or a parameter's slot.
+fun root_slot(program: &!BorrowProgram, mf: MirFun, rkey: usize) -> usize {
+    kind := rkey >> 32;
+    id := rkey & 0xffffffff;
+    if kind == 0 {
+        return id;
+    }
+    if kind == 1 && id < mf.params_len {
+        return facts.slot_of(program.slots, mf, program.params[mf.params_start + id].offset);
+    }
+    return facts.no_slot();
+}
+
+fun find_scope_root(regions: &!FnRegions, slot: usize) -> ?usize {
+    if slot == facts.no_slot() {
+        return none;
+    }
+    cur := facts.row_head(regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            continue;
+        }
+        k := facts.reg_kind(r);
+        if k is 0 | 1 {
+            return root_key(k, facts.reg_id(r));
+        }
+    }
+    return none;
+}
+
+fun record_scope_loan(pending: &!Pending, loans: &!VecBuffer[ScopeLoan], scope_slot: usize, root: usize, span: Span) -> void ! Fail {
+    vec.push[ScopeLoan](
+        loans,
+        ScopeLoan {
+            scope_slot,
+            root_slot = root,
+            span,
+        }
+    ) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+fun check_outlives_pair(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    scope_ptr_slot: usize,
+    arg_slot: usize,
+    span: Span,
+    loans: &!VecBuffer[ScopeLoan]
+) -> void ! Fail {
+    if arg_slot == facts.no_slot() {
+        return;
+    }
+    sc_root := find_scope_root(regions, scope_ptr_slot) or {
+        return;
+    };
+    sc_kind := sc_root >> 32;
+    sc_id := sc_root & 0xffffffff;
+    cur := facts.row_head(regions.table, arg_slot);
+    for cur != 0 {
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if !facts.is_local(r) {
+            continue;
+        }
+        root := facts.reg_id(r);
+        if sc_kind == 1 || root >= sc_id {
+            d := diag.at(DiagCode.ScopedLifetimeOrder, span);
+            d.a = names.slot_name(program, mf, root, span);
+            sc_span := names.slot_name(program, mf, root_slot(program, mf, sc_root), span);
+            return diag.fail(program.pending, diag.with_sec(d, sc_span));
+        }
+        record_scope_loan(program.pending, loans, sc_id, root, span)?;
+    }
+}
+
+fun push_text(text: &!VecBuffer[u8], s: &Slice[u8]) {
+    vec.extend[u8](text, s) or (err) {
+        return;
+    };
+}
+
+fun conflict_diag(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    span: Span,
+    rkey: usize,
+    handle: usize,
+    access: &Slice[u8],
+    text: &!VecBuffer[u8]
+) -> Diagnostic {
+    d := diag.at(DiagCode.ScopedThreadConflict, span);
+    d.a = names.origin_name(program, mf, regions, root_slot(program, mf, rkey), handle, span);
+    start := text.len;
+    push_text(text, access);
+    d.t = diag.range(start, text.len);
+    hspan := regions.spans[handle];
+    if hspan.end > hspan.start {
+        return diag.with_sec(d, hspan);
+    }
+    return d;
+}
+
+fun handle_conflicts(regions: &!FnRegions, handle: usize, rkey: usize, need_excl: bool) -> bool {
+    rk := rkey >> 32;
+    rid := rkey & 0xffffffff;
+    cur := facts.row_head(regions.table, handle);
+    for cur != 0 {
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_kind(r) != rk || facts.reg_id(r) != rid {
+            continue;
+        }
+        if !need_excl || facts.reg_excl(r) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun check_root_against_live(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    skip: usize,
+    rkey: usize,
+    need_excl: bool,
+    access: &Slice[u8],
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    rk := rkey >> 32;
+    rid := rkey & 0xffffffff;
+    if rk == 0 && rid < mf.slots_len && mir.unpack_slot(program.slots[mf.slots_start + rid]).is_scope {
+        return;
+    }
+    for w in 0..handles.len {
+        bits := live[base + w] & handles[w];
+        for bits != 0 {
+            bit := bitset.ctz(bits);
+            h := w * 64 + bit;
+            if h != skip && handle_conflicts(regions, h, rkey, need_excl) {
+                return diag.fail(program.pending, conflict_diag(program, mf, regions, span, rkey, h, access, text));
+            }
+            bits = bits & (bits - 1);
+        }
+    }
+}
+
+fun check_indirect_access(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    skip: usize,
+    slot: usize,
+    need_excl: bool,
+    include_held: bool,
+    access: &Slice[u8],
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if slot >= mf.slots_len {
+        return;
+    }
+    cur := facts.row_head(regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if !include_held && facts.reg_held(r) != 0 {
+            continue;
+        }
+        if !need_excl && facts.reg_held(r) != 0 && facts.reg_excl(r) == 0 {
+            continue;
+        }
+        if facts.reg_unwrap(r) != 0 {
+            continue;
+        }
+        k := facts.reg_kind(r);
+        if !(k is 0 | 1) {
+            continue;
+        }
+        check_root_against_live(
+            program,
+            mf,
+            regions,
+            live,
+            base,
+            handles,
+            skip,
+            root_key(k, facts.reg_id(r)),
+            need_excl,
+            access,
+            span,
+            text
+        )?;
+    }
+}
+
+fun check_spawn_overlap(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    skip: usize,
+    arg_slot: usize,
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if arg_slot >= mf.slots_len {
+        return;
+    }
+    cur := facts.row_head(regions.table, arg_slot);
+    for cur != 0 {
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        k := facts.reg_kind(r);
+        if !(k is 0 | 1) {
+            continue;
+        }
+        need_excl := facts.reg_excl(r) == 0;
+        access := b"borrow";
+        if !need_excl {
+            access = b"mutable borrow";
+        }
+        check_root_against_live(
+            program,
+            mf,
+            regions,
+            live,
+            base,
+            handles,
+            skip,
+            root_key(k, facts.reg_id(r)),
+            need_excl,
+            access,
+            span,
+            text
+        )?;
+    }
+}
+
+pub fun is_direct_write_op(op: MirOp) -> bool {
+    match op {
+        Copy | StoreConst | StoreRodata | StoreStaticPtr -> {
+            return true;
+        }
+        FunAddr | Binary | CheckedBinary | Not | Cast | Cmp | StoreNone | WrapSome | UnwrapSome -> {
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun indirect_write_off(inst: MirInst) -> ?usize {
+    if inst.op == MirOp.Sys && inst.imm == 1 {
+        return inst.lhs_off;
+    }
+    match inst.op {
+        StorePtr -> {
+            return inst.dst_off;
+        }
+        SliceStore -> {
+            return inst.lhs_off;
+        }
+        HeapPush -> {
+            return inst.lhs_off;
+        }
+        HeapExtend -> {
+            return inst.lhs_off;
+        }
+        HeapGrow -> {
+            return inst.lhs_off;
+        }
+        HeapPop -> {
+            return inst.lhs_off;
+        }
+        BufClear -> {
+            return inst.lhs_off;
+        }
+        HeapFree -> {
+            return inst.lhs_off;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun check_call_writes(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    sums: &!Summaries,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    inst: MirInst,
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if inst.op == MirOp.Call {
+        if inst.callee >= program.funs.len {
+            return;
+        }
+        wmask := sums.write_masks[inst.callee];
+        for i in 0..inst.args_len {
+            if i >= 64 {
+                break;
+            }
+            if ((wmask >> i) & 1) == 0 {
+                continue;
+            }
+            ap := program.call_args[inst.args_start + i];
+            if ap.width == 0 {
+                continue;
+            }
+            aslot := facts.slot_of(program.slots, mf, ap.offset);
+            check_indirect_access(
+                program,
+                mf,
+                regions,
+                live,
+                base,
+                handles,
+                facts.no_slot(),
+                aslot,
+                false,
+                true,
+                b"write",
+                span,
+                text
+            )?;
+        }
+        return;
+    }
+    for i in 0..inst.args_len {
+        ap := program.call_args[inst.args_start + i];
+        if ap.width == 0 {
+            continue;
+        }
+        aslot := facts.slot_of(program.slots, mf, ap.offset);
+        if aslot < mf.slots_len && (
+            mir.unpack_slot(program.slots[mf.slots_start + aslot]).is_mut_borrow || facts.indirect_arg_writes(
+                program.slots,
+                mf,
+                inst,
+                i,
+                aslot
+            )
+        ) {
+            check_indirect_access(
+                program,
+                mf,
+                regions,
+                live,
+                base,
+                handles,
+                facts.no_slot(),
+                aslot,
+                false,
+                true,
+                b"write",
+                span,
+                text
+            )?;
+        }
+    }
+}
+
+fun check_inst_writes(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    sums: &!Summaries,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    inst: MirInst,
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if is_direct_write_op(inst.op) && inst.dst_width > 0 {
+        ds := facts.slot_of(program.slots, mf, inst.dst_off);
+        if ds < mf.slots_len && !mir.unpack_slot(program.slots[mf.slots_start + ds]).is_scoped_handle {
+            check_root_against_live(
+                program,
+                mf,
+                regions,
+                live,
+                base,
+                handles,
+                facts.no_slot(),
+                root_key(0, ds),
+                false,
+                b"write",
+                span,
+                text
+            )?;
+        }
+    }
+    if off := indirect_write_off(inst) {
+        s := facts.slot_of(program.slots, mf, off);
+        check_indirect_access(
+            program,
+            mf,
+            regions,
+            live,
+            base,
+            handles,
+            facts.no_slot(),
+            s,
+            false,
+            false,
+            b"write",
+            span,
+            text
+        )?;
+        return;
+    }
+    if inst.op is Call | CallIndirect {
+        check_call_writes(program, mf, regions, sums, live, base, handles, inst, span, text)?;
+    }
+}
+
+fun check_read_slot(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    skip: usize,
+    slot: usize,
+    deref: bool,
+    include_held: bool,
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if slot >= mf.slots_len || slot == skip {
+        return;
+    }
+    if !mir.unpack_slot(program.slots[mf.slots_start + slot]).is_scoped_handle {
+        check_root_against_live(
+            program,
+            mf,
+            regions,
+            live,
+            base,
+            handles,
+            skip,
+            root_key(0, slot),
+            true,
+            b"read",
+            span,
+            text
+        )?;
+    }
+    if deref {
+        check_indirect_access(
+            program,
+            mf,
+            regions,
+            live,
+            base,
+            handles,
+            skip,
+            slot,
+            true,
+            include_held,
+            b"read",
+            span,
+            text
+        )?;
+    }
+}
+
+fun check_call_reads(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    inst: MirInst,
+    skip_mask: usize,
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    skip := facts.no_slot();
+    if inst.args_len == 1 {
+        ap := program.call_args[inst.args_start];
+        if ap.width > 0 {
+            s0 := facts.slot_of(program.slots, mf, ap.offset);
+            if s0 < mf.slots_len && mir.unpack_slot(program.slots[mf.slots_start + s0]).is_scoped_handle {
+                skip = s0;
+            }
+        }
+    }
+    for i in 0..inst.args_len {
+        if i < 64 && ((skip_mask >> i) & 1) != 0 {
+            continue;
+        }
+        ap := program.call_args[inst.args_start + i];
+        if ap.width == 0 {
+            continue;
+        }
+        aslot := facts.slot_of(program.slots, mf, ap.offset);
+        check_read_slot(program, mf, regions, live, base, handles, skip, aslot, true, true, span, text)?;
+    }
+}
+
+fun is_single_lhs_read(op: MirOp) -> bool {
+    match op {
+        Copy -> {
+            return true;
+        }
+        Not -> {
+            return true;
+        }
+        Cast -> {
+            return true;
+        }
+        BranchFalse -> {
+            return true;
+        }
+        IsSome -> {
+            return true;
+        }
+        WrapSome -> {
+            return true;
+        }
+        UnwrapSome -> {
+            return true;
+        }
+        StorePtr -> {
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun is_pair_read_op(op: MirOp) -> bool {
+    return op is Binary | CheckedBinary | Cmp;
+}
+
+fun is_deref_lhs_read(op: MirOp) -> bool {
+    return op is LoadPtr | SliceLen | PrintBytes;
+}
+
+fun check_extra_reads(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    inst: MirInst,
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if inst.op == MirOp.SliceIndex {
+        ls := facts.slot_of(program.slots, mf, inst.lhs_off);
+        rs := facts.slot_of(program.slots, mf, inst.rhs_off);
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), ls, true, false, span, text)?;
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), rs, false, false, span, text)?;
+        return;
+    }
+    if inst.op == MirOp.SliceStore {
+        rs := facts.slot_of(program.slots, mf, inst.rhs_off);
+        vs := facts.slot_of(program.slots, mf, inst.callee);
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), rs, false, false, span, text)?;
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), vs, false, false, span, text)?;
+        return;
+    }
+    if inst.op is HeapPush | HeapExtend | ArenaCopy | ArenaBox {
+        rs := facts.slot_of(program.slots, mf, inst.rhs_off);
+        deref := inst.op != MirOp.HeapPush && (
+            inst.op != MirOp.ArenaCopy || (inst.callee & mir.arena_alloc_zero_flag()) == 0
+        );
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), rs, deref, false, span, text)?;
+        return;
+    }
+    if inst.op == MirOp.ThreadSpawn {
+        if inst.args_start > 0 {
+            ls := facts.slot_of(program.slots, mf, inst.lhs_off);
+            check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), ls, false, false, span, text)?;
+        }
+        rs := facts.slot_of(program.slots, mf, inst.rhs_off);
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), rs, false, false, span, text)?;
+    }
+}
+
+fun check_inst_reads(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    inst: MirInst,
+    span: Span,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if inst.op == MirOp.Sys && inst.imm == 1 {
+        // The common descriptor reads its operand array. Packed calls also
+        // carry two independently borrowed panel slices after the plan.
+        for i in 0..inst.args_len {
+            if i == 1 || i == 2 {
+                continue;
+            }
+            ls := facts.slot_of(program.slots, mf, program.call_args[inst.args_start + i].offset);
+            check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), ls, true, false, span, text)?;
+        }
+        return;
+    }
+    if is_single_lhs_read(inst.op) {
+        ls := facts.slot_of(program.slots, mf, inst.lhs_off);
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), ls, false, false, span, text)?;
+        return;
+    }
+    if is_pair_read_op(inst.op) {
+        ls := facts.slot_of(program.slots, mf, inst.lhs_off);
+        rs := facts.slot_of(program.slots, mf, inst.rhs_off);
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), ls, false, false, span, text)?;
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), rs, false, false, span, text)?;
+        return;
+    }
+    if is_deref_lhs_read(inst.op) {
+        ls := facts.slot_of(program.slots, mf, inst.lhs_off);
+        check_read_slot(program, mf, regions, live, base, handles, facts.no_slot(), ls, true, false, span, text)?;
+        return;
+    }
+    if inst.op is Call | CallIndirect {
+        check_call_reads(program, mf, regions, live, base, handles, inst, 0, span, text)?;
+        return;
+    }
+    check_extra_reads(program, mf, regions, live, base, handles, inst, span, text)?;
+}
+
+fun any_live_handle(live: &!Slice[usize], base: usize, handles: &Slice[usize]) -> bool {
+    for w in 0..handles.len {
+        if (live[base + w] & handles[w]) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun is_spawn_in_call(program: &!BorrowProgram, sums: &!Summaries, inst: MirInst) -> bool {
+    return inst.op == MirOp.Call && inst.callee < program.funs.len && sums.spawn_in_scopes[inst.callee] != 0;
+}
+
+fun is_ignored_scoped_op(op: MirOp) -> bool {
+    return op is ThreadJoinScoped | ThreadJoinAll | BorrowEnd | BorrowMove | BorrowReturn;
+}
+
+fun check_one_spawn_arg(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    dst_slot: usize,
+    sc_slot: usize,
+    arg_slot: usize,
+    span: Span,
+    text: &!VecBuffer[u8],
+    loans: &!VecBuffer[ScopeLoan]
+) -> void ! Fail {
+    check_outlives_pair(program, mf, regions, sc_slot, arg_slot, span, loans)?;
+    if any_live_handle(live, base, handles) {
+        check_spawn_overlap(program, mf, regions, live, base, handles, dst_slot, arg_slot, span, text)?;
+        check_read_slot(program, mf, regions, live, base, handles, dst_slot, arg_slot, false, false, span, text)?;
+    }
+}
+
+fun check_spawn_in_call_pc(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    sums: &!Summaries,
+    live: &!Slice[usize],
+    base: usize,
+    handles: &Slice[usize],
+    inst: MirInst,
+    span: Span,
+    text: &!VecBuffer[u8],
+    loans: &!VecBuffer[ScopeLoan]
+) -> void ! Fail {
+    smask := sums.spawn_in_scopes[inst.callee];
+    amask := sums.spawn_in_args[inst.callee];
+    dst_slot := facts.slot_of(program.slots, mf, inst.dst_off);
+    for s in 0..inst.args_len {
+        if s >= 64 || ((smask >> s) & 1) == 0 {
+            continue;
+        }
+        sc_slot := facts.slot_of(program.slots, mf, program.call_args[inst.args_start + s].offset);
+        for a in 0..inst.args_len {
+            if a >= 64 || ((amask >> a) & 1) == 0 {
+                continue;
+            }
+            ap := program.call_args[inst.args_start + a];
+            if ap.width == 0 {
+                continue;
+            }
+            arg_slot := facts.slot_of(program.slots, mf, ap.offset);
+            check_one_spawn_arg(
+                program,
+                mf,
+                regions,
+                live,
+                base,
+                handles,
+                dst_slot,
+                sc_slot,
+                arg_slot,
+                span,
+                text,
+                loans
+            )?;
+        }
+    }
+    if any_live_handle(live, base, handles) {
+        check_call_writes(program, mf, regions, sums, live, base, handles, inst, span, text)?;
+        check_call_reads(program, mf, regions, live, base, handles, inst, smask | amask, span, text)?;
+    }
+}
+
+fun check_defer_free_order(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    live: &!Slice[usize],
+    base: usize,
+    loans: &Slice[ScopeLoan],
+    inst: MirInst,
+    span: Span
+) -> void ! Fail {
+    if !(inst.op is HeapFree | ArenaClose) {
+        return;
+    }
+    target := facts.slot_of(program.slots, mf, inst.lhs_off);
+    if target >= mf.slots_len {
+        return;
+    }
+    for i in 0..loans.len {
+        ln := loans[i];
+        if ((live[base + (ln.scope_slot / 64)] >> (ln.scope_slot % 64)) & 1) == 0 {
+            continue;
+        }
+        if target == ln.root_slot {
+            d := diag.at(DiagCode.ScopedLifetimeOrder, ln.span);
+            d.a = names.slot_name(program, mf, ln.root_slot, span);
+            return diag.fail(program.pending, diag.with_sec(d, names.slot_name(program, mf, ln.scope_slot, span)));
+        }
+        cur := facts.row_head(regions.table, target);
+        for cur != 0 {
+            node := facts.row_node(regions.table, cur);
+            r := node.val;
+            cur = node.next;
+            if facts.reg_held(r) == 0 && facts.is_local(r) && facts.reg_id(r) == ln.root_slot {
+                d := diag.at(DiagCode.ScopedLifetimeOrder, ln.span);
+                d.a = names.slot_name(program, mf, ln.root_slot, span);
+                return diag.fail(program.pending, diag.with_sec(d, names.slot_name(program, mf, ln.scope_slot, span)));
+            }
+        }
+    }
+}
+
+fun check_scoped_pc(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    sums: &!Summaries,
+    live: &!Slice[usize],
+    words: usize,
+    handles: &Slice[usize],
+    pc: usize,
+    text: &!VecBuffer[u8],
+    loans: &!VecBuffer[ScopeLoan]
+) -> void ! Fail {
+    at := mf.insts_start + pc;
+    inst := mir.unpack(program.insts[at]);
+    span := program.spans[at];
+    base := pc * words;
+    if inst.op == MirOp.ThreadSpawnIn {
+        sc_slot := facts.slot_of(program.slots, mf, inst.imm >> 8);
+        arg_slot := facts.no_slot();
+        if inst.args_start > 0 {
+            arg_slot = facts.slot_of(program.slots, mf, inst.lhs_off);
+        }
+        dst_slot := facts.slot_of(program.slots, mf, inst.dst_off);
+        check_one_spawn_arg(program, mf, regions, live, base, handles, dst_slot, sc_slot, arg_slot, span, text, loans)?;
+        return;
+    }
+    if is_spawn_in_call(program, sums, inst) {
+        check_spawn_in_call_pc(program, mf, regions, sums, live, base, handles, inst, span, text, loans)?;
+        return;
+    }
+    if !any_live_handle(live, base, handles) || is_ignored_scoped_op(inst.op) {
+        return;
+    }
+    check_inst_writes(program, mf, regions, sums, live, base, handles, inst, span, text)?;
+    check_inst_reads(program, mf, regions, live, base, handles, inst, span, text)?;
+}
+
+pub fun check_scoped(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    regions: &!FnRegions,
+    sums: &!Summaries,
+    live: &!Slice[usize],
+    words: usize,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    handles := vec.alloc[usize](words) or (err) {
+        return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+    };
+    for i in 0..mf.slots_len {
+        if mir.unpack_slot(program.slots[mf.slots_start + i]).is_scoped_handle {
+            bitset.set(&!handles, 0, i);
+        }
+    }
+    loans := vec.new[ScopeLoan]();
+    for pc in 0..mf.insts_len {
+        check_scoped_pc(program, mf, regions, sums, live, words, &handles, pc, text, &!loans)?;
+    }
+    if loans.len == 0 {
+        return;
+    }
+    for pc in 0..mf.insts_len {
+        at := mf.insts_start + pc;
+        check_defer_free_order(
+            program,
+            mf,
+            regions,
+            live,
+            pc * words,
+            &loans,
+            mir.unpack(program.insts[at]),
+            program.spans[at]
+        )?;
+    }
+}

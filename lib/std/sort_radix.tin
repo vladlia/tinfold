@@ -1,0 +1,371 @@
+// Zero-allocation 2-level in-place Ska MSD radix sort for 16/32/64-bit integer slices.
+// Uses an 8-bit (256-bucket) pass at level 1 and, when `>= 11` bits remain and a level-1 bucket
+// fits in `u16` (`2049..=65535` items), an 11-bit (2048-bucket, `u16`-counter) level-2 pass so
+// uniform leaves land around `<= 16` items directly in `network.small_sort` (no `pdqsort`
+// partitioning). Stack scratch stays bounded (`~4.3 KiB` for L1 + `~12 KiB` for L2, zero heap
+// allocations). Tradeoff vs 8+8 (`~8.5 KiB` stack): cuts 4M random `u64` sort from 88.4 ms to
+// 71.1 ms (-19.6%) on M5 and 262.8 ms to 217.0 ms (-17.4%, ahead of Rust 236.4 ms) on Xeon 8168
+// (8+10 probe: 223.1 ms), with `sort_nearly` -0.7% and `sort_few` -2.4%, +88 B code, and flat
+// RSS (63.62 -> 63.50 MiB). Falls back to 8-bit Ska or `pdqsort` on small/skewed buckets or
+// after 2 levels, preserving O(N log N) worst-case time.
+import _cmp "std/cmp"
+import meta "std/meta"
+import num "std/num"
+import pdq "std/sort_pdq"
+import network "std/sort_network"
+
+const RADIX_MIN_LEN: usize = 1024;
+
+const RADIX_LEAF_LEN: usize = 128;
+
+const RADIX_L2_WIDE_BITS: usize = 11;
+
+const RADIX_L2_WIDE_MIN: usize = 2048;
+
+const RADIX_L2_WIDE_MAX: usize = 65535;
+
+const RADIX_MAX_DEPTH: usize = 2;
+
+const SMALL_SORT_LEN: usize = 16;
+
+type ByteScan struct {
+    shift: usize;
+    flip: bool;
+    has_split: bool;
+}
+
+// Guard `@meta_type_id`/`@meta_size_of`-backed specialization so `stage0` (the Rust seed) can
+// bootstrap `compiler/src` without comptime reflection, while the Tinfold compiler enables radix.
+comptime if @has_feature("floats") {
+    fun is_unsigned_radix[T]() -> bool {
+        id := meta.type_id[T]().id;
+        if id == meta.type_id[u16]().id || id == meta.type_id[u32]().id {
+            return true;
+        }
+        return id == meta.type_id[u64]().id || id == meta.type_id[usize]().id;
+    }
+    fun is_signed_radix[T]() -> bool {
+        id := meta.type_id[T]().id;
+        if id == meta.type_id[i16]().id || id == meta.type_id[i32]().id {
+            return true;
+        }
+        return id == meta.type_id[i64]().id || id == meta.type_id[isize]().id;
+    }
+    pub fun is_radix_int[T]() -> bool {
+        return is_unsigned_radix[T]() || is_signed_radix[T]();
+    }
+    // Extracts `mask`-bounded digit at `shift`. For signed integers (`i16..isize`), masking while
+    // still signed yields a non-negative value so `@cast(usize, ...)` never panics even for `MIN`;
+    // `flip_sign` XORs bit 7 on the original MSB so signed order maps to unsigned order.
+    @inline
+    fun extract_digit[T: Copy](val: T, shift: usize, mask: usize, flip_sign: bool) -> usize {
+        raw := (val >> @cast(T, shift)) & @cast(T, mask);
+        b := @cast(usize, raw);
+        if flip_sign {
+            return b ^ 128;
+        }
+        return b;
+    }
+    @inline
+    fun sort_leaf[T: Copy + Ord](sub: &!Slice[T], lo: usize, hi: usize) {
+        blen := hi - lo;
+        if blen <= SMALL_SORT_LEN {
+            network.small_sort[T](sub, lo, hi);
+        } else {
+            pdq.pdqsort[T](sub, lo, hi, pdq.floor_log2(blen), false);
+        }
+    }
+    // Fills `counts` for the highest byte `<= start_shift` with > 1 occupied bucket.
+    // Accumulates `diff = OR(sub[i] ^ sub[0])` during the first pass so constant high bytes
+    // jump directly to the highest varying byte in O(1) instead of rescanning every constant byte.
+    // Count-conservation invariant: each element increments one bucket once, so every count
+    // stays `<= sub.len <= usize::MAX` (making `wrapping_add` exact).
+    fun scan_varying_byte[T: Copy](
+        sub: &Slice[T],
+        start_shift: usize,
+        top_shift: usize,
+        is_signed: bool,
+        counts: &!Slice[usize]
+    ) -> ByteScan {
+        if sub.len == 0 || counts.len < 256 {
+            return ByteScan {
+                shift = 0,
+                flip = false,
+                has_split = false,
+            };
+        }
+        shift := start_shift;
+        flip := is_signed && shift == top_shift;
+        first := sub[0];
+        diff := first ^ first;
+        for i in 0..sub.len {
+            v := sub[i];
+            diff = diff | (v ^ first);
+            b := extract_digit[T](v, shift, 255, flip);
+            counts[b] = num.wrapping_add[usize](counts[b], 1);
+        }
+        if extract_digit[T](diff, shift, 255, false) != 0 {
+            return ByteScan {
+                shift = shift,
+                flip = flip,
+                has_split = true,
+            };
+        }
+        if shift < 8 {
+            return ByteScan {
+                shift = 0,
+                flip = flip,
+                has_split = false,
+            };
+        }
+        s := shift - 8;
+        for true {
+            if extract_digit[T](diff, s, 255, false) != 0 {
+                for b in 0..256 {
+                    counts[b] = 0;
+                }
+                for i in 0..sub.len {
+                    b := extract_digit[T](sub[i], s, 255, false);
+                    counts[b] = num.wrapping_add[usize](counts[b], 1);
+                }
+                return ByteScan {
+                    shift = s,
+                    flip = false,
+                    has_split = true,
+                };
+            }
+            if s < 8 {
+                return ByteScan {
+                    shift = 0,
+                    flip = false,
+                    has_split = false,
+                };
+            }
+            s = s - 8;
+        }
+        return ByteScan {
+            shift = 0,
+            flip = false,
+            has_split = false,
+        };
+    }
+    // Round-robin active-bucket Ska permutation on `sub`.
+    // Count-conservation invariant: `[bucket_start[b], next[b])` holds finalized elements of `b`,
+    // `[next[b], ends[b])` holds unclassified elements, and every unclassified element belonging to
+    // `dst_b` implies `next[dst_b] < ends[dst_b] <= sub.len`. Thus `next[b]`, `next[dst_b]`, and
+    // `new_len` increments cannot overflow (`new_len <= active_len <= 256`).
+    fun ska_permute[T: Copy](
+        sub: &!Slice[T],
+        next: &!Slice[usize],
+        ends: &Slice[usize],
+        active: &!Slice[u8],
+        init_active: usize,
+        shift: usize,
+        flip: bool
+    ) {
+        if next.len < 256 || ends.len < 256 || active.len < 256 {
+            return;
+        }
+        active_len := init_active;
+        for active_len > 1 {
+            new_len: usize = 0;
+            for r in 0..active_len {
+                b_u8 := active[r];
+                b := @cast(usize, b_u8);
+                cur := next[b];
+                end := ends[b];
+                if cur >= end {
+                    continue;
+                }
+                val := sub[cur];
+                dst_b := extract_digit[T](val, shift, 255, flip);
+                if dst_b == b {
+                    cur = num.wrapping_add[usize](cur, 1);
+                    next[b] = cur;
+                } else {
+                    d := next[dst_b];
+                    next[dst_b] = num.wrapping_add[usize](d, 1);
+                    sub[cur] = sub[d];
+                    sub[d] = val;
+                }
+                if cur < end {
+                    active[new_len] = b_u8;
+                    new_len = num.wrapping_add[usize](new_len, 1);
+                }
+            }
+            active_len = new_len;
+        }
+    }
+    // Round-robin active-bucket Ska permutation for the 11-bit (2048-bucket) `u16` level-2 pass.
+    // Count conservation keeps every `u16` counter `<= sub.len <= 65535` and `new_len <= 2048`.
+    // Kept separate from `ska_permute`: concrete `u16` counters hold L2 stack to 12 KiB (vs 48 KiB
+    // with `usize`) and avoid generic `@cast`/`wrapping_add` dispatch in the inner swap loop.
+    fun ska_permute_l2_11[T: Copy](
+        sub: &!Slice[T],
+        next: &!Slice[u16],
+        ends: &Slice[u16],
+        active: &!Slice[u16],
+        init_active: usize,
+        shift: usize
+    ) {
+        active_len := init_active;
+        for active_len > 1 {
+            new_len: usize = 0;
+            for r in 0..active_len {
+                b_u16 := active[r];
+                b := @cast(usize, b_u16);
+                cur := @cast(usize, next[b]);
+                end := @cast(usize, ends[b]);
+                if cur >= end {
+                    continue;
+                }
+                val := sub[cur];
+                dst_b := extract_digit[T](val, shift, 2047, false);
+                if dst_b == b {
+                    cur = num.wrapping_add[usize](cur, 1);
+                    next[b] = @cast(u16, cur);
+                } else {
+                    d := @cast(usize, next[dst_b]);
+                    next[dst_b] = num.wrapping_add[u16](@cast(u16, d), 1);
+                    sub[cur] = sub[d];
+                    sub[d] = val;
+                }
+                if cur < end {
+                    active[new_len] = b_u16;
+                    new_len = num.wrapping_add[usize](new_len, 1);
+                }
+            }
+            active_len = new_len;
+        }
+    }
+    // Returns the highest byte shift `<= ((below_shift - 1) / 8) * 8` with a differing bit in
+    // `diff`, or `none` when all bits below `below_shift` are equal.
+    fun next_varying_byte[T: Copy](diff: T, below_shift: usize) -> ?usize {
+        if below_shift == 0 {
+            return none;
+        }
+        s := ((below_shift - 1) / 8) * 8;
+        for true {
+            if extract_digit[T](diff, s, 255, false) != 0 {
+                return s;
+            }
+            if s < 8 {
+                return none;
+            }
+            s = s - 8;
+        }
+        return none;
+    }
+    // 11-bit (2048-bucket) `u16`-counter Ska pass for level-2 buckets with `2048 < len <= 65535`
+    // and `>= 11` remaining bits. Every element already shares the sign bit from level 1, so
+    // `flip_sign` is always false. When the 11-bit digit is constant, returns the highest
+    // varying byte below `shift` from `diff` so the caller skips straight there without rescanning
+    // (or `none` if done / all elements equal).
+    fun ska_radix_l2_11[T: Copy + Ord](sub: &!Slice[T], shift: usize) -> ?usize {
+        len := sub.len;
+        if len <= RADIX_L2_WIDE_MIN || len > RADIX_L2_WIDE_MAX {
+            return none;
+        }
+        next := [u16; _] { 0; 2048 };
+        first := sub[0];
+        diff := first ^ first;
+        for i in 0..len {
+            v := sub[i];
+            diff = diff | (v ^ first);
+            b := extract_digit[T](v, shift, 2047, false);
+            next[b] = num.wrapping_add[u16](next[b], 1);
+        }
+        if extract_digit[T](diff, shift, 2047, false) == 0 {
+            return next_varying_byte[T](diff, shift);
+        }
+        ends := [u16; _] { 0; 2048 };
+        active := [u16; _] { 0; 2048 };
+        active_len: usize = 0;
+        pos: u16 = 0;
+        for b in 0..2048 {
+            c := next[b];
+            next[b] = pos;
+            pos = num.wrapping_add[u16](pos, c);
+            ends[b] = pos;
+            if c > 0 {
+                active[active_len] = @cast(u16, b);
+                active_len = num.wrapping_add[usize](active_len, 1);
+            }
+        }
+        ska_permute_l2_11[T](sub, &!next[..], ends[..], &!active[..], active_len, shift);
+        b_lo: usize = 0;
+        for b in 0..2048 {
+            b_hi := @cast(usize, ends[b]);
+            if b_hi - b_lo > 1 {
+                sort_leaf[T](sub, b_lo, b_hi);
+            }
+            b_lo = b_hi;
+        }
+        return none;
+    }
+    fun ska_radix[T: Copy + Ord](sub: &!Slice[T], start_shift: usize, top_shift: usize, is_signed: bool, depth: usize) {
+        len := sub.len;
+        if len <= RADIX_LEAF_LEN || depth == 0 {
+            sort_leaf[T](sub, 0, len);
+            return;
+        }
+        next := [usize; _] { 0; 256 };
+        scan := scan_varying_byte[T](sub[..], start_shift, top_shift, is_signed, &!next[..]);
+        if !scan.has_split {
+            return;
+        }
+        ends := [usize; _] { 0; 256 };
+        active := [u8; _] { 0; 256 };
+        active_len: usize = 0;
+        pos: usize = 0;
+        for b in 0..256 {
+            c := next[b];
+            next[b] = pos;
+            pos = num.wrapping_add[usize](pos, c);
+            ends[b] = pos;
+            if c > 0 {
+                active[active_len] = @cast(u8, b);
+                active_len = num.wrapping_add[usize](active_len, 1);
+            }
+        }
+        ska_permute[T](sub, &!next[..], ends[..], &!active[..], active_len, scan.shift, scan.flip);
+        if scan.shift == 0 {
+            return;
+        }
+        next_depth := depth - 1;
+        b_lo: usize = 0;
+        for b in 0..256 {
+            b_hi := ends[b];
+            b_len := b_hi - b_lo;
+            if b_len > 1 {
+                use_wide := next_depth == 1 && scan.shift >= RADIX_L2_WIDE_BITS && b_len > RADIX_L2_WIDE_MIN;
+                if use_wide && b_len <= RADIX_L2_WIDE_MAX {
+                    if fallback_shift := ska_radix_l2_11[T](&!sub[b_lo..b_hi], scan.shift - RADIX_L2_WIDE_BITS) {
+                        ska_radix[T](&!sub[b_lo..b_hi], fallback_shift, top_shift, is_signed, next_depth);
+                    }
+                } else if next_depth > 0 && b_len > RADIX_LEAF_LEN {
+                    ska_radix[T](&!sub[b_lo..b_hi], scan.shift - 8, top_shift, is_signed, next_depth);
+                } else {
+                    sort_leaf[T](sub, b_lo, b_hi);
+                }
+            }
+            b_lo = b_hi;
+        }
+    }
+    pub fun try_radix_int[T: Copy + Ord](items: &!Slice[T], start: usize, hi: usize) -> bool {
+        if hi > items.len || hi <= start || hi - start < RADIX_MIN_LEN {
+            return false;
+        }
+        comptime if !is_radix_int[T]() {
+            return false;
+        } else {
+            top_shift := (meta.size_of[T]() - 1) * 8;
+            ska_radix[T](&!items[start..hi], top_shift, top_shift, is_signed_radix[T](), RADIX_MAX_DEPTH);
+            return true;
+        }
+    }
+} else {
+    pub fun try_radix_int[T: Copy + Ord](_items: &!Slice[T], _start: usize, _hi: usize) -> bool {
+        return false;
+    }
+}

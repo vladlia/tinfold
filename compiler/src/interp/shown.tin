@@ -1,0 +1,379 @@
+// The functions whose steps a recording has, and which of their variables have
+// a value at each instruction. That depends only on the program, so a recording
+// shows the same variables at a step wherever it started.
+import mir "mir"
+import _native "driver/native"
+import _code "interp/code"
+import mir_probes "mir/probes"
+import vec "std/vec"
+
+pub type Variable struct {
+    offset: usize;
+    width: usize;
+    name: Span;
+    // The type in `Program.shapes`.
+    shape: usize;
+    // It can change while other functions run: something has its address, or it
+    // holds a `&!`.
+    exposed: bool;
+}
+
+pub type Shown struct {
+    f: usize;
+    // Its MIR instructions.
+    first: usize;
+    end: usize;
+    // Its variables in `ShownMap.variables`.
+    variables: usize;
+    count: usize;
+    // Whether one of them is exposed.
+    exposed: bool;
+    // For each instruction `words` words in `ShownMap.bits`, from `bits` on. Bit
+    // `n` says that variable `n` has a value before it.
+    words: usize;
+    bits: usize;
+}
+
+// Allocated only when recording. The same instruction can start a function,
+// start a step, and need its result captured before the next step.
+pub type Probe struct {
+    enter: bool;
+    before: Notice;
+    after: bool;
+}
+
+pub type ShownMap struct {
+    // The recorded module, or an empty range.
+    file: Span;
+    // The lines that the recording waits for.
+    lines: &Slice[Span];
+    funs: &!VecBuffer[Shown];
+    variables: &!VecBuffer[Variable];
+    bits: &!VecBuffer[usize];
+    probes: &!VecBuffer[Probe];
+}
+
+fun is_in(file: Span, s: Span) -> bool {
+    return s.start >= file.start && s.end <= file.end && s.start < s.end;
+}
+
+pub fun is_shown(m: &ShownMap, p: &Program, f: usize) -> bool {
+    return is_in(m.file, p.functions.names[f]);
+}
+
+// Whether the instruction `at` of a shown function is a step.
+pub fun is_step(m: &ShownMap, p: &Program, at: usize) -> bool {
+    return mir_probes.is_step(p.code.insts[at].op) && is_in(m.file, p.code.spans[at]);
+}
+
+fun overlaps(i: MirInst, from: usize, width: usize) -> bool {
+    return i.dst_off < from + width && from < i.dst_off + i.dst_width;
+}
+
+// Whether the result of the step `k` of `mf` could be overwritten before the
+// next report.
+fun may_change(p: &Program, mf: MirFun, k: usize) -> bool {
+    i := mir.unpack(p.code.insts[mf.insts_start + k]);
+    if !mir_probes.completes(i.op) {
+        return false;
+    }
+    for n in k + 1..mf.insts_len {
+        next := mir.unpack(p.code.insts[mf.insts_start + n]);
+        if mir_probes.is_step(next.op) {
+            return false;
+        }
+        if next.op == MirOp.Jump || overlaps(next, i.dst_off, mir_probes.result_width(i)) {
+            return true;
+        }
+    }
+    return true;
+}
+
+// The shown function that has the instruction `at`.
+pub fun find(m: &ShownMap, at: usize) -> ?usize {
+    for k in 0..m.funs.len {
+        if at >= m.funs[k].first && at < m.funs[k].end {
+            return k;
+        }
+    }
+    return none;
+}
+
+pub fun has_value(m: &ShownMap, s: Shown, at: usize, n: usize) -> bool {
+    return (m.bits[s.bits + (at - s.first) * s.words + n / 64] >> (n % 64)) & 1 == 1;
+}
+
+// The same for a function that waits for the call `at`, which can have its arguments.
+pub fun keeps_value(m: &ShownMap, p: &Program, s: Shown, at: usize, n: usize) -> bool {
+    return has_value(m, s, at, n) && !is_moved(mir.unpack(p.code.insts[at]), p, m.variables[s.variables + n]);
+}
+
+fun is_exposed(p: &Program, mf: MirFun, s: MirSlot) -> bool {
+    for k in 0..mf.insts_len {
+        i := mir.unpack(p.code.insts[mf.insts_start + k]);
+        if i.op is AddrOf | SliceElemAddr && i.lhs_off >= s.offset && i.lhs_off < s.offset + s.width {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun mark(m: &!ShownMap, p: &Program, mf: MirFun) {
+    for k in 0..mf.insts_len {
+        at := mf.insts_start + k;
+        step := is_step(m, p, at);
+        probe := &!m.probes[at];
+        probe.enter = k == 0;
+        if step {
+            probe.before = Notice.Step;
+            probe.after = may_change(p, mf, k);
+        } else if p.code.insts[at].op == MirOp.Return {
+            probe.before = Notice.Leave;
+        }
+    }
+    for l in 0..m.lines.len {
+        for k in 0..mf.insts_len {
+            at := mf.insts_start + k;
+            start := p.code.spans[at].start;
+            if is_step(m, p, at) && start >= m.lines[l].start && start < m.lines[l].end {
+                probe := &!m.probes[at];
+                probe.before = Notice.Awaited;
+                break;
+            }
+        }
+    }
+}
+
+fun hide(out: &!VecBuffer[usize], n: usize) {
+    out[n / 64] = out[n / 64] & (0xffffffffffffffff ^ (1 << (n % 64)));
+}
+
+// Where the value is that `i` reads and stores elsewhere.
+fun read_at(i: MirInst) -> ?usize {
+    match i.op {
+        Copy | WrapSome | Return | StorePtr -> {
+            return i.lhs_off;
+        }
+        SliceStore -> {
+            return i.callee;
+        }
+        HeapPush -> {
+            return i.rhs_off;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+// Whether `i` moves the variable `v`: reading all of one that owns something does.
+fun is_moved(i: MirInst, p: &Program, v: Variable) -> bool {
+    if !p.shapes.shapes[v.shape].owns {
+        return false;
+    }
+    if from := read_at(i) {
+        return from == v.offset && i.dst_width >= v.width;
+    }
+    if !(i.op is Call | CallIndirect) {
+        return false;
+    }
+    for k in 0..i.args_len {
+        arg := p.call_args[i.args_start + k];
+        if arg.offset == v.offset && arg.width >= v.width {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun hide_moved(m: &ShownMap, p: &Program, s: Shown, i: MirInst, out: &!VecBuffer[usize]) {
+    for n in 0..s.count {
+        v := m.variables[s.variables + n];
+        if is_moved(i, p, v) {
+            hide(out, n);
+        }
+    }
+}
+
+// Changes `out` from what has a value before `i` to what has one after it.
+fun assigned(m: &ShownMap, p: &Program, s: Shown, i: MirInst, out: &!VecBuffer[usize]) {
+    if i.op == MirOp.BorrowEnd {
+        // The scope of a variable ends.
+        for n in 0..s.count {
+            if m.variables[s.variables + n].offset == i.lhs_off {
+                hide(out, n);
+            }
+        }
+        return;
+    }
+    hide_moved(m, p, s, i, out);
+    if !mir_probes.writes_dst(i.op) {
+        return;
+    }
+    end := i.dst_off + mir_probes.result_width(i);
+    for n in 0..s.count {
+        v := m.variables[s.variables + n];
+        if i.dst_off <= v.offset && end >= v.offset + v.width {
+            out[n / 64] = out[n / 64] | (1 << (n % 64));
+        }
+    }
+}
+
+// Leaves only what `now` has too at the instruction `k`. Returns whether that
+// changed anything.
+fun meet(m: &!ShownMap, s: Shown, k: usize, now: &Slice[usize]) -> bool {
+    changed := false;
+    bits := m.bits;
+    for w in 0..s.words {
+        at := s.bits + k * s.words + w;
+        both := bits[at] & now[w];
+        changed = changed || both != bits[at];
+        bits[at] = both;
+    }
+    return changed;
+}
+
+fun goes_on(op: MirOp) -> bool {
+    return !(op is Jump | Return | UnwindLeave);
+}
+
+fun branches(i: MirInst) -> bool {
+    return i.op is Jump | BranchFalse || (i.op == MirOp.UnwindCheck && i.callee == 1);
+}
+
+// Follows each instruction once. Returns whether anything changed.
+fun follow(m: &!ShownMap, p: &Program, s: Shown, now: &!VecBuffer[usize]) -> bool {
+    changed := false;
+    for k in 0..s.end - s.first {
+        i := mir.unpack(p.code.insts[s.first + k]);
+        for w in 0..s.words {
+            now[w] = m.bits[s.bits + k * s.words + w];
+        }
+        if i.op == MirOp.UnwindCheck && i.callee == 1 && meet(m, s, i.imm, &now) {
+            changed = true;
+        }
+        assigned(m, p, s, i, now);
+        if i.op != MirOp.UnwindCheck && branches(i) && meet(m, s, i.imm, &now) {
+            changed = true;
+        }
+        if goes_on(i.op) && s.first + k + 1 < s.end && meet(m, s, k + 1, &now) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// The paths that leave a loop don't end the scope of its variables themselves.
+// But the instructions follow the source, so those after the last end of a scope
+// are outside it.
+fun hide_after_scopes(m: &!ShownMap, p: &Program, s: Shown) {
+    bits := m.bits;
+    for n in 0..s.count {
+        offset := m.variables[s.variables + n].offset;
+        k := s.end - s.first;
+        for k > 0 {
+            i := mir.unpack(p.code.insts[s.first + k - 1]);
+            if i.op == MirOp.BorrowEnd && i.lhs_off == offset {
+                break;
+            }
+            k = k - 1;
+        }
+        // Without an end, the variable lasts as long as the function.
+        if k == 0 {
+            continue;
+        }
+        for at in k..s.end - s.first {
+            w := s.bits + at * s.words + n / 64;
+            bits[w] = bits[w] & (0xffffffffffffffff ^ (1 << (n % 64)));
+        }
+    }
+}
+
+fun add_variables(m: &!ShownMap, p: &Program, mf: MirFun) -> void ! AllocErr {
+    for k in 0..mf.slots_len {
+        slot := mir.unpack_slot(p.slots[mf.slots_start + k]);
+        if slot.is_variable && is_in(m.file, slot.name) {
+            shape := p.shapes.of_slot[mf.slots_start + k];
+            vec.push[Variable](
+                m.variables,
+                Variable {
+                    offset = slot.offset,
+                    width = slot.width,
+                    name = slot.name,
+                    shape,
+                    exposed = p.shapes.shapes[shape].lends || is_exposed(p, mf, slot),
+                }
+            )?;
+        }
+    }
+}
+
+// Only the parameters have a value at the start.
+fun set_parameters(m: &!ShownMap, p: &Program, mf: MirFun, s: Shown) {
+    bits := m.bits;
+    for w in 0..s.words {
+        bits[s.bits + w] = 0;
+    }
+    for n in 0..s.count {
+        for k in 0..mf.params_len {
+            if p.params[mf.params_start + k].offset == m.variables[s.variables + n].offset {
+                bits[s.bits + n / 64] = bits[s.bits + n / 64] | (1 << (n % 64));
+            }
+        }
+    }
+}
+
+// Adds the function `f`, which `is_shown` accepts.
+fun add(m: &!ShownMap, p: &Program, f: usize) -> void ! AllocErr {
+    mf := p.functions.items[f];
+    first := m.variables.len;
+    add_variables(m, p, mf)?;
+    count := m.variables.len - first;
+    s := Shown {
+        f,
+        first = mf.insts_start,
+        end = mf.insts_start + mf.insts_len,
+        variables = first,
+        count,
+        exposed = false,
+        words = (count + 63) / 64,
+        bits = m.bits.len,
+    };
+    for n in first..m.variables.len {
+        s.exposed = s.exposed || m.variables[n].exposed;
+    }
+    // Everything has a value until a path without one is found.
+    for _n in 0..(mf.insts_len + 1) * s.words {
+        vec.push[usize](m.bits, 0xffffffffffffffff)?;
+    }
+    if mf.insts_len > 0 {
+        set_parameters(m, p, mf, s);
+    }
+    now := vec.new[usize]();
+    for _w in 0..s.words {
+        vec.push[usize](&!now, 0)?;
+    }
+    for follow(m, p, s, &!now) {}
+    hide_after_scopes(m, p, s);
+    vec.push[Shown](m.funs, s)?;
+    mark(m, p, mf);
+}
+
+pub fun prepare(m: &!ShownMap, p: &Program) -> void ! AllocErr {
+    vec.reserve[Probe](m.probes, p.code.insts.len)?;
+    for _k in 0..p.code.insts.len {
+        vec.push[Probe](
+            m.probes,
+            Probe {
+                enter = false,
+                before = Notice.Skip,
+                after = false,
+            }
+        )?;
+    }
+    for f in 0..p.functions.items.len {
+        if is_shown(m, p, f) {
+            add(m, p, f)?;
+        }
+    }
+}

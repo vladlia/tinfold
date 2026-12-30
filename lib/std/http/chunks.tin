@@ -1,0 +1,172 @@
+// Unpacks a body that arrives in chunks (RFC 9112, section 7.1), in place.
+import bytes "std/bytes"
+import num "std/num"
+import wire "std/http/proto"
+
+type ProtoErr = wire.ProtoErr;
+
+// Without its end.
+const MOST_LINE: usize = 8190;
+
+type Place enum[u8] {
+    Size = 0;
+    Data = 1;
+    DataEnd = 2;
+    // Fields after the last chunk, up to an empty line.
+    Fields = 3;
+    Done = 4;
+}
+
+// How far a chunked body was unpacked. Create it with `new`.
+pub type Chunks struct {
+    priv place: Place;
+    // Of the chunk's data.
+    priv left: usize;
+    // Bytes of an incomplete line that were searched for its end.
+    priv seen: usize;
+    // Cumulative trailer field count and byte length.
+    priv trailer_count: usize;
+    priv trailer_bytes: usize;
+}
+
+// What one call of `unpack` did.
+pub type Unpacked struct {
+    // Where the unpacked bytes end, and up to where the input was used.
+    end: usize;
+    used: usize;
+}
+
+// Starts at the size line of the first chunk.
+pub fun new() -> Chunks {
+    return Chunks {
+        place = Place.Size,
+        left = 0,
+        seen = 0,
+        trailer_count = 0,
+        trailer_bytes = 0,
+    };
+}
+
+// Per-connection state for server-side in-place chunked request decoding.
+pub type ServerState struct {
+    active: bool;
+    body_start: usize;
+    end: usize;
+    raw: usize;
+    head_only: bool;
+    dec: Chunks;
+}
+
+// Inactive server-side chunked decoding state.
+pub fun no_server_state() -> ServerState {
+    return ServerState {
+        active = false,
+        body_start = 0,
+        end = 0,
+        raw = 0,
+        head_only = false,
+        dec = new(),
+    };
+}
+
+// Whether the last chunk and the fields after it were read.
+pub fun is_done(c: &Chunks) -> bool {
+    return c.place == Place.Done;
+}
+
+// Bytes still expected in the current chunk's payload.
+pub fun remaining(c: &Chunks) -> usize {
+    return c.left;
+}
+
+fun read_line(c: &!Chunks, line: &Slice[u8]) -> void ! ProtoErr {
+    if c.place == Place.Size {
+        digits := wire.trim_ows(line[..(wire.find_byte(line, 0, b';') or line.len)]);
+        c.left = num.parse_uint[usize](digits, 16) or {
+            return ProtoErr.MalformedChunk;
+        };
+        c.place = if c.left == 0 {
+            Place.Fields
+        } else {
+            Place.Data
+        };
+    } else if c.place == Place.Fields && line.len > 0 {
+        c.trailer_count = c.trailer_count + 1;
+        c.trailer_bytes = c.trailer_bytes + line.len + 2;
+        if c.trailer_count > wire.MAX_HEADERS || c.trailer_bytes > MOST_LINE {
+            return ProtoErr.MalformedChunk;
+        }
+        _field := wire.parse_header_line(line)?;
+    } else if line.len > 0 {
+        return ProtoErr.MalformedChunk;
+    } else {
+        c.place = if c.place == Place.DataEnd {
+            Place.Size
+        } else {
+            Place.Done
+        };
+    }
+    if wire.has_ctl(line, true) {
+        return ProtoErr.MalformedChunk;
+    }
+}
+
+// Copies `n` bytes downward (`dst < src`), reading each 8-byte word into a register first
+// so overlapping shifts (`src - dst < 8`) are safe.
+@inline
+fun copy_down(buf: &!Slice[u8], dst: usize, src: usize, n: usize) {
+    k: usize = 0;
+    for n - k >= 8 {
+        w := bytes.read_word_le(buf[..], num.wrapping_add[usize](src, k));
+        bytes.write_word_le(buf, num.wrapping_add[usize](dst, k), w);
+        k = num.wrapping_add[usize](k, 8);
+    }
+    for k < n {
+        buf[num.wrapping_add[usize](dst, k)] = buf[num.wrapping_add[usize](src, k)];
+        k = num.wrapping_add[usize](k, 1);
+    }
+}
+
+// Unpacks `buf[from..to]` to `buf[end..]`, where `end <= from`. Stops after the last chunk
+// or before an incomplete line, which the next call needs again.
+pub fun unpack(c: &!Chunks, buf: &!Slice[u8], end: usize, from: usize, to: usize) -> Unpacked ! ProtoErr {
+    at := from;
+    for at < to && c.place != Place.Done {
+        if c.place == Place.Data {
+            size := if to - at < c.left {
+                to - at
+            } else {
+                c.left
+            };
+            // Most data continues a chunk and is in place already.
+            if end != at {
+                copy_down(buf, end, at, size);
+            }
+            end = end + size;
+            at = at + size;
+            c.left = c.left - size;
+            if c.left == 0 {
+                c.place = Place.DataEnd;
+            }
+            continue;
+        }
+        eol := wire.find_crlf(buf[..to], at + c.seen, to) or {
+            if to - at > MOST_LINE + 1 {
+                return ProtoErr.MalformedChunk;
+            }
+            // The last byte may be the first half of the end.
+            c.seen = to - at - 1;
+            break;
+        };
+        c.seen = 0;
+        if eol - at > MOST_LINE {
+            return ProtoErr.MalformedChunk;
+        }
+        read_line(c, buf[at..eol])?;
+        at = eol + 2;
+    }
+    return Unpacked {
+        end,
+        used = at,
+    };
+}

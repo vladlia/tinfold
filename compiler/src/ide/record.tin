@@ -1,0 +1,721 @@
+import comments "ide/doc_comments"
+import shapes_model "ide/shape_model"
+// Opt-in IdeIndex recording helpers called from the checker and IDE analyzer.
+import checkslots "check/slots"
+import _checktypes "check/state"
+import ctype "check/properties"
+import _diag "diagnostics/diagnostic"
+import diagfmt "diagnostics/format"
+import ide_index "ide/index"
+import ide_scope "ide/scope"
+import ide_shapes "ide/shapes"
+import messages "diagnostics/messages"
+import _mir "mir"
+import _span "span"
+import typename "check/names"
+import vec "std/vec"
+
+pub fun ownership_of(c: &!Checker, ty: TypeId) -> OwnershipKind {
+    if ty.kind is Poison | Void {
+        return OwnershipKind.Unknown;
+    }
+    if ctype.is_linear(c, ty) {
+        return OwnershipKind.Linear;
+    }
+    if ctype.is_move_only(c, ty) {
+        return OwnershipKind.MoveOnly;
+    }
+    return OwnershipKind.Copy;
+}
+
+pub fun record_expr_type(c: &!Checker, global_span: Span, ty: TypeId) {
+    record_expr_internal(c, global_span, global_span, ty, BorrowForms.Neither, shapes_model.EXPR_IS_SYNTHETIC);
+}
+
+pub fun record_expr_with_node(c: &!Checker, expr_id: usize, global_span: Span, ty: TypeId) {
+    if c.no_emit || c.current_mod != 0 || ty.kind == TypeKind.Poison {
+        return;
+    }
+    if global_span.start > c.root_len {
+        return;
+    }
+    if _has := c.ide {} else {
+        return;
+    }
+    flags := ide_shapes.expr_borrow_flags(c, expr_id);
+    edit_span := global_span;
+    forms := BorrowForms.Neither;
+    if esp := ide_shapes.editable_span(c, expr_id) {
+        edit_span = esp;
+        forms = ide_shapes.borrow_forms_of(c, expr_id, esp);
+    } else {
+        flags = flags | shapes_model.EXPR_IS_SYNTHETIC;
+    }
+    semantic := global_span;
+    if semantic.end == semantic.start {
+        semantic = edit_span;
+    }
+    record_expr_internal(c, semantic, edit_span, ty, forms, flags);
+}
+
+fun record_expr_internal(c: &!Checker, global_span: Span, edit_global: Span, ty: TypeId, forms: BorrowForms, flags: u8) {
+    if c.no_emit || c.current_mod != 0 || global_span.end <= global_span.start || ty.kind == TypeKind.Poison {
+        return;
+    }
+    if global_span.start > c.root_len {
+        return;
+    }
+    if _has := c.ide {} else {
+        return;
+    }
+    t_span := typename.type_span(c, ty);
+    own := ownership_of(c, ty);
+    if idx := c.ide {
+        fid := ide_index.file_for_offset(idx, global_span.start);
+        if fid != 0 {
+            return;
+        }
+        local := ide_index.to_local_span(idx, fid, global_span);
+        edit_local := ide_index.to_local_span(idx, fid, edit_global);
+        tdef := ide_shapes.resolve_type_def(c, idx, ty);
+        nbuf := c.names;
+        nslice := &nbuf;
+        ttext := ide_index.push_str(idx, nslice[t_span.start..t_span.end]);
+        tshape := ide_shapes.record_shape(c, idx, ty, 0);
+        ide_index.add_expr_type(
+            idx,
+            ExprTypeEntry {
+                file_id = fid,
+                span = local,
+                edit_span = edit_local,
+                type_text = ttext,
+                type_kind = ty.kind,
+                type_def = tdef,
+                ownership = own,
+                borrow_forms = forms,
+                expr_flags = flags,
+                type_shape = tshape,
+            }
+        );
+    }
+}
+
+pub fun record_ref_to_span(c: &!Checker, use_span: Span, target_span: Span) {
+    if c.no_emit || use_span.end <= use_span.start || target_span.end <= target_span.start {
+        return;
+    }
+    if use_span.start > c.root_len {
+        return;
+    }
+    if idx := c.ide {
+        use_fid := ide_index.file_for_offset(idx, use_span.start);
+        if use_fid != 0 {
+            return;
+        }
+        target_fid := ide_index.file_for_offset(idx, target_span.start);
+        target_local := ide_index.to_local_span(idx, target_fid, target_span);
+        def_id := ide_index.find_def_by_name_span(idx, target_fid, target_local) or {
+            return;
+        };
+        use_local := ide_index.to_local_span(idx, use_fid, use_span);
+        if c.stage.expansion is Some {
+            if !ide_index.authored_ref(idx, use_fid, use_local, target_span, use_span) {
+                return;
+            }
+        }
+        ide_index.add_ref(
+            idx,
+            RefEntry {
+                file_id = use_fid,
+                use_span = use_local,
+                def_id,
+            }
+        );
+    }
+}
+
+pub fun record_type_ref(c: &!Checker, use_span: Span, ty: TypeId) {
+    if c.no_emit || use_span.start > c.root_len {
+        return;
+    }
+    if _has := c.ide {} else {
+        return;
+    }
+    nsp := ide_shapes.nominal_name_span(c, ty) or {
+        return;
+    };
+    record_ref_to_span(c, use_span, nsp);
+}
+
+pub fun enclosing_scope_end(source: &Slice[u8], fn_start: usize, limit: usize, pos: usize) -> usize {
+    return ide_scope.enclosing_scope_end(source, fn_start, limit, pos);
+}
+
+pub fun record_local(c: &!Checker, kind: DefKind, name_span: Span, ty: TypeId, scope_start: usize, scope_end: usize) {
+    if c.no_emit || name_span.end <= name_span.start || name_span.start > c.root_len {
+        return;
+    }
+    if _has := c.ide {} else {
+        return;
+    }
+    t_span := typename.type_span(c, ty);
+    own := ownership_of(c, ty);
+    name_bytes := checkslots.span_text(c, name_span);
+    if idx := c.ide {
+        fid := ide_index.file_for_offset(idx, name_span.start);
+        if fid != 0 {
+            return;
+        }
+        local := ide_index.to_local_span(idx, fid, name_span);
+        if _existing := ide_index.find_def_by_name_span(idx, fid, local) {
+            return;
+        }
+        nstr := ide_index.push_str(idx, name_bytes);
+        nbuf := c.names;
+        nslice := &nbuf;
+        sigstr := ide_index.push_str(idx, nslice[t_span.start..t_span.end]);
+        empty := Span {
+            start = 0,
+            end = 0,
+        };
+        def_id := ide_index.add_def(
+            idx,
+            DefInfo {
+                kind,
+                file_id = fid,
+                name_span = local,
+                decl_span = local,
+                name = nstr,
+                signature = sigstr,
+                doc = empty,
+                parent = none,
+                target_file = none,
+                is_pub = false,
+                is_priv = false,
+                ownership = own,
+            }
+        );
+        tshape := ide_shapes.record_shape(c, idx, ty, 0);
+        ide_index.set_def_shape(idx, def_id, tshape);
+        file := ide_index.get_file(idx, fid);
+        base := file.base;
+        s0: usize = 0;
+        if scope_start >= base {
+            s0 = scope_start - base;
+        }
+        s1 := file.len;
+        if scope_end >= base && scope_end - base <= s1 {
+            s1 = scope_end - base;
+        }
+        ide_index.add_scope_local(
+            idx,
+            ScopeLocal {
+                file_id = fid,
+                scope_start = s0,
+                scope_end = s1,
+                def_id,
+            }
+        );
+    }
+}
+
+pub fun is_unused_lint(code: DiagCode) -> bool {
+    return code is LintUnusedImport | LintUnusedLocal | LintUnusedParam;
+}
+
+pub fun is_lint_code(code: DiagCode) -> bool {
+    if is_unused_lint(code) || code == DiagCode.LintDocBeforeTags {
+        return true;
+    }
+    return code is LintComplexity | LintFunctionLines | LintNestingDepth | LintFileLines | LintSnakeCase | LintPascalCase | LintTrailingWhitespace | LintTabIndent | LintLineLength | LintMissingNewline | FormatDrift;
+}
+
+pub fun record_diagnostics<s>(idx: &!IdeIndex<s>, all: &Slice[u8], arena: &Slice[u8], diags: &Slice[Diagnostic]) {
+    msg_buf := vec.new[u8]();
+    sec_buf := vec.new[u8]();
+    text := MessageText {
+        source = all,
+        arena,
+        holes = false,
+    };
+    for i in 0..diags.len {
+        d := diags[i];
+        tmpl := messages.template(d.code);
+        for msg_buf.len > 0 {
+            _x := vec.pop[u8](&!msg_buf);
+        }
+        diagfmt.expand(&!msg_buf, text, d, tmpl.text);
+        fid: usize = 0;
+        local := Span {
+            start = 0,
+            end = 0,
+        };
+        if d.has_primary {
+            fid = ide_index.file_for_offset(idx, d.span.start);
+            local = ide_index.to_local_span(idx, fid, d.span);
+        }
+        sev := DiagSeverity.Error;
+        if is_lint_code(d.code) {
+            sev = DiagSeverity.Warning;
+        }
+        code_sp := ide_index.push_str(idx, tmpl.code);
+        msg_sp := ide_index.push_str(idx, &msg_buf);
+        sec_fid: usize = 0;
+        sec_local := Span {
+            start = 0,
+            end = 0,
+        };
+        sec_msg := Span {
+            start = 0,
+            end = 0,
+        };
+        if d.has_sec {
+            sec_fid = ide_index.file_for_offset(idx, d.sec.start);
+            sec_local = ide_index.to_local_span(idx, sec_fid, d.sec);
+            for sec_buf.len > 0 {
+                _x := vec.pop[u8](&!sec_buf);
+            }
+            diagfmt.expand(&!sec_buf, text, d, tmpl.sec_label);
+            sec_msg = ide_index.push_str(idx, &sec_buf);
+        }
+        ide_index.add_diag(
+            idx,
+            IdeDiag {
+                trace = d.trace,
+                code = d.code,
+                severity = sev,
+                unnecessary = is_unused_lint(d.code),
+                file_id = fid,
+                span = local,
+                code_text = code_sp,
+                message = msg_sp,
+                has_sec = d.has_sec,
+                sec_file_id = sec_fid,
+                sec_span = sec_local,
+                sec_message = sec_msg,
+            }
+        );
+    }
+}
+
+pub fun add_named_def<s>(
+    idx: &!IdeIndex<s>,
+    source: &Slice[u8],
+    fid: usize,
+    name_span: Span,
+    kind: DefKind,
+    is_pub: bool,
+    own: OwnershipKind
+) -> ?usize {
+    if fid >= ide_index.files_len(idx) {
+        return none;
+    }
+    file := ide_index.get_file(idx, fid);
+    local := ide_index.to_local_span(idx, fid, name_span);
+    nstr := ide_index.push_str(idx, source[name_span.start..name_span.end]);
+    sig := ide_scope.decl_signature(idx, source, file, name_span, kind);
+    doc := comments.push(idx, source, file.base, name_span.start);
+    return ide_index.add_def(
+        idx,
+        DefInfo {
+            kind,
+            file_id = fid,
+            name_span = local,
+            decl_span = local,
+            name = nstr,
+            signature = sig,
+            doc,
+            parent = none,
+            target_file = none,
+            is_pub,
+            is_priv = false,
+            ownership = own,
+        }
+    );
+}
+
+pub fun index_ast_funs<s>(idx: &!IdeIndex<s>, source: &Slice[u8], funs: &Slice[FunDecl], kind: DefKind) {
+    for i in 0..funs.len {
+        f := &funs[i];
+        if !ide_index.in_file(idx, f.module_id, f.name) {
+            continue;
+        }
+        _id := add_named_def(idx, source, f.module_id, f.name, kind, f.is_pub, OwnershipKind.Copy);
+    }
+}
+
+pub fun index_ast_structs<s>(idx: &!IdeIndex<s>, source: &Slice[u8], structs: &Slice[StructDecl], fields: &Slice[FieldDecl]) {
+    for i in 0..structs.len {
+        sd := structs[i];
+        if sd.is_inline && !sd.anonymous {
+            continue;
+        }
+        sid := add_named_def(idx, source, sd.module_id, sd.name, DefKind.Struct, sd.is_pub, OwnershipKind.Unknown,) or {
+            continue;
+        };
+        if sd.anonymous {
+            idx.defs[sid].name.end = idx.defs[sid].name.start;
+            idx.defs[sid].is_pub = false;
+        }
+        index_fields(idx, source, sd, fields, sid);
+    }
+}
+
+pub fun index_fields<s>(idx: &!IdeIndex<s>, source: &Slice[u8], sd: StructDecl, fields: &Slice[FieldDecl], sid: usize) {
+    file := ide_index.get_file(idx, sd.module_id);
+    for j in 0..sd.fields_len {
+        fd := fields[sd.fields_start + j];
+        if !ide_index.in_file(idx, sd.module_id, fd.name) {
+            continue;
+        }
+        flocal := ide_index.to_local_span(idx, sd.module_id, fd.name);
+        fnstr := ide_index.push_str(idx, source[fd.name.start..fd.name.end]);
+        fsig := ide_index.push_str(idx, source[fd.name.start..member_end(source, fd.name, file.base + file.len)]);
+        fdoc := comments.push(idx, source, file.base, fd.name.start);
+        _fid := ide_index.add_def(
+            idx,
+            DefInfo {
+                kind = DefKind.Field,
+                file_id = sd.module_id,
+                name_span = flocal,
+                decl_span = flocal,
+                name = fnstr,
+                signature = fsig,
+                doc = fdoc,
+                parent = sid,
+                target_file = none,
+                is_pub = !fd.is_priv,
+                is_priv = fd.is_priv,
+                ownership = OwnershipKind.Unknown,
+            }
+        );
+    }
+}
+
+// Stop at the member terminator, even in single-line declarations.
+fun member_end(source: &Slice[u8], name: Span, limit: usize) -> usize {
+    end := name.end;
+    depth: usize = 0;
+    for end < limit {
+        b := source[end];
+        if depth == 0 && b is b';' | b'}' {
+            break;
+        }
+        if b == b'{' {
+            depth = depth + 1;
+        }
+        if b == b'}' {
+            depth = depth - 1;
+            if depth == 0 {
+                next := end + 1;
+                for next < limit && source[next] is b' ' | b'\t' | b'\n' | b'\r' {
+                    next = next + 1;
+                }
+                if next >= limit || source[next] != b'=' {
+                    return end + 1;
+                }
+            }
+        }
+        end = end + 1;
+    }
+    return end;
+}
+
+pub fun index_ast_enums<s>(
+    idx: &!IdeIndex<s>,
+    source: &Slice[u8],
+    enums: &Slice[EnumDecl],
+    variants: &Slice[EnumVariantDecl],
+    structs: &Slice[StructDecl],
+    fields: &Slice[FieldDecl]
+) {
+    for i in 0..enums.len {
+        ed := enums[i];
+        fid := ed.module_id;
+        if fid >= ide_index.files_len(idx) {
+            continue;
+        }
+        file := ide_index.get_file(idx, fid);
+        local := ide_index.to_local_span(idx, fid, ed.name);
+        nstr := ide_index.push_str(idx, source[ed.name.start..ed.name.end]);
+        sig := ide_index.push_str(idx, ide_scope.signature(source, file.base, file.base + file.len, ed.name));
+        doc := comments.push(idx, source, file.base, ed.name.start);
+        own := OwnershipKind.Unknown;
+        if !ed.has_payloads {
+            own = OwnershipKind.Copy;
+        }
+        eid := ide_index.add_def(
+            idx,
+            DefInfo {
+                kind = DefKind.Enum,
+                file_id = fid,
+                name_span = local,
+                decl_span = local,
+                name = nstr,
+                signature = sig,
+                doc,
+                parent = none,
+                target_file = none,
+                is_pub = ed.is_pub,
+                is_priv = false,
+                ownership = own,
+            }
+        );
+        for j in 0..ed.variants_len {
+            vd := variants[ed.variants_start + j];
+            vlocal := ide_index.to_local_span(idx, fid, vd.name);
+            vnstr := ide_index.push_str(idx, source[vd.name.start..vd.name.end]);
+            end := member_end(source, vd.name, file.base + file.len);
+            start := ide_index.strings_len(idx);
+            _head := ide_index.push_str(idx, source[ed.name.start..ed.name.end]);
+            ide_index.push_byte(idx, b'.');
+            _member := ide_index.push_str(idx, source[vd.name.start..end]);
+            vsig := Span {
+                start,
+                end = ide_index.strings_len(idx),
+            };
+            vid := ide_index.add_def(
+                idx,
+                DefInfo {
+                    kind = DefKind.EnumVariant,
+                    file_id = fid,
+                    name_span = vlocal,
+                    decl_span = vlocal,
+                    name = vnstr,
+                    signature = vsig,
+                    doc = Span {
+                        start = 0,
+                        end = 0,
+                    },
+                    parent = eid,
+                    target_file = none,
+                    is_pub = ed.is_pub,
+                    is_priv = false,
+                    ownership = OwnershipKind.Unknown,
+                }
+            );
+            if vd.payload is VariantPayload.Inline(id) {
+                if id < structs.len {
+                    index_fields(idx, source, structs[id], fields, vid);
+                }
+            }
+        }
+    }
+}
+
+pub fun index_ast_errors<s>(idx: &!IdeIndex<s>, source: &Slice[u8], errors: &Slice[ErrorDecl], variants: &Slice[Span]) {
+    for i in 0..errors.len {
+        ed := errors[i];
+        fid := ed.module_id;
+        if fid >= ide_index.files_len(idx) {
+            continue;
+        }
+        file := ide_index.get_file(idx, fid);
+        local := ide_index.to_local_span(idx, fid, ed.name);
+        nstr := ide_index.push_str(idx, source[ed.name.start..ed.name.end]);
+        sig := ide_index.push_str(idx, ide_scope.signature(source, file.base, file.base + file.len, ed.name));
+        doc := comments.push(idx, source, file.base, ed.name.start);
+        eid := ide_index.add_def(
+            idx,
+            DefInfo {
+                kind = DefKind.Error,
+                file_id = fid,
+                name_span = local,
+                decl_span = local,
+                name = nstr,
+                signature = sig,
+                doc,
+                parent = none,
+                target_file = none,
+                is_pub = ed.is_pub,
+                is_priv = false,
+                ownership = OwnershipKind.Copy,
+            }
+        );
+        for j in 0..ed.variants_len {
+            vsp := variants[ed.variants_start + j];
+            vlocal := ide_index.to_local_span(idx, fid, vsp);
+            vnstr := ide_index.push_str(idx, source[vsp.start..vsp.end]);
+            _vid := ide_index.add_def(
+                idx,
+                DefInfo {
+                    kind = DefKind.ErrorVariant,
+                    file_id = fid,
+                    name_span = vlocal,
+                    decl_span = vlocal,
+                    name = vnstr,
+                    signature = vnstr,
+                    doc = Span {
+                        start = 0,
+                        end = 0,
+                    },
+                    parent = eid,
+                    target_file = none,
+                    is_pub = ed.is_pub,
+                    is_priv = false,
+                    ownership = OwnershipKind.Copy,
+                }
+            );
+        }
+    }
+}
+
+pub fun index_ast_traits_and_misc<s>(idx: &!IdeIndex<s>, source: &Slice[u8], traits: TraitAst, imports: &Slice[ImportDecl]) {
+    for i in 0..traits.trait_decls.len {
+        td := traits.trait_decls[i];
+        fid := td.module_id;
+        if fid >= ide_index.files_len(idx) {
+            continue;
+        }
+        file := ide_index.get_file(idx, fid);
+        local := ide_index.to_local_span(idx, fid, td.name);
+        nstr := ide_index.push_str(idx, source[td.name.start..td.name.end]);
+        sig := ide_index.push_str(idx, ide_scope.signature(source, file.base, file.base + file.len, td.name));
+        doc := comments.push(idx, source, file.base, td.name.start);
+        tid := ide_index.add_def(
+            idx,
+            DefInfo {
+                kind = DefKind.Trait,
+                file_id = fid,
+                name_span = local,
+                decl_span = local,
+                name = nstr,
+                signature = sig,
+                doc,
+                parent = none,
+                target_file = none,
+                is_pub = td.is_pub,
+                is_priv = false,
+                ownership = OwnershipKind.Unknown,
+            }
+        );
+        for j in 0..td.funs_len {
+            tf := traits.trait_funs[td.funs_start + j];
+            tflocal := ide_index.to_local_span(idx, fid, tf.name);
+            tfn := ide_index.push_str(idx, source[tf.name.start..tf.name.end]);
+            tfsig := ide_scope.decl_signature(idx, source, file, tf.name, DefKind.TraitFun);
+            _tfid := ide_index.add_def(
+                idx,
+                DefInfo {
+                    kind = DefKind.TraitFun,
+                    file_id = fid,
+                    name_span = tflocal,
+                    decl_span = tflocal,
+                    name = tfn,
+                    signature = tfsig,
+                    doc = Span {
+                        start = 0,
+                        end = 0,
+                    },
+                    parent = tid,
+                    target_file = none,
+                    is_pub = td.is_pub,
+                    is_priv = false,
+                    ownership = OwnershipKind.Copy,
+                }
+            );
+        }
+    }
+    for i in 0..traits.type_aliases.len {
+        ta := traits.type_aliases[i];
+        fid := ta.module_id;
+        if fid >= ide_index.files_len(idx) {
+            continue;
+        }
+        file := ide_index.get_file(idx, fid);
+        local := ide_index.to_local_span(idx, fid, ta.name);
+        nstr := ide_index.push_str(idx, source[ta.name.start..ta.name.end]);
+        sig := ide_index.push_str(idx, ide_scope.signature(source, file.base, file.base + file.len, ta.name));
+        doc := comments.push(idx, source, file.base, ta.name.start);
+        _id := ide_index.add_def(
+            idx,
+            DefInfo {
+                kind = DefKind.TypeAlias,
+                file_id = fid,
+                name_span = local,
+                decl_span = local,
+                name = nstr,
+                signature = sig,
+                doc,
+                parent = none,
+                target_file = none,
+                is_pub = ta.is_pub,
+                is_priv = false,
+                ownership = OwnershipKind.Unknown,
+            }
+        );
+    }
+    for i in 0..traits.const_decls.len {
+        cd := traits.const_decls[i];
+        fid := cd.module_id;
+        if fid >= ide_index.files_len(idx) {
+            continue;
+        }
+        file := ide_index.get_file(idx, fid);
+        local := ide_index.to_local_span(idx, fid, cd.name);
+        nstr := ide_index.push_str(idx, source[cd.name.start..cd.name.end]);
+        sig := ide_index.push_str(idx, ide_scope.signature(source, file.base, file.base + file.len, cd.name));
+        doc := comments.push(idx, source, file.base, cd.name.start);
+        _id := ide_index.add_def(
+            idx,
+            DefInfo {
+                kind = DefKind.Const,
+                file_id = fid,
+                name_span = local,
+                decl_span = local,
+                name = nstr,
+                signature = sig,
+                doc,
+                parent = none,
+                target_file = none,
+                is_pub = cd.is_pub,
+                is_priv = false,
+                ownership = OwnershipKind.Copy,
+            }
+        );
+    }
+    for i in 0..imports.len {
+        imp := imports[i];
+        if imp.alias.end <= imp.alias.start {
+            continue;
+        }
+        fid := imp.module_id;
+        if !ide_index.in_file(idx, fid, imp.alias) {
+            continue;
+        }
+        local := ide_index.to_local_span(idx, fid, imp.alias);
+        path_local := ide_index.to_local_span(idx, fid, imp.path);
+        nstr := ide_index.push_str(idx, source[imp.alias.start..imp.alias.end]);
+        pstr := ide_index.push_str(idx, source[imp.path.start..imp.path.end]);
+        def_id := ide_index.add_def(
+            idx,
+            DefInfo {
+                kind = DefKind.Import,
+                file_id = fid,
+                name_span = local,
+                decl_span = local,
+                name = nstr,
+                signature = pstr,
+                doc = Span {
+                    start = 0,
+                    end = 0,
+                },
+                parent = none,
+                target_file = imp.target_mod,
+                is_pub = false,
+                is_priv = false,
+                ownership = OwnershipKind.Unknown,
+            }
+        );
+        if fid == 0 && path_local.end > path_local.start {
+            ide_index.add_ref(
+                idx,
+                RefEntry {
+                    file_id = fid,
+                    use_span = path_local,
+                    def_id,
+                }
+            );
+        }
+    }
+}

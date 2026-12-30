@@ -1,0 +1,725 @@
+import _view "mir/view"
+import _shapes "mir/shapes"
+import _rows "tables/rows"
+import kernels "driver/kernels"
+import drivercgu "driver/cgu"
+import ircgu "llvm/cgu"
+import workfiles "driver/cgu_cache"
+import queue "driver/cgu_queue"
+import linker "driver/link"
+import runtimes "driver/runtime_object"
+import _toolchain "driver/toolchain"
+import _workfiles "driver/cgu_cache"
+import _runtimes "driver/runtime_object"
+// LLVM emission, native linking, and program execution.
+import messagefmt "diagnostics/format"
+import env "std/env"
+import fmt "std/fmt"
+import fs "std/fs"
+import vec "std/vec"
+import arenas "arena_sizes"
+import diag "diagnostics/diagnostic"
+import messages "diagnostics/messages"
+import render "diagnostics/render"
+import mir "mir"
+import reachable "mir/reachable"
+import callgraph "mir/callgraph"
+import irdata "llvm/data"
+import process "std/process"
+import tables "tables"
+import map "std/map"
+import loc "diagnostics/sites"
+import driverreport "driver/report"
+import driverargs "driver/args"
+import rootpaths "driver/paths"
+import panics "mir/panics"
+
+// The checked MIR of the whole program.
+pub type Program struct {
+    // Checks that were proved and kept (`--prove-checks=audit`), or empty.
+    audited: &Slice[bool];
+    live: &Slice[usize];
+    opt_layouts: &Slice[MirOptLayout];
+    rodata: &Slice[u8];
+    asm_text: &Slice[u8];
+    static_bytes: &Slice[u8];
+    static_blobs: &Slice[StaticBlob];
+    static_relocs: &Slice[StaticReloc];
+    functions: NamedFunctions;
+    params: &Slice[MirPlace];
+    code: CodeView;
+    call_args: &Slice[MirPlace];
+    slots: &Slice[SlotCell];
+    entry: usize;
+    shapes: &ShapeTable;
+}
+
+fun hint_vec[T](cap: usize) -> VecBuffer[T]<out> {
+    return vec.with_cap[T](cap)<out> or (_err) {
+        return vec.new[T]()<out>;
+    };
+}
+
+// Whether `cell` needs a source-site entry (for trap reports or memory observation).
+fun needs_site(cell: MirCell, has_mem_obs: bool) -> bool {
+    op := cell.op;
+    hook := panics.is_closure_heap_op(op) || op is HeapReserve | BufReserve | ArenaOpen | ArenaCopy | ArenaBox | ArenaClose;
+    if (has_mem_obs && hook) || (op == MirOp.ChanRelease && cell.imm != 0) {
+        return true;
+    }
+    is_trap := op is Binary | Cast | Panic | CheckEmpty | SliceIndex | SliceStore | SliceElemAddr | SubSlice;
+    if is_trap || (op is HeapPush | HeapExtend | HeapFree | HeapGrow) {
+        return panics.may_unwind(mir.unpack(cell));
+    }
+    return false;
+}
+
+// Builds the compact source-site table and per-instruction site indices. Each
+// function has an index after them, for the copies of its parameters.
+fun build_sites(
+    r: &!Report,
+    p: &Program,
+    ix: &!LineIndex,
+    has_mem_obs: bool,
+    profile_copies: bool,
+    st: &!SiteTable,
+    inst_sites: &!Slice[u32]
+) {
+    all := r.all;
+    files := r.files;
+    code := p.code;
+    functions := p.functions;
+    for fi in 0..functions.items.len {
+        if p.live[fi] == 0 {
+            continue;
+        }
+        f := functions.items[fi];
+        if profile_copies {
+            inst_sites[code.insts.len + fi] = loc.add_site(&all, &files, ix, st, fi, functions.names[fi]);
+        }
+        for pc in 0..f.insts_len {
+            at := f.insts_start + pc;
+            if profile_copies || needs_site(code.insts[at], has_mem_obs) {
+                inst_sites[at] = loc.add_site(&all, &files, ix, st, fi, code.spans[at]);
+            }
+        }
+    }
+}
+
+fun push_panic_msg(
+    codes: &!VecBuffer[&Slice[u8]],
+    spans: &!VecBuffer[Span],
+    buf: &!VecBuffer[u8],
+    code: DiagCode,
+    op: BinOp,
+    type_name: &Slice[u8]
+) {
+    tmpl := messages.template(code);
+    vec.push[&Slice[u8]](codes, tmpl.code) or (err) {
+        return;
+    };
+    d := diag.bare(code);
+    d.op = op;
+    d.u = diag.range(0, type_name.len);
+    text := MessageText {
+        source = b"",
+        arena = type_name,
+        holes = true,
+    };
+    start := buf.len;
+    messagefmt.expand(buf, text, d, tmpl.text);
+    vec.push[Span](
+        spans,
+        Span {
+            start,
+            end = buf.len,
+        }
+    ) or (err) {
+        return;
+    };
+}
+
+// The E0610 line a double panic ends with.
+fun render_double_panic(r: &!Report, out: &!VecBuffer[u8]) -> bool {
+    all := r.all;
+    arena := r.arena;
+    paths := r.paths;
+    files := r.files;
+    src := Sources {
+        all = &all,
+        arena = &arena,
+        paths = &paths,
+        files = &files,
+        line_starts = [],
+        first_line = [],
+        holes = false,
+    };
+    one := &Slice[Diagnostic] { diag.bare(DiagCode.DoublePanic) };
+    render.render_all(out, src, one, false, r.color);
+    return true;
+}
+
+// A driver error naming `path`, reported through `r`.
+fun path_error(r: &!Report, code: DiagCode, path: &Slice[u8]) -> u8 {
+    d := diag.bare(code);
+    start := r.arena.len;
+    vec.extend[u8](r.arena, path) or (err) {
+        return driverreport.internal(r);
+    };
+    d.t = diag.range(start, r.arena.len);
+    return driverreport.fail(r, d, driverreport.exit_driver());
+}
+
+fun max_call_args(insts: &Slice[MirCell]) -> usize {
+    best: usize = 0;
+    for i in 0..insts.len {
+        len := @cast(usize, insts[i].args_len);
+        if len > best {
+            best = len;
+        }
+    }
+    return best;
+}
+
+fun panic_table(codes: &Slice[&Slice[u8]], messages: &Slice[&Slice[u8]]) -> ?PanicTable {
+    if codes.len == messages.len {
+        return PanicTable {
+            codes,
+            messages,
+        };
+    }
+    return none;
+}
+
+type PanicMessages struct {
+    spans: &Slice[Span];
+    text: &Slice[u8];
+    where for span in spans {
+        span.start <= span.end;
+    }
+    where for span in spans {
+        span.end <= text.len;
+    }
+    where for i in 1..spans.len {
+        spans[i - 1].end <= spans[i].start;
+    }
+}
+
+fun checked_messages(offsets: &Slice[Span], msg_slice: &Slice[u8]) -> ?PanicMessages {
+    for i in 0..offsets.len {
+        if offsets[i].start > offsets[i].end {
+            return none;
+        }
+        if offsets[i].end > msg_slice.len {
+            return none;
+        }
+        if i > 0 && offsets[i - 1].end > offsets[i].start {
+            return none;
+        }
+    }
+    return PanicMessages {
+        spans = offsets,
+        text = msg_slice,
+    };
+}
+
+// In the order of `panic_msg_id` in `llvm/panic.tin`.
+fun push_all_panic_msgs(
+    prims: &Slice[PrimRow],
+    panic_codes: &!VecBuffer[&Slice[u8]],
+    msg_spans: &!VecBuffer[Span],
+    msg_buf: &!VecBuffer[u8]
+) {
+    empty_b: &Slice[u8] = b"";
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicIndex, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicSlice, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicPush, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicOverflow, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicOverflow, BinOp.Sub, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicOverflow, BinOp.Mul, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicDivZero, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicStrBoundary, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicFreeOwned, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicStack, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicFree, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicExplicit, BinOp.Add, empty_b);
+    push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicGrow, BinOp.Add, empty_b);
+    for i in 0..prims.len {
+        if !mir.is_int(mir.prim(prims[i].kind)) {
+            return;
+        }
+        push_panic_msg(panic_codes, msg_spans, msg_buf, DiagCode.PanicCast, BinOp.Add, prims[i].name);
+    }
+}
+
+fun opt_flag(inv: &Invocation, t: Tables) -> &Slice[u8] {
+    if inv.release_small {
+        return t.names.opt_release_small;
+    }
+    if inv.release {
+        return t.names.opt_release;
+    }
+    return t.names.opt_debug;
+}
+
+// Builds a program with its runtime, and for `run` execs it.
+pub fun build_native(
+    r: &!Report,
+    p: &Program,
+    inv: &Invocation,
+    out_path: &Slice[u8],
+    arg_base: usize,
+    t: Tables,
+    library: &Slice[u8],
+    tool: &Toolchain
+) -> u8 {
+    source := vec.with_cap[u8](t.limits.argv_bytes) or (err) {
+        return driverreport.internal(r);
+    };
+    rootpaths.join(library, t.names.runtime, b"", &!source) or (err) {
+        return driverreport.internal(r);
+    };
+    if !fs.exists(&source) {
+        return path_error(r, DiagCode.RuntimeMissing, t.names.runtime);
+    }
+    bin := vec.new[u8]();
+    if inv.cmd == Command.Build {
+        fmt.push_slice[u8](&!bin, out_path);
+    } else {
+        workfiles.temp_path(&!bin, tool, t.names.bin_suffix);
+    }
+    command := vec.new[u8]();
+    text := vec.new[u8]();
+    pid := runtimes.start(&!command, &!text, &source, opt_flag(inv, t), inv, tool, t);
+    rt := PendingRuntime {
+        command = &command,
+        source = &source,
+        text = &text,
+        pid,
+    };
+    temporary := vec.new[u8]();
+    own_objects := vec.new[u8]();
+    files := WorkFiles {
+        temporary = &!temporary,
+        objects = &!own_objects,
+    };
+    code: u8 = 0;
+    comptime if @has_feature("fieldwise_drop") {
+        exits := ExitWatch {
+            watcher = none,
+            registered = 0,
+        };
+        code = build_program(r, p, inv, out_path, &!bin, t, library, tool, &!rt, &!files, &!exits);
+    } else {
+        code = build_program(r, p, inv, out_path, &!bin, t, library, tool, &!rt, &!files, none);
+    }
+    runtimes.abandon(&!rt);
+    workfiles.remove_files(&temporary, t);
+    // A program that runs from its debug map still reads its objects.
+    if code != 0 || inv.cmd == Command.Build || !tool.target.debug_bundle {
+        workfiles.remove_files(&own_objects, t);
+    }
+    if code != 0 || inv.cmd == Command.Build {
+        return code;
+    }
+    return exec_program(r, &bin, arg_base);
+}
+
+// Generates LLVM IR and links it with the runtime into `bin`.
+fun build_program(
+    r: &!Report,
+    p: &Program,
+    inv: &Invocation,
+    out_path: &Slice[u8],
+    bin: &!VecBuffer[u8],
+    t: Tables,
+    library: &Slice[u8],
+    tool: &Toolchain,
+    pending: &!PendingRuntime,
+    files_made: &!WorkFiles,
+    exits: ?&!ExitWatch
+) -> u8 {
+    all := r.all;
+    files := r.files;
+    paths_text := r.paths;
+    paths := vec.with_cap[u8](t.limits.argv_bytes) or (err) {
+        return driverreport.internal(r);
+    };
+    // `build` keeps the IR next to the output (the self-hosting gate
+    // compares it); `run` uses a temporary file.
+    if inv.cmd == Command.Build {
+        fmt.push_slice[u8](&!paths, out_path);
+        fmt.push_slice[u8](&!paths, t.names.ir_suffix);
+    } else {
+        workfiles.temp_path(&!paths, tool, t.names.ir_suffix);
+    }
+    opt := opt_flag(inv, t);
+    cgu_n := ircgu.choose_count(p.functions.items, p.live);
+    if inv.debugger {
+        cgu_n = 1;
+    }
+    rt_body := vec.new[u8]();
+    units := vec.new[CguUnit]();
+    unit_text := vec.new[u8]();
+    q := CguQueue {
+        units = &!units,
+        text = &!unit_text,
+        files = files_made,
+        exits,
+        ok = true,
+    };
+    cache_dir := vec.new[u8]();
+    with arena site_arena(arenas.scaled(p.code.insts.len, 16, 2044 * 1024)) {
+        est_lines := all.len / 32 + files.len + 1;
+        starts := hint_vec[u32](est_lines);
+        line_files := hint_vec[u32](est_lines);
+        first := vec.with_cap[u32](files.len + 1) or (err) {
+            return driverreport.internal(r);
+        };
+        if !loc.index_lines(&all, &files, &!starts, &!line_files, &!first) {
+            return driverreport.internal(r);
+        }
+        ix := loc.line_index(&starts, &line_files, &first) or {
+            return driverreport.internal(r);
+        };
+        snippets := !inv.release;
+        site_stride: usize = 2;
+        if snippets {
+            site_stride = 3;
+        }
+        est_sites := p.code.insts.len / 32 + 128;
+        site_words := hint_vec[u32](est_sites * site_stride);
+        line_offs := vec.new[u32]();
+        line_text := vec.new[u8]();
+        line_index := map.with_cap[Hashed[&Slice[u8]], usize](64) or (err) {
+            return driverreport.internal(r);
+        };
+        site_index := map.with_cap[SiteKey, u32](est_sites) or (err) {
+            return driverreport.internal(r);
+        };
+        inst_sites := vec.alloc[u32](p.code.insts.len + p.functions.items.len + 1) or (err) {
+            return driverreport.internal(r);
+        };
+        st := SiteTable {
+            words = &!site_words,
+            line_offs = &!line_offs,
+            line_text = &!line_text,
+            line_index = &!line_index,
+            site_index = &!site_index,
+            count = 0,
+            snippets,
+            alloc_failed = false,
+        };
+        has_mem_obs := inv.mem_hooks || inv.mem_profile != 0;
+        cannot_panic := vec.alloc[u8](p.functions.items.len + 1) or (err) {
+            return driverreport.internal(r);
+        };
+        max_depth := callgraph.analyze(
+            p.functions.items,
+            p.slots,
+            p.params,
+            p.code.insts,
+            p.call_args,
+            p.entry,
+            t.limits,
+            inv.mem_hooks,
+            has_mem_obs,
+            &!cannot_panic
+        ) or (_err) {
+            return driverreport.internal(r);
+        };
+        build_sites(r, p, &!ix, has_mem_obs, driverargs.profiles_copies(inv), &!st, &!inst_sites);
+        if st.alloc_failed {
+            return driverreport.internal(r);
+        }
+        // Sentinel offset so line `i` is `line_text[line_offs[i]..line_offs[i+1]]`.
+        if snippets {
+            if line_text.len > 0xffffffff {
+                return driverreport.internal(r);
+            }
+            vec.push[u32](&!line_offs, @cast(u32, line_text.len)) or (err) {
+                return driverreport.internal(r);
+            };
+        }
+        driverargs.log_phase(inv, b"built source-site table", st.count, b"sites");
+        panic_codes := vec.new[&Slice[u8]]();
+        msg_spans := vec.new[Span]();
+        msg_buf := vec.new[u8]();
+        push_all_panic_msgs(t.prims, &!panic_codes, &!msg_spans, &!msg_buf);
+        with arena ir_arena(arenas.scaled(p.code.insts.len, 16, 1020 * 1024)) {
+            panic_msgs := vec.new[&Slice[u8]]();
+            messages := checked_messages(&msg_spans, &msg_buf) or {
+                return driverreport.internal(r);
+            };
+            for i in 0..messages.spans.len {
+                span := messages.spans[i];
+                message := messages.text[span.start..span.end];
+                vec.push[&Slice[u8]](&!panic_msgs, message) or (err) {
+                    return driverreport.internal(r);
+                };
+            }
+            double_text := vec.with_cap[u8](t.limits.template_bytes) or (err) {
+                return driverreport.internal(r);
+            };
+            if !render_double_panic(r, &!double_text) {
+                return driverreport.internal(r);
+            }
+            ir := vec.new[u8]();
+            // A tagged direct call can append one result-arena argument.
+            call_args := vec.alloc[Ref](max_call_args(p.code.insts) + 1) or (err) {
+                return driverreport.internal(r);
+            };
+            rt := tables.runtime_syms();
+            marked := vec.alloc[u8](p.static_blobs.len) or {
+                return driverreport.internal(r);
+            };
+            reachable.static_data(p.functions.items, p.code.insts, p.live, p.static_blobs, p.static_relocs, &!marked) or {
+                return driverreport.internal(r);
+            };
+            data := DataView {
+                live_blobs = &marked,
+                rt = &rt,
+                rodata = p.rodata,
+                static_bytes = p.static_bytes,
+                static_blobs = p.static_blobs,
+                static_relocs = p.static_relocs,
+                site_words = &site_words,
+                site_stride,
+                line_offs = &line_offs,
+                line_text = &line_text,
+                panics = panic_table(&panic_codes, &panic_msgs) or {
+                    return driverreport.internal(r);
+                },
+                color = r.color,
+                stack_code = tables.panic_value(t.panics, DiagCode.PanicStack),
+                double_text = &double_text,
+                source = &all,
+                fun_names = p.functions.names,
+                funs = p.functions.items,
+                files = &files,
+                paths = &paths_text,
+                panic_frames = t.limits.panic_frames,
+                trace_head = t.limits.trace_head,
+                trace_tail = t.limits.trace_tail,
+            };
+            ci := CguInput {
+                target = tool.target.target,
+                all = &all,
+                files = &files,
+                paths_text = &paths_text,
+                ix,
+                inst_sites = &inst_sites,
+                audited = p.audited,
+                max_depth = &max_depth,
+                cannot_panic = &cannot_panic,
+                data = &data,
+                rt = &rt,
+                has_mem_obs,
+                entry = p.entry,
+                live = p.live,
+                opt_layouts = p.opt_layouts,
+                rodata = p.rodata,
+                asm_text = p.asm_text,
+                funs = p.functions.items,
+                params = p.params,
+                insts = p.code.insts,
+                call_args = p.call_args,
+                slots = p.slots,
+                spans = p.code.spans,
+                fun_names = p.functions.names,
+            };
+            // The debugger reads locals from an object of its own.
+            if !inv.debugger {
+                workfiles.find_cache_dir(tool, library, &!cache_dir, t);
+                plan := CguPlan {
+                    tool,
+                    opt,
+                    cache_dir = &cache_dir,
+                    compiler = b"",
+                };
+                started: ?CguUnit = none;
+                if cgu_n == 1 {
+                    if !drivercgu.emit_single_ir(&ci, inv, t, &!call_args, &!ir) {
+                        return driverreport.internal(r);
+                    }
+                    driverargs.log_phase(inv, b"generated LLVM IR", ir.len, b"bytes");
+                    if !workfiles.write_file_ok(&paths, &ir) {
+                        return path_error(r, DiagCode.WriteOutput, &paths);
+                    }
+                    driverargs.log_phase(inv, b"wrote LLVM IR", 0, b"");
+                    if tool.jobs > 1 {
+                        started = queue.start_new(&!q, plan, &ir, t);
+                    }
+                }
+                if !runtimes.read_text(pending, &!rt_body) {
+                    if unit := started {
+                        _status := process.wait(unit.pid);
+                    }
+                    return path_error(r, DiagCode.ToolFailed, out_path);
+                }
+                plan.compiler = runtimes.compiler_identity(&rt_body);
+                compiled := false;
+                if cgu_n > 1 {
+                    compiled = drivercgu.compile_modules(&ci, cgu_n, &paths, &!q, plan, inv, t, &!call_args);
+                } else if unit := started {
+                    compiled = queue.add_started(&!q, plan, unit, &ir, t);
+                } else {
+                    compiled = queue.add_module(&!q, plan, 0, &ir, t);
+                }
+                if !compiled {
+                    _drained := queue.finish(&!q, t);
+                    return path_error(r, DiagCode.ToolFailed, out_path);
+                }
+            } else {
+                if !drivercgu.emit_single_ir(&ci, inv, t, &!call_args, &!ir) {
+                    return driverreport.internal(r);
+                }
+                driverargs.log_phase(inv, b"generated LLVM IR", ir.len, b"bytes");
+                fs.write_file(&paths, &ir) or (err) {
+                    return path_error(r, DiagCode.WriteOutput, &paths);
+                };
+                driverargs.log_phase(inv, b"wrote LLVM IR", 0, b"");
+            }
+        }
+    }
+    return finish_native(r, p, inv, bin, t, library, tool, &paths, opt, &!q, &cache_dir, pending, &!rt_body);
+}
+
+fun finish_runtime(
+    pending: &!PendingRuntime,
+    library: &Slice[u8],
+    body: &!VecBuffer[u8],
+    path: &!VecBuffer[u8],
+    temporary: &!VecBuffer[u8],
+    tool: &Toolchain,
+    t: Tables
+) -> ?RuntimePart {
+    if body.len == 0 && !runtimes.read_text(pending, body) {
+        return none;
+    }
+    part := runtimes.compile(pending.command, pending.source, &body, pending.text, library, path, tool, t) or {
+        return none;
+    };
+    if part.temporary {
+        workfiles.push_arg(temporary, part.path);
+    }
+    return part;
+}
+
+// Compiles what is left and links the program.
+fun finish_native(
+    r: &!Report,
+    p: &Program,
+    inv: &Invocation,
+    bin: &!VecBuffer[u8],
+    t: Tables,
+    library: &Slice[u8],
+    tool: &Toolchain,
+    ir_path: &Slice[u8],
+    opt: &Slice[u8],
+    q: &!CguQueue,
+    // Where `run` keeps the program, or empty.
+    cache_dir: &Slice[u8],
+    pending: &!PendingRuntime,
+    rt_body: &!VecBuffer[u8]
+) -> u8 {
+    // The runtime shares the job limit with the remaining modules.
+    queue.make_room(q, tool.jobs, t);
+    objects := vec.new[u8]();
+    rt_path := vec.new[u8]();
+    rt: ?RuntimePart = none;
+    // One job leaves no room to compile the runtime beside the program.
+    if tool.jobs == 1 {
+        rt = finish_runtime(pending, library, rt_body, &!rt_path, q.files.temporary, tool, t);
+    }
+    // Only the debugger bypasses the module queue.
+    single: ?usize = none;
+    if inv.debugger {
+        obj := vec.new[u8]();
+        workfiles.temp_path(&!obj, tool, t.names.obj_suffix);
+        workfiles.push_arg(&!objects, &obj);
+        single = kernels.start_ir_object(ir_path, &obj, tool, opt, t) or {
+            return path_error(r, DiagCode.ToolFailed, &bin);
+        };
+    }
+    if tool.jobs > 1 {
+        rt = finish_runtime(pending, library, rt_body, &!rt_path, q.files.temporary, tool, t);
+    }
+    compiled := queue.finish(q, t);
+    if inv.cmd != Command.Run || !queue.all_cached(q) {
+        cache_dir = b"";
+    }
+    queue.push_objects(q, &!objects);
+    if pid := single {
+        status := process.wait(pid) or 1;
+        compiled = status == 0;
+    }
+    linked := compiled && link_parts(
+        p,
+        t,
+        library,
+        rt,
+        &objects,
+        opt,
+        cache_dir,
+        runtimes.compiler_identity(&rt_body),
+        inv,
+        tool,
+        bin
+    );
+    if linked {
+        driverargs.log_phase(inv, b"linked", 0, b"");
+        linked = inv.cmd != Command.Build || !tool.target.debug_bundle || kernels.run_dsymutil(&bin, t);
+    }
+    if !linked {
+        return path_error(r, DiagCode.ToolFailed, &bin);
+    }
+    return 0;
+}
+
+fun link_parts(
+    p: &Program,
+    t: Tables,
+    library: &Slice[u8],
+    rt: ?RuntimePart,
+    objects: &Slice[u8],
+    opt: &Slice[u8],
+    cache_dir: &Slice[u8],
+    compiler: &Slice[u8],
+    inv: &Invocation,
+    tool: &Toolchain,
+    bin: &!VecBuffer[u8]
+) -> bool {
+    part := rt or {
+        return false;
+    };
+    if part.temporary {
+        cache_dir = b"";
+    }
+    input := LinkInput {
+        objects,
+        runtime = part.path,
+        library,
+        tensor = kernels.features(p.functions.items, p.live, p.code.insts, t),
+        opt,
+        cache_dir,
+        compiler,
+    };
+    return linker.link(input, bin, inv, tool, t);
+}
+
+// Replaces the compiler with the built program and the program's arguments.
+fun exec_program(r: &!Report, bin: &Slice[u8], arg_base: usize) -> u8 {
+    argv := vec.with_cap[u8](tables.limits().argv_bytes) or (err) {
+        return driverreport.internal(r);
+    };
+    workfiles.push_arg(&!argv, bin);
+    for i in arg_base..env.arg_count() {
+        a := env.arg(i) or (err) {
+            return driverreport.internal(r);
+        };
+        workfiles.push_arg(&!argv, &a);
+    }
+    process.exec(&argv);
+    return path_error(r, DiagCode.RunFailed, bin);
+}

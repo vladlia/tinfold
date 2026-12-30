@@ -1,0 +1,175 @@
+// Fold ownership guards after borrow checking. The unwind edges participate
+// in the same reaching-value analysis as ordinary branches.
+import flow "borrow/flow"
+import mir "mir"
+import vec "std/vec"
+
+fun is_flag_write_cell(cell: MirCell, offset: u32) -> bool {
+    return cell.op == MirOp.StoreConst && cell.callee == @cast(u32, mir.drop_flag_write()) && cell.dst_off == offset;
+}
+
+fun is_guard_cell(cell: MirCell, offset: u32) -> bool {
+    return cell.op == MirOp.BranchFalse && cell.lhs_off == offset;
+}
+
+// Joins `value` into the state of `pc` and marks it dirty when it grew.
+// Returns true when that state grew at or before `from`, which needs another pass.
+fun join_state(states: &!Slice[u8], dirty: &!Slice[u8], from: usize, pc: usize, value: u8) -> bool {
+    if pc >= states.len {
+        return false;
+    }
+    joined := states[pc] | value;
+    if joined == states[pc] {
+        return false;
+    }
+    states[pc] = joined;
+    dirty[pc] = 1;
+    return pc <= from;
+}
+
+// A bit for each possible flag value. Zero means the instruction is unreachable.
+fun transfer(cell: MirCell, states: &!Slice[u8], dirty: &!Slice[u8], pc: usize, offset: u32) -> bool {
+    value := states[pc];
+    if value == 0 {
+        return false;
+    }
+    if is_guard_cell(cell, offset) {
+        skipped := join_state(states, dirty, pc, cell.imm, value & 1);
+        next := join_state(states, dirty, pc, pc + 1, value & 2);
+        return skipped || next;
+    }
+    if is_flag_write_cell(cell, offset) {
+        value = 1;
+        if cell.imm != 0 {
+            value = 2;
+        }
+    }
+    edges := flow.successors(mir.unpack(cell), pc, states.len);
+    first := join_state(states, dirty, pc, edges.first, value);
+    second := join_state(states, dirty, pc, edges.second, value);
+    return first || second;
+}
+
+// Visits an instruction only when its state grew since its last visit.
+fun solve_flag(insts: &!Slice[MirCell], mf: &MirFun, states: &!Slice[u8], dirty: &!Slice[u8], offset: u32) {
+    for i in 0..mf.insts_len {
+        states[i] = 0;
+        dirty[i] = 0;
+    }
+    // Treat an uninitialized entry as unknown. Registration establishes true.
+    states[0] = 3;
+    dirty[0] = 1;
+    again := true;
+    for again {
+        again = false;
+        for pc in 0..mf.insts_len {
+            if dirty[pc] == 0 {
+                continue;
+            }
+            dirty[pc] = 0;
+            if transfer(insts[mf.insts_start + pc], states, dirty, pc, offset) {
+                again = true;
+            }
+        }
+    }
+}
+
+fun specialize_flag(insts: &!Slice[MirCell], mf: &MirFun, states: &!Slice[u8], dirty: &!Slice[u8], offset: u32) -> bool {
+    solve_flag(insts, mf, states, dirty, offset);
+    dynamic := false;
+    for pc in 0..mf.insts_len {
+        at := mf.insts_start + pc;
+        if !is_guard_cell(insts[at], offset) {
+            continue;
+        }
+        value := states[pc];
+        if value == 3 {
+            dynamic = true;
+            continue;
+        }
+        cell := &!insts[at];
+        cell.op = MirOp.Jump;
+        if value == 2 {
+            cell.imm = pc + 1;
+        }
+    }
+    for pc in 0..mf.insts_len {
+        at := mf.insts_start + pc;
+        if is_flag_write_cell(insts[at], offset) {
+            cell := &!insts[at];
+            cell.callee = 0;
+            if !dynamic {
+                cell.dst_width = 0;
+            }
+        }
+    }
+    return !dynamic;
+}
+
+@inline
+fun flag_initialization(cell: MirCell) -> bool {
+    return cell.op == MirOp.StoreConst && cell.callee == @cast(u32, mir.drop_flag_write()) && cell.dst_width != 0;
+}
+
+fun omit_flag_slot(slots: &!Slice[SlotCell], mf: &MirFun, offset: u32) {
+    for i in 0..mf.slots_len {
+        slot := &!slots[mf.slots_start + i];
+        if slot.offset == offset {
+            slot.width = 0;
+            return;
+        }
+    }
+}
+
+fun specialize_function(
+    insts: &!Slice[MirCell],
+    slots: &!Slice[SlotCell],
+    mf: &MirFun,
+    states: &!Slice[u8],
+    dirty: &!Slice[u8]
+) {
+    first := mf.insts_len;
+    for i in 0..mf.insts_len {
+        if flag_initialization(insts[mf.insts_start + i]) {
+            first = i;
+            break;
+        }
+    }
+    if first == mf.insts_len {
+        return;
+    }
+    for i in first..mf.insts_len {
+        cell := insts[mf.insts_start + i];
+        if flag_initialization(cell) && specialize_flag(insts, mf, states, dirty, cell.dst_off) {
+            omit_flag_slot(slots, mf, cell.dst_off);
+        }
+    }
+}
+
+pub fun elide(funs: &Slice[MirFun], insts: &!Slice[MirCell], slots: &!Slice[SlotCell]) -> bool {
+    max_insts: usize = 0;
+    for i in 0..funs.len {
+        if funs[i].insts_len > max_insts {
+            max_insts = funs[i].insts_len;
+        }
+    }
+    if max_insts == 0 {
+        return true;
+    }
+    with arena scratch {
+        states := vec.alloc[u8](max_insts) or (err) {
+            return false;
+        };
+        dirty := vec.alloc[u8](max_insts) or (err) {
+            return false;
+        };
+        for i in 0..funs.len {
+            mf := funs[i];
+            if mf.insts_len == 0 {
+                continue;
+            }
+            specialize_function(insts, slots, &mf, &!states[0..mf.insts_len], &!dirty[0..mf.insts_len]);
+        }
+    }
+    return true;
+}

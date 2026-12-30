@@ -1,0 +1,500 @@
+// Execute checked MIR in place. The stack and program counter stay local until
+// a trap, a thread switch, a report or an operation that needs the whole machine.
+import _mir "mir"
+import _native "driver/native"
+import _tables "tables"
+import _rows "tables/rows"
+import _shown "interp/shown"
+import code "interp/code"
+import mir "mir"
+import floats "interp/floats"
+import numbers "interp/numbers"
+import _code "interp/code"
+import frame "interp/frame"
+import mem "interp/memory"
+import vec "std/vec"
+
+pub type Stop enum[u8] {
+    Slow = 0;
+    Done = 1;
+    Overflow = 2;
+    Bounds = 4;
+    StackOverflow = 5;
+    Range = 6;
+    // The value called isn't a function.
+    BadCall = 7;
+    // The limit is reached: the program's, or the time for another thread.
+    Steps = 8;
+    // The recorder has something to do.
+    Report = 9;
+}
+
+// A report can suspend execution before or after the instruction.
+pub type Phase enum[u8] {
+    Enter;
+    Step;
+    Execute;
+    After;
+}
+
+pub type Regs struct {
+    pc: usize;
+    base: usize;
+    size: usize;
+    // Steps so far, and how many the program may run.
+    steps: usize;
+    limit: usize;
+    // The loop ends when a return leaves this many frames.
+    floor: usize;
+    // How many steps of the recorded module have started, and how many there
+    // must be before reports stop the loop. An awaited one stops it anyway
+    // when `awaiting`.
+    shown: usize;
+    wake: usize;
+    awaiting: bool;
+    phase: Phase;
+    notice: Notice;
+    report_at: usize;
+}
+
+// Saves the registers when the loop stops.
+fun leave(r: &!Regs, pc: usize, base: usize, steps: usize, why: Stop) -> Stop {
+    r.pc = pc;
+    r.base = base;
+    r.steps = steps;
+    return why;
+}
+
+fun wanted(r: &!Regs, notice: Notice, at: usize) -> bool {
+    if notice is Step | Awaited {
+        r.shown += 1;
+    }
+    r.notice = notice;
+    r.report_at = at;
+    return r.shown >= r.wake || (notice == Notice.Awaited && r.awaiting);
+}
+
+// Only recordings need source positions. On resume the phase skips the notice
+// we already delivered, even when the first instruction is itself a step.
+fun probe(r: &!Regs, map: &ShownMap, pc: usize) -> bool {
+    if r.phase == Phase.After {
+        r.phase = Phase.Step;
+        if map.probes[pc - 1].after && wanted(r, Notice.After, pc - 1) {
+            return true;
+        }
+    }
+    at := map.probes[pc];
+    if r.phase == Phase.Enter {
+        r.phase = Phase.Step;
+        if at.enter && wanted(r, Notice.Enter, pc) {
+            return true;
+        }
+    }
+    if r.phase == Phase.Step {
+        r.phase = Phase.Execute;
+        return at.before != Notice.Skip && wanted(r, at.before, pc);
+    }
+    return false;
+}
+
+@inline
+fun moved(n: usize) -> usize {
+    if n > 8 {
+        return n / 8;
+    }
+    return 0;
+}
+
+@inline
+pub fun cost(i: MirCell) -> usize {
+    return 1 + moved(@cast(usize, i.dst_width));
+}
+
+// Indirect calls pass a callable object. Only a closure takes it as a parameter.
+@inline
+fun pass(p: &Program, i: MirInst, f: MirFun, base: usize, next: usize, s: &!Slice[usize], arena: usize) -> usize {
+    skip: usize = 0;
+    work: usize = 0;
+    if i.op == MirOp.CallIndirect && !f.has_env {
+        skip = 1;
+    }
+    for k in 0..f.params_len {
+        dst := p.params[f.params_start + k];
+        if k + skip < i.args_len {
+            src := p.call_args[i.args_start + k + skip];
+            frame.move_value(s, next, dst.offset, base, src.offset, dst.width);
+            work += moved(dst.width);
+        } else {
+            s[next + dst.offset / 8] = arena;
+        }
+    }
+    return work;
+}
+
+// Less frequent frame operations stay off the dispatch path for arithmetic.
+fun other_frame_op(
+    s: &!Slice[usize],
+    bufs: &!VecBuffer[VecBuffer[usize]],
+    own: usize,
+    base: usize,
+    p: &Program,
+    cell: &MirCell
+) -> ?Stop {
+    i := mir.unpack(*cell);
+    a := i.lhs_off;
+    b := i.rhs_off;
+    d := i.dst_off;
+    n := i.dst_width;
+    match i.op {
+        SubSlice -> {
+            from := s[base + b / 8];
+            to := s[base + i.callee / 8];
+            if from > to || to > s[base + a / 8 + 1] {
+                return Stop.Bounds;
+            }
+            s[base + d / 8] = s[base + a / 8] + from * n;
+            s[base + d / 8 + 1] = to - from;
+        }
+        BufClear -> {
+            // Borrow-end markers leave the owner's field alone.
+            if i.imm == 0 {
+                frame.set_far(s, bufs, own, s[base + a / 8] + 8, 0);
+            }
+        }
+        CheckEmpty -> {
+            if s[base + a / 8 + 1] != 0 {
+                return Stop.Bounds;
+            }
+        }
+        StoreSlice | StoreStaticSlice -> {
+            ptr := mem.make(mem.rodata(), a);
+            if i.op == MirOp.StoreStaticSlice {
+                ptr = mem.make(mem.statics() + a, b);
+            }
+            s[base + d / 8] = ptr;
+            s[base + d / 8 + 1] = i.imm;
+        }
+        StoreStaticPtr -> {
+            s[base + d / 8] = mem.make(mem.statics() + a, i.imm);
+        }
+        StoreNone -> {
+            if !frame.store_none(s, base, p, i) {
+                return Stop.Slow;
+            }
+        }
+        _ -> {
+            return Stop.Slow;
+        }
+    }
+    return none;
+}
+
+@inline
+fun word_literal(insts: &Slice[MirCell], pc: usize) -> bool {
+    if pc >= insts.len {
+        return false;
+    }
+    i := &insts[pc];
+    return i.op == MirOp.StoreConst && i.dst_width == 8 && (i.dst_off & 7) == 0;
+}
+
+@inline
+fun after_success(insts: &Slice[MirCell], pc: usize, recording: bool) -> usize {
+    if !recording && pc < insts.len && insts[pc].op == MirOp.UnwindCheck {
+        return pc + 1;
+    }
+    return pc;
+}
+
+// A result is often assigned straight back to a local. Keep both writes
+// observable and count the assignment even when dispatching them together.
+@inline
+fun word_copy(insts: &Slice[MirCell], pc: usize, recording: bool) -> bool {
+    if recording || pc >= insts.len {
+        return false;
+    }
+    i := &insts[pc];
+    return i.op == MirOp.Copy && i.dst_width == 8 && ((i.lhs_off | i.dst_off) & 7) == 0;
+}
+
+@inline
+fun branches_on(insts: &Slice[MirCell], pc: usize, recording: bool, off: u32) -> bool {
+    return !recording && pc < insts.len && insts[pc].op == MirOp.BranchFalse && insts[pc].lhs_off == off;
+}
+
+pub fun fast(
+    p: &Program,
+    t: &Tables,
+    constants: &Slice[usize],
+    map: &ShownMap,
+    arena: usize,
+    s: &!Slice[usize],
+    bufs: &!VecBuffer[VecBuffer[usize]],
+    own: usize,
+    frames: &!VecBuffer[Frame],
+    r: &!Regs
+) -> Stop {
+    pc := r.pc;
+    base := r.base;
+    steps := r.steps;
+    limit := r.limit;
+    recording := map.funs.len != 0;
+    insts := p.code.insts;
+    for true {
+        if recording {
+            if probe(r, map, pc) {
+                return leave(r, pc, base, steps, Stop.Report);
+            }
+            r.phase = Phase.After;
+        }
+        at := pc;
+        i := &insts[at];
+        pc += 1;
+        steps += cost(*i);
+        a := @cast(usize, i.lhs_off);
+        b := @cast(usize, i.rhs_off);
+        d := @cast(usize, i.dst_off);
+        n := @cast(usize, i.dst_width);
+        match i.op {
+            UnwindCheck | BorrowMove | BorrowEnd | BorrowReturn -> {
+                steps -= cost(*i);
+            }
+            Copy -> {
+                if n == 8 && ((a | d) & 7) == 0 {
+                    s[base + d / 8] = s[base + a / 8];
+                    // Slice construction often follows a pointer with its length.
+                    if !recording && word_literal(insts, pc) {
+                        s[base + @cast(usize, insts[pc].dst_off) / 8] = insts[pc].imm;
+                        steps += 1;
+                        pc += 1;
+                    }
+                } else if n < 8 && mem.in_word(a, n) && mem.in_word(d, n) {
+                    frame.put(s, base, d, n, frame.get(s, base, a, n));
+                } else {
+                    frame.move_value(s, base, d, base, a, n);
+                }
+            }
+            StoreConst -> {
+                if n == 0 || n > 8 || !mem.in_word(d, n) {
+                    return leave(r, pc, base, steps, Stop.Slow);
+                }
+                if n == 8 {
+                    s[base + d / 8] = i.imm;
+                } else {
+                    frame.put(s, base, d, n, i.imm);
+                }
+            }
+            StoreFloat -> {
+                if n == 8 {
+                    s[base + d / 8] = constants[at];
+                } else {
+                    frame.put(s, base, d, n, constants[at]);
+                }
+            }
+            Binary | CheckedBinary -> {
+                if !numbers.binary(s, base, i) {
+                    return leave(r, pc, base, steps, Stop.Overflow);
+                }
+                // Only a trap needs the following cleanup edge.
+                pc = after_success(insts, pc, recording);
+                if word_copy(insts, pc, recording) {
+                    next := &insts[pc];
+                    s[base + @cast(usize, next.dst_off) / 8] = s[base + @cast(usize, next.lhs_off) / 8];
+                    pc += 1;
+                    steps += 1;
+                }
+            }
+            Cmp -> {
+                holds := numbers.compare(s, base, i);
+                frame.put(s, base, d, 1, frame.bit(holds));
+                // The result is still stored. A recording needs both stops.
+                if branches_on(insts, pc, recording, i.dst_off) {
+                    steps += 1;
+                    if holds {
+                        pc += 1;
+                    } else {
+                        pc = constants[pc];
+                        if steps > limit {
+                            return leave(r, pc, base, steps, Stop.Steps);
+                        }
+                    }
+                }
+            }
+            Not -> {
+                frame.put(s, base, d, 1, 1 - frame.get(s, base, a, 1));
+            }
+            Cast -> {
+                v := numbers.convert(mir.unpack(*i), frame.get(s, base, a, b)) or {
+                    return leave(r, pc, base, steps, Stop.Range);
+                };
+                frame.put(s, base, d, n, v);
+            }
+            Jump | BranchFalse -> {
+                if i.op == MirOp.Jump || frame.get(s, base, a, 1) == 0 {
+                    pc = constants[at];
+                    r.phase = Phase.Step;
+                    if steps > limit {
+                        return leave(r, pc, base, steps, Stop.Steps);
+                    }
+                }
+            }
+            Call | CallIndirect -> {
+                id := @cast(usize, i.callee);
+                if i.op == MirOp.CallIndirect {
+                    id = mem.function_at(s[base + a / 8]);
+                    if id >= p.functions.items.len || !p.functions.items[id].addr_taken {
+                        return leave(r, pc, base, steps, Stop.BadCall);
+                    }
+                }
+                f := p.functions.items[id];
+                next := base + r.size;
+                words := code.words(f);
+                if next + words > s.len {
+                    return leave(r, pc, base, steps, Stop.StackOverflow);
+                }
+                vec.push[Frame](
+                    frames,
+                    Frame {
+                        pc,
+                        base,
+                        size = r.size,
+                        result = d,
+                    }
+                ) or (_e) {
+                    return leave(r, pc, base, steps, Stop.StackOverflow);
+                };
+                steps += pass(p, mir.unpack(*i), f, base, next, s, arena);
+                r.size = words;
+                r.phase = Phase.Enter;
+                base = next;
+                pc = f.insts_start;
+                if steps > limit {
+                    return leave(r, pc, base, steps, Stop.Steps);
+                }
+            }
+            Return -> {
+                f := vec.pop[Frame](frames) or {
+                    return leave(r, pc, base, steps, Stop.Done);
+                };
+                frame.move_value(s, f.base, f.result, base, a, n);
+                pc = after_success(insts, f.pc, recording);
+                base = f.base;
+                r.size = f.size;
+                if frames.len == r.floor {
+                    return leave(r, pc, base, steps, Stop.Done);
+                }
+            }
+            LoadPtr -> {
+                ptr := s[base + a / 8] + i.imm;
+                if n == 8 && (d & 7) == 0 {
+                    s[base + d / 8] = frame.far_n(s, bufs, own, ptr, n);
+                } else {
+                    frame.load_n(s, bufs, own, base, d, ptr, n);
+                }
+            }
+            StorePtr -> {
+                ptr := s[base + d / 8] + i.imm;
+                if n == 8 && (a & 7) == 0 {
+                    frame.set_far_n(s, bufs, own, ptr, n, s[base + a / 8]);
+                } else {
+                    frame.store_n(s, bufs, own, ptr, base, a, n);
+                }
+            }
+            AddrOf -> {
+                s[base + d / 8] = mem.make(own, base * 8 + a);
+            }
+            PtrOffset -> {
+                s[base + d / 8] = s[base + a / 8] + i.imm;
+            }
+            SliceLen -> {
+                s[base + d / 8] = s[base + a / 8 + 1];
+            }
+            SliceIndex | SliceStore | SliceElemAddr -> {
+                index := s[base + b / 8];
+                if index >= s[base + a / 8 + 1] {
+                    return leave(r, pc, base, steps, Stop.Bounds);
+                }
+                addr := s[base + a / 8];
+                if i.op == MirOp.SliceElemAddr {
+                    s[base + d / 8] = addr + index * i.imm;
+                } else if i.op == MirOp.SliceIndex {
+                    if n == 8 && (d & 7) == 0 {
+                        s[base + d / 8] = frame.far_n(s, bufs, own, addr + index * n, n);
+                    } else {
+                        frame.load_n(s, bufs, own, base, d, addr + index * n, n);
+                    }
+                } else {
+                    src := @cast(usize, i.callee);
+                    if n == 8 && (src & 7) == 0 {
+                        frame.set_far_n(s, bufs, own, addr + index * n, n, s[base + src / 8]);
+                    } else {
+                        frame.store_n(s, bufs, own, addr + index * n, base, src, n);
+                    }
+                }
+                if !recording && pc < insts.len && insts[pc].op == MirOp.Jump {
+                    pc = constants[pc];
+                    steps += 1;
+                    if steps > limit {
+                        return leave(r, pc, base, steps, Stop.Steps);
+                    }
+                } else {
+                    pc = after_success(insts, pc, recording);
+                }
+            }
+            BufferAsSlice -> {
+                s[base + d / 8] = s[base + a / 8];
+                off: usize = if i.imm == 0 {
+                    1
+                } else {
+                    2
+                };
+                s[base + d / 8 + 1] = s[base + a / 8 + off];
+            }
+            IsSome -> {
+                l := p.opt_layouts[@cast(usize, i.args_len) - 1];
+                off := a + l.tag_offset;
+                if !mem.in_word(off, l.tag_width) {
+                    return leave(r, pc, base, steps, Stop.Slow);
+                }
+                some := frame.get(s, base, off, l.tag_width) != l.none_value;
+                frame.put(s, base, d, 1, frame.bit(some));
+            }
+            UnwrapSome -> {
+                frame.move_value(s, base, d, base, a + i.imm, n);
+            }
+            WrapSome -> {
+                if i.imm > 8 || !mem.in_word(d, i.imm) {
+                    return leave(r, pc, base, steps, Stop.Slow);
+                }
+                if i.imm != 0 {
+                    frame.put(s, base, d, i.imm, 1);
+                }
+                frame.move_value(s, base, d + i.imm, base, a, n);
+            }
+            HeapPush -> {
+                if !(n is 1 | 2 | 4 | 8) || !mem.in_word(b, n) {
+                    return leave(r, pc, base, steps, Stop.Slow);
+                }
+                if !frame.push(s, bufs, own, s[base + a / 8], n, frame.get(s, base, b, n)) {
+                    return leave(r, pc, base, steps, Stop.Bounds);
+                }
+            }
+            MainArena -> {
+                s[base + d / 8] = arena;
+            }
+            Sys -> {
+                if !(t.builtins[@cast(usize, i.callee)].op is F32Sqrt | F64Sqrt) {
+                    return leave(r, pc, base, steps, Stop.Slow);
+                }
+                src := p.call_args[@cast(usize, i.args_start)].offset;
+                frame.put(s, base, d, n, floats.sqrt(frame.get(s, base, src, n), n));
+            }
+            _ -> {
+                if why := other_frame_op(s, bufs, own, base, p, i) {
+                    return leave(r, pc, base, steps, why);
+                }
+            }
+        }
+    }
+    return leave(r, pc, base, steps, Stop.Done);
+}

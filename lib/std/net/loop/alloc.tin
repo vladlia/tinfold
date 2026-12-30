@@ -1,0 +1,403 @@
+// Allocation and teardown of LoopState (docs/NET.md §5).
+enable @internals
+
+import api "std/net/loop/api"
+import atomic "std/atomic"
+import direct_mod "std/net/loop/direct"
+import num "std/num"
+import reg "std/net/loop/reg"
+import serve_mod "std/net/loop/server"
+import thread "std/thread"
+import ty "std/net/loop/types"
+import vec "std/vec"
+
+// Creates the state of a network thread's loop.
+@internal
+pub fun open_seat(parts: SeatParts) -> LoopState ! LoopErr {
+    return open_seat_with(parts, false);
+}
+
+@internal
+pub fun open_seat_bare(parts: SeatParts) -> LoopState ! LoopErr {
+    return open_seat_with(parts, true);
+}
+
+fun open_seat_with(parts: SeatParts, bare: bool) -> LoopState ! LoopErr {
+    cfg := parts.cfg;
+    loop_fd := parts.loop_fd;
+    wake_fd := parts.wake_fd;
+    sleeping := parts.sleeping;
+    direct := parts.direct;
+    watch_stop := direct.enabled;
+    handover := ty.seat_parts_to_handover(parts);
+    max_timers: usize = if bare {
+        0
+    } else {
+        num.max[usize](cfg.connections, 64)
+    };
+    max_watches: usize = if bare {
+        0
+    } else {
+        num.max[usize](ty.min_u(cfg.connections, 256), 64)
+    };
+    state := open_with_direct_caps(
+        cfg,
+        loop_fd,
+        wake_fd,
+        false,
+        sleeping,
+        handover,
+        direct,
+        watch_stop,
+        max_timers,
+        max_watches
+    )?;
+    if state.direct.enabled {
+        if flag := state.direct.stop_watched_flag {
+            atomic.store[bool](flag, state.stop_watched);
+        }
+        if !direct_mod.register_listener(&!state) {
+            // Leave listener_closed_flag false so outer cleanup closes listener_fd exactly once.
+            state.direct.listener_fd = none;
+            close_state(&!state);
+            return LoopErr.OpenFailed;
+        }
+    }
+    return state;
+}
+
+fun init_free_bits(count: usize) -> VecBuffer[u64] ! LoopErr {
+    words := (count + 63) / 64;
+    free_bits := vec.alloc[u64](words) or (_e) {
+        return LoopErr.OutOfMemory;
+    };
+    for w in 0..words {
+        rem := count - w * 64;
+        if rem >= 64 {
+            free_bits[w] = 18446744073709551615;
+        } else {
+            one: usize = 1;
+            free_bits[w] = @cast(u64, (one << rem) - 1);
+        }
+    }
+    return free_bits;
+}
+
+fun validate_cfg(cfg: api.Config, page_size: usize) -> ?usize {
+    if cfg.connections == 0 || cfg.receive == 0 || cfg.send == 0 || cfg.send > 4294967295 {
+        return none;
+    }
+    send_stride := cfg.send;
+    if cfg.send >= ty.discard_threshold() {
+        send_stride = num.align_up[usize](cfg.send, page_size);
+    }
+    if send_stride > 4294967295 {
+        return none;
+    }
+    _total := num.checked_mul[usize](cfg.connections, send_stride) or {
+        return none;
+    };
+    return send_stride;
+}
+
+fun alloc_bytes_or(n: usize) -> VecBuffer[u8] ! LoopErr {
+    return vec.raw_bytes(n) or (_e) {
+        return LoopErr.OutOfMemory;
+    };
+}
+
+@internal
+fun setup_stop_watch(watch_stop: bool, loop_fd: usize) -> bool ! LoopErr {
+    if !watch_stop {
+        return false;
+    }
+    if !@sys_loop_watch_stop(loop_fd) {
+        return LoopErr.OpenFailed;
+    }
+    return true;
+}
+
+@internal
+pub fun init_chans(s: &!LoopState, bare: bool, connections: usize) -> VecBuffer[ChanSlot] ! LoopErr {
+    if bare {
+        return vec.new[ChanSlot]();
+    }
+    max_chans := num.max[usize](ty.min_u(connections, 64), 16);
+    return vec.with_cap[ChanSlot](max_chans) or (_e) {
+        close_state(s);
+        return LoopErr.OutOfMemory;
+    };
+}
+
+@internal
+pub fun open_raw(cfg: api.Config, sleeping: &Atomic[bool], bare: bool) -> LoopState ! LoopErr {
+    loop_fd := @sys_loop_open() or {
+        return LoopErr.OpenFailed;
+    };
+    wake_fd := @sys_loop_wake_open(loop_fd) or {
+        @sys_loop_close(loop_fd, loop_fd);
+        return LoopErr.OpenFailed;
+    };
+    max_timers: usize = if bare {
+        0
+    } else {
+        num.max[usize](cfg.connections, 64)
+    };
+    max_watches: usize = if bare {
+        0
+    } else {
+        num.max[usize](ty.min_u(cfg.connections, 256), 64)
+    };
+    return open_with_direct_caps(
+        cfg,
+        loop_fd,
+        wake_fd,
+        true,
+        sleeping,
+        ty.empty_handover(),
+        direct_mod.empty_direct(),
+        true,
+        max_timers,
+        max_watches
+    ) or (err) {
+        @sys_loop_close(loop_fd, wake_fd);
+        return err;
+    };
+}
+
+// Creates the state of a loop on descriptors that are open already.
+//
+// - **Errors:** `InvalidConfig`, `OutOfMemory` or `OpenFailed`.
+@internal
+pub fun open_with(
+    cfg: api.Config,
+    loop_fd: usize,
+    wake_fd: usize,
+    owns_fds: bool,
+    sleeping: &Atomic[bool],
+    handover: HandoverState,
+    watch_stop: bool
+) -> LoopState ! LoopErr {
+    return open_with_direct(cfg, loop_fd, wake_fd, owns_fds, sleeping, handover, direct_mod.empty_direct(), watch_stop);
+}
+
+fun alloc_cap[T](cap: usize) -> VecBuffer[T]<out> ! LoopErr {
+    if cap == 0 {
+        return vec.new[T]()<out>;
+    }
+    return vec.with_cap[T](cap)<out> or (_e) {
+        return LoopErr.OutOfMemory;
+    };
+}
+
+fun alloc_zeroed[T](len: usize) -> VecBuffer[T]<out> ! LoopErr {
+    return vec.alloc[T](len)<out> or (_e) {
+        return LoopErr.OutOfMemory;
+    };
+}
+
+// Like `open_with`, for a thread that may accept its clients itself.
+@internal
+pub fun open_with_direct(
+    cfg: api.Config,
+    loop_fd: usize,
+    wake_fd: usize,
+    owns_fds: bool,
+    sleeping: &Atomic[bool],
+    handover: HandoverState,
+    direct: DirectAccept,
+    watch_stop: bool
+) -> LoopState ! LoopErr {
+    max_timers := num.max[usize](cfg.connections, 64);
+    max_watches := num.max[usize](ty.min_u(cfg.connections, 256), 64);
+    return open_with_direct_caps(
+        cfg,
+        loop_fd,
+        wake_fd,
+        owns_fds,
+        sleeping,
+        handover,
+        direct,
+        watch_stop,
+        max_timers,
+        max_watches
+    );
+}
+
+type MmapBufs struct {
+    slots: VecBuffer[ConnSlot];
+    recv_buf: VecBuffer[u8];
+    send_slab: VecBuffer[u8];
+    events: VecBuffer[api.Event];
+    pending_closed: VecBuffer[PendingClose];
+    heap: VecBuffer[TimerNode];
+}
+
+type SmallBufs struct {
+    timers: VecBuffer[TimerSlot];
+    watches: VecBuffer[WatchSlot];
+    ready_read: VecBuffer[u32];
+    ready_write: VecBuffer[u32];
+    raw_events: VecBuffer[u8];
+    free_bits: VecBuffer[u64];
+}
+
+// Allocate buffers in small groups so `?` avoids 16 `LoopState`-sized stack slots.
+fun open_mmap_bufs(conns: usize, recv_bytes: usize, send_bytes: usize, max_timers: usize) -> MmapBufs ! LoopErr {
+    // Allocate sparse mmap-backed buffers (>= 16 KiB) before small buffers so
+    // tf_main_arena does not strand partial 4 KiB chunks across mmap refills.
+    slots := alloc_cap[ConnSlot](conns)?;
+    recv_buf := alloc_bytes_or(recv_bytes)?;
+    send_slab := alloc_bytes_or(send_bytes)?;
+    events := alloc_cap[api.Event](conns * 2 + 64)?;
+    pending_closed := alloc_cap[PendingClose](conns)?;
+    heap := alloc_cap[TimerNode](conns + max_timers)?;
+    return MmapBufs {
+        slots,
+        recv_buf,
+        send_slab,
+        events,
+        pending_closed,
+        heap,
+    };
+}
+
+fun open_small_bufs(conns: usize, max_timers: usize, max_watches: usize) -> SmallBufs ! LoopErr {
+    timers := alloc_cap[TimerSlot](max_timers)?;
+    watches := alloc_cap[WatchSlot](max_watches)?;
+    ready_read := alloc_zeroed[u32](conns)?;
+    ready_write := alloc_zeroed[u32](conns)?;
+    raw_events := alloc_bytes_or(128 * 16)?;
+    free_bits := init_free_bits(conns)?;
+    return SmallBufs {
+        timers,
+        watches,
+        ready_read,
+        ready_write,
+        raw_events,
+        free_bits,
+    };
+}
+
+@internal
+fun open_with_direct_caps(
+    cfg: api.Config,
+    loop_fd: usize,
+    wake_fd: usize,
+    owns_fds: bool,
+    sleeping: &Atomic[bool],
+    handover: HandoverState,
+    direct: DirectAccept,
+    watch_stop: bool,
+    max_timers: usize,
+    max_watches: usize
+) -> LoopState ! LoopErr {
+    page_size := @sys_page_size();
+    send_stride := validate_cfg(cfg, page_size) or {
+        return LoopErr.InvalidConfig;
+    };
+    big := open_mmap_bufs(cfg.connections, cfg.receive, cfg.connections * send_stride, max_timers)?;
+    small := open_small_bufs(cfg.connections, max_timers, max_watches)?;
+    stop_watched := setup_stop_watch(watch_stop, loop_fd)?;
+    let MmapBufs{slots, recv_buf, send_slab, events, pending_closed, heap} = big;
+    let SmallBufs{timers: timers_buf, watches, ready_read, ready_write, raw_events, free_bits} = small;
+    return LoopState {
+        loop_fd,
+        wake_fd,
+        owns_fds,
+        stop_watched,
+        stop_reported = false,
+        stop_pending = false,
+        page_size,
+        max_conns = cfg.connections,
+        recv_cap = cfg.receive,
+        send_cap = cfg.send,
+        send_stride,
+        turn = 0,
+        recv_used = 0,
+        event_head = 0,
+        event_len = 0,
+        rr_head = 0,
+        rr_len = 0,
+        rw_len = 0,
+        heap_len = 0,
+        has_resting = false,
+        has_pending_opens = false,
+        has_pending_exits = false,
+        pending_closed_len = 0,
+        lazy_len = 0,
+        now_ms = 0,
+        slots,
+        free_bits,
+        recv_buf,
+        send_slab,
+        raw_events,
+        events,
+        pending_closed,
+        ready_read,
+        ready_write,
+        heap,
+        timers = timers_buf,
+        watches,
+        sleeping,
+        handover,
+        direct,
+    };
+}
+
+// Closes everything that a loop has open.
+@internal
+pub fun close_state(l: &!LoopState) {
+    serve_mod.close_handover_state(&!l.handover);
+    direct_mod.close_all(l);
+    for i in l.event_head..l.event_len {
+        match l.events[i] {
+            api.Event.Accepted(a) -> {
+                @sys_close(a.fd);
+            }
+            _ -> {}
+        }
+    }
+    slen := vec.len[ConnSlot](&l.slots);
+    for i in 0..slen {
+        if l.slots[i].kind != ty.kind_free() {
+            fd := @cast(usize, l.slots[i].fd);
+            if l.slots[i].kind == ty.kind_adopted() && (l.slots[i].reg & reg.REG_IN_K) != 0 {
+                _rm := @sys_loop_ctl(l.loop_fd, (fd << 4) | 5, 0);
+            }
+            @sys_close(fd);
+            if l.send_cap >= ty.discard_threshold() && l.slots[i].send_high > 0 {
+                base := i * l.send_stride;
+                end := base + l.send_stride;
+                slab: &!Slice[u8] = &!l.send_slab;
+                @sys_pages_discard(&!slab[base..end]);
+            }
+        }
+    }
+    wlen := vec.len[WatchSlot](&l.watches);
+    for i in 0..wlen {
+        if l.watches[i].active == 1 {
+            @sys_loop_unwatch(l.loop_fd, @cast(usize, l.watches[i].pid), @cast(usize, l.watches[i].handle));
+        }
+    }
+    if l.stop_watched {
+        @sys_loop_unwatch_stop(l.loop_fd);
+        l.stop_watched = false;
+        if flag := l.direct.stop_watched_flag {
+            atomic.store[bool](flag, false);
+        }
+    }
+    if l.owns_fds {
+        @sys_loop_close(l.loop_fd, l.wake_fd);
+    }
+}
+
+// Consumes the field that makes `Loop` linear. It never holds a thread.
+@internal
+pub fun join_dummy_thread(tok: ?Thread[u8]) {
+    if t := tok {
+        _x := thread.join(t) or (_p) {
+            return;
+        };
+    }
+}

@@ -1,0 +1,1006 @@
+// Content-addressed reuse cache for unchanged passed eval cases and shared group binaries.
+import _drop "std/drop"
+import bytes "std/bytes"
+import dir "std/dir"
+import fs "std/fs"
+import process "std/process"
+import sha256 "std/sha256"
+import sort "std/sort"
+import strbuf "std/strbuf"
+import vec "std/vec"
+import eng "engine"
+import fcache "file_cache"
+import plat "platform"
+import proc "proc"
+import ty "types"
+
+const PROGRAM_LIFETIME_MINS: usize = 24 * 60;
+
+const COMPILER_LIFETIME_MINS: usize = 60;
+
+fun is_unrelated_setting(name: &Slice[u8]) -> bool {
+    return bytes.same[u8](name, b"TINFOLD_TEMP_DIR") || bytes.same[u8](name, b"TINFOLD_CACHE_DIR") || bytes.same[u8](
+        name,
+        b"TINFOLD_JOBS"
+    ) || bytes.same[u8](name, b"TINFOLD_EVAL_JOBS") || bytes.same[u8](name, b"TINFOLD_EVAL_LIBRARIES") || bytes.same[u8](
+        name,
+        b"TINFOLD_EVAL_SUITES"
+    ) || bytes.same[u8](name, b"TINFOLD_EVAL_TIMEOUT_MS") || ty.starts_with(name, b"TINFOLD_GATE_") || ty.starts_with(
+        name,
+        b"TINFOLD_SHARED_CACHE"
+    ) || ty.starts_with(name, b"TINFOLD_DOCKER_");
+}
+
+fun digest_add(h: &!sha256.Hasher, data: &Slice[u8]) {
+    len_buf := [u8; _] { 0; 8 };
+    bytes.write_word_le(&!len_buf[..], 0, data.len);
+    sha256.update(h, len_buf[..]);
+    sha256.update(h, data);
+}
+
+fun digest_add_file(h: &!sha256.Hasher, path: &Slice[u8]) -> bool {
+    with arena scratch {
+        data := fs.read_file(path)<scratch> or (_e) {
+            return false;
+        };
+        digest_add(h, path);
+        digest_add(h, &data);
+        return true;
+    }
+}
+
+fun digest_add_tree(h: &!sha256.Hasher, directory: &Slice[u8]) -> bool {
+    entries := dir.read_dir(directory)<heap> or (_e) {
+        return false;
+    };
+    defer Drop.drop(entries);
+    n := dir.len(&entries);
+    order := vec.new[usize]()<heap>;
+    defer Drop.drop(order);
+    for i in 0..n {
+        vec.push[usize](&!order, i)!;
+    }
+    er := &entries;
+    sort.sort_by[usize](&!order) |a, b| {
+        return bytes_less(dir.entry_name(er, a), dir.entry_name(er, b));
+    };
+    for k in 0..order.len {
+        idx := order[k];
+        name := dir.entry_name(&entries, idx);
+        kind := dir.entry_kind(&entries, idx);
+        with arena scratch {
+            child := fs.join(directory, name)<scratch>;
+            if kind == DirEntryKind.Dir || (kind == DirEntryKind.Symlink && dir.is_directory(strbuf.as_slice(&child))) {
+                if !digest_add_tree(h, strbuf.as_slice(&child)) {
+                    return false;
+                }
+            } else {
+                if !digest_add_file(h, strbuf.as_slice(&child)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+pub fun bytes_less(a: &Slice[u8], b: &Slice[u8]) -> bool {
+    n := if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    };
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    return a.len < b.len;
+}
+
+fun digest_hex_into(h: sha256.Hasher, out: &!strbuf.StrBuf) {
+    dig := sha256.finish(h);
+    hex := sha256.to_hex(&dig);
+    strbuf.push(out, hex[..]);
+}
+
+fun has_external_path_arg(store: &ty.CaseStore, args: ty.SpanList) -> bool {
+    for i in args.start..args.end {
+        a := ty.span_slice(&store.pool, store.spans[i]);
+        if bytes.same[u8](a, b"--manifest") || ty.starts_with(a, b"--manifest=") || bytes.same[u8](a, b"--lib") || ty.starts_with(
+            a,
+            b"--lib="
+        ) || bytes.same[u8](a, b"--home") || ty.starts_with(a, b"--home=") {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun is_reusable(store: &ty.CaseStore, c: &ty.CaseEntry, gaps: &eng.Gaps, interpret: bool) -> bool {
+    exp := &c.expected;
+    inv := &exp.invocation;
+    if exp.has_same_as || inv.scratch != ty.Scratch.None || inv.entry_root || inv.env.start != inv.env.end {
+        return false;
+    }
+    if has_external_path_arg(store, inv.args) || ty.invocation_selects_toolchain(store, inv) {
+        return false;
+    }
+    if inv.has_command && eng.is_debugger_command(ty.span_slice(&store.pool, inv.command)) {
+        return false;
+    }
+    if interpret {
+        cpath := ty.span_slice(&store.pool, c.path);
+        if eng.reason(gaps, cpath) is Some {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Scans a file's `"..."`-delimited strings for referenced suite/relative/lib/libs files,
+// and hashes the transitive closure in sorted path order (including negative std/ probes).
+fun hash_reached_files(
+    suite: &Slice[u8],
+    lib_dir: &Slice[u8],
+    libs_dir: &Slice[u8],
+    source_rel: &Slice[u8],
+    h: &!sha256.Hasher
+) -> bool {
+    pool := vec.new[u8]()<heap>;
+    defer Drop.drop(pool);
+    reached := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(reached);
+    missing := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(missing);
+    queue := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(queue);
+    with arena scratch {
+        first := fs.join(suite, source_rel)<scratch>;
+        sp := ty.pool_push(&!pool, strbuf.as_slice(&first));
+        vec.push[ty.Span](&!queue, sp)!;
+    }
+    for vec.len(&queue) > 0 {
+        cur_sp := vec.pop[ty.Span](&!queue) or {
+            break;
+        };
+        with arena scratch {
+            cur_copy := strbuf.new()<scratch>;
+            strbuf.push(&!cur_copy, ty.span_slice(&pool, cur_sp));
+            cur_path := strbuf.as_slice(&cur_copy);
+            if span_list_contains(&pool, &reached, cur_path) {
+                continue;
+            }
+            vec.push[ty.Span](&!reached, cur_sp)!;
+            data := fs.read_file(cur_path)<scratch> or (_e) {
+                return false;
+            };
+            cur_dir := ty.parent_dir(cur_path);
+            if cur_dir.len == 0 {
+                cur_dir = suite;
+            }
+            // Split on `"` and check every piece < 256 bytes without '\n' or '\0'.
+            d: &Slice[u8] = &data;
+            pos: usize = 0;
+            for pos < d.len {
+                end := bytes.find_byte(d[pos..d.len], b'"') or (d.len - pos);
+                piece := d[pos..pos + end];
+                pos = pos + end + 1;
+                if piece.len == 0 || piece.len >= 256 {
+                    continue;
+                }
+                if (bytes.find_byte(piece, b'\n') is Some) || (bytes.find_byte(piece, 0) is Some) {
+                    continue;
+                }
+                collect_named_files(suite, lib_dir, libs_dir, cur_dir, piece, &!pool, &!queue, &!missing);
+            }
+        }
+    }
+    // Sort reached paths for deterministic hashing.
+    order := vec.new[usize]()<heap>;
+    defer Drop.drop(order);
+    for i in 0..reached.len {
+        vec.push[usize](&!order, i)!;
+    }
+    pr := &pool;
+    rr := &reached;
+    sort.sort_by[usize](&!order) |a, b| {
+        return bytes_less(ty.span_slice(pr, rr[a]), ty.span_slice(pr, rr[b]));
+    };
+    for k in 0..order.len {
+        p := ty.span_slice(&pool, reached[order[k]]);
+        if !digest_add_file(h, p) {
+            return false;
+        }
+    }
+    // Hash negative probes (sorted) so creating a previously-missing module invalidates cache.
+    if missing.len > 0 {
+        morder := vec.new[usize]()<heap>;
+        defer Drop.drop(morder);
+        for i in 0..missing.len {
+            vec.push[usize](&!morder, i)!;
+        }
+        mr := &missing;
+        sort.sort_by[usize](&!morder) |a, b| {
+            return bytes_less(ty.span_slice(pr, mr[a]), ty.span_slice(pr, mr[b]));
+        };
+        for k in 0..morder.len {
+            mp := ty.span_slice(&pool, missing[morder[k]]);
+            if k == 0 || !bytes.same[u8](mp, ty.span_slice(&pool, missing[morder[k - 1]])) {
+                digest_add(h, b"MISSING:");
+                digest_add(h, mp);
+            }
+        }
+    }
+    return true;
+}
+
+fun span_list_contains(pool: &Slice[u8], list: &VecBuffer[ty.Span], target: &Slice[u8]) -> bool {
+    for i in 0..list.len {
+        if bytes.same[u8](ty.span_slice(pool, list[i]), target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun collect_named_files(
+    suite: &Slice[u8],
+    lib_dir: &Slice[u8],
+    libs_dir: &Slice[u8],
+    cur_dir: &Slice[u8],
+    name: &Slice[u8],
+    pool: &!VecBuffer[u8],
+    queue: &!VecBuffer[ty.Span],
+    missing: &!VecBuffer[ty.Span]
+) {
+    if lib_dir.len > 0 && ty.starts_with(name, b"std/") {
+        with arena scratch {
+            lp := fs.join(lib_dir, name)<scratch>;
+            strbuf.push(&!lp, b".tin");
+            if proc.is_regular_file(strbuf.as_slice(&lp)) {
+                sp := ty.pool_push(pool, strbuf.as_slice(&lp));
+                vec.push[ty.Span](queue, sp)!;
+            } else {
+                sp := ty.pool_push(pool, strbuf.as_slice(&lp));
+                vec.push[ty.Span](missing, sp)!;
+            }
+        }
+        return;
+    }
+    if libs_dir.len > 0 {
+        check_candidate(libs_dir, name, pool, queue);
+    }
+    rest := name;
+    for rest.len > 0 {
+        check_candidate(suite, rest, pool, queue);
+        check_candidate(cur_dir, rest, pool, queue);
+        slash := bytes.find_byte(rest, b'/') or {
+            break;
+        };
+        rest = rest[slash + 1..rest.len];
+    }
+}
+
+fun check_candidate(root: &Slice[u8], name: &Slice[u8], pool: &!VecBuffer[u8], queue: &!VecBuffer[ty.Span]) {
+    with arena scratch {
+        p1 := fs.join(root, name)<scratch>;
+        if proc.is_regular_file(strbuf.as_slice(&p1)) {
+            sp := ty.pool_push(pool, strbuf.as_slice(&p1));
+            vec.push[ty.Span](queue, sp)!;
+        }
+        p2 := strbuf.new()<scratch>;
+        strbuf.push(&!p2, strbuf.as_slice(&p1));
+        strbuf.push(&!p2, b".tin");
+        if proc.is_regular_file(strbuf.as_slice(&p2)) {
+            sp := ty.pool_push(pool, strbuf.as_slice(&p2));
+            vec.push[ty.Span](queue, sp)!;
+        }
+    }
+}
+
+pub fun shared_key(caps: &plat.HostCaps, opts: &ty.Options, benv: &ty.BaseEnv, dcc: &ty.DirectCc, out: &!strbuf.StrBuf) -> bool {
+    h := sha256.new();
+    compiler := ty.span_slice(&opts.pool, opts.compiler);
+    if !digest_add_file(&!h, compiler) {
+        return false;
+    }
+    self_exe := ty.span_slice(&opts.pool, opts.self_exe);
+    if self_exe.len > 0 {
+        if !digest_add_file(&!h, self_exe) {
+            return false;
+        }
+    }
+    // Per-case/group transitive `lib/std` & `libs/` deps are hashed individually.
+    // Always hash implicit compiler core modules (`tables.core_modules` + `std/meta`),
+    // `tinfold.json`, and (for native passes) `lib/runtime` + C compiler version,
+    // or (for interpreter passes) `interpreter-gaps.txt`.
+    with arena scratch {
+        lib_dir := strbuf.new()<scratch>;
+        if !proc.find_lib_tree(compiler, &!lib_dir) {
+            return false;
+        }
+        digest_add(&!h, b"reuse-v5");
+        ld := strbuf.as_slice(&lib_dir);
+        repo_root := ty.parent_dir(ld);
+        libs_dir := strbuf.new()<scratch>;
+        if repo_root.len > 0 {
+            mf := fs.join(repo_root, b"tinfold.json")<scratch>;
+            if proc.is_regular_file(strbuf.as_slice(&mf)) {
+                if !digest_add_file(&!h, strbuf.as_slice(&mf)) {
+                    return false;
+                }
+            }
+            cand_libs := fs.join(repo_root, b"libs")<scratch>;
+            if dir.is_directory(strbuf.as_slice(&cand_libs)) {
+                strbuf.push(&!libs_dir, strbuf.as_slice(&cand_libs));
+            }
+        }
+        lsd := strbuf.as_slice(&libs_dir);
+        if !hash_reached_files(ld, ld, lsd, b"std/drop.tin", &!h) {
+            return false;
+        }
+        if !hash_reached_files(ld, ld, lsd, b"std/iter.tin", &!h) {
+            return false;
+        }
+        if !hash_reached_files(ld, ld, lsd, b"std/nullable.tin", &!h) {
+            return false;
+        }
+        if !hash_reached_files(ld, ld, lsd, b"std/meta.tin", &!h) {
+            return false;
+        }
+        if !opts.interpret {
+            rt_dir := fs.join(ld, b"runtime")<scratch>;
+            if dir.is_directory(strbuf.as_slice(&rt_dir)) {
+                if !digest_add_tree(&!h, strbuf.as_slice(&rt_dir)) {
+                    return false;
+                }
+            }
+            default_cc := if caps.target == plat.TARGET_MACOS_ARM64 {
+                b"cc"
+            } else {
+                b"clang"
+            };
+            cc_prog := proc.base_env_get(benv, b"TINFOLD_CC") or default_cc;
+            if !hash_tool_version(&!h, cc_prog, false, benv, dcc, true) {
+                return false;
+            }
+            if caps.target == plat.TARGET_MACOS_ARM64 {
+                _m := hash_tool_version(&!h, b"xcrun", true, benv, dcc, false);
+            }
+        } else {
+            gaps_path := fs.join(ty.span_slice(&opts.pool, opts.suite), b"interpreter-gaps.txt")<scratch>;
+            if proc.is_regular_file(strbuf.as_slice(&gaps_path)) {
+                if !digest_add_file(&!h, strbuf.as_slice(&gaps_path)) {
+                    return false;
+                }
+            }
+        }
+    }
+    digest_add(&!h, ty.span_slice(&opts.pool, opts.suite));
+    flags := &Slice[u8] {
+        if opts.release {
+            1
+        } else {
+            0
+        },
+        if opts.audit_proofs {
+            1
+        } else {
+            0
+        },
+        if opts.no_panic_snippets {
+            1
+        } else {
+            0
+        },
+        if opts.interpret {
+            1
+        } else {
+            0
+        },
+        if opts.isolate {
+            1
+        } else {
+            0
+        },
+    };
+    digest_add(&!h, flags);
+    // Hash sorted TINFOLD_* env vars (excluding UNRELATED_SETTINGS).
+    idx_list := vec.new[usize]()<heap>;
+    defer Drop.drop(idx_list);
+    for i in 0..vec.len(&benv.pairs) {
+        name := ty.span_slice(&benv.pool, benv.pairs[i].name);
+        if ty.starts_with(name, b"TINFOLD_") && !is_unrelated_setting(name) {
+            vec.push[usize](&!idx_list, i)!;
+        }
+    }
+    sort.sort_by[usize](&!idx_list) |a, b| {
+        return bytes_less(ty.span_slice(&benv.pool, benv.pairs[a].name), ty.span_slice(&benv.pool, benv.pairs[b].name));
+    };
+    for k in 0..idx_list.len {
+        p := benv.pairs[idx_list[k]];
+        digest_add(&!h, ty.span_slice(&benv.pool, p.name));
+        digest_add(&!h, ty.span_slice(&benv.pool, p.value));
+    }
+    digest_hex_into(h, out);
+    return true;
+}
+
+pub type Programs<s> struct {
+    active: bool;
+    dir: strbuf.StrBuf<s>;
+    lib_dir: strbuf.StrBuf<s>;
+    libs_dir: strbuf.StrBuf<s>;
+}
+
+impl Drop for Programs {
+    fun drop(self: Self) {
+        let Programs{active, dir, lib_dir, libs_dir} = self;
+        Drop.drop(libs_dir);
+        Drop.drop(lib_dir);
+        Drop.drop(dir);
+    }
+}
+
+pub fun empty_programs() -> Programs<out> {
+    return Programs {
+        active = false,
+        dir = strbuf.new()<out>,
+        lib_dir = strbuf.new()<out>,
+        libs_dir = strbuf.new()<out>,
+    };
+}
+
+pub fun open_programs(directory: &Slice[u8], shared: &Slice[u8], lib_dir: &Slice[u8], libs_dir: &Slice[u8]) -> Programs<
+    out
+> {
+    if !proc.mkdir_p(directory) {
+        return empty_programs()<out>;
+    }
+    with arena scratch {
+        canon := vec.with_cap[u8](4096)<scratch>!;
+        if !fs.canonical_path(directory, &!canon) {
+            return empty_programs()<out>;
+        }
+        // `shared` already hashes compiler, runner, lib/runtime, and C/Metal toolchains.
+        current := fs.join(&canon, shared)<scratch>;
+        if !proc.mkdir_p(strbuf.as_slice(&current)) {
+            return empty_programs()<out>;
+        }
+        _t := proc.touch_path(strbuf.as_slice(&current));
+        proc.remove_older_mins(&canon, COMPILER_LIFETIME_MINS);
+        proc.remove_older_mins(strbuf.as_slice(&current), PROGRAM_LIFETIME_MINS);
+        out := Programs {
+            active = true,
+            dir = strbuf.new()<out>,
+            lib_dir = strbuf.new()<out>,
+            libs_dir = strbuf.new()<out>,
+        };
+        strbuf.push(&!out.dir, strbuf.as_slice(&current));
+        strbuf.push(&!out.lib_dir, lib_dir);
+        strbuf.push(&!out.libs_dir, libs_dir);
+        return out;
+    }
+}
+
+fun hash_tool_version(
+    h: &!sha256.Hasher,
+    program: &Slice[u8],
+    is_xcrun_metal: bool,
+    benv: &ty.BaseEnv,
+    dcc: &ty.DirectCc,
+    required: bool
+) -> bool {
+    with arena scratch {
+        env_vars := vec.new[process.EnvVar]()<scratch>;
+        proc.fill_base_env(&!env_vars, benv);
+        if dcc.active {
+            proc.env_set(&!env_vars, b"PATH", ty.span_slice(&dcc.pool, dcc.path_env));
+            proc.env_set(&!env_vars, b"SDKROOT", ty.span_slice(&dcc.pool, dcc.sdkroot));
+            canon_sdk := vec.with_cap[u8](4096)<scratch>!;
+            if fs.canonical_path(ty.span_slice(&dcc.pool, dcc.sdkroot), &!canon_sdk) {
+                digest_add(h, &canon_sdk);
+            }
+        }
+        args1 := [b"--version"];
+        args2 := [b"metal", b"--version"];
+        cmd := process.Command {
+            program,
+            args = if is_xcrun_metal {
+                args2
+            } else {
+                args1
+            },
+            cwd = none,
+            env = &env_vars,
+            stdin = process.Stdio.Null,
+            stdout = process.Stdio.Pipe,
+            stderr = process.Stdio.Pipe,
+        };
+        res := proc.spawn_and_wait(15000, &cmd)<scratch>;
+        if !res.ok || (res.obs.status_kind != ty.ChildStatusKind.Exit || res.obs.status_code != 0) {
+            return !required;
+        }
+        digest_add(h, &res.obs.stdout);
+        return true;
+    }
+}
+
+pub fun program_dir(
+    progs: &Programs,
+    suite: &Slice[u8],
+    args_pool: &Slice[u8],
+    args_spans: &VecBuffer[ty.Span],
+    args_list: ty.SpanList,
+    src_pool: &Slice[u8],
+    src_spans: &VecBuffer[ty.Span],
+    out: &!strbuf.StrBuf
+) -> bool {
+    if !progs.active {
+        return false;
+    }
+    h := sha256.new();
+    for i in args_list.start..args_list.end {
+        arg := ty.span_slice(args_pool, args_spans[i]);
+        digest_add(&!h, arg);
+        with arena scratch {
+            named := fs.join(suite, arg)<scratch>;
+            if dir.is_directory(strbuf.as_slice(&named)) {
+                if !digest_add_tree(&!h, strbuf.as_slice(&named)) {
+                    return false;
+                }
+            }
+        }
+    }
+    for i in 0..src_spans.len {
+        src := ty.span_slice(src_pool, src_spans[i]);
+        digest_add(&!h, src);
+        if !hash_reached_files(suite, strbuf.as_slice(&progs.lib_dir), strbuf.as_slice(&progs.libs_dir), src, &!h) {
+            return false;
+        }
+    }
+    with arena scratch {
+        hex := strbuf.new()<scratch>;
+        digest_hex_into(h, &!hex);
+        full := fs.join(strbuf.as_slice(&progs.dir), strbuf.as_slice(&hex))<scratch>;
+        strbuf.push(out, strbuf.as_slice(&full));
+    }
+    return true;
+}
+
+pub fun program_has(directory: &Slice[u8]) -> bool {
+    if !dir.is_directory(directory) {
+        return false;
+    }
+    with arena scratch {
+        bin := fs.join(directory, b"evals")<scratch>;
+        if !proc.is_regular_file(strbuf.as_slice(&bin)) {
+            return false;
+        }
+    }
+    return proc.touch_path(directory);
+}
+
+pub type KeyPair struct {
+    case_path: ty.Span;
+    key: ty.Span;
+}
+
+pub type Results<s> struct {
+    active: bool;
+    pool: VecBuffer[u8]<s>;
+    passed_path: ty.Span;
+    programs_dir: ty.Span;
+    shared: ty.Span;
+    lib_dir: ty.Span;
+    libs_dir: ty.Span;
+    passed: VecBuffer[KeyPair]<s>;
+    keys: VecBuffer[KeyPair]<s>;
+}
+
+impl Drop for Results {
+    fun drop(self: Self) {
+        let Results{active, pool, passed_path, programs_dir, shared, lib_dir, libs_dir, passed, keys} = self;
+        Drop.drop(keys);
+        Drop.drop(passed);
+        Drop.drop(pool);
+    }
+}
+
+pub fun empty_results() -> Results<out> {
+    return Results {
+        active = false,
+        pool = vec.new[u8]()<out>,
+        passed_path = ty.empty_span(),
+        programs_dir = ty.empty_span(),
+        shared = ty.empty_span(),
+        lib_dir = ty.empty_span(),
+        libs_dir = ty.empty_span(),
+        passed = vec.new[KeyPair]()<out>,
+        keys = vec.new[KeyPair]()<out>,
+    };
+}
+
+// Binary search over a KeyPair list sorted by `case_path`.
+fun find_key<owner>(pool: &<owner>Slice[u8], list: &VecBuffer[KeyPair], name: &Slice[u8]) -> ?&<owner>Slice[u8] {
+    lo: usize = 0;
+    hi: usize = list.len;
+    for lo < hi {
+        mid := lo + (hi - lo) / 2;
+        mid_name := ty.span_slice(pool, list[mid].case_path);
+        if bytes.same[u8](mid_name, name) {
+            return ty.span_slice(pool, list[mid].key);
+        }
+        if bytes_less(mid_name, name) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return none;
+}
+
+fun sort_key_pairs(pool: &Slice[u8], list: &!Slice[KeyPair]) {
+    if list.len <= 1 {
+        return;
+    }
+    sort.sort_by[KeyPair](list) |a, b| {
+        return bytes_less(ty.span_slice(pool, a.case_path), ty.span_slice(pool, b.case_path));
+    };
+}
+
+fun hash_extra_roots(
+    fc: &!fcache.FileCache,
+    suite: &Slice[u8],
+    lib_dir: &Slice[u8],
+    libs_dir: &Slice[u8],
+    source_rel: &Slice[u8],
+    store: &ty.CaseStore,
+    inv: &ty.Invocation,
+    h: &!sha256.Hasher
+) -> bool {
+    has_toolchain := inv.has_toolchain;
+    has_import_root := false;
+    if has_toolchain {
+        ov := ty.span_slice(&store.pool, inv.toolchain);
+        if ov.len > 0 {
+            with arena scratch {
+                ov_full := fs.join(suite, ov)<scratch>;
+                if !fcache.hash_tree_cached(fc, strbuf.as_slice(&ov_full), h) {
+                    return false;
+                }
+            }
+        }
+    }
+    for i in inv.args.start..inv.args.end {
+        a := ty.span_slice(&store.pool, store.spans[i]);
+        if bytes.same[u8](a, b"--import-root") && i + 1 < inv.args.end {
+            has_import_root = true;
+            val := ty.span_slice(&store.pool, store.spans[i + 1]);
+            with arena scratch {
+                if val.len > 0 && val[0] == b'/' {
+                    if !fcache.hash_tree_cached(fc, val, h) {
+                        return false;
+                    }
+                } else {
+                    joined := fs.join(suite, val)<scratch>;
+                    if !fcache.hash_tree_cached(fc, strbuf.as_slice(&joined), h) {
+                        return false;
+                    }
+                }
+            }
+        } else if ty.starts_with(a, b"--import-root=") {
+            has_import_root = true;
+            val := a[14..a.len];
+            with arena scratch {
+                if val.len > 0 && val[0] == b'/' {
+                    if !fcache.hash_tree_cached(fc, val, h) {
+                        return false;
+                    }
+                } else {
+                    joined := fs.join(suite, val)<scratch>;
+                    if !fcache.hash_tree_cached(fc, strbuf.as_slice(&joined), h) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if has_import_root {
+        // An import from an extra root can resolve back into the case's source root.
+        // Only reuse `--import-root` cases with a scoped `source_root=entry` directory.
+        if !inv.entry_root {
+            return false;
+        }
+        with arena scratch {
+            full_src := fs.join(suite, source_rel)<scratch>;
+            src_dir := ty.parent_dir(strbuf.as_slice(&full_src));
+            if src_dir.len == 0 || !fcache.hash_tree_cached(fc, src_dir, h) {
+                return false;
+            }
+        }
+    }
+    if has_toolchain || has_import_root {
+        if !fcache.hash_tree_cached(fc, lib_dir, h) {
+            return false;
+        }
+        if libs_dir.len > 0 && !fcache.hash_tree_cached(fc, libs_dir, h) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun compute_case_key(
+    fc: &!fcache.FileCache,
+    suite: &Slice[u8],
+    lib_dir: &Slice[u8],
+    libs_dir: &Slice[u8],
+    store: &ty.CaseStore,
+    c: &ty.CaseEntry,
+    out: &!strbuf.StrBuf
+) -> bool {
+    case_path := ty.span_slice(&store.pool, c.path);
+    source_rel := ty.case_source(store, c);
+    h := sha256.new();
+    with arena scratch {
+        exp_path := strbuf.new()<scratch>;
+        full := fs.join(suite, ty.strip_extension(case_path))<scratch>;
+        strbuf.push(&!exp_path, strbuf.as_slice(&full));
+        strbuf.push(&!exp_path, b".expect");
+        if !digest_add_file(&!h, strbuf.as_slice(&exp_path)) {
+            return false;
+        }
+    }
+    if !fcache.hash_reached(fc, suite, lib_dir, libs_dir, source_rel, &!h) {
+        return false;
+    }
+    if !hash_extra_roots(fc, suite, lib_dir, libs_dir, source_rel, store, &c.expected.invocation, &!h) {
+        return false;
+    }
+    digest_hex_into(h, out);
+    return true;
+}
+
+pub fun load_results(
+    caps: &plat.HostCaps,
+    directory: &Slice[u8],
+    opts: &ty.Options,
+    benv: &ty.BaseEnv,
+    dcc: &ty.DirectCc,
+    gaps: &eng.Gaps,
+    store: &ty.CaseStore
+) -> Results<out> {
+    res := empty_results()<out>;
+    with arena scratch {
+        sh := strbuf.new()<scratch>;
+        if !shared_key(caps, opts, benv, dcc, &!sh) {
+            return res;
+        }
+        lib_dir := strbuf.new()<scratch>;
+        if !proc.find_lib_tree(ty.span_slice(&opts.pool, opts.compiler), &!lib_dir) {
+            return res;
+        }
+        repo_root := ty.parent_dir(strbuf.as_slice(&lib_dir));
+        libs_dir := strbuf.new()<scratch>;
+        if repo_root.len > 0 {
+            cand_libs := fs.join(repo_root, b"libs")<scratch>;
+            if dir.is_directory(strbuf.as_slice(&cand_libs)) {
+                strbuf.push(&!libs_dir, strbuf.as_slice(&cand_libs));
+            }
+        }
+        pp := fs.join(directory, b"passed")<scratch>;
+        pd := fs.join(directory, b"programs")<scratch>;
+        res.active = true;
+        res.passed_path = ty.pool_push(&!res.pool, strbuf.as_slice(&pp));
+        res.programs_dir = ty.pool_push(&!res.pool, strbuf.as_slice(&pd));
+        res.shared = ty.pool_push(&!res.pool, strbuf.as_slice(&sh));
+        res.lib_dir = ty.pool_push(&!res.pool, strbuf.as_slice(&lib_dir));
+        res.libs_dir = ty.pool_push(&!res.pool, strbuf.as_slice(&libs_dir));
+        // Load prior passed file if its shared header matches.
+        match fs.read_file(strbuf.as_slice(&pp))<scratch> {
+            Ok(raw) -> {
+                data: &Slice[u8] = &raw;
+                pos: usize = 0;
+                first_end := bytes.find_byte(data, b'\n') or data.len;
+                header := data[0..first_end];
+                if bytes.same[u8](header, strbuf.as_slice(&sh)) {
+                    pos = if first_end < data.len {
+                        first_end + 1
+                    } else {
+                        data.len
+                    };
+                    for pos < data.len {
+                        lend := pos;
+                        for lend < data.len && data[lend] != b'\n' {
+                            lend = lend + 1;
+                        }
+                        line := data[pos..lend];
+                        pos = if lend < data.len {
+                            lend + 1
+                        } else {
+                            data.len
+                        };
+                        if sp := bytes.find_byte(line, b' ') {
+                            k_sp := ty.pool_push(&!res.pool, line[0..sp]);
+                            c_sp := ty.pool_push(&!res.pool, line[sp + 1..line.len]);
+                            vec.push[KeyPair](
+                                &!res.passed,
+                                KeyPair {
+                                    case_path = c_sp,
+                                    key = k_sp,
+                                }
+                            )!;
+                        }
+                    }
+                }
+            }
+            Err(_e) -> {}
+        }
+        // Compute current keys for reusable cases using a per-run file digest cache.
+        fc := fcache.new_cache()<heap>;
+        defer Drop.drop(fc);
+        suite := ty.span_slice(&opts.pool, opts.suite);
+        for i in 0..vec.len(&store.cases) {
+            if !is_reusable(store, &store.cases[i], gaps, opts.interpret) {
+                continue;
+            }
+            cpath := ty.span_slice(&store.pool, store.cases[i].path);
+            kbuf := strbuf.new()<scratch>;
+            if compute_case_key(
+                &!fc,
+                suite,
+                strbuf.as_slice(&lib_dir),
+                strbuf.as_slice(&libs_dir),
+                store,
+                &store.cases[i],
+                &!kbuf
+            ) {
+                c_sp := ty.pool_push(&!res.pool, cpath);
+                k_sp := ty.pool_push(&!res.pool, strbuf.as_slice(&kbuf));
+                vec.push[KeyPair](
+                    &!res.keys,
+                    KeyPair {
+                        case_path = c_sp,
+                        key = k_sp,
+                    }
+                )!;
+            }
+        }
+        // Sort passed/keys using a scratch copy of `pool` so we don't alias `res`.
+        pool_copy := vec.new[u8]()<scratch>;
+        vec.extend[u8](&!pool_copy, &res.pool)!;
+        sort_key_pairs(&pool_copy, &!res.passed);
+        sort_key_pairs(&pool_copy, &!res.keys);
+    }
+    return res;
+}
+
+pub fun has_passed(res: &Results, case_path: &Slice[u8]) -> bool {
+    if !res.active {
+        return false;
+    }
+    cur_key := find_key(&res.pool, &res.keys, case_path) or {
+        return false;
+    };
+    old_key := find_key(&res.pool, &res.passed, case_path) or {
+        return false;
+    };
+    return bytes.same[u8](cur_key, old_key);
+}
+
+pub fun store_results(
+    caps: &plat.HostCaps,
+    res: &Results,
+    opts: &ty.Options,
+    benv: &ty.BaseEnv,
+    dcc: &ty.DirectCc,
+    store: &ty.CaseStore,
+    passed_flags: &Slice[bool]
+) {
+    if !res.active {
+        return;
+    }
+    with arena scratch {
+        now_sh := strbuf.new()<scratch>;
+        if !shared_key(caps, opts, benv, dcc, &!now_sh) {
+            return;
+        }
+        if !bytes.same[u8](strbuf.as_slice(&now_sh), ty.span_slice(&res.pool, res.shared)) {
+            return;
+        }
+        suite := ty.span_slice(&opts.pool, opts.suite);
+        out := strbuf.new()<scratch>;
+        strbuf.push(&!out, ty.span_slice(&res.pool, res.shared));
+        strbuf.push_byte(&!out, b'\n');
+        // Keep prior entries for cases not in this run (if still present on disk).
+        // Sort current run case paths once so membership check is O(log N) instead of O(N^2).
+        run_names := vec.new[ty.Span]()<scratch>;
+        for j in 0..vec.len(&store.cases) {
+            vec.push[ty.Span](&!run_names, store.cases[j].path)!;
+        }
+        sp_ref := &store.pool;
+        sort.sort_by[ty.Span](&!run_names) |a, b| {
+            return bytes_less(ty.span_slice(sp_ref, a), ty.span_slice(sp_ref, b));
+        };
+        for i in 0..vec.len(&res.passed) {
+            cname := ty.span_slice(&res.pool, res.passed[i].case_path);
+            in_run := false;
+            lo: usize = 0;
+            hi: usize = vec.len(&run_names);
+            for lo < hi {
+                mid := lo + (hi - lo) / 2;
+                mname := ty.span_slice(&store.pool, run_names[mid]);
+                if bytes.same[u8](mname, cname) {
+                    in_run = true;
+                    break;
+                }
+                if bytes_less(mname, cname) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if !in_run {
+                exp_p := strbuf.new()<scratch>;
+                full := fs.join(suite, ty.strip_extension(cname))<scratch>;
+                strbuf.push(&!exp_p, strbuf.as_slice(&full));
+                strbuf.push(&!exp_p, b".expect");
+                if proc.is_regular_file(strbuf.as_slice(&exp_p)) {
+                    strbuf.push(&!out, ty.span_slice(&res.pool, res.passed[i].key));
+                    strbuf.push_byte(&!out, b' ');
+                    strbuf.push(&!out, cname);
+                    strbuf.push_byte(&!out, b'\n');
+                }
+            }
+        }
+        // Add passed cases whose key still matches now (fresh FileCache catches mid-run edits).
+        fc_end := fcache.new_cache()<heap>;
+        defer Drop.drop(fc_end);
+        for j in 0..vec.len(&store.cases) {
+            if !passed_flags[j] {
+                continue;
+            }
+            cname := ty.span_slice(&store.pool, store.cases[j].path);
+            old_key := find_key(&res.pool, &res.keys, cname) or {
+                continue;
+            };
+            now_key := strbuf.new()<scratch>;
+            ld := ty.span_slice(&res.pool, res.lib_dir);
+            lsd := ty.span_slice(&res.pool, res.libs_dir);
+            if compute_case_key(&!fc_end, suite, ld, lsd, store, &store.cases[j], &!now_key) && bytes.same[u8](
+                strbuf.as_slice(&now_key),
+                old_key
+            ) {
+                strbuf.push(&!out, old_key);
+                strbuf.push_byte(&!out, b' ');
+                strbuf.push(&!out, cname);
+                strbuf.push_byte(&!out, b'\n');
+            }
+        }
+        pp := ty.span_slice(&res.pool, res.passed_path);
+        // Skip rewriting ledger when its bytes are unchanged.
+        match fs.read_file(pp)<scratch> {
+            Ok(prev) -> {
+                if bytes.same[u8](&prev, strbuf.as_slice(&out)) {
+                    return;
+                }
+            }
+            Err(_e) -> {}
+        }
+        pdir := ty.parent_dir(pp);
+        if pdir.len > 0 {
+            _mk := proc.mkdir_p(pdir);
+        }
+        partial := strbuf.new()<scratch>;
+        strbuf.push(&!partial, pp);
+        strbuf.push_byte(&!partial, b'.');
+        strbuf.push_dec[usize](&!partial, process.pid());
+        strbuf.push(&!partial, b".partial");
+        fs.write_file(strbuf.as_slice(&partial), strbuf.as_slice(&out)) or (_e) {
+            return;
+        };
+        _mv := proc.rename_mv(strbuf.as_slice(&partial), pp);
+    }
+}

@@ -1,0 +1,417 @@
+// The search for a proof. It walks backwards from a check, and rewrites the goal
+// to what must hold before each instruction. Every step goes back in time, so
+// meeting the same goal again is an induction step. What it finds is a proof for
+// `mir/prove/check.tin`: each function here returns a chain of steps, or zero.
+import bound "mir/prove/bound"
+import mir "mir"
+import num "std/num"
+import _ops "mir/ops"
+import proof "mir/prove/proof"
+import rules "mir/prove/rules"
+import tables "mir/prove/tables"
+import vec "std/vec"
+
+type MemoState enum[u8] {
+    Active = 0;
+    Proved = 1;
+    Failed = 2;
+}
+
+pub type ProofMemo struct {
+    goal: Bound;
+    pc: u32;
+    prev: u16;
+    claim: u16;
+    state: MemoState;
+}
+
+pub type ProofSearch struct {
+    tables: ProofTables;
+    proof: Proof;
+    memo: &!Slice[ProofMemo];
+    memo_len: usize;
+    steps: usize;
+}
+
+// Counts steps, not time, so that a result never depends on the machine.
+fun step_limit() -> usize {
+    return 3000;
+}
+
+fun depth_limit() -> usize {
+    return 60;
+}
+
+// Every entry costs a step, so this many are enough.
+pub fun memo_size() -> usize {
+    return step_limit() + 8;
+}
+
+// Every step of the search ends at most one chain and adds one step to another.
+pub fun proof_size() -> usize {
+    return 2 * memo_size();
+}
+
+fun step(p: &!ProofSearch, kind: StepKind, pc: usize, arg: usize, next: usize) -> usize {
+    return proof.add_step(
+        &!p.proof,
+        ProofStep {
+            pc,
+            arg = @cast(u16, arg),
+            next = @cast(u16, next),
+            kind,
+        }
+    );
+}
+
+type WalkCtx struct {
+    fb: FnBounds;
+    mh: &!Slice[u16];
+}
+
+fun use_fact(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, s: GoalState, idx: usize, f: Bound, depth: usize) -> usize {
+    if !bound.live(&f) {
+        return 0;
+    }
+    if bound.same(s.goal.a, f.a) {
+        next := s;
+        next.goal = bound.le(f.b, s.goal.c + bound.bias() - f.c, s.goal.b);
+        chain := walk(p, ctx, pc, next, depth + 1);
+        if chain != 0 {
+            return step(p, StepKind.Use, pc, 2 * idx, chain);
+        }
+    }
+    if bound.same(s.goal.b, f.b) {
+        next := s;
+        next.goal = bound.le(s.goal.a, s.goal.c + bound.bias() - f.c, f.a);
+        chain := walk(p, ctx, pc, next, depth + 1);
+        if chain != 0 {
+            return step(p, StepKind.Use, pc, 2 * idx + 1, chain);
+        }
+    }
+    return 0;
+}
+
+// Tries each fact once, with the others still available to what follows.
+fun use_facts(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, s: &GoalState, depth: usize) -> usize {
+    for number in 0..bound.fact_count() {
+        if ((s.facts_mask >> @cast(u8, number)) & 1) == 0 {
+            continue;
+        }
+        chain := use_fact(p, ctx, pc, bound.without_fact(*s, number), number, bound.fact(s, number), depth);
+        if chain != 0 {
+            return chain;
+        }
+    }
+    return 0;
+}
+
+@inline
+fun falls_through(op: MirOp) -> bool {
+    return !(op is Jump | Return | UnwindLeave);
+}
+
+// The state before the branch at `pc`, on the edge where its condition is `holds`.
+fun across_branch(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, s: GoalState, holds: bool, depth: usize) -> usize {
+    off := @cast(usize, p.tables.insts[@cast(usize, ctx.fb.insts_start) + pc].lhs_off);
+    if s.flagged && s.flag_off == off {
+        if s.flag_true != holds {
+            return step(p, StepKind.Never, pc, 0, 0);
+        }
+        return walk(p, ctx, pc, s, depth);
+    }
+    // Prefer the current branch. A flag from an unrelated selection can
+    // otherwise hide loop bounds while visiting the loop over and over.
+    chain := walk(p, ctx, pc, bound.with_condition(s, off, holds), depth);
+    if chain == 0 && s.flagged {
+        chain = walk(p, ctx, pc, s, depth + 1);
+        if chain != 0 {
+            return step(p, StepKind.Keep, pc, 0, chain);
+        }
+    }
+    return chain;
+}
+
+// The goal on the edge from the jump at `pc` to its target.
+fun across_jump(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, s: GoalState, depth: usize) -> usize {
+    op := p.tables.insts[@cast(usize, ctx.fb.insts_start) + pc].op;
+    if op == MirOp.BranchFalse {
+        return across_branch(p, ctx, pc, s, false, depth);
+    }
+    if op == MirOp.UnwindCheck {
+        // The instruction before it did not complete, so its result is unknown.
+        return 0;
+    }
+    return walk(p, ctx, pc, s, depth);
+}
+
+type Remembered enum {
+    Holds: usize;
+    Fails;
+    New;
+}
+
+fun check_memo_entry(m: &ProofMemo, g: &Bound) -> Remembered {
+    if !bound.same(m.goal.a, g.a) || !bound.same(m.goal.b, g.b) {
+        return Remembered.New;
+    }
+    if m.state != MemoState.Failed && g.c <= m.goal.c {
+        return Remembered.Holds(@cast(usize, m.claim));
+    }
+    // A larger offset at the same place would grow on every turn.
+    if (m.state == MemoState.Failed && g.c >= m.goal.c) || (m.state == MemoState.Active && g.c > m.goal.c) {
+        return Remembered.Fails;
+    }
+    return Remembered.New;
+}
+
+fun remembered(p: &ProofSearch, mh: &!Slice[u16], pc: usize, g: &Bound) -> Remembered {
+    if mh.len == 0 {
+        for i in 0..p.memo_len {
+            m := &p.memo[i];
+            if @cast(usize, m.pc) != pc {
+                continue;
+            }
+            res := check_memo_entry(m, g);
+            if !(res is New) {
+                return res;
+            }
+        }
+        return Remembered.New;
+    }
+    cur := @cast(usize, mh[pc]);
+    for cur != 0 {
+        m := &p.memo[cur - 1];
+        cur = @cast(usize, m.prev);
+        res := check_memo_entry(m, g);
+        if !(res is New) {
+            return res;
+        }
+    }
+    return Remembered.New;
+}
+
+// Proves a claim from each way to its point.
+fun every_way_in(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, claim: usize, depth: usize) -> bool {
+    base := @cast(usize, ctx.fb.insts_start);
+    s := p.proof.claims[claim].state;
+    // Nothing is known about what the callers pass.
+    if pc == 0 {
+        return false;
+    }
+    chain := fall_into(p, ctx, pc, s, depth + 1);
+    if chain == 0 {
+        return false;
+    }
+    last := proof.add_way(&!p.proof, claim, 0, chain);
+    jump := @cast(usize, p.tables.jump_head[base + pc]);
+    for jump != 0 {
+        chain = across_jump(p, ctx, jump - 1 - base, s, depth + 1);
+        if chain == 0 || last == 0 {
+            return false;
+        }
+        last = proof.add_way(&!p.proof, claim, last, chain);
+        jump = @cast(usize, p.tables.jump_next[jump - 1]);
+    }
+    return last != 0;
+}
+
+// From the point before `pc` to the point before the instruction above it.
+fun fall_into(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, s: GoalState, depth: usize) -> usize {
+    cell := p.tables.insts[@cast(usize, ctx.fb.insts_start) + pc - 1];
+    if !falls_through(cell.op) {
+        return step(p, StepKind.Never, pc - 1, 0, 0);
+    }
+    if cell.op == MirOp.BranchFalse {
+        return across_branch(p, ctx, pc - 1, s, true, depth);
+    }
+    inst := mir.unpack(cell);
+    match rules.step_back_in(&p.tables, &ctx.fb, inst, &!s) {
+        Continue -> {
+            return walk(p, ctx, pc - 1, s, depth);
+        }
+        Impossible -> {
+            return step(p, StepKind.Never, pc - 1, 0, 0);
+        }
+        Unknown -> {
+            return split(p, ctx, pc - 1, inst, &s.goal, depth);
+        }
+    }
+}
+
+fun push_memo(p: &!ProofSearch, mh: &!Slice[u16], pc: usize, goal: Bound, state: MemoState, claim: usize) {
+    // Every entry costs a step, so the limit on steps keeps this in range.
+    idx := p.memo_len;
+    prev: u16 = 0;
+    if mh.len > 0 {
+        prev = mh[pc];
+        mh[pc] = @cast(u16, idx + 1);
+    }
+    p.memo[idx] = ProofMemo {
+        goal,
+        pc = @cast(u32, pc),
+        prev,
+        claim = @cast(u16, claim),
+        state,
+    };
+    p.memo_len = idx + 1;
+}
+
+fun unwind_memo(p: &!ProofSearch, mh: &!Slice[u16], mark: usize) {
+    if mh.len == 0 {
+        p.memo_len = mark;
+        return;
+    }
+    for p.memo_len > mark {
+        p.memo_len = p.memo_len - 1;
+        m := p.memo[p.memo_len];
+        mh[@cast(usize, m.pc)] = m.prev;
+    }
+}
+
+fun join(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, s: GoalState, depth: usize) -> usize {
+    match remembered(p, ctx.mh, pc, &s.goal) {
+        Holds(claim) -> {
+            return step(p, StepKind.Claim, pc, claim, 0);
+        }
+        Fails -> {
+            return 0;
+        }
+        New -> {}
+    }
+    // Facts are not part of a claim. A condition is, but then the goal alone is
+    // not proved, so it isn't remembered.
+    claim := proof.add_claim(&!p.proof, pc, bound.without_facts(s));
+    if s.flagged {
+        if every_way_in(p, ctx, pc, claim, depth) {
+            return step(p, StepKind.Claim, pc, claim, 0);
+        }
+        return 0;
+    }
+    mark := p.memo_len;
+    push_memo(p, ctx.mh, pc, s.goal, MemoState.Active, claim);
+    if every_way_in(p, ctx, pc, claim, depth) {
+        memo := p.memo;
+        entry := &!memo[mark];
+        entry.state = MemoState.Proved;
+        return step(p, StepKind.Claim, pc, claim, 0);
+    }
+    // Whatever was proved since may rest on this goal.
+    unwind_memo(p, ctx.mh, mark);
+    push_memo(p, ctx.mh, pc, s.goal, MemoState.Failed, claim);
+    return 0;
+}
+
+// A proof that the goal holds each time control is about to run instruction `pc`.
+fun walk(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, s: GoalState, depth: usize) -> usize {
+    base := @cast(usize, ctx.fb.insts_start);
+    for true {
+        if bound.holds(&s.goal) {
+            return step(p, StepKind.Done, pc, 0, 0);
+        }
+        p.steps = p.steps + 1;
+        if p.steps > step_limit() || depth > depth_limit() {
+            return 0;
+        }
+        if bound.has_match(&s) {
+            chain := use_facts(p, ctx, pc, &s, depth);
+            if chain != 0 {
+                return chain;
+            }
+        }
+        if pc == 0 || p.tables.jump_head[base + pc] != 0 {
+            return join(p, ctx, pc, s, depth);
+        }
+        cell := p.tables.insts[base + pc - 1];
+        if !falls_through(cell.op) {
+            return step(p, StepKind.Never, pc - 1, 0, 0);
+        }
+        if cell.op == MirOp.BranchFalse {
+            return across_branch(p, ctx, pc - 1, s, true, depth + 1);
+        }
+        inst := mir.unpack(cell);
+        match rules.step_back_in(&p.tables, &ctx.fb, inst, &!s) {
+            Continue -> {}
+            Impossible -> {
+                return step(p, StepKind.Never, pc - 1, 0, 0);
+            }
+            Unknown -> {
+                return split(p, ctx, pc - 1, inst, &s.goal, depth);
+            }
+        }
+        pc = pc - 1;
+    }
+    return 0;
+}
+
+// Looks for a proof that `goal` holds before instruction `pc`. Returns its first
+// step in `p.proof`, or zero.
+pub fun find_in(p: &!ProofSearch, fb: &FnBounds, mh: &!Slice[u16], pc: usize, goal: Bound) -> usize {
+    p.steps = 0;
+    proof.clear(&!p.proof);
+    ctx := WalkCtx {
+        fb = *fb,
+        mh,
+    };
+    chain := walk(p, &!ctx, pc, bound.start(goal), 0);
+    unwind_memo(p, ctx.mh, 0);
+    return chain;
+}
+
+pub fun find(p: &!ProofSearch, fi: usize, pc: usize, goal: Bound) -> usize {
+    fb := tables.fn_bounds(&p.tables, fi);
+    empty := vec.new[u16]();
+    return find_in(p, &fb, &!empty, pc, goal);
+}
+
+// Start a fresh claim at the earlier point. As in walk, charge a step before
+// entering join so recursive splits respect both the claim and depth limits.
+fun operand_claim(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, off: usize, limit: usize, depth: usize) -> ?usize {
+    p.steps = p.steps + 1;
+    if p.steps > step_limit() || depth > depth_limit() {
+        return none;
+    }
+    goal := bound.le(bound.word(off), bound.bias() - limit, bound.zero());
+    chain := join(p, ctx, pc, bound.start(goal), depth);
+    if chain == 0 {
+        return none;
+    }
+    return @cast(usize, p.proof.steps[chain - 1].arg);
+}
+
+fun split(p: &!ProofSearch, ctx: &!WalkCtx, pc: usize, inst: MirInst, g: &Bound, depth: usize) -> usize {
+    limit := operand_limit(inst, *g) or {
+        return 0;
+    };
+    left := operand_claim(p, ctx, pc, inst.lhs_off, limit, depth + 1) or {
+        return 0;
+    };
+    right := operand_claim(p, ctx, pc, inst.rhs_off, limit, depth + 1) or {
+        return 0;
+    };
+    return step(p, StepKind.Split, pc, left, right);
+}
+
+// Sufficient upper bound for each operand when an ordinary rewrite fails.
+// Divide the available bits evenly for a product, the value evenly for a sum.
+pub fun operand_limit(inst: MirInst, g: Bound) -> ?usize {
+    if inst.op != MirOp.Binary || inst.callee != 0 || inst.dst_width != 8 || inst.imm == 2 {
+        return none;
+    }
+    if g.a.kind != BoundTermKind.Word || g.a.off != inst.dst_off || !(inst.bin_op is Add | Mul) {
+        return none;
+    }
+    one: usize = 1;
+    if g.b.kind == BoundTermKind.Max && g.c > bound.bias() && bound.small(g.c - bound.bias()) {
+        return (one << 31) - 1;
+    }
+    if g.b.kind != BoundTermKind.Zero || g.c > bound.bias() {
+        return none;
+    }
+    limit := bound.bias() - g.c;
+    if inst.bin_op == BinOp.Add {
+        return limit / 2;
+    }
+    bits: usize = 63 - num.clz(limit + 1);
+    return (one << (bits / 2)) - 1;
+}

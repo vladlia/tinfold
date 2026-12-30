@@ -1,0 +1,431 @@
+// Firebase Authentication's sign-in requests, through its REST API at
+// https://firebase.google.com/docs/reference/rest/auth. Each request is made here and read here;
+// the program sends it with `std/http/client`, on its own loop or with `client.send`.
+//
+// The password is in three places: the caller's own buffer; `Prepared.body`, which `wipe`
+// overwrites once the reply has come; and the request that `std/http/client` writes, which the
+// client wipes as soon as the call ends. With `https`, TLS encrypts its copy in place, so only
+// ciphertext stays in its buffers.
+import _drop "std/drop"
+import bytes "std/bytes"
+import host "std/crypto/host"
+import client "std/http/client"
+import json "std/json"
+import mem "std/mem"
+import meta "std/meta"
+import url "std/url"
+import vec "std/vec"
+
+// Google's address. The emulator's is `http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/`.
+pub const GOOGLE: &Slice[u8] = b"https://identitytoolkit.googleapis.com/v1/";
+
+// Where requests go: `GOOGLE` or the emulator, and the project's web API key.
+pub type Api struct {
+    base: &Slice[u8];
+    key: &Slice[u8];
+}
+
+// Why a request didn't succeed.
+pub type SignInErr error {
+    // No account has this address, or the password is wrong. Firebase may not say which.
+    WrongCredentials;
+    // An administrator turned the account off.
+    Disabled;
+    // An account with this address already exists.
+    EmailTaken;
+    // Firebase refuses for a while after many failures.
+    TooManyAttempts;
+    // Another sign-in method already owns this email and Firebase requires linking.
+    NeedsLinking;
+    // Any other error that Firebase names, such as a bad API key.
+    Other;
+    // The reply isn't what Firebase sends.
+    Malformed;
+    // The base address isn't a URL, or is plain `http` to another machine than this one.
+    InsecureAddress;
+    OutOfMemory;
+}
+
+// A request ready to send. It owns its address and body; `request` borrows them.
+pub type Prepared struct {
+    url: VecBuffer[u8];
+    body: VecBuffer[u8];
+}
+
+// The one name of this machine that plain `http` may use, besides addresses 127.x.x.x.
+const THIS_MACHINE: &Slice[u8] = b"localhost";
+
+// The bytes of the largest body besides its field values: names, quotes, commas and braces.
+const BODY_FRAME: usize = 96;
+
+// Every request sends JSON.
+const HEADERS: &<static>Slice[client.Header] = meta.publish_slice[client.Header](
+    [
+        client.Header {
+            name = b"Content-Type",
+            value = b"application/json",
+        },
+    ],
+);
+
+// A signed-in account, from `sign_in` or `sign_up`.
+pub type Session struct {
+    id: VecBuffer[u8];
+    email: VecBuffer[u8];
+    // Firebase's ID token, which `auth.check` reads, and the token that renews it.
+    id_token: VecBuffer[u8];
+    refresh_token: VecBuffer[u8];
+    // How long the ID token lasts, in seconds.
+    expires_in: usize;
+}
+
+// An account as `lookup` finds it.
+pub type Account struct {
+    id: VecBuffer[u8];
+    // Empty if the account has none.
+    email: VecBuffer[u8];
+    email_verified: bool;
+    disabled: bool;
+}
+
+// Firebase's error messages and what each means. A message may go on after " : ".
+type Code struct {
+    text: &<static>Slice[u8];
+    err: SignInErr;
+}
+
+const CODES: &<static>Slice[Code] = meta.publish_slice[Code](
+    [
+        Code {
+            text = b"EMAIL_NOT_FOUND",
+            err = SignInErr.WrongCredentials,
+        },
+        Code {
+            text = b"INVALID_PASSWORD",
+            err = SignInErr.WrongCredentials,
+        },
+        Code {
+            text = b"INVALID_LOGIN_CREDENTIALS",
+            err = SignInErr.WrongCredentials,
+        },
+        Code {
+            text = b"INVALID_EMAIL",
+            err = SignInErr.WrongCredentials,
+        },
+        Code {
+            text = b"USER_DISABLED",
+            err = SignInErr.Disabled,
+        },
+        Code {
+            text = b"EMAIL_EXISTS",
+            err = SignInErr.EmailTaken,
+        },
+        Code {
+            text = b"TOO_MANY_ATTEMPTS_TRY_LATER",
+            err = SignInErr.TooManyAttempts,
+        },
+        Code {
+            text = b"ACCOUNT_EXISTS_WITH_DIFFERENT_CREDENTIAL",
+            err = SignInErr.NeedsLinking,
+        },
+        Code {
+            text = b"FEDERATED_USER_ID_ALREADY_LINKED",
+            err = SignInErr.NeedsLinking,
+        },
+    ],
+);
+
+// Signs in with an address and a password.
+pub fun sign_in(api: &Api, email: &Slice[u8], password: &Slice[u8]) -> Prepared<out> ! SignInErr {
+    return with_password(api, b"accounts:signInWithPassword", email, password)<out>;
+}
+
+// Makes an account with an address and a password, and signs in to it.
+pub fun sign_up(api: &Api, email: &Slice[u8], password: &Slice[u8]) -> Prepared<out> ! SignInErr {
+    return with_password(api, b"accounts:signUp", email, password)<out>;
+}
+
+// Asks Firebase to send its password reset email to `email`.
+pub fun send_password_reset(api: &Api, email: &Slice[u8]) -> Prepared<out> ! SignInErr {
+    p := start(api, b"accounts:sendOobCode", email.len)<out>?;
+    fields(&!p.body, b"requestType", b"PASSWORD_RESET", b"email", email, false) or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    return p;
+}
+
+// Finds the account that an ID token belongs to.
+pub fun lookup(api: &Api, id_token: &Slice[u8]) -> Prepared<out> ! SignInErr {
+    p := start(api, b"accounts:lookup", id_token.len)<out>?;
+    fields(&!p.body, b"idToken", id_token, b"", b"", false) or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    return p;
+}
+
+// Signs in with an ID token from Google, through Firebase's `accounts:signInWithIdp`.
+pub fun sign_in_with_google(api: &Api, id_token: &Slice[u8], request_uri: &Slice[u8]) -> Prepared<out> ! SignInErr {
+    // `postBody` is `id_token=<token>&providerId=google.com`; JWT characters are URL-safe.
+    post_len := 9 + id_token.len + 22;
+    p := start(api, b"accounts:signInWithIdp", post_len + request_uri.len + 64)<out>?;
+    with arena scratch {
+        post := vec.with_cap[u8](post_len)<scratch> or (_e) {
+            return SignInErr.OutOfMemory;
+        };
+        vec.extend[u8](&!post, b"id_token=")!;
+        vec.extend[u8](&!post, id_token)!;
+        vec.extend[u8](&!post, b"&providerId=google.com")!;
+        w := json.writer(&!p.body);
+        res := idp_body(&!w, &post, request_uri);
+        mem.wipe(&!post[..]);
+        if res is Err {
+            return SignInErr.OutOfMemory;
+        }
+    }
+    return p;
+}
+
+fun idp_body(w: &!json.JsonWriter, post_body: &Slice[u8], request_uri: &Slice[u8]) -> void ! json.JsonErr {
+    json.begin_obj(w)?;
+    json.field_str(w, b"postBody", post_body)?;
+    json.field_str(w, b"requestUri", request_uri)?;
+    json.field_bool(w, b"returnIdpCredential", true)?;
+    json.field_bool(w, b"returnSecureToken", true)?;
+    json.end_obj(w)?;
+}
+
+// The request to give to `client.start` or `client.send`.
+pub fun request(p: &Prepared) -> client.Request {
+    r := client.request(client.Method.Post, p.url[..]);
+    r.headers = HEADERS;
+    r.body = p.body[..];
+    return r;
+}
+
+// Overwrites the body, which may hold a password.
+pub fun wipe(p: &!Prepared) {
+    mem.wipe(&!p.body[..]);
+}
+
+// Reads the reply to `sign_in`, `sign_up` or `sign_in_with_google`.
+pub fun read_session(status: u16, body: &Slice[u8]) -> Session<out> ! SignInErr {
+    with arena scratch {
+        doc := open(status, body)<scratch>?;
+        top := json.root(&doc);
+        if flag(&doc, top, b"needConfirmation")? {
+            return SignInErr.NeedsLinking;
+        }
+        if msg_val := json.object_get(&doc, top, b"errorMessage") {
+            msg := json.as_str(&doc, msg_val) or {
+                return SignInErr.Malformed;
+            };
+            if is_linking_message(msg) {
+                return SignInErr.NeedsLinking;
+            }
+            return meaning(msg);
+        }
+        expires := text_of(&doc, top, b"expiresIn")?;
+        return Session {
+            id = copy(text_of(&doc, top, b"localId")?)<out>?,
+            email = copy(text_of(&doc, top, b"email")?)<out>?,
+            id_token = copy(text_of(&doc, top, b"idToken")?)<out>?,
+            refresh_token = copy(text_of(&doc, top, b"refreshToken")?)<out>?,
+            expires_in = number(expires)?,
+        };
+    }
+}
+
+fun is_linking_message(msg: &Slice[u8]) -> bool {
+    return bytes.starts_with[u8](msg, b"EMAIL_EXISTS")
+        || bytes.starts_with[u8](msg, b"FEDERATED_USER_ID_ALREADY_LINKED")
+        || bytes.starts_with[u8](msg, b"ACCOUNT_EXISTS_WITH_DIFFERENT_CREDENTIAL");
+}
+
+// Reads the reply to `lookup`.
+pub fun read_account(status: u16, body: &Slice[u8]) -> Account<out> ! SignInErr {
+    with arena scratch {
+        doc := open(status, body)<scratch>?;
+        users := json.object_get(&doc, json.root(&doc), b"users") or {
+            return SignInErr.Malformed;
+        };
+        user := json.array_get(&doc, users, 0) or {
+            return SignInErr.Malformed;
+        };
+        email: &Slice[u8] = b"";
+        if found := json.object_get(&doc, user, b"email") {
+            email = json.as_str(&doc, found) or {
+                return SignInErr.Malformed;
+            };
+        }
+        return Account {
+            id = copy(text_of(&doc, user, b"localId")?)<out>?,
+            email = copy(email)<out>?,
+            email_verified = flag(&doc, user, b"emailVerified")?,
+            disabled = flag(&doc, user, b"disabled")?,
+        };
+    }
+}
+
+// Reads the reply to `send_password_reset`, which names the address it sent to.
+pub fun read_reset(status: u16, body: &Slice[u8]) -> void ! SignInErr {
+    with arena scratch {
+        doc := open(status, body)<scratch>?;
+        _email := text_of(&doc, json.root(&doc), b"email")?;
+    }
+}
+
+fun with_password(api: &Api, method: &Slice[u8], email: &Slice[u8], password: &Slice[u8]) -> Prepared<out> ! SignInErr {
+    p := start(api, method, email.len + password.len)<out>?;
+    fields(&!p.body, b"email", email, b"password", password, true) or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    return p;
+}
+
+// A request to the API's base, `method` and `?key=`, with an empty JSON body that has room for
+// `values` bytes of field values, each escaped to at most 6 bytes, so writing a password never
+// moves it and leaves a copy that `wipe` can't reach.
+fun start(api: &Api, method: &Slice[u8], values: usize) -> Prepared<out> ! SignInErr {
+    if !is_safe(api.base) {
+        return SignInErr.InsecureAddress;
+    }
+    url := vec.with_cap[u8](api.base.len + method.len + 5 + api.key.len)<out> or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    vec.extend[u8](&!url, api.base) or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    vec.extend[u8](&!url, method) or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    vec.extend[u8](&!url, b"?key=") or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    vec.extend[u8](&!url, api.key) or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    body := vec.with_cap[u8](BODY_FRAME + 6 * values)<out> or (err) {
+        return SignInErr.OutOfMemory;
+    };
+    return Prepared {
+        url,
+        body,
+    };
+}
+
+// Whether a password may go to `base`: an address that ends in `/`, without a query, over `https`,
+// or over `http` to this machine only.
+fun is_safe(base: &Slice[u8]) -> bool {
+    if base.len == 0 || base[base.len - 1] != b'/' || has(base, b'?') || has(base, b'#') {
+        return false;
+    }
+    to := url.parse(base) or (err) {
+        return false;
+    };
+    if to.scheme == url.Scheme.Https {
+        return true;
+    }
+    if bytes.same[u8](to.host, THIS_MACHINE) {
+        return true;
+    }
+    return host.is_ipv4_literal(to.host) && to.host.len > 4 && bytes.same[u8](to.host[..4], b"127.");
+}
+
+// The reply's JSON, from its status and body, or the error it names.
+fun open(status: u16, body: &Slice[u8]) -> json.JsonDoc<out> ! SignInErr {
+    doc := json.parse(body)<out> or (err) {
+        if err == json.JsonErr.AllocFailed {
+            return SignInErr.OutOfMemory;
+        }
+        return SignInErr.Malformed;
+    };
+    if status == 200 {
+        return doc;
+    }
+    problem := json.object_get(&doc, json.root(&doc), b"error") or {
+        return SignInErr.Malformed;
+    };
+    return meaning(text_of(&doc, problem, b"message")?);
+}
+
+fun has(text: &Slice[u8], x: u8) -> bool {
+    if _at := bytes.find_byte(text, x) {
+        return true;
+    }
+    return false;
+}
+
+// What Firebase's error message means: a code, alone or followed by ` : ` and more.
+fun meaning(message: &Slice[u8]) -> SignInErr {
+    for code in CODES {
+        n := code.text.len;
+        if message.len >= n && bytes.same[u8](message[..n], code.text) && (
+            message.len == n || bytes.starts_with[u8](message[n..], b" : ")
+        ) {
+            return code.err;
+        }
+    }
+    return SignInErr.Other;
+}
+
+// Writes an object with one or two text fields, a second name that is empty left out, and
+// `returnSecureToken` when `tokens`.
+fun fields(
+    out: &!VecBuffer[u8],
+    name: &Slice[u8],
+    value: &Slice[u8],
+    name2: &Slice[u8],
+    value2: &Slice[u8],
+    tokens: bool
+) -> void ! json.JsonErr {
+    w := json.writer(out);
+    json.begin_obj(&!w)?;
+    json.field_str(&!w, name, value)?;
+    if name2.len > 0 {
+        json.field_str(&!w, name2, value2)?;
+    }
+    if tokens {
+        json.field_bool(&!w, b"returnSecureToken", true)?;
+    }
+    json.end_obj(&!w)?;
+}
+
+fun copy(text: &Slice[u8]) -> VecBuffer[u8]<out> ! SignInErr {
+    return vec.from[u8](text)<out> or (err) {
+        return SignInErr.OutOfMemory;
+    };
+}
+
+fun text_of<owner>(doc: &<owner>json.JsonDoc, top: json.JsonVal, name: &Slice[u8]) -> &<owner>Slice[u8] ! SignInErr {
+    value := json.object_get(doc, top, name) or {
+        return SignInErr.Malformed;
+    };
+    return json.as_str(doc, value) or {
+        return SignInErr.Malformed;
+    };
+}
+
+// A field that is false when missing.
+fun flag(doc: &json.JsonDoc, top: json.JsonVal, name: &Slice[u8]) -> bool ! SignInErr {
+    value := json.object_get(doc, top, name) or {
+        return false;
+    };
+    return json.as_bool(doc, value) or {
+        return SignInErr.Malformed;
+    };
+}
+
+// A count of seconds written in decimal, as Firebase writes `expiresIn`.
+fun number(text: &Slice[u8]) -> usize ! SignInErr {
+    if text.len == 0 || text.len > 9 {
+        return SignInErr.Malformed;
+    }
+    n: usize = 0;
+    for x in text {
+        if !bytes.is_digit(x) {
+            return SignInErr.Malformed;
+        }
+        n = n * 10 + @cast(usize, x - b'0');
+    }
+    return n;
+}

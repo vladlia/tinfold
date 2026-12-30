@@ -1,0 +1,633 @@
+import _vmstate "comptime/state"
+// Deterministic MIR evaluator for compile-time evaluation (docs/COMPTIME.md §4-6).
+import ast_query "comptime/ast_query"
+import mir "mir"
+import _ops "ops"
+import _span "span"
+import fbits "comptime/float_bits"
+import vmem "comptime/mem"
+import vops "comptime/ops"
+import sheap "comptime/step_heap"
+import cpub "comptime/publish"
+import _state "check/state"
+import vec "std/vec"
+import fmt "std/fmt"
+
+fun read_f(vm: &Vm, base: usize, off: usize, width: usize) -> usize {
+    return vmem.read_frame_u64(&vm.m, base + off, width);
+}
+
+fun write_f(vm: &!Vm, base: usize, off: usize, width: usize, val: usize) {
+    vmem.write_u64(vm.m.frames_bytes, base + off, width, val);
+}
+
+fun copy_frame_slice(vm: &!Vm, dst_base: usize, dst_off: usize, src_base: usize, src_off: usize, width: usize) {
+    if width == 0 {
+        return;
+    }
+    fb := vm.m.frames_bytes;
+    for i in 0..width {
+        fb[dst_base + dst_off + i] = fb[src_base + src_off + i];
+    }
+}
+
+fun append_trace_frame(vm: &!Vm, idx: usize) {
+    fr := vm.stack[idx];
+    if fr.fn_idx < vm.prog.signatures.len {
+        sp := vm.prog.signatures[fr.fn_idx].name;
+        if sp.end > sp.start && sp.end <= vm.prog.source.len {
+            if vm.trace_out.len > 0 {
+                fmt.push_byte(vm.trace_out, b'\n');
+            }
+            fmt.push_slice[u8](vm.trace_out, b"in `comptime` call to `");
+            fmt.push_slice[u8](vm.trace_out, vm.prog.source[sp.start..sp.end]);
+            fmt.push_byte(vm.trace_out, b'`');
+        }
+    }
+}
+
+fun build_trace(vm: &!Vm) {
+    n := vm.stack.len;
+    if n <= 12 {
+        for k in 0..n {
+            append_trace_frame(vm, n - 1 - k);
+        }
+        return;
+    }
+    for k in 0..8 {
+        append_trace_frame(vm, n - 1 - k);
+    }
+    if vm.trace_out.len > 0 {
+        fmt.push_byte(vm.trace_out, b'\n');
+    }
+    fmt.push_slice[u8](vm.trace_out, b"... (");
+    fmt.push_dec[usize](vm.trace_out, n - 12);
+    fmt.push_slice[u8](vm.trace_out, b" frames omitted)");
+    for k in 0..4 {
+        append_trace_frame(vm, 3 - k);
+    }
+}
+
+fun fail_vm(vm: &!Vm, status: VmStatus, msg: &Slice[u8], span: Span) -> VmOutcome {
+    if msg.len > 0 {
+        fmt.push_slice[u8](vm.msg_out, msg);
+    }
+    build_trace(vm);
+    return VmOutcome {
+        spent = 0,
+        status,
+        fail_span = span,
+    };
+}
+
+fun map_heap_res(vm: &!Vm, hr: HeapStepResult, span: Span) -> ?VmOutcome {
+    if hr.kind == 0 {
+        return none;
+    }
+    if hr.kind == 1 {
+        return fail_vm(vm, VmStatus.Trap, hr.msg, span);
+    }
+    if hr.kind == 2 {
+        return fail_vm(vm, VmStatus.MemExceeded, b"", span);
+    }
+    return fail_vm(vm, VmStatus.Internal, b"", span);
+}
+
+fun step_scalar_op(vm: &!Vm, base: usize, inst: MirInst, span: Span) -> ?VmOutcome {
+    if inst.op == MirOp.Binary {
+        a := read_f(vm, base, inst.lhs_off, inst.dst_width);
+        b := read_f(vm, base, inst.rhs_off, inst.dst_width);
+        if inst.callee == 2 {
+            r := fbits.eval_float_bin(inst.bin_op, inst.dst_width, a, b);
+            write_f(vm, base, inst.dst_off, inst.dst_width, r);
+            return none;
+        }
+        res := vops.eval_int_binary(inst.bin_op, inst.dst_width, a, b, inst.callee != 0);
+        if !res.ok {
+            return fail_vm(vm, VmStatus.Trap, res.trap, span);
+        }
+        write_f(vm, base, inst.dst_off, inst.dst_width, res.val);
+        return none;
+    }
+    if inst.op == MirOp.CheckedBinary {
+        a := read_f(vm, base, inst.lhs_off, inst.dst_width);
+        b := read_f(vm, base, inst.rhs_off, inst.dst_width);
+        res := vops.eval_int_binary(inst.bin_op, inst.dst_width, a, b, inst.callee != 0);
+        if res.ok {
+            write_f(vm, base, inst.dst_off, 1, 1);
+            write_f(vm, base, inst.dst_off + inst.imm, inst.dst_width, res.val);
+        } else {
+            write_f(vm, base, inst.dst_off, 1, 0);
+        }
+        return none;
+    }
+    if inst.op == MirOp.Cmp {
+        a := read_f(vm, base, inst.lhs_off, inst.dst_width);
+        b := read_f(vm, base, inst.rhs_off, inst.dst_width);
+        cond := false;
+        if inst.callee == 2 {
+            cond = fbits.eval_float_cmp(inst.bin_op, inst.dst_width, a, b);
+        } else {
+            cond = vops.eval_int_cmp(inst.bin_op, inst.dst_width, a, b, inst.callee != 0);
+        }
+        v: usize = 0;
+        if cond {
+            v = 1;
+        }
+        write_f(vm, base, inst.dst_off, 1, v);
+        return none;
+    }
+    raw := read_f(vm, base, inst.lhs_off, inst.rhs_off);
+    res := vops.eval_int_cast(inst.callee, inst.rhs_off, inst.dst_width, raw, inst.imm != 0);
+    if !res.ok {
+        return fail_vm(vm, VmStatus.Trap, res.trap, span);
+    }
+    write_f(vm, base, inst.dst_off, inst.dst_width, res.val);
+    return none;
+}
+
+fun step_ptr_op(vm: &!Vm, frame_id: usize, base: usize, inst: MirInst, span: Span) -> ?VmOutcome {
+    if inst.op == MirOp.AddrOf {
+        write_f(vm, base, inst.dst_off, 8, vmem.make_ptr(vmem.tag_frame(), frame_id, inst.lhs_off));
+        return none;
+    }
+    if inst.op == MirOp.PtrOffset {
+        write_f(vm, base, inst.dst_off, 8, vmem.ptr_add(read_f(vm, base, inst.lhs_off, 8), inst.imm));
+        return none;
+    }
+    if inst.op == MirOp.LoadPtr {
+        p := vmem.ptr_add(read_f(vm, base, inst.lhs_off, 8), inst.imm);
+        if !vmem.copy_ptr_to_frame(&!vm.m, base + inst.dst_off, p, inst.dst_width) {
+            return fail_vm(vm, VmStatus.Trap, b"invalid pointer dereference", span);
+        }
+        return none;
+    }
+    p := vmem.ptr_add(read_f(vm, base, inst.dst_off, 8), inst.imm);
+    if !vmem.copy_frame_to_ptr(&!vm.m, p, base + inst.lhs_off, inst.dst_width) {
+        return fail_vm(vm, VmStatus.Trap, b"invalid pointer write", span);
+    }
+    return none;
+}
+
+fun step_static_or_slice(vm: &!Vm, base: usize, inst: MirInst) -> bool {
+    if inst.op == MirOp.StoreSlice {
+        write_f(vm, base, inst.dst_off + mir.slice_addr_offset(), 8, vmem.make_ptr(vmem.tag_rodata(), 0, inst.lhs_off));
+        write_f(vm, base, inst.dst_off + mir.slice_len_offset(), 8, inst.imm);
+        return true;
+    }
+    if inst.op == MirOp.StoreStaticSlice {
+        p := vmem.make_ptr(vmem.tag_static(), inst.lhs_off, inst.rhs_off);
+        write_f(vm, base, inst.dst_off + mir.slice_addr_offset(), 8, p);
+        write_f(vm, base, inst.dst_off + mir.slice_len_offset(), 8, inst.imm);
+        return true;
+    }
+    if inst.op == MirOp.StoreStaticPtr {
+        write_f(vm, base, inst.dst_off, 8, vmem.make_ptr(vmem.tag_static(), inst.lhs_off, inst.imm));
+        return true;
+    }
+    return false;
+}
+
+fun step_store_none(vm: &!Vm, base: usize, inst: MirInst) {
+    if inst.callee == mir.store_none_tag_only() && inst.dst_width > 0 {
+        write_f(vm, base, inst.dst_off, 1, inst.imm);
+        return;
+    }
+    fb := vm.m.frames_bytes;
+    for i in 0..inst.dst_width {
+        fb[base + inst.dst_off + i] = 0;
+    }
+    if inst.args_len != 0 {
+        layout := vm.prog.opt_layouts[inst.args_len - 1];
+        write_f(vm, base, inst.dst_off + layout.tag_offset, layout.tag_width, layout.none_value);
+    }
+}
+
+fun step_const_or_opt(vm: &!Vm, base: usize, inst: MirInst) -> bool {
+    if step_static_or_slice(vm, base, inst) {
+        return true;
+    }
+    match inst.op {
+        StoreConst -> {
+            write_f(vm, base, inst.dst_off, inst.dst_width, inst.imm);
+            return true;
+        }
+        StoreFloat -> {
+            text := vm.prog.rodata[inst.lhs_off..(inst.lhs_off + inst.imm)];
+            b64 := fbits.parse_f64_bits(text, inst.callee != 0);
+            if inst.dst_width == 4 {
+                write_f(vm, base, inst.dst_off, 4, fbits.f64_to_f32_bits(b64));
+            } else {
+                write_f(vm, base, inst.dst_off, 8, b64);
+            }
+            return true;
+        }
+        StoreRodata -> {
+            fb := vm.m.frames_bytes;
+            for i in 0..inst.dst_width {
+                fb[base + inst.dst_off + i] = vm.prog.rodata[inst.lhs_off + i];
+            }
+            return true;
+        }
+        Copy -> {
+            copy_frame_slice(vm, base, inst.dst_off, base, inst.lhs_off, inst.dst_width);
+            return true;
+        }
+        Not -> {
+            r: usize = 0;
+            if read_f(vm, base, inst.lhs_off, 1) == 0 {
+                r = 1;
+            }
+            write_f(vm, base, inst.dst_off, 1, r);
+            return true;
+        }
+        IsSome -> {
+            layout := vm.prog.opt_layouts[inst.args_len - 1];
+            r: usize = 0;
+            if read_f(vm, base, inst.lhs_off + layout.tag_offset, layout.tag_width) != layout.none_value {
+                r = 1;
+            }
+            write_f(vm, base, inst.dst_off, 1, r);
+            return true;
+        }
+        StoreNone -> {
+            step_store_none(vm, base, inst);
+            return true;
+        }
+        WrapSome -> {
+            for i in 0..inst.imm {
+                write_f(vm, base, inst.dst_off + i, 1, 0);
+            }
+            if inst.imm != 0 {
+                write_f(vm, base, inst.dst_off, 1, 1);
+            }
+            copy_frame_slice(vm, base, inst.dst_off + inst.imm, base, inst.lhs_off, inst.dst_width);
+            return true;
+        }
+        UnwrapSome -> {
+            copy_frame_slice(vm, base, inst.dst_off, base, inst.lhs_off + inst.imm, inst.dst_width);
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// The caller has already advanced past the std/meta wrapper call.
+fun wrapper_call_span(vm: &Vm, fallback: Span) -> Span {
+    if vm.stack.len < 2 {
+        return fallback;
+    }
+    caller := vm.stack[vm.stack.len - 2];
+    return vm.prog.spans[vm.prog.funs[caller.fn_idx].insts_start + caller.pc - 1];
+}
+
+fun step_failure(vm: &!Vm, base: usize, inst: MirInst, span: Span) -> VmOutcome {
+    status := VmStatus.Panic;
+    at := span;
+    if inst.op == MirOp.MetaError {
+        status = VmStatus.UserError;
+        at = Span {
+            start = 0,
+            end = 0,
+        };
+        if inst.imm == 1 {
+            id := read_f(vm, base, inst.rhs_off, 8);
+            if id == 0 || id > vm.prog.lexeme_spans.len {
+                site := wrapper_call_span(vm, span);
+                return fail_vm(vm, VmStatus.InvalidSpan, b"", site);
+            }
+            at = vm.prog.lexeme_spans[id - 1];
+        }
+    }
+    msg_ptr := read_f(vm, base, inst.lhs_off + mir.slice_addr_offset(), 8);
+    msg_len := read_f(vm, base, inst.lhs_off + mir.slice_len_offset(), 8);
+    tmp := vec.with_cap[u8](msg_len) or (_e) {
+        return fail_vm(vm, VmStatus.MemExceeded, b"", span);
+    };
+    if msg_len == 0 || (vmem.push_zeros(&!tmp, msg_len) && vmem.read_ptr_bytes(&vm.m, msg_ptr, msg_len, &!tmp, 0)) {
+        return fail_vm(vm, status, &tmp, at);
+    }
+    return fail_vm(vm, VmStatus.Trap, b"invalid message slice", span);
+}
+
+fun step_ast(vm: &!Vm, base: usize, inst: MirInst, span: Span) -> ?VmOutcome {
+    frame := vm.prog.expansion or {
+        return fail_vm(vm, VmStatus.AstOutside, b"", span);
+    };
+    syntax := vm.prog.nodes or {
+        return fail_vm(vm, VmStatus.AstOutside, b"", span);
+    };
+    pool := syntax.nodes;
+    if inst.callee != 0 {
+        status := ast_query.make(vm, frame, pool, base, inst);
+        if status != VmStatus.Ok {
+            return fail_vm(vm, status, b"", span);
+        }
+        return none;
+    }
+    raw := read_f(vm, base, inst.lhs_off, 8);
+    op := read_f(vm, base, inst.rhs_off, 8);
+    if inst.dst_width == mir.slice_width() {
+        if !ast_query.text(vm, frame, pool, raw, op, base + inst.dst_off) {
+            return fail_vm(vm, VmStatus.AstInvalid, b"", span);
+        }
+        return none;
+    }
+    result := ast_query.query(frame, pool, raw, op) or {
+        return fail_vm(vm, VmStatus.AstInvalid, b"", span);
+    };
+    write_f(vm, base, inst.dst_off, 8, result);
+    return none;
+}
+
+fun step_misc(vm: &!Vm, base: usize, inst: MirInst, span: Span) -> ?VmOutcome {
+    if inst.op is ProvenEq | ProvenOutlives {
+        write_f(vm, base, inst.dst_off, 1, 0);
+        return none;
+    }
+    if inst.op is UnwindCheck | UnwindEnter | UnwindLeave | MirOp.BorrowReturn | MirOp.BorrowMove | MirOp.BorrowEnd {
+        return none;
+    }
+    if inst.op is Panic | MetaError {
+        return step_failure(vm, base, inst, span);
+    }
+    if inst.op == MirOp.MetaAst {
+        return step_ast(vm, base, inst, span);
+    }
+    if inst.op == MirOp.MetaPublish {
+        pr := cpub.step_publish(&!vm.m, base, inst, vm.prog.pub_plans, vm.prog.pub_spans);
+        if pr.kind == 0 {
+            return none;
+        }
+        if pr.kind == 1 {
+            return fail_vm(vm, VmStatus.MemExceeded, b"", span);
+        }
+        if pr.kind == 2 {
+            return fail_vm(vm, VmStatus.NonStaticBorrow, b"", span);
+        }
+        if pr.kind == 3 {
+            return fail_vm(vm, VmStatus.Trap, pr.msg, span);
+        }
+        return fail_vm(vm, VmStatus.Internal, b"", span);
+    }
+    if vops.is_indirect_op(inst.op) {
+        return fail_vm(vm, VmStatus.IndirectCall, b"", span);
+    }
+    if inst.op == MirOp.Sys {
+        row := vm.prog.tables.builtins[inst.callee];
+        if row.ret is Float4 | Word4 | Half4 | F32 | Float8 | Word8 | Float16 | Word16 {
+            return fail_vm(vm, VmStatus.DisallowedOp, row.name, span);
+        }
+    }
+    return fail_vm(vm, VmStatus.DisallowedOp, vops.disallowed_op_name(inst.op), span);
+}
+
+fun step_inst(vm: &!Vm, frame_id: usize, base: usize, inst: MirInst, span: Span) -> ?VmOutcome {
+    if step_const_or_opt(vm, base, inst) {
+        return none;
+    }
+    if inst.op is Binary | CheckedBinary | Cmp | Cast {
+        return step_scalar_op(vm, base, inst, span);
+    }
+    if inst.op is AddrOf | PtrOffset | LoadPtr | StorePtr {
+        return step_ptr_op(vm, frame_id, base, inst, span);
+    }
+    sr := sheap.step_slice_op(&!vm.m, base, inst);
+    if sr.kind != 4 {
+        return map_heap_res(vm, sr, span);
+    }
+    if inst.op == MirOp.HeapPop {
+        layout := vm.prog.opt_layouts[inst.args_len - 1];
+        return map_heap_res(vm, sheap.step_heap_pop(&!vm.m, base, inst, layout), span);
+    }
+    ar := sheap.step_arena_op(&!vm.m, base, vm.main_arena_ptr, inst);
+    if ar.kind != 4 {
+        return map_heap_res(vm, ar, span);
+    }
+    return step_misc(vm, base, inst, span);
+}
+
+fun push_call(vm: &!Vm, caller_frame: usize, caller_base: usize, inst: MirInst, span: Span) -> ?VmOutcome {
+    if vm.stack.len >= vm.depth_limit {
+        return fail_vm(vm, VmStatus.DepthExceeded, b"", span);
+    }
+    if inst.callee >= vm.prog.funs.len {
+        return fail_vm(vm, VmStatus.Internal, b"", span);
+    }
+    funs := vm.prog.funs;
+    callee_fn := &funs[inst.callee];
+    new_fid := vmem.push_frame(&!vm.m, callee_fn.frame_size) or {
+        return fail_vm(vm, VmStatus.MemExceeded, b"", span);
+    };
+    new_base := vm.m.frame_ranges[new_fid].base;
+    for i in 0..inst.args_len {
+        if i < callee_fn.params_len {
+            arg := vm.prog.call_args[inst.args_start + i];
+            param := vm.prog.params[callee_fn.params_start + i];
+            copy_frame_slice(vm, new_base, param.offset, caller_base, arg.offset, param.width);
+        }
+    }
+    if callee_fn.params_len > inst.args_len {
+        scope_param := vm.prog.params[callee_fn.params_start + callee_fn.params_len - 1];
+        write_f(vm, new_base, scope_param.offset, 8, vm.main_arena_ptr);
+    }
+    vec.push[CallFrame](
+        vm.stack,
+        CallFrame {
+            fn_idx = inst.callee,
+            pc = 0,
+            frame_id = new_fid,
+            ret_dst_frame = caller_frame,
+            ret_dst_off = inst.dst_off,
+            ret_width = inst.dst_width,
+            has_caller = true,
+        }
+    ) or (_e) {
+        return fail_vm(vm, VmStatus.Internal, b"", span);
+    };
+    return none;
+}
+
+fun finish_return(vm: &!Vm, fr: &CallFrame, base: usize, inst: MirInst, span: Span) -> ?VmOutcome {
+    if fr.has_caller {
+        cbase := vm.m.frame_ranges[fr.ret_dst_frame].base;
+        copy_frame_slice(vm, cbase, fr.ret_dst_off, base, inst.lhs_off, inst.dst_width);
+        return none;
+    }
+    for i in 0..inst.dst_width {
+        vec.push[u8](vm.result_out, vm.m.frames_bytes[base + inst.lhs_off + i]) or (_e) {
+            return VmOutcome {
+                spent = 0,
+                status = VmStatus.Internal,
+                fail_span = span,
+            };
+        };
+    }
+    return none;
+}
+
+fun run_loop(vm: &!Vm) -> VmOutcome {
+    for vm.stack.len > 0 {
+        top_idx := vm.stack.len - 1;
+        fr := vm.stack[top_idx];
+        insts_start := vm.prog.funs[fr.fn_idx].insts_start;
+        insts_len := vm.prog.funs[fr.fn_idx].insts_len;
+        base := vm.m.frame_ranges[fr.frame_id].base;
+        for fr.pc < insts_len {
+            inst_idx := insts_start + fr.pc;
+            inst := mir.unpack(vm.prog.insts[inst_idx]);
+            span := vm.prog.spans[inst_idx];
+            if vm.fuel == 0 {
+                vm.stack[top_idx] = fr;
+                return fail_vm(vm, VmStatus.FuelExceeded, b"", span);
+            }
+            vm.fuel = vm.fuel - 1;
+            if inst.op == MirOp.Jump {
+                fr.pc = inst.imm;
+                continue;
+            }
+            if inst.op == MirOp.BranchFalse {
+                if read_f(vm, base, inst.lhs_off, 1) == 0 {
+                    fr.pc = inst.imm;
+                } else {
+                    fr.pc = fr.pc + 1;
+                }
+                continue;
+            }
+            if inst.op == MirOp.Call {
+                fr.pc = fr.pc + 1;
+                vm.stack[top_idx] = fr;
+                if outcome := push_call(vm, fr.frame_id, base, inst, span) {
+                    return outcome;
+                }
+                break;
+            }
+            if inst.op == MirOp.Return {
+                if outcome := finish_return(vm, &fr, base, inst, span) {
+                    return outcome;
+                }
+                _pop := vec.pop[CallFrame](vm.stack);
+                vmem.pop_frame(&!vm.m);
+                break;
+            }
+            fr.pc = fr.pc + 1;
+            if outcome := step_inst(vm, fr.frame_id, base, inst, span) {
+                vm.stack[top_idx] = fr;
+                return outcome;
+            }
+        }
+        if vm.stack.len == top_idx + 1 && fr.pc >= insts_len {
+            _pop := vec.pop[CallFrame](vm.stack);
+            vmem.pop_frame(&!vm.m);
+        }
+    }
+    return VmOutcome {
+        spent = 0,
+        status = VmStatus.Ok,
+        fail_span = Span {
+            start = 0,
+            end = 0,
+        },
+    };
+}
+
+pub fun eval_fun(
+    prog: &VmProgram,
+    entry_fn: usize,
+    fuel_limit: usize,
+    depth_limit: usize,
+    mem_limit: usize,
+    pub_item_max: usize,
+    pub_total_max: usize,
+    static_bytes: &!VecBuffer[u8],
+    static_blobs: &!VecBuffer[StaticBlob],
+    static_relocs: &!VecBuffer[StaticReloc],
+    result_out: &!VecBuffer[u8],
+    msg_out: &!VecBuffer[u8],
+    trace_out: &!VecBuffer[u8]
+) -> VmOutcome {
+    with arena vm_scratch(65536) {
+        frames_bytes := vec.new[u8]();
+        frame_ranges := vec.new[FrameRange]();
+        blocks := vec.new[AllocBlock]();
+        heap_bytes := vec.new[u8]();
+        stack := vec.new[CallFrame]();
+        vm := Vm {
+            prog,
+            m = VmMem {
+                rodata = prog.rodata,
+                frames_bytes = &!frames_bytes,
+                frame_ranges = &!frame_ranges,
+                blocks = &!blocks,
+                heap_bytes = &!heap_bytes,
+                static_bytes,
+                static_blobs,
+                static_relocs,
+                live_bytes = 0,
+                mem_limit,
+                pub_item_max,
+                pub_total_max,
+                next_arena_id = 2,
+                mem_exceeded = false,
+            },
+            stack = &!stack,
+            fuel = fuel_limit,
+            depth_limit,
+            main_arena_ptr = 0,
+            msg_out,
+            trace_out,
+            result_out,
+        };
+        ma_blk := vmem.alloc_block(&!vm.m, mir.arena_state_width(), 0) or {
+            return no_memory();
+        };
+        vm.main_arena_ptr = vmem.make_ptr(vmem.tag_alloc(), ma_blk, 0);
+        _w := vops.write_buf_word(&!vm.m, vm.main_arena_ptr, 0, 1);
+        ef := &prog.funs[entry_fn];
+        efid := vmem.push_frame(&!vm.m, ef.frame_size) or {
+            return no_memory();
+        };
+        if ef.params_len > 0 {
+            ebase := vm.m.frame_ranges[efid].base;
+            sp := prog.params[ef.params_start + ef.params_len - 1];
+            write_f(&!vm, ebase, sp.offset, 8, vm.main_arena_ptr);
+        }
+        vec.push[CallFrame](
+            vm.stack,
+            CallFrame {
+                fn_idx = entry_fn,
+                pc = 0,
+                frame_id = efid,
+                ret_dst_frame = 0,
+                ret_dst_off = 0,
+                ret_width = ef.ret_width,
+                has_caller = false,
+            }
+        ) or (_e) {
+            return VmOutcome {
+                spent = 0,
+                status = VmStatus.Internal,
+                fail_span = Span {
+                    start = 0,
+                    end = 0,
+                },
+            };
+        };
+        result := run_loop(&!vm);
+        result.spent = fuel_limit - vm.fuel;
+        return result;
+    }
+}
+
+fun no_memory() -> VmOutcome {
+    return VmOutcome {
+        spent = 0,
+        status = VmStatus.MemExceeded,
+        fail_span = Span {
+            start = 0,
+            end = 0,
+        },
+    };
+}

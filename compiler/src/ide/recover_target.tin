@@ -1,0 +1,281 @@
+// Only used when the checked index has no editable expression. Resolve the
+// token in this buffer, never by a name from a previous document version.
+import bytes "std/bytes"
+import chunked "std/chunked"
+import _cursor "syntax/cursor"
+import ast "syntax/ast"
+import types "syntax/asttype"
+import _astdecl "syntax/astdecl"
+import _span "span"
+import _token "syntax/token"
+import _model "ide/shape_model"
+import headers "ide/headers"
+import raw "ide/raw_shapes"
+import scope "ide/scope"
+import lookup "ide/lookup"
+import operators "syntax/operators"
+
+pub type Target struct {
+    span: Span;
+    kind: TokenKind;
+    declaration: bool;
+    initializer: ?Token;
+    raw_shape: u32;
+    owner: usize;
+}
+
+pub type Request struct {
+    start: usize;
+    end: usize;
+    result: ?Target;
+    batch_count: usize;
+    batch_spans: [Span; 8];
+    batch_results: [?Target; 8];
+}
+
+fun token_span(tok: Token) -> Span {
+    sp := tok.span;
+    if tok.kind == TokenKind.String {
+        sp.start = sp.start - 1;
+        sp.end = sp.end + 1;
+    }
+    return sp;
+}
+
+fun ends_operand(k: TokenKind) -> bool {
+    if k is Ident | Integer | Float | KwTrue | KwFalse | KwNone | RParen | RBrace | RBracket | Question | Bang {
+        return true;
+    }
+    return k is String | RawString | ByteString | ByteLiteral | CharLiteral;
+}
+
+fun value_span(p: &Parser, at: usize) -> Span where at < p.tokens.len {
+    tok := p.tokens[at];
+    sp := token_span(tok);
+    if at == 0 || !(tok.kind is Integer | Float) || p.tokens[at - 1].kind != TokenKind.Minus {
+        return sp;
+    }
+    if at == 1 || !ends_operand(p.tokens[at - 2].kind) {
+        sp.start = p.tokens[at - 1].span.start;
+    }
+    return sp;
+}
+
+fun token_at(p: &Parser, start: usize, end: usize) -> ?usize where result < p.tokens.len {
+    selection := start != end;
+    wanted := Span {
+        start,
+        end,
+    };
+    if selection {
+        wanted = lookup.trim_selection(p.source, start, end)?;
+    }
+    left := wanted.start;
+    for left > 0 && left <= p.source.len && p.source[left - 1] is b' ' | b'\t' {
+        left = left - 1;
+    }
+    found: ?usize = none;
+    for i in 0..p.tokens.len {
+        tok := p.tokens[i];
+        sp := value_span(p, i);
+        if sp.start > wanted.start {
+            break;
+        }
+        literal := tok.kind is String | RawString | ByteString | ByteLiteral | CharLiteral;
+        if !literal && !(tok.kind is Ident | Integer | Float | KwTrue | KwFalse) {
+            continue;
+        }
+        if selection {
+            if sp.start <= wanted.start && sp.end >= wanted.end {
+                return i;
+            }
+        } else if sp.end == left || sp.end >= start {
+            if sp.start == start && left < start {
+                return i;
+            }
+            if found is None {
+                found = i;
+            }
+        }
+    }
+    if candidate := found {
+        if candidate < p.tokens.len {
+            return candidate;
+        }
+    }
+    return none;
+}
+
+// Find the enclosing declaration using lexical braces, including when the
+// user's last statement has no semicolon and recovery skipped its AST node.
+fun owner(p: &Parser, at: usize) -> ?usize where at < p.tokens.len {
+    i := at;
+    for i > 0 {
+        i = i - 1;
+        if p.tokens[i].kind == TokenKind.KwFun && i + 1 < p.tokens.len && p.tokens[i + 1].kind == TokenKind.Ident {
+            name := p.tokens[i + 1].span;
+            if p.tokens[at].span.start < scope.enclosing_scope_end(p.source, name.start, p.source.len, name.start) {
+                return name.start;
+            }
+            break;
+        }
+    }
+    return none;
+}
+
+fun same(p: &Parser, a: Span, b: Span) -> bool {
+    return bytes.same[u8](headers.span_bytes(p.source, a), headers.span_bytes(p.source, b));
+}
+
+fun token(kind: TokenKind, span: Span) -> Token {
+    return Token { kind, span };
+}
+
+fun initializer(p: &Parser, expr: Expr) -> ?Token {
+    if expr is Neg(u) {
+        if u.operand >= chunked.len[Expr](p.exprs) { return none; }
+        value := literal(chunked.at[Expr](p.exprs, u.operand))?;
+        if !(value.kind is Integer | Float) { return none; }
+        value.span.start = u.span.start;
+        return value;
+    }
+    return literal(expr);
+}
+
+fun literal(expr: Expr) -> ?Token {
+    match expr {
+        Int(sp) -> { return token(TokenKind.Integer, sp); }
+        String(sp) -> { return token(TokenKind.String, sp); }
+        RawString(sp) -> { return token(TokenKind.RawString, sp); }
+        ByteString(sp) -> { return token(TokenKind.ByteString, sp); }
+        Byte(sp) -> { return token(TokenKind.ByteLiteral, sp); }
+        Char(sp) -> { return token(TokenKind.CharLiteral, sp); }
+        Float(sp) -> { return token(TokenKind.Float, sp); }
+        Bool(b) -> { return token(if b.value { TokenKind.KwTrue } else { TokenKind.KwFalse }, b.span); }
+        _ -> { return none; }
+    }
+}
+
+// Follow direct local aliases back to a parameter or an annotated local.
+// Unrelated monomorphizations of the function cannot change these types.
+fun declared<s>(h: &!FileHeaderData<s>, p: &Parser, f: &FunDecl, target: &!Target) {
+    name := target.span;
+    for depth in 0..24 {
+        for i in f.params_start..f.params_start + f.params_len {
+            param := p.params[i];
+            if same(p, name, param.name) {
+                target.declaration = target.declaration || param.name.start == target.span.start;
+                target.raw_shape = raw.lower_type_ref(h, p.source, p, param.ty, 0);
+                return;
+            }
+        }
+        previous := name.start;
+        for i in f.stmts_base..f.stmts_start + f.stmts_len {
+            if chunked.at[Stmt](p.stmts, i) is Local(local) {
+                if local.name.start > previous || !same(p, local.name, name) {
+                    continue;
+                }
+                if previous >= scope.enclosing_scope_end(p.source, f.name.start, p.source.len, local.name.start) {
+                    continue;
+                }
+                if local.name.start == target.span.start {
+                    target.declaration = true;
+                }
+                if local.has_ty {
+                    target.raw_shape = raw.lower_type_ref(h, p.source, p, local.ty, 0);
+                    return;
+                }
+                init := local.expr or {
+                    return;
+                };
+                if init >= chunked.len[Expr](p.exprs) {
+                    return;
+                }
+                expr := chunked.at[Expr](p.exprs, init);
+                if expr is Var(alias) {
+                    name = alias;
+                } else {
+                    target.initializer = initializer(p, expr);
+                    return;
+                }
+                break;
+            }
+        }
+        if name.start == previous {
+            return;
+        }
+    }
+}
+
+fun in_type(ty: TypeRef, at: usize) -> bool {
+    if !(ty is Array | ConstExpr) { return false; }
+    sp := types.name(ty);
+    return sp.start <= at && at < sp.end;
+}
+
+// Outer type references live on declarations. Nested ones are stored in
+// type_refs. For array lengths and const arguments the name spans the value.
+fun restricted(p: &Parser, at: usize) -> bool {
+    for i in 0..p.match_arms.len {
+        sp := ast.arm_span(p.match_arms[i]);
+        if sp.start <= at && at < sp.end { return true; }
+    }
+    for i in 0..p.type_refs.len {
+        if in_type(p.type_refs[i], at) { return true; }
+    }
+    for i in 0..p.params.len {
+        if in_type(p.params[i].ty, at) { return true; }
+    }
+    for i in 0..p.funs.len {
+        if p.funs[i].has_ret && in_type(p.funs[i].ret_ty, at) { return true; }
+    }
+    for i in 0..chunked.len[Stmt](p.stmts) {
+        if chunked.at[Stmt](p.stmts, i) is Local(l) && l.has_ty && in_type(l.ty, at) { return true; }
+    }
+    return false;
+}
+
+fun value_position(p: &Parser, at: usize, tok: Token) -> bool where at < p.tokens.len {
+    if at > 0 && p.tokens[at - 1].kind is Dot | KwImport | KwFun | KwType {
+        return false;
+    }
+    if tok.kind == TokenKind.Ident && at + 1 < p.tokens.len {
+        next := p.tokens[at + 1].kind;
+        if next == TokenKind.Equal || operators.compound_assign_op(next) is Some { return false; }
+    }
+    return !restricted(p, tok.span.start);
+}
+
+pub fun find<s>(h: &!FileHeaderData<s>, p: &Parser, start: usize, end: usize) -> ?Target {
+    at := token_at(p, start, end)?;
+    tok := p.tokens[at];
+    if !value_position(p, at, tok) { return none; }
+    fn_start := owner(p, at) or 0;
+    if fn_start == 0 {
+        // A scratch buffer can consist solely of the value being explored.
+        if tok.kind == TokenKind.Ident || (at != 0 && !(at == 1 && p.tokens[0].kind == TokenKind.Minus)) {
+            return none;
+        }
+    }
+    target := Target {
+        span = value_span(p, at),
+        kind = tok.kind,
+        declaration = false,
+        initializer = none,
+        raw_shape = NO_SHAPE,
+        owner = fn_start,
+    };
+    if tok.kind == TokenKind.Ident {
+        for i in 0..p.funs.len {
+            if p.funs[i].name.start == fn_start {
+                declared(h, p, &p.funs[i], &!target);
+                break;
+            }
+        }
+    }
+    if target.declaration && start != end {
+        selected := lookup.trim_selection(p.source, start, end)?;
+        if selected.start != target.span.start || selected.end != target.span.end { return none; }
+    }
+    return target;
+}

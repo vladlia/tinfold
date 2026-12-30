@@ -1,0 +1,748 @@
+// Control-flow liveness and reaching origins for borrow checking.
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import bitset "std/bitset"
+import queue "std/queue"
+import facts "borrow/facts"
+import mir "mir"
+import cells "mir/cells"
+
+@inline
+pub fun bit_set(bits: &!Slice[usize], base: usize, bit: usize) {
+    if bit != facts.no_slot() { bitset.set(bits, base, bit); }
+}
+
+@inline
+pub fun bit_clear(bits: &!Slice[usize], base: usize, bit: usize) {
+    if bit != facts.no_slot() { bitset.clear(bits, base, bit); }
+}
+
+fun mark_sync_uses(slots: &Slice[SlotCell], ss: usize, sl: usize, inst: MirInst, uses: &!Slice[usize], base: usize) {
+    match inst.op {
+        ChanOpen -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        ChanClone -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        ChanSend -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            if inst.args_start > 0 {
+                bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+            }
+        }
+        ChanRecv -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        ChanClose -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        ChanRelease -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        MutexNew -> {
+            if inst.args_start > 0 {
+                bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            }
+        }
+        MutexLock -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        MutexValue -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        MutexUnlock -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        MutexIntoInner -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        _ -> {}
+    }
+}
+
+// Marks slots read by `inst` into `uses[base..]`.
+pub fun mark_concurrency_uses(
+    slots: &Slice[SlotCell],
+    ss: usize,
+    sl: usize,
+    inst: MirInst,
+    uses: &!Slice[usize],
+    base: usize
+) {
+    match inst.op {
+        AtomicLoad -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        AtomicStore -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+        }
+        AtomicSwap -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+        }
+        AtomicCas -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.callee));
+        }
+        AtomicAdd -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+        }
+        ThreadSpawn -> {
+            if inst.args_start > 0 { bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off)); }
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+            if mir.thread_has_stack(inst.callee) {
+                bit_set(uses, base, facts.slot_at(slots, ss, sl, mir.thread_stack_off(inst.callee)));
+            }
+        }
+        ThreadJoin -> { bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off)); }
+        ThreadSpawnIn -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.imm >> 8));
+            if inst.args_start > 0 { bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off)); }
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+            if mir.thread_has_stack(inst.callee) {
+                bit_set(uses, base, facts.slot_at(slots, ss, sl, mir.thread_stack_off(inst.callee)));
+            }
+        }
+        ThreadJoinScoped -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        ThreadJoinAll -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        _ -> {
+            mark_sync_uses(slots, ss, sl, inst, uses, base);
+        }
+    }
+}
+
+fun mark_subslice_uses(slots: &Slice[SlotCell], ss: usize, sl: usize, inst: MirInst, uses: &!Slice[usize], row: usize) {
+    bit_set(uses, row, facts.slot_at(slots, ss, sl, inst.lhs_off));
+    if inst.args_start != 0 { bit_set(uses, row, facts.slot_at(slots, ss, sl, inst.args_start - 1)); }
+}
+
+pub fun mark_inst_uses(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    uses: &!Slice[usize],
+    base: usize
+) {
+    ss := mf.slots_start;
+    sl := mf.slots_len;
+    match inst.op {
+        Copy -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        AddrOf -> {
+            if (inst.callee & mir.addr_reads_value()) != 0 {
+                bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            }
+        }
+        SubSlice -> { mark_subslice_uses(slots, ss, sl, inst, uses, base); }
+        SliceIndex -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        SliceStore -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.callee));
+        }
+        SliceElemAddr -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        SliceLen -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        BufferAsSlice -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        PtrOffset -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        LoadPtr -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        StorePtr -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.dst_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        WrapSome -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        UnwrapSome -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        ArenaCopy -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+        }
+        ArenaBox -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+        }
+        HeapGrow -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        ClosureHeap -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        ClosureFree -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        HeapPop -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        BufClear -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        BorrowReturn -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        HeapPush -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+        }
+        HeapExtend -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.rhs_off));
+        }
+        Return -> {
+            if inst.dst_width > 0 {
+                bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            }
+        }
+        PrintBytes -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        Panic | MetaError -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+        }
+        Call -> {
+            for i in 0..inst.args_len {
+                ap := call_args[inst.args_start + i];
+                if ap.width > 0 {
+                    bit_set(uses, base, facts.slot_at(slots, ss, sl, ap.offset));
+                }
+            }
+        }
+        CallIndirect -> {
+            bit_set(uses, base, facts.slot_at(slots, ss, sl, inst.lhs_off));
+            for i in 0..inst.args_len {
+                ap := call_args[inst.args_start + i];
+                if ap.width > 0 {
+                    bit_set(uses, base, facts.slot_at(slots, ss, sl, ap.offset));
+                }
+            }
+        }
+        Sys -> {
+            for i in 0..inst.args_len {
+                ap := call_args[inst.args_start + i];
+                if ap.width > 0 {
+                    bit_set(uses, base, facts.slot_at(slots, ss, sl, ap.offset));
+                }
+            }
+        }
+        _ -> {
+            mark_concurrency_uses(slots, ss, sl, inst, uses, base);
+        }
+    }
+}
+
+fun is_sync_def_op(op: MirOp) -> bool {
+    return op is ChanOpen | ChanClone | ChanSend | ChanRecv | MutexNew | MutexLock | MutexValue | MutexIntoInner;
+}
+
+pub fun is_def_op(op: MirOp) -> bool {
+    match op {
+        Copy -> {
+            return true;
+        }
+        SubSlice -> {
+            return true;
+        }
+        BufferAsSlice -> {
+            return true;
+        }
+        StoreSlice -> {
+            return true;
+        }
+        StoreStaticSlice -> {
+            return true;
+        }
+        StoreStaticPtr -> {
+            return true;
+        }
+        MetaPublish -> {
+            return true;
+        }
+        MainArena -> {
+            return true;
+        }
+        ProvenEq -> {
+            return true;
+        }
+        ProvenOutlives -> {
+            return true;
+        }
+        StoreNone -> {
+            return true;
+        }
+        AddrOf -> {
+            return true;
+        }
+        SliceElemAddr -> {
+            return true;
+        }
+        PtrOffset -> {
+            return true;
+        }
+        LoadPtr -> {
+            return true;
+        }
+        SliceIndex -> {
+            return true;
+        }
+        WrapSome -> {
+            return true;
+        }
+        UnwrapSome -> {
+            return true;
+        }
+        Call -> {
+            return true;
+        }
+        CallIndirect -> {
+            return true;
+        }
+        ArenaCopy -> {
+            return true;
+        }
+        ArenaBox -> {
+            return true;
+        }
+        HeapReserve -> {
+            return true;
+        }
+        ClosureHeap -> {
+            return true;
+        }
+        BufReserve -> {
+            return true;
+        }
+        BufEmpty -> {
+            return true;
+        }
+        HeapPop -> {
+            return true;
+        }
+        ThreadScope -> {
+            return true;
+        }
+        ThreadSpawnIn -> {
+            return true;
+        }
+        ThreadJoinScoped -> {
+            return true;
+        }
+        _ -> {
+            return is_sync_def_op(op);
+        }
+    }
+}
+
+pub type Edges struct {
+    first: usize;
+    second: usize;
+}
+
+// The instruction stores one explicit target in imm. Other successors
+// are fallthrough or the function exit.
+pub fun explicit_target(inst: MirInst) -> ?usize {
+    if inst.op is Jump | BranchFalse || (inst.op == MirOp.UnwindCheck && inst.callee == 1) {
+        return inst.imm;
+    }
+    return none;
+}
+
+pub fun successors(inst: MirInst, pc: usize, end: usize) -> Edges {
+    if target := explicit_target(inst) {
+        if inst.op == MirOp.Jump {
+            return Edges {
+                first = target,
+                second = end,
+            };
+        }
+        return Edges {
+            first = target,
+            second = pc + 1,
+        };
+    }
+    match inst.op {
+        UnwindCheck -> {
+            return Edges {
+                first = end,
+                second = pc + 1,
+            };
+        }
+        Return -> {
+            return Edges {
+                first = end,
+                second = end,
+            };
+        }
+        UnwindLeave -> {
+            return Edges {
+                first = end,
+                second = end,
+            };
+        }
+        _ -> {
+            return Edges {
+                first = pc + 1,
+                second = end,
+            };
+        }
+    }
+}
+
+fun is_terminator(op: MirOp) -> bool {
+    match op {
+        Jump -> {
+            return true;
+        }
+        BranchFalse -> {
+            return true;
+        }
+        UnwindCheck -> {
+            return true;
+        }
+        Return -> {
+            return true;
+        }
+        UnwindLeave -> {
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// How many bytes of its result `inst` writes. A slice of a slice has the width
+// of an element in `dst_width`, and writes a whole descriptor.
+fun written_width(inst: MirInst) -> usize {
+    if inst.op == MirOp.SubSlice {
+        return mir.slice_width();
+    }
+    return inst.dst_width;
+}
+
+pub fun full_def_slot(slots: &Slice[SlotCell], mf: MirFun, inst: MirInst) -> usize {
+    if !is_def_op(inst.op) {
+        return facts.no_slot();
+    }
+    ds := facts.slot_of(slots, mf, inst.dst_off);
+    // Keep the closure environment live across repeated evaluations of its literal.
+    if ds >= mf.slots_len {
+        return facts.no_slot();
+    }
+    cell := slots[mf.slots_start + ds];
+    if inst.op == MirOp.WrapSome && cells.slot_has_closure(cell) {
+        return facts.no_slot();
+    }
+    if inst.op is AddrOf | Copy && (inst.callee & mir.addr_defines_slot()) != 0 {
+        return ds;
+    }
+    if inst.dst_off == @cast(usize, cell.offset) && written_width(inst) == @cast(usize, cell.width) {
+        return ds;
+    }
+    return facts.no_slot();
+}
+
+fun build_blocks(
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    block_of: &!Slice[usize],
+    blk_start: &!Slice[usize],
+    blk_end: &!Slice[usize]
+) -> usize ! AllocErr {
+    n := mf.insts_len;
+    leaders := vec.alloc[u8](n) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    leaders[0] = 1;
+    for pc in 0..n {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if is_terminator(inst.op) {
+            edges := successors(inst, pc, n);
+            if edges.first < n {
+                leaders[edges.first] = 1;
+            }
+            if edges.second < n {
+                leaders[edges.second] = 1;
+            }
+            if pc + 1 < n {
+                leaders[pc + 1] = 1;
+            }
+        }
+    }
+    nb: usize = 0;
+    for pc in 0..n {
+        if leaders[pc] != 0 {
+            if nb > 0 {
+                blk_end[nb - 1] = pc;
+            }
+            blk_start[nb] = pc;
+            nb = nb + 1;
+        }
+        block_of[pc] = nb - 1;
+    }
+    if nb > 0 {
+        blk_end[nb - 1] = n;
+    }
+    return nb;
+}
+
+fun summarize_blocks(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    nb: usize,
+    blk_start: &Slice[usize],
+    blk_end: &Slice[usize],
+    words: usize,
+    blk_use: &!Slice[usize],
+    blk_def: &!Slice[usize]
+) {
+    for b in 0..nb {
+        bbase := b * words;
+        pc := blk_end[b];
+        for pc > blk_start[b] {
+            pc = pc - 1;
+            inst := mir.unpack(insts[mf.insts_start + pc]);
+            ds := full_def_slot(slots, mf, inst);
+            if ds != facts.no_slot() {
+                bit_clear(blk_use, bbase, ds);
+                bit_set(blk_def, bbase, ds);
+            }
+            mark_inst_uses(slots, mf, call_args, inst, blk_use, bbase);
+        }
+    }
+}
+
+fun solve_block_liveness(
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    nb: usize,
+    block_of: &Slice[usize],
+    blk_end: &Slice[usize],
+    words: usize,
+    blk_use: &Slice[usize],
+    blk_def: &Slice[usize],
+    blk_in: &!Slice[usize],
+    blk_out: &!Slice[usize]
+) {
+    n := mf.insts_len;
+    for true {
+        changed := false;
+        b := nb;
+        for b > 0 {
+            b = b - 1;
+            bbase := b * words;
+            last := blk_end[b] - 1;
+            edges := successors(mir.unpack(insts[mf.insts_start + last]), last, n);
+            if edges.first < n {
+                if bitset.or_into_mut(blk_out, bbase, blk_in, block_of[edges.first] * words, words) {
+                    changed = true;
+                }
+            }
+            if edges.second < n {
+                if bitset.or_into_mut(blk_out, bbase, blk_in, block_of[edges.second] * words, words) {
+                    changed = true;
+                }
+            }
+            if bitset.and_not_or_mut(blk_in, bbase, blk_use, bbase, blk_out, bbase, blk_def, bbase, words) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fun expand_block_liveness(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    nb: usize,
+    blk_start: &Slice[usize],
+    blk_end: &Slice[usize],
+    words: usize,
+    blk_out: &Slice[usize],
+    live_out: &!Slice[usize]
+) -> void ! AllocErr {
+    cur := vec.alloc[usize](words) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    for b in 0..nb {
+        bbase := b * words;
+        bitset.copy_words(&!cur, 0, blk_out, bbase, words);
+        pc := blk_end[b];
+        for pc > blk_start[b] {
+            pc = pc - 1;
+            obase := pc * words;
+            bitset.copy_words(live_out, obase, &cur, 0, words);
+            if pc > blk_start[b] {
+                inst := mir.unpack(insts[mf.insts_start + pc]);
+                ds := full_def_slot(slots, mf, inst);
+                if ds != facts.no_slot() {
+                    bit_clear(&!cur, 0, ds);
+                }
+                mark_inst_uses(slots, mf, call_args, inst, &!cur, 0);
+            }
+        }
+    }
+}
+
+// Backward liveness over MIR basic blocks: `live_out[pc]` holds slots used on
+// some path strictly after `pc`.
+pub fun compute_liveness(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    words: usize,
+    live_out: &!Slice[usize]
+) -> void ! AllocErr {
+    n := mf.insts_len;
+    if n == 0 || words == 0 {
+        return;
+    }
+    block_of := vec.alloc[usize](n) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    blk_start := vec.alloc[usize](n) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    blk_end := vec.alloc[usize](n) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    nb := build_blocks(mf, insts, &!block_of, &!blk_start, &!blk_end)?;
+    blk_use := vec.alloc[usize](nb * words) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    blk_def := vec.alloc[usize](nb * words) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    summarize_blocks(mf, slots, insts, call_args, nb, &blk_start, &blk_end, words, &!blk_use, &!blk_def);
+    blk_in := vec.alloc[usize](nb * words) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    blk_out := vec.alloc[usize](nb * words) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    solve_block_liveness(mf, insts, nb, &block_of, &blk_end, words, &blk_use, &blk_def, &!blk_in, &!blk_out);
+    expand_block_liveness(mf, slots, insts, call_args, nb, &blk_start, &blk_end, words, &blk_out, live_out)?;
+}
+
+// The region table is a conservative list of every origin a slot can hold.
+// At a potential conflict, follow the CFG to discard origins overwritten on
+// every path. Store and call effects also reach possible aliases.
+pub fun enqueue(edges: Edges, seen: &!VecBuffer[u8], q: &!Queue[usize]) -> void ! AllocErr {
+    if edges.first < seen.len && seen[edges.first] == 0 {
+        seen[edges.first] = 1;
+        queue.push_back[usize](q, edges.first) or (err) {
+            return AllocErr.OutOfMemory;
+        };
+    }
+    if edges.second < seen.len && seen[edges.second] == 0 {
+        seen[edges.second] = 1;
+        queue.push_back[usize](q, edges.second) or (err) {
+            return AllocErr.OutOfMemory;
+        };
+    }
+}
+
+pub fun later_use(program: &!BorrowProgram, mf: MirFun, pc: usize, slot: usize) -> Span ! Fail {
+    with arena scratch {
+        count := mf.insts_len;
+        seen := vec.alloc[u8](count) or (err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        q := queue.with_cap[usize](count, 0) or (err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        words := bitset.words_for(mf.slots_len);
+        uses := vec.alloc[usize](words) or (err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        enqueue(successors(mir.unpack(program.insts[mf.insts_start + pc]), pc, count), &!seen, &!q) or (_e) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        for !queue.is_empty[usize](&!q) {
+            next := queue.pop_front[usize](&!q) or {
+                break;
+            };
+            at := mf.insts_start + next;
+            inst := mir.unpack(program.insts[at]);
+            bitset.clear_all(&!uses, 0, words);
+            mark_inst_uses(program.slots, mf, program.call_args, inst, &!uses, 0);
+            if bitset.has(&uses, 0, slot) {
+                return program.spans[at];
+            }
+            if full_def_slot(program.slots, mf, inst) == slot {
+                continue;
+            }
+            enqueue(successors(inst, next, count), &!seen, &!q) or (_e) {
+                return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+            };
+        }
+        return diag.none_span();
+    }
+}
+
+// First reachable `HeapFree` of `slot` after `pc` without a full redefinition.
+pub fun later_free(
+    program: &!BorrowProgram,
+    mf: MirFun,
+    pc: usize,
+    slot: usize,
+    seen: &!VecBuffer[u8],
+    q: &!Queue[usize]
+) -> Span ! AllocErr {
+    count := mf.insts_len;
+    vec.ensure_cap[u8](seen, count) or (err) {
+        return AllocErr.OutOfMemory;
+    };
+    for i in 0..seen.len {
+        seen[i] = 0;
+    }
+    for seen.len < count {
+        push_within_cap(seen, 0);
+    }
+    // A previous search can return with points still queued.
+    for !queue.is_empty[usize](q) {
+        _item := queue.pop_front[usize](q);
+    }
+    enqueue(successors(mir.unpack(program.insts[mf.insts_start + pc]), pc, count), seen, q)?;
+    for !queue.is_empty[usize](q) {
+        next := queue.pop_front[usize](q) or {
+            break;
+        };
+        at := mf.insts_start + next;
+        inst := mir.unpack(program.insts[at]);
+        if inst.op == MirOp.HeapFree && facts.slot_of(program.slots, mf, inst.lhs_off) == slot {
+            return program.spans[at];
+        }
+        if full_def_slot(program.slots, mf, inst) == slot {
+            continue;
+        }
+        enqueue(successors(inst, next, count), seen, q)?;
+    }
+    return diag.none_span();
+}

@@ -1,0 +1,369 @@
+// The heap and arenas of an interpreted program.
+//
+// A small block comes from a chunk, a buffer whose blocks all have the same
+// size. A large one has a buffer of its own. So the number of its buffer says
+// how large a block is, and blocks need no header.
+import _memory "interp/memory"
+import mem "interp/memory"
+import mir "mir"
+import env "std/env"
+import _target "tables/target"
+import memory "std/mem"
+import vec "std/vec"
+
+fun chunk_words() -> usize {
+    return 8192;
+}
+
+// The class of large blocks. Blocks of a smaller class `c` have `1 << c` words.
+fun large() -> usize {
+    return 12;
+}
+
+// Words of `Heap.live` for each chunk.
+fun live_words() -> usize {
+    return 64;
+}
+
+pub fun lists() -> usize {
+    return large() + 1;
+}
+
+fun class_of(words: usize) -> usize {
+    if words > chunk_words() / 4 {
+        return large();
+    }
+    c: usize = 1;
+    size: usize = 2;
+    for size < words {
+        c = c + 1;
+        size = size * 2;
+    }
+    return c;
+}
+
+// Adds `x` to list `k`. Returns whether there was memory for it.
+fun put(lists: &!VecBuffer[VecBuffer[usize]], k: usize, x: usize) -> bool {
+    list := &!lists[k];
+    vec.push[usize](list, x) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun take(lists: &!VecBuffer[VecBuffer[usize]], k: usize) -> ?usize {
+    list := &!lists[k];
+    return vec.pop[usize](list);
+}
+
+// Adds a chunk of blocks of `class`, all of them free.
+fun add_chunk(m: &!Mem, class: usize) -> ?usize {
+    id := mem.add_buffer(m, chunk_words())?;
+    h := m.heap;
+    first := h.live.len;
+    for _k in 0..live_words() {
+        vec.push[usize](h.live, 0) or (_e) {
+            return none;
+        };
+    }
+    h.kinds[id] = (first << 8) | class;
+    size: usize = 8 << class;
+    // The first block is the next one that is used.
+    n := chunk_words() >> class;
+    for k in 0..n {
+        if !put(h.free, class, mem.make(id, (n - 1 - k) * size)) {
+            return none;
+        }
+    }
+    return id;
+}
+
+// Marks a small block as used or free. Returns whether that changed it. The
+// address is the program's, so it may be wrong.
+fun mark(h: &!Heap, p: usize, in_use: bool) -> bool {
+    kind := h.kinds[p >> 32];
+    class := kind & 255;
+    slot := (p & 0xffffffff) >> (class + 3);
+    if (p & ((8 << class) - 1)) != 0 || slot >= live_words() * 64 {
+        return false;
+    }
+    at := (kind >> 8) + slot / 64;
+    bit: usize = 1 << (slot % 64);
+    if ((h.live[at] & bit) != 0) == in_use {
+        return false;
+    }
+    h.live[at] = h.live[at] ^ bit;
+    return true;
+}
+
+fun use(h: &!Heap, p: usize) -> usize {
+    _changed := mark(h, p, true);
+    return p;
+}
+
+fun small_block(m: &!Mem, class: usize) -> ?usize {
+    p := take(m.heap.free, class) or {
+        _id := add_chunk(m, class)?;
+        return use(m.heap, take(m.heap.free, class)?);
+    };
+    return use(m.heap, p);
+}
+
+fun large_block(m: &!Mem, words: usize) -> ?usize {
+    id: usize = 0;
+    h := m.heap;
+    if known := take(h.free, large()) {
+        if !mem.renew(m, known, words) {
+            _kept := put(h.free, large(), known);
+            return none;
+        }
+        id = known;
+    } else {
+        id = mem.add_buffer(m, words)?;
+    }
+    h.kinds[id] = (words << 8) | large();
+    return mem.make(id, 0);
+}
+
+// Counts whole blocks, or many small ones could pass the limit.
+pub fun alloc(m: &!Mem, bytes: usize, arena: usize) -> ?usize {
+    return allocate(m, bytes, arena, false, bytes + 16);
+}
+
+// The guest pays for TfThread and its payload until join. The VM stack
+// itself counts only toward --max-memory.
+pub fun stack(m: &!Mem, words: usize, arg: usize, result: usize) -> ?usize {
+    return allocate(m, words * 8, 0, true, 80 + (arg + 7) / 8 * 8 + result);
+}
+
+// TfChan has eight words, two condition variables and a platform mutex.
+pub fun channel(m: &!Mem, bytes: usize) -> ?usize {
+    mutex: usize = 40;
+    if env.host_target() == @cast(usize, Target.MacosArm64) {
+        mutex = 64;
+    }
+    return allocate(m, bytes, 0, false, bytes + 64 + 2 * 48 + mutex);
+}
+
+// A chunk already rounds its payload. Keep its header out of the size classes.
+pub fun arena_chunk(m: &!Mem, capacity: usize, header: usize, arena: usize) -> ?usize {
+    // The guest pays for the six words of TfArenaChunk, independent of VM layout.
+    return allocate(m, capacity + header, arena, true, capacity + 48);
+}
+
+fun account(h: &!Heap, id: usize, charge: usize) -> bool {
+    if h.budget is Some && charge != 0 {
+        for h.charges.len <= id {
+            vec.push[usize](h.charges, 0) or (_e) {
+                return false;
+            };
+        }
+        h.charges[id] = charge;
+        h.charged += charge;
+    }
+    return true;
+}
+
+fun allocate(m: &!Mem, bytes: usize, arena: usize, exact: bool, charge: usize) -> ?usize {
+    h := m.heap;
+    // An offset in a buffer has 32 bits.
+    if bytes > h.limit || bytes > 0xffffffff {
+        return none;
+    }
+    words := (bytes + 7) / 8;
+    if budget := h.budget {
+        if charge != 0 && (charge > budget || h.charged > budget - charge) {
+            return none;
+        }
+    }
+    // A charged allocation owns a buffer, so free can refund its exact charge.
+    class := if exact || h.budget is Some {
+        large()
+    } else {
+        class_of(words)
+    };
+    if class != large() {
+        words = 1 << class;
+    }
+    if h.used + words * 8 > h.limit {
+        return none;
+    }
+    mem.work(m, bytes);
+    p: usize = 0;
+    if class == large() {
+        p = large_block(m, words)?;
+    } else {
+        p = small_block(m, class)?;
+    }
+    h.used = h.used + words * 8;
+    if h.used > h.peak {
+        h.peak = h.used;
+    }
+    if !account(h, p >> 32, charge) {
+        release(m, p);
+        return none;
+    }
+    if arena != 0 {
+        if !put(h.arenas, arena, p) {
+            release(m, p);
+            return none;
+        }
+    }
+    return p;
+}
+
+// The address of an arena's state, whose first word is its number.
+pub fun arena_at(m: &Mem, f: usize, off: usize, indirect: bool) -> usize {
+    if indirect {
+        return mem.load(m, f + off, 8);
+    }
+    return f + off;
+}
+
+// Reads `(src, len)` for `MirOp.ArenaCopy` (`zero` uses scalar count at `base`).
+pub fun arena_copy_source(m: &Mem, base: usize, zero: bool) -> (usize, usize) {
+    if zero {
+        return (0, mem.load(m, base, 8));
+    }
+    return (mem.load(m, base + mir.slice_addr_offset(), 8), mem.load(m, base + mir.slice_len_offset(), 8));
+}
+
+// Writes `bytes` into a fresh block: zeroes when `zero` is true, else copies from `src`.
+pub fun fill_arena_copy(m: &!Mem, dst: usize, src: usize, bytes: usize, zero: bool) {
+    if zero {
+        if bytes > 0 {
+            mem.zero(m, dst, bytes);
+        }
+        return;
+    }
+    mem.copy(m, dst, src, bytes);
+}
+
+// Frees a block. An address that isn't one of a block in use does nothing.
+pub fun release(m: &!Mem, p: usize) {
+    h := m.heap;
+    id := p >> 32;
+    if id >= h.kinds.len {
+        return;
+    }
+    kind := h.kinds[id];
+    class := kind & 255;
+    if class == 0 {
+        return;
+    }
+    if class == large() {
+        // A late use of the block is out of bounds until its number is used again.
+        if id < h.charges.len {
+            h.charged -= h.charges[id];
+            h.charges[id] = 0;
+        }
+        h.used = h.used - (kind >> 8) * 8;
+        h.kinds[id] = 0;
+        mem.empty(m, id);
+        _kept := put(h.free, large(), id);
+        return;
+    }
+    if !mark(h, p, false) {
+        return;
+    }
+    h.used = h.used - (8 << class);
+    // Without memory for the list, only the block is lost.
+    _kept := put(h.free, class, p);
+}
+
+// Removes `p` from the last `most` blocks of a list. Returns whether it was there.
+fun forget(list: &!VecBuffer[usize], p: usize, most: usize) -> bool {
+    at := list.len;
+    left := most;
+    for at > 0 && left > 0 {
+        at = at - 1;
+        left = left - 1;
+        if list[at] == p {
+            last := vec.pop[usize](list) or {
+                return false;
+            };
+            if at < list.len {
+                list[at] = last;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// Frees the large block at `p` that a buffer of `arena` has just moved out of, as
+// the runtime does. Nothing can still refer to it. The arena forgets the block,
+// because its number can become another block's before the arena closes.
+pub fun outgrow(m: &!Mem, arena: usize, p: usize) {
+    h := m.heap;
+    id := p >> 32;
+    if id >= h.kinds.len || h.kinds[id] & 255 != large() {
+        return;
+    }
+    kind := h.kinds[id];
+    arenas := h.arenas;
+    if forget(&!arenas[arena], p, kind >> 8) {
+        release(m, p);
+    }
+}
+
+// The state of a new thread's arena starts with its number.
+pub fun thread_arena(m: &!Mem) -> ?usize {
+    id := open_arena(m)?;
+    cell := allocate(m, mir.arena_state_width(), 0, false, 0) or {
+        close_arena(m, id);
+        return none;
+    };
+    mem.zero(m, cell, mir.arena_state_width());
+    mem.store(m, cell, 8, id);
+    return cell;
+}
+
+pub fun open_arena(m: &!Mem) -> ?usize {
+    if old := vec.pop[usize](m.heap.idle) {
+        return old;
+    }
+    id := m.heap.arenas.len;
+    vec.push[VecBuffer[usize]](m.heap.arenas, vec.new[usize]()<heap>) or (_e) {
+        return none;
+    };
+    return id;
+}
+
+pub fun close_arena(m: &!Mem, id: usize) {
+    for true {
+        p := take(m.heap.arenas, id) or {
+            break;
+        };
+        release(m, p);
+    }
+    // A thread may have had many blocks.
+    arenas := m.heap.arenas;
+    Drop.drop(memory.replace[VecBuffer[usize]](&!arenas[id], vec.new[usize]()<heap>));
+    // Without memory for the list, only the number is lost.
+    vec.push[usize](m.heap.idle, id) or (_e) {
+        return;
+    };
+}
+
+// Whether the program could read `width` bytes at `p`: they are in one buffer,
+// and in a block that is in use.
+pub fun is_readable(m: &Mem, p: usize, width: usize) -> bool {
+    id := p >> 32;
+    off := p & 0xffffffff;
+    if id >= m.bufs.len || id >= m.heap.kinds.len || off + width > mem.words_in(m.bufs, id) * 8 {
+        return false;
+    }
+    kind := m.heap.kinds[id];
+    class := kind & 255;
+    if class == 0 || class == large() {
+        return true;
+    }
+    slot := off >> (class + 3);
+    return (m.heap.live[(kind >> 8) + slot / 64] >> (slot % 64)) & 1 == 1;
+}
+
+// Large blocks always get a new zeroed vector, even when reusing an id.
+pub fun fresh_block(m: &Mem, ptr: usize) -> bool {
+    return (ptr & 0xffffffff) == 0 && (m.heap.kinds[ptr >> 32] & 255) == large();
+}

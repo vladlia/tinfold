@@ -1,0 +1,345 @@
+// Checks `asm` blocks against the target's instructions and writes what LLVM needs to emit
+// them (docs/ASSEMBLY.md). Each block becomes a record in `asm_text`:
+//   target, outputs, side effect (one byte each), then one byte per parameter (`s` for a
+//   slice, `v` for a value), 0, the template, 0, the constraints, 0.
+import _mir "mir"
+import _state "check/state"
+import asmlines "check/asm_lines"
+import asmnames "check/asm_names"
+import asmtables "tables/assembly"
+import asmwrites "check/asm_writes"
+import bytes "std/bytes"
+import checkdiag "check/diagnostics"
+import diag "diagnostics/diagnostic"
+import fmt "std/fmt"
+import vec "std/vec"
+import targettable "tables/target"
+
+// The records of `fdecl`'s blocks in `asm_text`.
+pub fun lower(c: &!Checker, fdecl: &FunDecl, sig: FunSig) -> Span ! Fail {
+    start := c.asm_text.len;
+    if fdecl.blocks.end > fdecl.blocks.start {
+        check_params(c, fdecl, sig)?;
+        expected := result_count(c, fdecl, sig.ret_ty)?;
+        at := fdecl.blocks.start;
+        for at < fdecl.blocks.end {
+            target := block_target(c, fdecl, at)?;
+            lower_block(c, fdecl, sig, at, target, expected)?;
+            at = at + c.asm_pieces[at].count + 1;
+        }
+    }
+    return Span {
+        start,
+        end = c.asm_text.len,
+    };
+}
+
+fun is_word(ty: TypeId) -> bool {
+    return ty.kind is U64 | I64 | Usize;
+}
+
+fun is_slice(c: &Checker, ty: TypeId) -> bool {
+    return ty.kind is SliceU8 | MutSlice && c.slices[ty.id].kind is U8 | I16 | U16 | U32 | U64;
+}
+
+fun check_params(c: &!Checker, fdecl: &FunDecl, sig: FunSig) -> void ! Fail {
+    for i in 0..fdecl.params_len {
+        ty := c.sig_params[sig.params_start + i];
+        if !is_word(ty) && !is_slice(c, ty) {
+            name := c.params[fdecl.params_start + i].name;
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.AsmParamType, name, ty));
+        }
+    }
+}
+
+// How many outputs the result needs.
+fun result_count(c: &!Checker, fdecl: &FunDecl, ty: TypeId) -> usize ! Fail {
+    if ty.kind == TypeKind.Void {
+        return 0;
+    }
+    if is_word(ty) {
+        return 1;
+    }
+    if ty.kind == TypeKind.Struct && c.struct_defs[ty.id].is_tuple {
+        def := c.struct_defs[ty.id];
+        for i in 0..def.fields_len {
+            field := c.struct_fdefs[def.fields_start + i].ty;
+            if !is_word(field) {
+                return diag.fail(c.pending, checkdiag.typed(c, DiagCode.AsmParamType, fdecl.name, field));
+            }
+        }
+        return def.fields_len;
+    }
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.AsmParamType, fdecl.name, ty));
+}
+
+fun block_target(c: &!Checker, fdecl: &FunDecl, at: usize) -> Target ! Fail {
+    span := c.asm_pieces[at].span;
+    name := asmlines.text(c, span);
+    earlier := fdecl.blocks.start;
+    for earlier < at {
+        if bytes.same[u8](asmlines.text(c, c.asm_pieces[earlier].span), name) {
+            return diag.fail(c.pending, diag.named(DiagCode.AsmDuplicateTarget, span));
+        }
+        earlier = earlier + c.asm_pieces[earlier].count + 1;
+    }
+    rows := targettable.targets();
+    for i in 0..rows.len {
+        if bytes.same[u8](rows[i].name, name) {
+            return rows[i].target;
+        }
+    }
+    return diag.fail(c.pending, diag.named(DiagCode.AsmUnknownTarget, span));
+}
+
+fun target_row(target: Target) -> AsmTarget {
+    rows := asmtables.targets();
+    for i in 0..rows.len {
+        row := rows[i];
+        if row.target == target {
+            return row;
+        }
+    }
+    return rows[0];
+}
+
+fun lower_block(c: &!Checker, fdecl: &FunDecl, sig: FunSig, at: usize, target: Target, expected: usize) -> void ! Fail {
+    piece := c.asm_pieces[at];
+    outputs: usize = 0;
+    for outputs < piece.count && c.asm_pieces[at + 1 + outputs].kind == AsmPieceKind.Output {
+        outputs = outputs + 1;
+    }
+    if outputs != expected {
+        d := diag.named(DiagCode.AsmOutputs, piece.span);
+        d.n = outputs;
+        d.m = expected;
+        return diag.fail(c.pending, d);
+    }
+    // What is written at each label, by its place among the block's pieces.
+    with arena scratch {
+        labels := vec.alloc[usize](piece.count + 1)<scratch> or (err) {
+            c.alloc_failed = true;
+            return;
+        };
+        label_vecs := vec.alloc[usize](piece.count + 1)<scratch> or (err) {
+            c.alloc_failed = true;
+            return;
+        };
+        names := vec.alloc[usize](asmnames.table_size(fdecl.params_len + piece.count))<scratch> or (err) {
+            c.alloc_failed = true;
+            return;
+        };
+        registers := asmtables.registers();
+        b := AsmBlock {
+            fdecl,
+            sig,
+            target,
+            row = target_row(target),
+            span = piece.span,
+            outputs = at + 1,
+            outputs_len = outputs,
+            end = at + 1 + piece.count,
+            written = 0,
+            registers_written = 0,
+            registers_used = 0,
+            vec_written = 0,
+            vec_used = 0,
+            vec_wide_used = 0,
+            carry = false,
+            zero = false,
+            overflow = false,
+            memory = false,
+            stores = false,
+            params_written = false,
+            reachable = true,
+            first_register = first_register(registers, target, false),
+            first_vec = first_register(registers, target, true),
+            labels = &!labels,
+            label_vecs = &!label_vecs,
+            names = &!names,
+        };
+        index_names(c, &!b)?;
+        effect := write_header(c, &b);
+        lower_lines(c, &!b)?;
+        finish_block(c, &b)?;
+        write_constraints(c, &b);
+        if b.stores {
+            c.asm_text[effect] = 1;
+        }
+    }
+}
+
+fun write_header(c: &!Checker, b: &AsmBlock) -> usize {
+    fmt.push_byte(c.asm_text, @cast(u8, b.target));
+    fmt.push_byte(c.asm_text, @cast(u8, b.outputs_len));
+    effect := c.asm_text.len;
+    fmt.push_byte(c.asm_text, 0);
+    for i in 0..b.fdecl.params_len {
+        if is_slice(c, c.sig_params[b.sig.params_start + i]) {
+            fmt.push_byte(c.asm_text, b's');
+        } else {
+            fmt.push_byte(c.asm_text, b'v');
+        }
+    }
+    fmt.push_byte(c.asm_text, 0);
+    return effect;
+}
+
+fun index_register_alias(c: &!Checker, b: &!AsmBlock, kind: AsmNameKind, index: usize, text: &Slice[u8]) {
+    if text.len > 0 && asmnames.lookup(c, b, text).kind == AsmNameKind.Unknown {
+        asmnames.add_name(
+            c,
+            b,
+            AsmName {
+                kind,
+                index,
+            }
+        );
+    }
+}
+
+// Parameters hide registers. Each output and label is a new name: it may not repeat or
+// hide a parameter, an output, a register, a condition or another label.
+fun index_names(c: &!Checker, b: &!AsmBlock) -> void ! Fail {
+    for i in 0..b.fdecl.params_len {
+        asmnames.add_name(
+            c,
+            b,
+            AsmName {
+                kind = AsmNameKind.Param,
+                index = i,
+            }
+        );
+    }
+    registers := asmtables.registers();
+    for r in 0..registers.len {
+        if registers[r].target == b.target {
+            index_register_alias(c, b, AsmNameKind.Register, r, registers[r].name);
+            index_register_alias(c, b, AsmNameKind.VecAlias, r, registers[r].alias);
+            index_register_alias(c, b, AsmNameKind.VecAliasD, r, registers[r].d_alias);
+        }
+    }
+    for i in b.outputs..b.end {
+        piece := c.asm_pieces[i];
+        if piece.kind is Output | Label {
+            prev := asmnames.lookup(c, b, asmlines.text(c, piece.span)).kind;
+            if piece.kind == AsmPieceKind.Label && prev == AsmNameKind.Label {
+                return diag.fail(c.pending, diag.named(DiagCode.AsmLabelTwice, piece.span));
+            }
+            if prev != AsmNameKind.Unknown || asmlines.is_condition(b, asmlines.text(c, piece.span)) {
+                return diag.fail(c.pending, diag.named(DiagCode.AsmNameTaken, piece.span));
+            }
+            if piece.kind == AsmPieceKind.Output {
+                asmnames.add_name(
+                    c,
+                    b,
+                    AsmName {
+                        kind = AsmNameKind.Output,
+                        index = i - b.outputs,
+                    }
+                );
+            } else {
+                asmnames.add_name(
+                    c,
+                    b,
+                    AsmName {
+                        kind = AsmNameKind.Label,
+                        index = i,
+                    }
+                );
+            }
+        }
+    }
+}
+
+// The index of the target's first GP or vector register in the table.
+fun first_register(
+    registers: &Slice[AsmRegister],
+    target: Target,
+    is_vec: bool
+) -> usize where result <= registers.len {
+    for i in 0..registers.len {
+        if registers[i].target == target && registers[i].is_vec == is_vec {
+            return i;
+        }
+    }
+    return registers.len;
+}
+
+fun lower_lines(c: &!Checker, b: &!AsmBlock) -> void ! Fail {
+    at := b.outputs + b.outputs_len;
+    for at < b.end {
+        piece := c.asm_pieces[at];
+        if piece.kind == AsmPieceKind.Label {
+            asmwrites.arrive(b, at);
+            asmlines.push_label(c, b, piece.span);
+            fmt.push_slice[u8](c.asm_text, b":\n");
+        } else {
+            asmlines.lower_instruction(c, b, at)?;
+        }
+        at = at + piece.count + 1;
+    }
+    fmt.push_byte(c.asm_text, 0);
+}
+
+// Outputs must be written, and the registers must fit the target.
+fun finish_block(c: &!Checker, b: &AsmBlock) -> void ! Fail {
+    for j in 0..b.outputs_len {
+        if b.reachable && b.written & asmwrites.bit(j) == 0 {
+            return diag.fail(c.pending, diag.named(DiagCode.AsmOutputUnwritten, c.asm_pieces[b.outputs + j].span));
+        }
+    }
+    needed := asmlines.param_operands(c, b) + b.outputs_len + asmwrites.count_bits(b.registers_used);
+    if needed > b.row.registers {
+        d := diag.named(DiagCode.AsmRegisters, b.span);
+        d.n = needed;
+        d.m = b.row.registers;
+        return diag.fail(c.pending, d);
+    }
+}
+
+// Outputs are early-clobber; parameter registers are tied outputs when any parameter is
+// written, else read-only `"r"` inputs. Template indices stay unchanged in both cases.
+fun write_constraints(c: &!Checker, b: &AsmBlock) {
+    params := asmlines.param_operands(c, b);
+    for _j in 0..b.outputs_len {
+        fmt.push_slice[u8](c.asm_text, b"=&r,");
+    }
+    if b.params_written {
+        for _k in 0..params {
+            fmt.push_slice[u8](c.asm_text, b"=r,");
+        }
+        for k in 0..params {
+            fmt.push_dec[usize](c.asm_text, b.outputs_len + k);
+            fmt.push_byte(c.asm_text, b',');
+        }
+    } else {
+        for _k in 0..params {
+            fmt.push_slice[u8](c.asm_text, b"r,");
+        }
+    }
+    registers := asmtables.registers();
+    for i in 0..registers.len {
+        used := false;
+        if registers[i].is_vec {
+            used = registers[i].target == b.target && b.vec_used & asmwrites.bit(i - b.first_vec) != 0;
+        } else {
+            used = b.registers_used & asmwrites.bit(i) != 0;
+        }
+        if used {
+            fmt.push_slice[u8](c.asm_text, b"~{");
+            wide := registers[i].is_vec && b.target == Target.LinuxX64;
+            if wide && b.vec_wide_used & asmwrites.bit(i - b.first_vec) != 0 {
+                fmt.push_slice[u8](c.asm_text, registers[i].alias);
+            } else {
+                fmt.push_slice[u8](c.asm_text, registers[i].name);
+            }
+            fmt.push_slice[u8](c.asm_text, b"},");
+        }
+    }
+    fmt.push_slice[u8](c.asm_text, b.row.flags_clobber);
+    if b.memory {
+        fmt.push_slice[u8](c.asm_text, b",~{memory}");
+    }
+    fmt.push_byte(c.asm_text, 0);
+}

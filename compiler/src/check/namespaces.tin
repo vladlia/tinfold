@@ -1,0 +1,505 @@
+// Canonical module names and import visibility.
+import checkcache "check/cache"
+import tables "tables"
+import chunked "std/chunked"
+import aliaslookup "check/alias_lookup"
+import bytes "std/bytes"
+import map "std/map"
+import symbols "symbols"
+import callscope "check/callscope"
+import _module_model "driver/module_model"
+
+pub fun relative(files: &NamespaceFiles, module_id: usize) -> &Slice[u8] {
+    path := files.modules[module_id].path;
+    return files.paths[path.start..path.end];
+}
+
+pub fun direct_import(c: &Checker, from: usize, target: usize) -> bool {
+    if from == target {
+        return true;
+    }
+    core := tables.core_modules(c.t.names);
+    for i in 0..core.len {
+        if is_std_module(c, target, core[i]) {
+            return true;
+        }
+    }
+    for i in 0..c.imports.len {
+        imp := c.imports[i];
+        if imp.module_id == from && imp.target_mod == target && imp.alias.start != imp.alias.end {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Implicit loading for a literal must not expose std/meta declarations via
+// the legacy bare-name lookup for standard library types.
+pub fun visible_std_type(c: &!Checker, owner: usize) -> bool {
+    return !checkcache.is_mod(c.cache.mod_meta, owner) || direct_import(c, c.current_mod, owner);
+}
+
+fun spaces(path: &Slice[u8], pos: usize) -> usize {
+    i := pos;
+    for i < path.len && path[i] is b' ' | b'\t' | b'\n' | b'\r' {
+        i = i + 1;
+    }
+    return i;
+}
+
+pub type NamePart struct {
+    text: &Slice[u8];
+    next: usize;
+}
+
+pub fun next_part(path: &Slice[u8], start: usize) -> NamePart {
+    first := spaces(path, start);
+    end := first;
+    if first < path.len && path[first] == b'`' {
+        end = first + 1;
+        for end < path.len && path[end] != b'`' {
+            end = end + 1;
+        }
+        after := end;
+        if end < path.len {
+            after = end + 1;
+        }
+        return NamePart {
+            text = path[(first + 1)..end],
+            next = spaces(path, after),
+        };
+    }
+    for end < path.len && bytes.is_ident_continue(path[end]) {
+        end = end + 1;
+    }
+    return NamePart {
+        text = path[first..end],
+        next = spaces(path, end),
+    };
+}
+
+fun path_part_end(path: &Slice[u8], start: usize) -> usize {
+    i := start;
+    for i < path.len && path[i] != b'/' {
+        i = i + 1;
+    }
+    return i;
+}
+
+fun module_tail(source: &Slice[u8], start: usize, slash_path: &Slice[u8]) -> bool {
+    i := start;
+    j: usize = 0;
+    for i < source.len && j < slash_path.len {
+        actual := next_part(source, i);
+        end := path_part_end(slash_path, j);
+        if !bytes.same[u8](actual.text, slash_path[j..end]) {
+            return false;
+        }
+        i = actual.next;
+        j = end;
+        if i == source.len || j == slash_path.len {
+            break;
+        }
+        if source[i] != b'.' {
+            return false;
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    return i == source.len && j == slash_path.len;
+}
+
+// Removes a leading dot used to select the outermost namespace.
+pub fun absolute_start(name: &Slice[u8]) -> usize {
+    if name.len > 0 && name[0] == b'.' {
+        return 1;
+    }
+    return 0;
+}
+
+pub fun is_program_root(c: &Checker, name: &Slice[u8]) -> bool {
+    return bytes.same[u8](name, c.namespace_files.program);
+}
+
+pub fun is_std_module(c: &Checker, owner: usize, path: &Slice[u8]) -> bool {
+    files := c.namespace_files;
+    if owner >= files.modules.len || !c.mod_is_std[owner] {
+        return false;
+    }
+    rel := relative(files, owner);
+    ext := c.t.names.source_ext.len;
+    return rel.len >= ext && bytes.same[u8](rel[0..rel.len - ext], path);
+}
+
+pub fun is_library_module(c: &!Checker, owner: usize, path: &Slice[u8]) -> bool {
+    files := c.namespace_files;
+    if owner >= files.modules.len || files.modules[owner].origin == ModuleOrigin.Program {
+        return false;
+    }
+    rel := relative(files, owner);
+    ext := c.t.names.source_ext.len;
+    return rel.len >= ext && bytes.same[u8](rel[0..rel.len - ext], path);
+}
+
+pub fun module_name_matches(c: &Checker, owner: usize, name: &Slice[u8]) -> bool {
+    files := c.namespace_files;
+    start := absolute_start(name);
+    rel := relative(files, owner);
+    ext := c.t.names.source_ext.len;
+    if rel.len < ext {
+        return false;
+    }
+    stem := rel[0..rel.len - ext];
+    if files.modules[owner].origin != ModuleOrigin.Program {
+        return module_tail(name, start, stem);
+    }
+    root := next_part(name, start);
+    if !is_program_root(c, root.text) || root.next == name.len || name[root.next] != b'.' {
+        return false;
+    }
+    return module_tail(name, root.next + 1, stem);
+}
+
+fun imported_child(c: &Checker, parent: usize, tail: &Slice[u8]) -> ?usize
+    where parent < c.namespace_files.modules.len where result < c.namespace_files.modules.len {
+    files := c.namespace_files;
+    stem := relative(files, parent);
+    length := stem.len - c.t.names.source_ext.len;
+    for id in 0..c.namespace_files.modules.len {
+        if c.namespace_files.modules[parent].origin != files.modules[id].origin { continue; }
+        path := relative(files, id);
+        if path.len <= length || path[length] != b'/' {
+            continue;
+        }
+        if !bytes.same[u8](stem[0..length], path[0..length]) {
+            continue;
+        }
+        sub := path[(length + 1)..(path.len - c.t.names.source_ext.len)];
+        if module_tail(tail, 0, sub) && direct_import(c, c.current_mod, id) {
+            return id;
+        }
+    }
+    return none;
+}
+
+fun direct_module(c: &Checker, name: &Slice[u8]) -> ?usize where result < c.namespace_files.modules.len {
+    start := absolute_start(name);
+    first := next_part(name, start);
+    if start == 0 && !is_program_root(c, first.text) && !bytes.same[u8](first.text, c.t.names.std_root) {
+        if index := map.get[SymKey, usize](c.syms, symbols.key(SymKind.Import, c.current_mod, first.text)) {
+            parent := c.imports[index].target_mod;
+            if first.next == name.len {
+                if parent < c.namespace_files.modules.len { return parent; }
+                return none;
+            }
+            if name[first.next] == b'.' {
+                tail := name[(first.next + 1)..name.len];
+                if parent < c.namespace_files.modules.len {
+                    child := imported_child(c, parent, tail)?;
+                    return child;
+                }
+            }
+            return none;
+        }
+    }
+    if start == 0 && first.next == name.len {
+        return none;
+    }
+    for i in 0..c.namespace_files.modules.len {
+        if module_name_matches(c, i, name) && direct_import(c, c.current_mod, i) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun find_module(c: &!Checker, name: &Slice[u8]) -> ?usize {
+    return module_at(c, name, 0);
+}
+
+fun module_at(c: &!Checker, name: &Slice[u8], depth: usize) -> ?usize {
+    if direct := direct_module(c, name) {
+        return direct;
+    }
+    if depth == c.namespace_files.aliases.len {
+        return none;
+    }
+    index := alias_at(c, name, c.current_mod)?;
+    alias := c.namespace_files.aliases[index];
+    target := c.source[alias.target.start..alias.target.end];
+    previous := c.current_mod;
+    c.current_mod = alias.module_id;
+    result := module_at(c, target, depth + 1);
+    c.current_mod = previous;
+    return result;
+}
+
+pub fun contains_dot(name: &Slice[u8]) -> bool {
+    start := absolute_start(name);
+    return start != 0 || next_part(name, start).next < name.len;
+}
+
+pub type QualifiedMember struct {
+    module_id: usize;
+    name: &Slice[u8];
+}
+
+pub fun member(c: &!Checker, spelling: &Slice[u8]) -> ?QualifiedMember {
+    first := absolute_start(spelling);
+    pos := first;
+    last_dot := first;
+    for pos < spelling.len {
+        part := next_part(spelling, pos);
+        if part.next == spelling.len {
+            if last_dot == first {
+                return none;
+            }
+            owner := find_module(c, spelling[0..last_dot])?;
+            return QualifiedMember {
+                module_id = owner,
+                name = part.text,
+            };
+        }
+        if spelling[part.next] != b'.' {
+            return none;
+        }
+        last_dot = part.next;
+        pos = part.next + 1;
+    }
+    return none;
+}
+
+fun is_plain_start(b: u8) -> bool {
+    return b != b'.' && b != b' ' && b != b'`' && b != b'\t' && b != b'\n' && b != b'\r';
+}
+
+pub fun same_name(first: &Slice[u8], second: &Slice[u8]) -> bool {
+    if bytes.same[u8](first, second) {
+        return true;
+    }
+    if first.len > 0 && second.len > 0 && first[0] != second[0] {
+        if is_plain_start(first[0]) && is_plain_start(second[0]) {
+            return false;
+        }
+    }
+    i := absolute_start(first);
+    j := absolute_start(second);
+    for i < first.len && j < second.len {
+        a := next_part(first, i);
+        b := next_part(second, j);
+        if a.text.len == 0 || !bytes.same[u8](a.text, b.text) {
+            return false;
+        }
+        i = a.next;
+        j = b.next;
+        if i == first.len || j == second.len {
+            break;
+        }
+        if first[i] != b'.' || second[j] != b'.' {
+            return false;
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    return i == first.len && j == second.len;
+}
+
+fun find_alias_entry(c: &Checker, name: &Slice[u8], from: usize, want_vis: bool) -> ?usize {
+    cur := aliaslookup.alias_head(c, name)?;
+    for cur < c.namespace_files.aliases.len {
+        a := c.namespace_files.aliases[cur];
+        dst := c.source[a.destination.start..a.destination.end];
+        vis := a.is_pub || from == a.module_id;
+        if vis == want_vis && same_name(dst, name) && direct_import(c, from, a.module_id) {
+            return cur;
+        }
+        next := c.cache.alias_next[cur];
+        if next == 0 { return none; }
+        cur = next - 1;
+    }
+    return none;
+}
+
+pub fun alias_at(c: &Checker, name: &Slice[u8], from: usize) -> ?usize where result < c.namespace_files.aliases.len {
+    if idx := find_alias_entry(c, name, from, true) {
+        if idx < c.namespace_files.aliases.len {
+            return idx;
+        }
+    }
+    return none;
+}
+
+pub fun private_alias_at(c: &!Checker, name: &Slice[u8], from: usize) -> ?Span {
+    idx := find_alias_entry(c, name, from, false)?;
+    return c.namespace_files.aliases[idx].destination;
+}
+
+fun prefix_end(name: &Slice[u8]) -> usize {
+    i := absolute_start(name);
+    end: usize = 0;
+    for i < name.len {
+        part := next_part(name, i);
+        if part.next == name.len {
+            break;
+        }
+        if part.next == i || name[part.next] != b'.' {
+            return 0;
+        }
+        end = part.next;
+        i = part.next + 1;
+    }
+    return end;
+}
+
+fun parent_matches(c: &!Checker, owner: usize, name: &Slice[u8]) -> bool {
+    files := c.namespace_files;
+    path := relative(files, owner);
+    end := path.len;
+    for end > 0 && path[end - 1] != b'/' {
+        end = end - 1;
+    }
+    if files.modules[owner].origin != ModuleOrigin.Program {
+        return end != 0 && module_tail(name, absolute_start(name), path[0..end - 1]);
+    }
+    root := next_part(name, absolute_start(name));
+    if !bytes.same[u8](root.text, files.program) {
+        return false;
+    }
+    if end == 0 {
+        return root.next == name.len;
+    }
+    return root.next < name.len && name[root.next] == b'.' && module_tail(name, root.next + 1, path[0..end - 1]);
+}
+
+pub fun valid_destination(c: &!Checker, alias: AliasDecl) -> bool {
+    destination := c.source[alias.destination.start..alias.destination.end];
+    end := prefix_end(destination);
+    if end == 0 {
+        mods := c.namespace_files.modules;
+        return absolute_start(destination) == 1 && mods[alias.module_id].origin != ModuleOrigin.Program;
+    }
+    return parent_matches(c, alias.module_id, destination[0..end]);
+}
+
+fun expression_is_shadowed(c: &!Checker, index: usize) -> bool {
+    match chunked.at[Expr](c.exprs, index) {
+        Var(name) -> {
+            text := c.source[name.start..name.end];
+            if absolute_start(text) == 1 || is_program_root(c, text) || bytes.same[u8](text, c.t.names.std_root) {
+                return false;
+            }
+            if _local := callscope.find_local_binding(c, name) {
+                return true;
+            }
+            return false;
+        }
+        Field(field) -> {
+            return expression_is_shadowed(c, field.target);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun expression_path(c: &!Checker, index: usize) -> ?Span {
+    match chunked.at[Expr](c.exprs, index) {
+        Var(name) -> {
+            return name;
+        }
+        Field(field) -> {
+            head := expression_path(c, field.target) or {
+                return none;
+            };
+            return Span {
+                start = head.start,
+                end = field.field.end,
+            };
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+pub fun unshadowed_path(c: &!Checker, index: usize) -> ?Span {
+    if expression_is_shadowed(c, index) {
+        return none;
+    }
+    return expression_path(c, index);
+}
+
+pub fun builtin_name(c: &!Checker, raw: &Slice[u8]) -> &Slice[u8] {
+    start := absolute_start(raw);
+    root := next_part(raw, start);
+    if root.next == raw.len {
+        return root.text;
+    }
+    if raw[root.next] == b'.' && bytes.same[u8](root.text, c.t.names.std_root) {
+        leaf := next_part(raw, root.next + 1);
+        if leaf.next == raw.len {
+            return leaf.text;
+        }
+    }
+    return raw;
+}
+
+pub fun library_conflicts(c: &!Checker, owner: usize) -> bool {
+    if c.namespace_files.modules[owner].origin == ModuleOrigin.Program {
+        return false;
+    }
+    path := relative(c.namespace_files, owner);
+    end := path_part_end(path, 0);
+    if end == path.len {
+        end = end - c.t.names.source_ext.len;
+    }
+    return bytes.same[u8](path[0..end], c.namespace_files.program);
+}
+
+// The immediate child segment under this file module, when the path has one.
+pub fun child_name(c: &!Checker, owner: usize, child: usize) -> ?&Slice[u8] {
+    files := c.namespace_files;
+    if files.modules[owner].origin != files.modules[child].origin {
+        return none;
+    }
+    parent := relative(files, owner);
+    descendant := relative(files, child);
+    ext := c.t.names.source_ext.len;
+    length := parent.len - ext;
+    if length >= descendant.len || descendant[length] != b'/' {
+        return none;
+    }
+    if !bytes.same[u8](parent[0..length], descendant[0..length]) {
+        return none;
+    }
+    start := length + 1;
+    end := path_part_end(descendant, start);
+    if end == descendant.len {
+        end = end - ext;
+    }
+    return descendant[start..end];
+}
+
+pub fun declaration_at_destination(c: &!Checker, name: &Slice[u8]) -> ?QualifiedMember {
+    end := prefix_end(name);
+    if end == 0 {
+        return none;
+    }
+    for i in 0..c.namespace_files.modules.len {
+        if module_name_matches(c, i, name[0..end]) {
+            leaf := next_part(name, end + 1);
+            return QualifiedMember {
+                module_id = i,
+                name = leaf.text,
+            };
+        }
+    }
+    return none;
+}
+
+pub fun same_alias_destination(c: &!Checker, first: AliasDecl, second: AliasDecl) -> bool {
+    return same_name(
+        c.source[first.destination.start..first.destination.end],
+        c.source[second.destination.start..second.destination.end]
+    );
+}

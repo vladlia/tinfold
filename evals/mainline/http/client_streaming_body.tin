@@ -1,0 +1,278 @@
+import _drop "std/drop"
+import bytes "std/bytes"
+import client "std/http/client"
+import env "std/env"
+import fmt "std/fmt"
+import http "std/http"
+import io "std/io"
+import net "std/net"
+import nloop "std/net/loop"
+import thread "std/thread"
+import vec "std/vec"
+
+// 512 KiB (> 4x PUMP_TURN_BUDGET, 256x chunk frames, and 512x larger than max_request = 1024).
+const LARGE_LEN: usize = 512 * 1024;
+
+fun assert_true(label: &Slice[u8], ok: bool) {
+    if !ok {
+        io.eprint("FAIL: ")!;
+        _n := io.write_stderr(label);
+        io.eprintln("")!;
+        env.exit(1);
+    }
+}
+
+fun pattern_byte(offset: usize) -> u8 {
+    return @cast(u8, (offset * 131 + 17) & 255);
+}
+
+fun handle_verify(req: &http.Request, res: &!http.Response) -> void ! http.HttpErr {
+    for i in 0..req.body.len {
+        if req.body[i] != pattern_byte(i) {
+            http.res_status(res, http.Status.BadRequest);
+            http.res_text(res, b"mismatch")?;
+            return;
+        }
+    }
+    out := vec.new[u8]();
+    defer Drop.drop(out);
+    args := [any; 1] { req.body.len };
+    fmt.format(&!out, b"{}", args[..]) or (_e) { return http.HttpErr.OutOfMemory; };
+    http.res_bytes(res, b"text/plain", &out)?;
+}
+
+fun handle_redirect(_req: &http.Request, res: &!http.Response) -> void ! http.HttpErr {
+    http.res_status(res, http.Status.TemporaryRedirect);
+    http.res_header(res, b"Location", b"/hash")?;
+}
+
+fun make_url(port: usize, path: &Slice[u8]) -> VecBuffer[u8] {
+    out := vec.new[u8]();
+    vec.extend[u8](&!out, b"http://127.0.0.1:")!;
+    args := [any; 1] { port };
+    fmt.format(&!out, b"{}", args[..])!;
+    vec.extend[u8](&!out, path)!;
+    return out;
+}
+
+fun test_large_content_length(port: usize) {
+    u := make_url(port, b"/hash");
+    defer Drop.drop(u);
+    cfg := client.default_config();
+    // Deliberately tiny max_request (1 KiB) to prove the 512 KiB body is never copied into CallSlot.
+    cfg.max_request = 1024;
+    req := client.request(client.Method.Post, &u);
+    rep := client.send_stream(&cfg, &req, client.BodyFraming.ContentLength(LARGE_LEN), |off, dst| {
+        if off >= LARGE_LEN { return 0; }
+        rem := LARGE_LEN - off;
+        take := if rem < dst.len { rem } else { dst.len };
+        for i in 0..take { dst[i] = pattern_byte(off + i); }
+        return take;
+    })!;
+    defer Drop.drop(rep);
+    assert_true(b"512KiB CL status 200", rep.status == 200);
+    assert_true(b"512KiB CL exact bytes", bytes.same[u8](&rep.body, b"524288"));
+}
+
+fun test_large_chunked(port: usize) {
+    u := make_url(port, b"/hash");
+    defer Drop.drop(u);
+    cfg := client.default_config();
+    cfg.max_request = 1024;
+    req := client.request(client.Method.Post, &u);
+    rep := client.send_stream(&cfg, &req, client.BodyFraming.Chunked, |off, dst| {
+        if off >= LARGE_LEN { return 0; }
+        rem := LARGE_LEN - off;
+        take := if rem < dst.len { rem } else { dst.len };
+        for i in 0..take { dst[i] = pattern_byte(off + i); }
+        return take;
+    })!;
+    defer Drop.drop(rep);
+    assert_true(b"512KiB chunked status 200", rep.status == 200);
+    assert_true(b"512KiB chunked exact bytes", bytes.same[u8](&rep.body, b"524288"));
+}
+
+fun test_send_large_body_helper(port: usize) {
+    u := make_url(port, b"/hash");
+    defer Drop.drop(u);
+    cfg := client.default_config();
+    cfg.max_request = 1024;
+    payload := vec.alloc[u8](128 * 1024)!;
+    defer Drop.drop(payload);
+    for i in 0..payload.len { payload[i] = pattern_byte(i); }
+    req := client.request(client.Method.Post, &u);
+    rep := client.send_large_body(&cfg, &req, &payload)!;
+    defer Drop.drop(rep);
+    assert_true(b"send_large_body 200", rep.status == 200);
+    assert_true(b"send_large_body exact bytes", bytes.same[u8](&rep.body, b"131072"));
+}
+
+fun send_stream_expect_err(cfg: &client.Config, req: &client.Request, framing: client.BodyFraming, body: &Slice[u8]) -> ?client.ClientErr {
+    rep := client.send_stream(cfg, req, framing, |off, dst| {
+        if off >= body.len { return 0; }
+        rem := body.len - off;
+        take := if rem < dst.len { rem } else { dst.len };
+        bytes.copy[u8](&!dst[..take], body[off..off + take]);
+        return take;
+    }) or (e) {
+        return e;
+    };
+    Drop.drop(rep);
+    return none;
+}
+
+fun test_non_replayable_307(port: usize) {
+    u := make_url(port, b"/redir307");
+    defer Drop.drop(u);
+    cfg := client.default_config();
+    cfg.max_request = 4096;
+    cfg.redirects = 2;
+    req := client.request(client.Method.Post, &u);
+    err := send_stream_expect_err(&cfg, &req, client.BodyFraming.ContentLength(5), b"hello")!;
+    assert_true(b"307 non-replayable Unsupported", err == client.ClientErr.Unsupported);
+}
+
+fun test_pooled_cancel_and_reuse(port: usize) {
+    u := make_url(port, b"/hash");
+    defer Drop.drop(u);
+    lp := nloop.open(nloop.Config { connections = 4, receive = 16384, send = 4096 })!;
+    defer nloop.close(lp);
+    cfg := client.default_config();
+    cfg.connections = 2;
+    cfg.max_request = 4096;
+    c := client.open(cfg)!;
+    defer client.close(c, &!lp);
+
+    // Start a streaming call; calling write_body while opening must return 0 (not Closed).
+    req1 := client.request(client.Method.Post, &u);
+    call1 := client.start_stream(&!c, &!lp, &req1, client.BodyFraming.ContentLength(1024))!;
+    early := client.write_body(&!c, &!lp, call1, b"x")!;
+    assert_true(b"opening write_body returns 0", early == 0);
+    for !client.can_write_body(&c, call1) {
+        nloop.wait(&!lp)!;
+        for true {
+            ev := nloop.next(&!lp) or { break; };
+            _m := client.take(&!c, &!lp, ev);
+        }
+    }
+    _w := client.write_body(&!c, &!lp, call1, b"partial")!;
+    client.cancel(&!c, &!lp, call1);
+
+    // Subsequent chunked streaming call on a 4 KiB send-buffer loop succeeds cleanly.
+    req2 := client.request(client.Method.Post, &u);
+    call2 := client.start_stream(&!c, &!lp, &req2, client.BodyFraming.Chunked)!;
+    big_chunk := vec.alloc[u8](6000)!;
+    defer Drop.drop(big_chunk);
+    for i in 0..big_chunk.len { big_chunk[i] = pattern_byte(i); }
+    sent2: usize = 0;
+    done_write := false;
+    got_ok := false;
+    for !got_ok {
+        for !done_write && client.can_write_body(&c, call2) {
+            if sent2 < big_chunk.len {
+                n := client.write_body(&!c, &!lp, call2, big_chunk[sent2..])!;
+                if n == 0 { break; }
+                sent2 = sent2 + n;
+            }
+            if sent2 == big_chunk.len {
+                if client.finish_body(&!c, &!lp, call2)! {
+                    done_write = true;
+                }
+                break;
+            }
+        }
+        if ev := client.next(&!c, &!lp) {
+            match ev {
+                client.Event.Done(d) -> {
+                    rv := client.reply(&c, d)!;
+                    assert_true(b"pooled 4K chunked 200", rv.status == 200 && bytes.same[u8](rv.body, b"6000"));
+                    got_ok = true;
+                }
+                client.Event.Failed(_f) -> { assert_true(b"pooled failed", false); }
+            }
+            break;
+        }
+        nloop.wait(&!lp)!;
+        for true {
+            ev := nloop.next(&!lp) or { break; };
+            _m := client.take(&!c, &!lp, ev);
+        }
+    }
+    assert_true(b"pooled call2 done", got_ok);
+}
+
+fun test_early_close_server(port: usize) {
+    u := make_url(port, b"/close");
+    defer Drop.drop(u);
+    cfg := client.default_config();
+    cfg.max_request = 4096;
+    cfg.timeout_ms = 2000;
+    req := client.request(client.Method.Post, &u);
+    big := vec.alloc[u8](512 * 1024)!;
+    defer Drop.drop(big);
+    err := send_stream_expect_err(&cfg, &req, client.BodyFraming.ContentLength(big.len), &big)!;
+    assert_true(b"early close err", err == client.ClientErr.Closed || err == client.ClientErr.TimedOut);
+}
+
+fun test_mid_stream_timeout(port: usize) {
+    u := make_url(port, b"/stall");
+    defer Drop.drop(u);
+    cfg := client.default_config();
+    cfg.max_request = 4096;
+    cfg.timeout_ms = 150;
+    req := client.request(client.Method.Post, &u);
+    err := send_stream_expect_err(&cfg, &req, client.BodyFraming.ContentLength(5), b"hello")!;
+    assert_true(b"mid-stream timeout", err == client.ClientErr.TimedOut);
+}
+
+type Ports struct {
+    http_port: usize;
+    close_port: usize;
+    stall_port: usize;
+}
+
+fun run_client_tests(p: Ports) -> usize {
+    test_large_content_length(p.http_port);
+    test_large_chunked(p.http_port);
+    test_send_large_body_helper(p.http_port);
+    test_non_replayable_307(p.http_port);
+    test_pooled_cancel_and_reuse(p.http_port);
+    test_early_close_server(p.close_port);
+    test_mid_stream_timeout(p.stall_port);
+    return 0;
+}
+
+fun main() {
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.connections = 4;
+    cfg.requests = 2;
+    cfg.max_body_bytes = LARGE_LEN + 1024;
+    cfg.max_requests = 6;
+    server := http.bind(cfg)!;
+    http_port := http.local_port(&server);
+    routes := http.router_new();
+    http.post(&!routes, b"/hash", handle_verify)!;
+    http.post(&!routes, b"/redir307", handle_redirect)!;
+
+    // Tiny TCP listener that immediately closes on accept (tests early close / EPIPE).
+    close_listener := net.listen(b"127.0.0.1", 0)!;
+    close_port := net.local_port(&close_listener)!;
+
+    // Tiny TCP listener that accepts and stays silent (tests mid-stream timeout).
+    stall_listener := net.listen(b"127.0.0.1", 0)!;
+    stall_port := net.local_port(&stall_listener)!;
+
+    client_handle := thread.spawn[Ports, usize](Ports { http_port, close_port, stall_port }, run_client_tests)!;
+    http.serve(server, &routes)!;
+    s := net.accept(&close_listener)!;
+    net.close_stream(s);
+    net.close_listener(close_listener);
+    st := net.accept(&stall_listener)!;
+    rc := thread.join(client_handle)!;
+    net.close_stream(st);
+    net.close_listener(stall_listener);
+    assert_true(b"client exit 0", rc == 0);
+    io.println("ok")!;
+}

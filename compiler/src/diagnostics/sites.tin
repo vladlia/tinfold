@@ -1,0 +1,396 @@
+// Source locations of MIR instructions, packed for the stack-trace and
+// panic-rendering tables the backend emits (docs/COMPILER.md §7).
+import spans "span"
+import _diag "diagnostics/diagnostic"
+import bytes "std/bytes"
+import _cmp "std/cmp"
+import hash "std/hash"
+import map "std/map"
+import search "std/search"
+import vec "std/vec"
+
+// The start of every line of every file, in source-buffer order.
+pub type LineRows struct {
+    starts: &Slice[u32];
+    files: &Slice[u32];
+    where starts.len == files.len;
+}
+
+pub type LineIndex struct {
+    rows: LineRows;
+    first: &Slice[u32];
+    last_line: usize;
+}
+
+pub fun line_index(starts: &Slice[u32], files: &Slice[u32], first: &Slice[u32]) -> ?LineIndex {
+    if starts.len == files.len {
+        rows := LineRows {
+            starts,
+            files,
+        };
+        return LineIndex {
+            rows,
+            first,
+            last_line = 0,
+        };
+    }
+    return none;
+}
+
+fun max_line() -> usize {
+    return 1048575;
+}
+
+fun max_column() -> usize {
+    return 4095;
+}
+
+pub fun index_lines(
+    all: &Slice[u8],
+    files: &Slice[SourceFile],
+    starts: &!VecBuffer[u32],
+    line_files: &!VecBuffer[u32],
+    first: &!VecBuffer[u32]
+) -> bool {
+    if all.len > 0xffffffff || files.len > 0xffffffff {
+        return false;
+    }
+    for f in 0..files.len {
+        if starts.len > 0xffffffff {
+            return false;
+        }
+        vec.push[u32](first, @cast(u32, starts.len)) or (err) {
+            return false;
+        };
+        base := files[f].base;
+        if base > 0xffffffff {
+            return false;
+        }
+        vec.push[u32](starts, @cast(u32, base)) or (err) {
+            return false;
+        };
+        vec.push[u32](line_files, @cast(u32, f)) or (err) {
+            return false;
+        };
+        file_end := base + files[f].len;
+        pos := base;
+        for pos < file_end {
+            rel := bytes.find_byte(all[pos..file_end], b'\n') or {
+                break;
+            };
+            nl := pos + rel;
+            pos = nl + 1;
+            if pos < file_end {
+                if starts.len >= 0xffffffff {
+                    return false;
+                }
+                vec.push[u32](starts, @cast(u32, pos)) or (err) {
+                    return false;
+                };
+                vec.push[u32](line_files, @cast(u32, f)) or (err) {
+                    return false;
+                };
+            }
+        }
+    }
+    return true;
+}
+
+// The last line starting at or before `offset`.
+fun line_of(ix: &!LineIndex, offset: usize) -> usize {
+    starts := ix.rows.starts;
+    n := starts.len;
+    if n == 0 {
+        return 0;
+    }
+    key: u32 = 0xffffffff;
+    if offset <= 0xffffffff {
+        key = @cast(u32, offset);
+    }
+    cur := ix.last_line;
+    if cur < n && starts[cur] <= key {
+        if cur + 1 >= n || key < starts[cur + 1] {
+            return cur;
+        }
+        if cur + 2 >= n || key < starts[cur + 2] {
+            ix.last_line = cur + 1;
+            return cur + 1;
+        }
+    }
+    found := search.floor_index[u32](starts, key);
+    ix.last_line = found;
+    return found;
+}
+
+fun is_continuation(byte: u8) -> bool {
+    return byte is 0x80..=0xbf;
+}
+
+fun display_width(bytes: &Slice[u8]) -> usize {
+    width: usize = 0;
+    for i in 0..bytes.len {
+        if bytes[i] == b'\t' {
+            width = width + 4;
+        } else {
+            if !is_continuation(bytes[i]) {
+                width = width + 1;
+            }
+        }
+    }
+    return width;
+}
+
+// One packed source-site record: 3 x 32-bit words (12 bytes in __const).
+// w0: (fn_idx << 16) | (file_idx << 6) | lead_spaces
+// w1: (line_num << 12) | column
+// w2: (line_idx << 17) | (indent << 9) | (caret << 1) | multiline
+pub type SiteKey struct {
+    w0: u32;
+    w1: u32;
+    w2: u32;
+}
+
+impl Hash for SiteKey {
+    @inline
+    fun hash(v: Self) -> usize {
+        return hash.mix(@cast(usize, v.w0) ^ hash.mix(@cast(usize, v.w1) ^ hash.mix(@cast(usize, v.w2))));
+    }
+}
+
+impl Eq for SiteKey {
+    @inline
+    fun eq(a: Self, b: Self) -> bool {
+        return a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2;
+    }
+}
+
+// Compact deduplicated source-site tables emitted once per program.
+pub type SiteTable struct {
+    // Flat 3-word-per-site table (emitted as `[3*N x i32]`).
+    words: &!VecBuffer[u32];
+    // Byte start offsets into `line_text` (emitted as `[M+1 x i32]`).
+    line_offs: &!VecBuffer[u32];
+    line_text: &!VecBuffer[u8];
+    // Deduplication maps: stripped line text -> line_idx; SiteKey -> site_idx.
+    line_index: &!Map[Hashed[&Slice[u8]], usize];
+    site_index: &!Map[SiteKey, u32];
+    count: usize;
+    snippets: bool;
+    alloc_failed: bool;
+}
+
+fun line_end(all: &Slice[u8], start: usize, limit: usize) -> usize {
+    end := start;
+    for end < limit && all[end] != b'\n' {
+        end = end + 1;
+    }
+    if end > start && all[end - 1] == b'\r' {
+        end = end - 1;
+    }
+    return end;
+}
+
+// Interns a stripped source line into `st.line_text`, returning its line index.
+fun intern_line_text(st: &!SiteTable, trimmed: &Slice[u8]) -> usize {
+    trimmed_key := hash.of_bytes(trimmed);
+    if existing := map.get[Hashed[&Slice[u8]], usize](st.line_index, trimmed_key) {
+        return existing;
+    }
+    max_u32: usize = 0xffffffff;
+    compact := st.line_offs.len;
+    if compact > max_u32 || st.line_text.len > max_u32 || trimmed.len > max_u32 - st.line_text.len {
+        st.alloc_failed = true;
+        return 0;
+    }
+    vec.reserve[u32](st.line_offs, 1) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    vec.reserve[u8](st.line_text, trimmed.len) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    _prev := map.insert[Hashed[&Slice[u8]], usize](st.line_index, trimmed_key, compact) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    vec.push[u32](st.line_offs, @cast(u32, st.line_text.len)) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    vec.extend[u8](st.line_text, trimmed) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    return compact;
+}
+
+fun clamp_max(v: usize, limit: usize) -> usize {
+    if v > limit {
+        return limit;
+    }
+    return v;
+}
+
+fun build_snippet_key(
+    all: &Slice[u8],
+    st: &!SiteTable,
+    fun_idx: usize,
+    f_clamped: usize,
+    number: usize,
+    col: usize,
+    lstart: usize,
+    lend: usize,
+    start: usize,
+    fend: usize,
+    span_end: usize
+) -> ?SiteKey {
+    // Strip up to 63 leading ASCII spaces so identically-written lines at
+    // different nesting depths share one entry in `@tf_line_text`.
+    lead: usize = 0;
+    for lead < 63 && lstart + lead < lend && all[lstart + lead] == b' ' {
+        lead = lead + 1;
+    }
+    compact := intern_line_text(st, all[lstart + lead..lend]);
+    if st.alloc_failed {
+        return none;
+    }
+    indent := clamp_max(display_width(all[lstart..start]), 255);
+    visible := spans.visible(start, clamp_max(span_end, fend));
+    shown := clamp_max(visible.end, lend);
+    caret := clamp_max(display_width(all[visible.start..shown]), 255);
+    if caret == 0 {
+        caret = 1;
+    }
+    multi: usize = 0;
+    if visible.end > lend {
+        multi = 1;
+    }
+    c_clamped := clamp_max(compact, 32767);
+    return SiteKey {
+        w0 = @cast(u32, (fun_idx << 16) + (f_clamped << 6) + lead),
+        w1 = @cast(u32, (number << 12) + col),
+        w2 = @cast(u32, (c_clamped << 17) + (indent << 9) + (caret << 1) + multi),
+    };
+}
+
+// Interns a source site into `st`, deduplicating identical site records,
+// and returns its site index.
+pub fun add_site(
+    all: &Slice[u8],
+    files: &Slice[SourceFile],
+    ix: &!LineIndex,
+    st: &!SiteTable,
+    fun_idx: usize,
+    span: Span
+) -> u32 {
+    if fun_idx > 65535 {
+        st.alloc_failed = true;
+        return 0;
+    }
+    if ix.rows.starts.len == 0 {
+        return intern_site(
+            st,
+            SiteKey {
+                w0 = @cast(u32, fun_idx << 16),
+                w1 = 0,
+                w2 = 0,
+            }
+        );
+    }
+    start := span.start;
+    if start >= all.len && all.len > 0 {
+        start = all.len - 1;
+    }
+    raw_line := line_of(ix, start);
+    rows := ix.rows;
+    file := @cast(usize, rows.files[raw_line]);
+    fend := files[file].base + files[file].len;
+    lstart := @cast(usize, rows.starts[raw_line]);
+    lend := line_end(all, lstart, fend);
+    number := clamp_max(raw_line - @cast(usize, ix.first[file]) + 1, max_line());
+    col: usize = 1;
+    for i in lstart..start {
+        if !is_continuation(all[i]) {
+            col = col + 1;
+        }
+    }
+    col = clamp_max(col, max_column());
+    f_clamped := clamp_max(file, 1023);
+    if !st.snippets {
+        return intern_site(
+            st,
+            SiteKey {
+                w0 = @cast(u32, (fun_idx << 16) + (f_clamped << 6)),
+                w1 = @cast(u32, (number << 12) + col),
+                w2 = 0,
+            }
+        );
+    }
+    k := build_snippet_key(all, st, fun_idx, f_clamped, number, col, lstart, lend, start, fend, span.end) or {
+        return 0;
+    };
+    return intern_site(st, k);
+}
+
+fun intern_site(st: &!SiteTable, k: SiteKey) -> u32 {
+    if existing := map.get[SiteKey, u32](st.site_index, k) {
+        return existing;
+    }
+    if st.count >= 0xffffffff {
+        st.alloc_failed = true;
+        return 0;
+    }
+    needed: usize = 2;
+    if st.snippets {
+        needed = 3;
+    }
+    vec.reserve[u32](st.words, needed) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    idx := @cast(u32, st.count);
+    _prev := map.insert[SiteKey, u32](st.site_index, k, idx) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    st.count = st.count + 1;
+    vec.push[u32](st.words, k.w0) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    vec.push[u32](st.words, k.w1) or (err) {
+        st.alloc_failed = true;
+        return 0;
+    };
+    if st.snippets {
+        vec.push[u32](st.words, k.w2) or (err) {
+            st.alloc_failed = true;
+            return 0;
+        };
+    }
+    return idx;
+}
+
+pub fun pack(all: &Slice[u8], ix: &!LineIndex, offset: usize) -> usize {
+    if ix.rows.starts.len == 0 {
+        return 0;
+    }
+    line := line_of(ix, offset);
+    rows := ix.rows;
+    file := @cast(usize, rows.files[line]);
+    number := line - @cast(usize, ix.first[file]) + 1;
+    if number > max_line() {
+        number = max_line();
+    }
+    column: usize = 1;
+    for i in @cast(usize, rows.starts[line])..offset {
+        if !is_continuation(all[i]) {
+            column = column + 1;
+        }
+    }
+    if column > max_column() {
+        column = max_column();
+    }
+    return (file << 32) + (number << 12) + column;
+}

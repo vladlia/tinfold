@@ -1,0 +1,229 @@
+// Structured-input fast paths for `std/sort` (all zero heap allocation):
+// 1. `try_presorted`: O(N) check for already-ascending or strictly-descending slices.
+// 2. `try_counting_uint`: O(N) zero-allocation counting sort for unsigned integer slices whose
+//    values fall within a 256-value span (checked via `comptime if` and a 16-element sample).
+// 3. `try_drop_merge`: zero-allocation in-place drop-merge sort for nearly-sorted scalar slices
+//    (triggered when a 64-pair sample has <= 6 inversions; extracts out-of-order elements into
+//    the slice tail, sorts the tail with `pdqsort`, and merges in-place via `std/sort_merge`;
+//    aborts with permutation intact and falls back to `pdqsort` on excess drops; O(N log N)
+//    worst-case).
+// 4. `radix.try_radix_int`: 2-level zero-allocation 8-bit Ska MSD radix sort for 16/32/64-bit
+//    integers (`std/sort_radix.tin`).
+import _cmp "std/cmp"
+import meta "std/meta"
+import merge "std/sort_merge"
+import pdq "std/sort_pdq"
+import radix "std/sort_radix"
+import network "std/sort_network"
+
+const FAST_MIN_LEN: usize = 256;
+
+const COUNTING_SPAN: usize = 256;
+
+const MAX_DROP_ITEMS: usize = 131072;
+
+// Returns true if `items[lo..hi]` is already sorted (ascending) or descending (reversed in-place).
+fun try_presorted[T: Copy + Ord](items: &!Slice[T], lo: usize, hi: usize) -> bool {
+    if hi > items.len || hi <= lo || hi - lo <= 16 {
+        return false;
+    }
+    if !T.less(items[lo + 1], items[lo]) {
+        for i in (lo + 2)..hi {
+            if T.less(items[i], items[i - 1]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for i in (lo + 2)..hi {
+        if T.less(items[i - 1], items[i]) {
+            return false;
+        }
+    }
+    l := lo;
+    r := hi - 1;
+    for l < r {
+        network.swap[T](items, l, r);
+        l = l + 1;
+        r = r - 1;
+    }
+    return true;
+}
+
+// Guard `@meta_type_id`-backed specialization so `stage0` (the Rust seed) can bootstrap
+// `compiler/src` without `@meta_type_id`, while the Tinfold compiler enables all fast paths.
+comptime if @has_feature("floats") {
+    fun is_uint[T]() -> bool {
+        id := meta.type_id[T]().id;
+        if id == meta.type_id[u8]().id || id == meta.type_id[u16]().id || id == meta.type_id[u32]().id {
+            return true;
+        }
+        return id == meta.type_id[u64]().id || id == meta.type_id[usize]().id;
+    }
+    fun is_scalar[T]() -> bool {
+        if is_uint[T]() {
+            return true;
+        }
+        id := meta.type_id[T]().id;
+        if id == meta.type_id[i8]().id || id == meta.type_id[i16]().id || id == meta.type_id[i32]().id {
+            return true;
+        }
+        if id == meta.type_id[i64]().id || id == meta.type_id[isize]().id {
+            return true;
+        }
+        return id == meta.type_id[bool]().id || id == meta.type_id[char]().id;
+    }
+    // O(N) zero-allocation counting sort for unsigned integers within a 256-value range.
+    // Leaves `items` untouched and returns `false` if any element falls outside `[base, base + 256)`.
+    fun try_counting_uint[T: Copy + Ord](items: &!Slice[T], start: usize, hi: usize) -> bool {
+        if hi > items.len || hi <= start || hi - start < FAST_MIN_LEN {
+            return false;
+        }
+        len := hi - start;
+        step := len / 16;
+        s_min := @cast(usize, items[start]);
+        s_max := s_min;
+        for k in 1..16 {
+            v := @cast(usize, items[start + k * step]);
+            if v < s_min {
+                s_min = v;
+            }
+            if v > s_max {
+                s_max = v;
+            }
+        }
+        if s_max - s_min >= COUNTING_SPAN {
+            return false;
+        }
+        base: usize = 0;
+        if s_max >= COUNTING_SPAN {
+            margin := (COUNTING_SPAN - 1 - (s_max - s_min)) / 2;
+            if s_min > margin {
+                base = s_min - margin;
+            }
+        }
+        counts := [usize; _] { 0; 256 };
+        for i in start..hi {
+            v := @cast(usize, items[i]);
+            if v < base || v - base >= COUNTING_SPAN {
+                return false;
+            }
+            idx := (v - base) & (COUNTING_SPAN - 1);
+            counts[idx] = counts[idx] + 1;
+        }
+        pos := start;
+        for k in 0..COUNTING_SPAN {
+            c := counts[k];
+            if c > 0 {
+                val := @cast(T, base + k);
+                end := pos + c;
+                if end <= hi {
+                    for j in pos..end {
+                        items[j] = val;
+                    }
+                }
+                pos = end;
+            }
+        }
+        return true;
+    }
+    fun nearly_sorted_sample[T: Copy + Ord](items: &Slice[T], start: usize, hi: usize) -> bool {
+        if hi > items.len || hi <= start || hi - start < FAST_MIN_LEN {
+            return false;
+        }
+        step := (hi - start - 1) / 64;
+        inv: usize = 0;
+        for k in 0..64 {
+            idx := start + 1 + k * step;
+            if idx < hi && T.less(items[idx], items[idx - 1]) {
+                inv = inv + 1;
+            }
+        }
+        return inv <= 6;
+    }
+    // Zero-allocation in-place drop-merge sort for nearly-sorted scalar slices.
+    // Phase 1 invariant before `i`: `[start, write)` is sorted, `[write, i)` holds dropped
+    // elements, and `[i, hi)` is untouched. On abort (`i + 1 - write > max_drop`), `items[start..hi]`
+    // is already a valid permutation so no restoration pass is needed.
+    fun try_drop_merge[T: Copy + Ord](items: &!Slice[T], start: usize, hi: usize) -> bool {
+        if hi > items.len || !nearly_sorted_sample[T](items[..], start, hi) {
+            return false;
+        }
+        max_drop := (hi - start) / 12;
+        if max_drop > MAX_DROP_ITEMS {
+            max_drop = MAX_DROP_ITEMS;
+        }
+        write := start + 1;
+        streak: usize = 0;
+        for i in (start + 1)..hi {
+            x := items[i];
+            if !T.less(x, items[write - 1]) {
+                if write != i {
+                    items[i] = items[write];
+                    items[write] = x;
+                }
+                write = write + 1;
+                streak = 0;
+                continue;
+            }
+            if write == start + 1 || !T.less(x, items[write - 2]) {
+                spike := items[write - 1];
+                items[write - 1] = x;
+                items[i] = spike;
+                streak = 0;
+            } else {
+                streak = streak + 1;
+                if streak >= 2 && write > start + 1 {
+                    write = write - 1;
+                    streak = 0;
+                }
+            }
+            if i + 1 - write > max_drop {
+                return false;
+            }
+        }
+        if write == hi {
+            return true;
+        }
+        pdq.pdqsort[T](items, write, hi, pdq.floor_log2(hi - write), false);
+        merge.merge_inplace[T](items, start, write, hi);
+        return true;
+    }
+    @inline
+    fun try_specialized[T: Copy + Ord](items: &!Slice[T], start: usize, hi: usize) -> bool {
+        comptime if is_uint[T]() {
+            if try_counting_uint[T](items, start, hi) {
+                return true;
+            }
+        }
+        comptime if is_scalar[T]() {
+            if try_drop_merge[T](items, start, hi) {
+                return true;
+            }
+        }
+        if radix.try_radix_int[T](items, start, hi) {
+            return true;
+        }
+        return false;
+    }
+} else {
+    @inline
+    fun try_specialized[T: Copy + Ord](_items: &!Slice[T], _start: usize, _hi: usize) -> bool {
+        return false;
+    }
+}
+
+@inline
+pub fun sort_range[T: Copy + Ord](items: &!Slice[T], start: usize, end: usize) {
+    hi := end;
+    if items.len < hi {
+        hi = items.len;
+    }
+    if hi <= start || hi - start <= 1 || try_presorted[T](items, start, hi) {
+        return;
+    }
+    if try_specialized[T](items, start, hi) {
+        return;
+    }
+    pdq.pdqsort[T](items, start, hi, pdq.floor_log2(hi - start), false);
+}

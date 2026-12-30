@@ -1,0 +1,1297 @@
+// lint-allow: max-file-lines
+// Unordered flat SwissTable-style open-addressed hash map with 8-slot SWAR
+// control-byte probing (docs/LANGUAGE.md). Uses static `Hash` + `Eq`
+// specialization with zero function-pointer fields or indirect calls.
+enable @internals
+
+import _cmp "std/cmp"
+import _drop "std/drop"
+import _hash "std/hash"
+import bufs "std/buf"
+import mapindex "std/map_index"
+import meta "std/meta"
+import num "std/num"
+import vec "std/vec"
+
+// `Map` as a member of `std`.
+pub alias std.Map = Map
+
+// `MapEntry` as a member of `std`.
+pub alias std.MapEntry = MapEntry
+
+// A key and a value on their way into a map.
+pub type MapPair[K, V] struct {
+    key: K;
+    value: V;
+}
+
+// What `insert_pending` took out of the map or didn't need.
+pub type MapReplaced[K, V] struct {
+    incoming_key: K;
+    previous_value: V;
+}
+
+// A key and its value in a map.
+pub type MapEntry[K, V] struct {
+    key: K;
+    value: V;
+}
+
+// An unordered hash map. Create it with `new` or `with_cap`.
+pub type Map[K: Copy + Hash + Eq, V]<s> struct {
+    // Flat slot storage (`len == slots.len * 8`, `cap >= len`). Only slots whose
+    // control byte has bit 7 == 0 (or `0xff` during rehash) are initialized.
+    entries: VecBuffer[MapEntry[K, V]]<s>;
+    // Packed 8-byte SWAR control groups (`0x00..0x7f` h2, `0x80` empty, `0xfe` deleted).
+    slots: VecBuffer[usize]<s>;
+    live: usize;
+    growth_left: usize;
+}
+
+// Whether `insert_owned` worked, and the entry if it didn't.
+pub type MapInsertResult[K, V] struct {
+    // Present on a duplicate or allocation failure. The caller retains ownership.
+    rejected: ?MapEntry[K, V];
+    out_of_memory: bool;
+}
+
+type ProbeHit struct {
+    found: bool;
+    index: usize;
+}
+
+type Probe struct {
+    found: bool;
+    index: usize;
+    reused_deleted: bool;
+}
+
+type MapDropState[K, V] struct {
+    entries: &!VecBuffer[MapEntry[K, V]];
+    slots: &Slice[usize];
+    remaining: usize;
+}
+
+// Borrows the entry in an optional, if there is one.
+@internal
+pub fun entry_ref[K, V]<owner>(slot: &<owner>?MapEntry[K, V]) -> ?&<owner>MapEntry[K, V] {
+    return @opt_borrow(slot);
+}
+
+// Creates an empty map in the caller's scope or the scope selected at the call. It allocates
+// on the first insert.
+//
+// ```tinfold
+// ages := map.new[&Slice[u8], usize]();
+// _old := map.insert(&!ages, b"Ada", 36)?;
+// age := map.get(&ages, b"Ada") or 0;
+// ```
+@inline
+pub fun new[K: Copy + Hash + Eq, V]() -> Map[K, V]<out> {
+    slots := vec.new[usize]()<out>;
+    entries := vec.new[MapEntry[K, V]]()<out>;
+    return Map[K, V] {
+        entries,
+        slots,
+        live = 0,
+        growth_left = 0,
+    };
+}
+
+// Creates an empty map that holds `cap` entries without growing.
+//
+// - **Errors:** `AllocErr` if allocation fails.
+@internal
+pub fun with_cap[K: Copy + Hash + Eq, V](cap: usize) -> Map[K, V]<out> ! AllocErr {
+    groups := mapindex.groups_for(cap)?;
+    num_slots := groups << 3;
+    slots := vec.with_cap[usize](groups)<out>?;
+    entries := @buf_alloc_slots[MapEntry[K, V]](num_slots)<out> or (err) {
+        Drop.drop(slots);
+        return err;
+    };
+    mapindex.fill_empty(&!slots, groups);
+    return Map[K, V] {
+        entries,
+        slots,
+        live = 0,
+        growth_left = mapindex.max_load(groups),
+    };
+}
+
+comptime if @has_feature("static_maps") {
+    // Compile-time counterpart of a literal for generated tables. Only the
+    // shared reference to the published data can leave the evaluator.
+    @internal
+    pub fun from_static_entries[K: Copy + Hash + Eq, V: Copy](items: &Slice[MapEntry[K, V]]) -> &<static>Map[K, V] {
+        if items.len == 0 {
+            empty := new[K, V]();
+            return @meta_publish_map[Map[K, V]](&empty);
+        }
+        with arena scratch {
+            m := with_cap[K, V](items.len)!;
+            for i in 0..items.len {
+                pair := items[i];
+                if insert[K, V](&!m, pair.key, pair.value)! is Some {
+                    meta.error("duplicate key in comptime map");
+                }
+            }
+            // A shared projection can expose the entire entries buffer. Even an
+            // unused slot must be valid for enums and non-null references.
+            for i in 0..m.entries.len {
+                if !mapindex.is_occupied(mapindex.get_lane(m.slots[i >> 3], i & 7)) {
+                    m.entries[i] = items[0];
+                }
+            }
+            return @meta_publish_map[Map[K, V]](&m);
+        }
+    }
+}
+
+// A literal reserves all entries before the first insert, so this cannot grow.
+fun literal_add[K: Copy + Hash + Eq, V: DropSafe]<s>(m: &!Map[K, V]<s>, key: K, value: V) {
+    _old := insert[K, V](m, key, value)!;
+}
+
+@internal
+fun free_entries[K, V](entries: VecBuffer[MapEntry[K, V]]) {
+    @buf_release_backing(entries);
+}
+
+@internal
+fun drop_remaining_with[K, V](state: &!MapDropState[K, V], consume: &fun(MapEntry[K, V])) {
+    data := state.entries;
+    slots := state.slots;
+    for state.remaining > 0 {
+        index := state.remaining - 1;
+        state.remaining = index;
+        ctrl := mapindex.get_lane(slots[index >> 3], index & 7);
+        if mapindex.is_initialized(ctrl) {
+            consume(@slot_take(&!data[index]));
+        }
+    }
+}
+
+// Frees the map and passes each entry to `consume`, in no particular order.
+pub fun drop_with[K: Copy + Hash + Eq, V](m: Map[K, V], consume: &fun(MapEntry[K, V])) {
+    let Map{entries, slots, live: _, growth_left: _} = m;
+    defer free_entries(entries);
+    state := MapDropState[K, V] {
+        entries = &!entries,
+        slots = &slots,
+        remaining = slots.len << 3,
+    };
+    defer drop_remaining_with(&!state, consume);
+    drop_remaining_with[K, V](&!state, consume);
+}
+
+@internal
+fun drop_remaining[K, V](state: &!MapDropState[K, V]) {
+    data := state.entries;
+    slots := state.slots;
+    for state.remaining > 0 {
+        index := state.remaining - 1;
+        state.remaining = index;
+        ctrl := mapindex.get_lane(slots[index >> 3], index & 7);
+        if mapindex.is_initialized(ctrl) {
+            entry := @slot_take(&!data[index]);
+            let MapEntry{key: _key, value: _value} = entry;
+        }
+    }
+}
+
+fun drop_entries[K, V](entries: VecBuffer[MapEntry[K, V]], slots: &Slice[usize]) {
+    defer free_entries(entries);
+    state := MapDropState[K, V] {
+        entries = &!entries,
+        slots,
+        remaining = slots.len << 3,
+    };
+    defer drop_remaining(&!state);
+    drop_remaining[K, V](&!state);
+}
+
+impl[K: Copy + Hash + Eq, V: DropSafe] Drop for Map[K, V] {
+    fun drop(self: Self) {
+        let Map{entries, slots, live: _, growth_left: _} = self;
+        if V.is_linear {
+            drop_entries(entries, &slots);
+            return;
+        }
+        free_entries(entries);
+    }
+}
+
+// How many entries the map has.
+@inline
+pub fun len[K: Copy + Hash + Eq, V](m: &Map[K, V]) -> usize {
+    return m.live;
+}
+
+// Whether the map has no entries.
+@inline
+pub fun is_empty[K: Copy + Hash + Eq, V](m: &Map[K, V]) -> bool {
+    return m.live == 0;
+}
+
+// Removes all entries in O(groups), retaining allocated capacity. V must be copyable.
+pub fun clear[K: Copy + Hash + Eq, V: Copy](m: &!Map[K, V]) {
+    groups := (&m.slots).len;
+    if groups > 0 {
+        mapindex.fill_empty(&!m.slots, groups);
+        m.growth_left = mapindex.max_load(groups);
+    }
+    m.live = 0;
+}
+
+@internal
+@inline
+fun probe_find[K: Copy + Hash + Eq, V](m: &Map[K, V], key: K, h: usize) -> ProbeHit {
+    slots := &m.slots;
+    data := &m.entries;
+    slots_len := slots.len;
+    if slots_len == 0 || (data.len >> 3) < slots_len {
+        return ProbeHit {
+            found = false,
+            index = 0,
+        };
+    }
+    mask := slots_len - 1;
+    tag := mapindex.h2(h);
+    splat := mapindex.splat_tag(tag);
+    g := mask & h;
+    step: usize = 0;
+    for true {
+        g_idx := mask & g;
+        word := slots[g_idx];
+        matches := mapindex.match_h2_simd(word, splat);
+        if matches != 0 {
+            group := data[g_idx << 3..][..8];
+            for matches != 0 {
+                lane := mapindex.lowest_lane(matches) & 7;
+                entry := &group[lane];
+                if K.eq(entry.key, key) {
+                    return ProbeHit {
+                        found = true,
+                        index = (g_idx << 3) | lane,
+                    };
+                }
+                matches = matches & (matches - 1);
+            }
+        }
+        if mapindex.match_empty(word) != 0 {
+            return ProbeHit {
+                found = false,
+                index = 0,
+            };
+        }
+        step = step + 1;
+        g = mapindex.next_group(g, step, mask);
+    }
+    return ProbeHit {
+        found = false,
+        index = 0,
+    };
+}
+
+@internal
+@inline
+fun probe_insert[K: Copy + Hash + Eq, V](m: &Map[K, V], key: K, h: usize) -> Probe {
+    slots := &m.slots;
+    data := &m.entries;
+    slots_len := slots.len;
+    if slots_len == 0 || (data.len >> 3) < slots_len {
+        return Probe {
+            found = false,
+            index = 0,
+            reused_deleted = false,
+        };
+    }
+    mask := slots_len - 1;
+    tag := mapindex.h2(h);
+    splat := mapindex.splat_tag(tag);
+    g := mask & h;
+    step: usize = 0;
+    has_deleted := false;
+    deleted_idx: usize = 0;
+    for true {
+        g_idx := mask & g;
+        word := slots[g_idx];
+        matches := mapindex.match_h2_simd(word, splat);
+        if matches != 0 {
+            group := data[g_idx << 3..][..8];
+            for matches != 0 {
+                lane := mapindex.lowest_lane(matches) & 7;
+                entry := &group[lane];
+                if K.eq(entry.key, key) {
+                    return Probe {
+                        found = true,
+                        index = (g_idx << 3) | lane,
+                        reused_deleted = false,
+                    };
+                }
+                matches = matches & (matches - 1);
+            }
+        }
+        empty := mapindex.match_empty(word);
+        if empty != 0 {
+            if has_deleted {
+                return Probe {
+                    found = false,
+                    index = deleted_idx,
+                    reused_deleted = true,
+                };
+            }
+            return Probe {
+                found = false,
+                index = (g_idx << 3) | (mapindex.lowest_lane(empty) & 7),
+                reused_deleted = false,
+            };
+        }
+        if !has_deleted {
+            avail := mapindex.match_empty_or_deleted(word);
+            if avail != 0 {
+                has_deleted = true;
+                deleted_idx = (g_idx << 3) | (mapindex.lowest_lane(avail) & 7);
+            }
+        }
+        step = step + 1;
+        g = mapindex.next_group(g, step, mask);
+    }
+    return Probe {
+        found = false,
+        index = 0,
+        reused_deleted = false,
+    };
+}
+
+@internal
+@inline
+fun probe_by_hit[K: Copy + Hash + Eq, V, Q](m: &Map[K, V], h: usize, query: Q, eq: &fun(&K, Q) -> bool) -> ProbeHit {
+    slots := &m.slots;
+    if slots.len == 0 {
+        return ProbeHit {
+            found = false,
+            index = 0,
+        };
+    }
+    data := &m.entries;
+    mask := slots.len - 1;
+    tag := mapindex.h2(h);
+    splat := mapindex.splat_tag(tag);
+    g := h & mask;
+    step: usize = 0;
+    for true {
+        word := slots[g];
+        matches := mapindex.match_h2_simd(word, splat);
+        for matches != 0 {
+            lane := mapindex.lowest_lane(matches);
+            idx := (g << 3) | lane;
+            entry := &data[idx];
+            if eq(&entry.key, query) {
+                return ProbeHit {
+                    found = true,
+                    index = idx,
+                };
+            }
+            matches = matches & (matches - 1);
+        }
+        if mapindex.match_empty(word) != 0 {
+            return ProbeHit {
+                found = false,
+                index = 0,
+            };
+        }
+        step = step + 1;
+        g = mapindex.next_group(g, step, mask);
+    }
+    return ProbeHit {
+        found = false,
+        index = 0,
+    };
+}
+
+@internal
+@inline
+fun value_ref_at[K: Copy + Hash + Eq, V]<owner>(m: &<owner>Map[K, V], idx: usize) -> &<owner>V {
+    data := &m.entries;
+    entry := &data[idx];
+    return &entry.value;
+}
+
+@internal
+@inline
+fun value_mut_at[K: Copy + Hash + Eq, V](m: &!Map[K, V], idx: usize) -> &!V {
+    data := &!m.entries;
+    entry := &!data[idx];
+    return &!entry.value;
+}
+
+// Borrows the value for `key`.
+@inline
+pub fun get_ref[K: Copy + Hash + Eq, V]<owner>(m: &<owner>Map[K, V], key: K) -> ?&<owner>V {
+    if m.live == 0 {
+        return none;
+    }
+    entry := find_entry(m, key)?;
+    return &entry.value;
+}
+
+// Borrow through two maps without inserting a missing key or copying the inner map.
+@inline
+pub fun get_in_ref[K: Copy + Hash + Eq, J: Copy + Hash + Eq, V]<o>(
+    outer: &<o>Map[K, Map[J, V]],
+    first: K,
+    second: J
+) -> ?&<o>V {
+    inner := get_ref(outer, first)?;
+    return get_ref(inner, second);
+}
+
+// Borrows the value for a key that is given in another form. `h` must be the hash that the key
+// would have, and `eq` compares a key with `q`.
+@inline
+pub fun get_ref_by[K: Copy + Hash + Eq, V, Q]<o>(m: &<o>Map[K, V], h: usize, q: Q, eq: &fun(&K, Q) -> bool) -> ?&<o>V {
+    if m.live == 0 {
+        return none;
+    }
+    hit := probe_by_hit[K, V, Q](m, h, q, eq);
+    if !hit.found {
+        return none;
+    }
+    return value_ref_at[K, V](m, hit.index);
+}
+
+// Borrows the value for `key`, to change it.
+@inline
+pub fun get_mut[K: Copy + Hash + Eq, V]<s>(m: &!Map[K, V]<s>, key: K) -> ?&!V {
+    if m.live == 0 {
+        return none;
+    }
+    hit := probe_find[K, V](m, key, K.hash(key));
+    if !hit.found {
+        return none;
+    }
+    return value_mut_at[K, V](m, hit.index);
+}
+
+// Like `get_ref_by`, to change the value.
+@inline
+pub fun get_mut_by[K: Copy + Hash + Eq, V, Q]<s>(
+    m: &!Map[K, V]<s>, h: usize, query: Q, eq: &fun(&K, Q) -> bool,
+) -> ?&!V {
+    if m.live == 0 {
+        return none;
+    }
+    hit := probe_by_hit[K, V, Q](m, h, query, eq);
+    if !hit.found {
+        return none;
+    }
+    return value_mut_at[K, V](m, hit.index);
+}
+
+@internal
+fun get_probe_slow[K: Copy + Hash + Eq, V]<o>(m: &<o>Map[K, V], key: K, g0: usize, tag: usize) -> ?&<o>MapEntry[K, V] {
+    slots := &m.slots;
+    data := &m.entries;
+    slots_len := slots.len;
+    if slots_len == 0 {
+        return none;
+    }
+    data_groups := data.len >> 3;
+    if data_groups < slots_len {
+        return none;
+    }
+    mask := slots_len - 1;
+    g := mapindex.next_group(g0, 1, mask);
+    step: usize = 1;
+    splat := mapindex.splat_tag(tag);
+    for true {
+        g_idx := mask & g;
+        word := slots[g_idx];
+        matches := mapindex.match_h2_simd(word, splat);
+        if matches != 0 {
+            group := data[g_idx << 3..][..8];
+            for matches != 0 {
+                lane := mapindex.lowest_lane(matches) & 7;
+                entry := &group[lane];
+                if K.eq(entry.key, key) {
+                    return entry;
+                }
+                matches = matches & (matches - 1);
+            }
+        }
+        if mapindex.match_empty(word) != 0 {
+            return none;
+        }
+        step = step + 1;
+        g = mapindex.next_group(g, step, mask);
+    }
+    return none;
+}
+
+// Borrow from the matching group directly so a hit needs no second index lookup.
+@internal
+@inline
+fun find_entry[K: Copy + Hash + Eq, V]<owner>(m: &<owner>Map[K, V], key: K) -> ?&<owner>MapEntry[K, V] {
+    slots := &m.slots;
+    data := &m.entries;
+    slots_len := slots.len;
+    if slots_len == 0 {
+        return none;
+    }
+    data_groups := data.len >> 3;
+    if data_groups < slots_len {
+        return none;
+    }
+    h := K.hash(key);
+    mask := slots_len - 1;
+    tag := mapindex.h2(h);
+    splat := mapindex.splat_tag(tag);
+    g := mask & h;
+    word := slots[g];
+    matches := mapindex.match_h2_simd(word, splat);
+    if matches != 0 {
+        group := data[g << 3..][..8];
+        for matches != 0 {
+            lane := mapindex.lowest_lane(matches) & 7;
+            entry := &group[lane];
+            if K.eq(entry.key, key) {
+                return entry;
+            }
+            matches = matches & (matches - 1);
+        }
+    }
+    if mapindex.match_empty(word) != 0 {
+        return none;
+    }
+    return get_probe_slow[K, V](m, key, g, tag);
+}
+
+// A copy of the value for `key`.
+@internal
+@inline
+pub fun get[K: Copy + Hash + Eq, V: Copy](m: &Map[K, V], key: K) -> ?V {
+    entry := find_entry(m, key)?;
+    return entry.value;
+}
+
+// Whether the map has `key`.
+@inline
+pub fun contains[K: Copy + Hash + Eq, V](m: &Map[K, V], key: K) -> bool {
+    if m.live == 0 {
+        return false;
+    }
+    return find_entry[K, V](m, key) is Some;
+}
+
+@internal
+@inline
+fun place_at[K: Copy + Hash + Eq, V](m: &!Map[K, V], idx: usize, h: usize, entry: MapEntry[K, V], reused: bool) {
+    slots := &!m.slots;
+    data := &!m.entries;
+    g := idx >> 3;
+    lane := idx & 7;
+    @slot_init(&!data[idx], entry);
+    slots[g] = mapindex.set_lane(slots[g], lane, mapindex.h2(h));
+    m.live = m.live + 1;
+    if !reused {
+        m.growth_left = m.growth_left - 1;
+    }
+}
+
+type SlowReloc struct {
+    idx: usize;
+    h: usize;
+    tag: usize;
+}
+
+@cold
+@internal
+fun relocate_chain[K: Copy + Hash + Eq, V](m: &!Map[K, V], start_idx: usize, start_h: usize, start_tag: usize) {
+    slots := &!m.slots;
+    data := &!m.entries;
+    h := start_h;
+    tag := start_tag;
+    dst := mapindex.find_insert_slot(slots, h);
+    if dst == start_idx {
+        slots[start_idx >> 3] = slots[start_idx >> 3] ^ ((tag ^ 0xff) << ((start_idx & 7) << 3));
+        return;
+    }
+    cur := @slot_take(&!data[start_idx]);
+    slots[start_idx >> 3] = slots[start_idx >> 3] ^ (0x7f << ((start_idx & 7) << 3));
+    g := dst >> 3;
+    lane := dst & 7;
+    prev_ctrl := mapindex.get_lane(slots[g], lane);
+    slots[g] = mapindex.set_lane(slots[g], lane, tag);
+    for prev_ctrl == 0xff {
+        cur = @mem_replace(&!data[dst], cur);
+        h = K.hash(cur.key);
+        tag = mapindex.h2(h);
+        dst = mapindex.find_insert_slot(slots, h);
+        g = dst >> 3;
+        lane = dst & 7;
+        prev_ctrl = mapindex.get_lane(slots[g], lane);
+        slots[g] = mapindex.set_lane(slots[g], lane, tag);
+    }
+    @slot_init(&!data[dst], cur);
+}
+
+@cold
+@internal
+fun rehash[K: Copy + Hash + Eq, V](m: &!Map[K, V], new_groups: usize) {
+    slots := &!m.slots;
+    data := &!m.entries;
+    old_groups := slots.len;
+    mapindex.prepare_relocate(slots, new_groups);
+    if (data.len >> 3) < new_groups {
+        return;
+    }
+    mask := new_groups - 1;
+    for g in 0..old_groups {
+        word := slots[g];
+        reloc := mapindex.match_relocate(word);
+        dirty := false;
+        for reloc != 0 {
+            lane := mapindex.lowest_lane(reloc);
+            idx := (g << 3) | lane;
+            entry := &data[idx];
+            h := K.hash(entry.key);
+            tag := mapindex.h2(h);
+            home := h & mask;
+            if home == g {
+                word = mapindex.set_lane(word, lane, tag);
+                dirty = true;
+                reloc = reloc & (reloc - 1);
+            } else {
+                dst_word := slots[home];
+                avail := mapindex.match_empty(dst_word);
+                if avail != 0 {
+                    dst_lane := mapindex.lowest_lane(avail);
+                    dst := (home << 3) | dst_lane;
+                    cur := @slot_take(&!data[idx]);
+                    word = mapindex.set_lane(word, lane, 0x80);
+                    slots[g] = word;
+                    dirty = false;
+                    slots[home] = mapindex.set_empty_lane(dst_word, dst_lane, tag);
+                    @slot_init(&!data[dst], cur);
+                    reloc = reloc & (reloc - 1);
+                    continue;
+                }
+                if dirty {
+                    slots[g] = word;
+                    dirty = false;
+                }
+                relocate_chain[K, V](m, idx, h, tag);
+                word = slots[g];
+                reloc = mapindex.match_relocate(word);
+            }
+        }
+        if dirty {
+            slots[g] = word;
+        }
+    }
+    m.growth_left = mapindex.max_load(new_groups) - m.live;
+}
+
+@internal
+fun grow_entries[K, V](entries: &!VecBuffer[MapEntry[K, V]], cap: usize) -> void ! AllocErr {
+    return @buf_raw_grow(entries, cap);
+}
+
+comptime if @has_feature("nested_field_assignment") {
+    @internal
+    @inline
+    fun rehash_double_copy_pass[K: Copy + Hash + Eq, V: Copy](
+        slots_view: &!Slice[usize],
+        all: &!Slice[MapEntry[K, V]],
+        start_g: usize,
+        old_groups: usize,
+        old_mask: usize,
+        old_shift: usize,
+        mask: usize,
+    ) -> ?SlowReloc {
+        empty_mask: usize = 0x8080808080808080;
+        for g in start_g..old_groups {
+            word := slots_view[g];
+            reloc := mapindex.match_relocate(word);
+            if reloc == 0 {
+                continue;
+            }
+            g_hi := g + old_groups;
+            hi_word := slots_view[g_hi];
+            hi_avail := hi_word & empty_mask;
+            g_base := g << 3;
+            hi_base := g_hi << 3;
+            for reloc != 0 {
+                lane := mapindex.lowest_lane(reloc) & 7;
+                idx := g_base | lane;
+                entry := &all[idx];
+                h := K.hash(entry.key);
+                tag := mapindex.h2(h);
+                if (h & old_mask) == g && hi_avail != 0 {
+                    // Branchless stay (g) vs split (g + old_groups): avoids the 50/50 branch miss.
+                    // Safe to speculatively write the Copy entry into an empty (0x80) lane of g_hi.
+                    is_hi := (h & old_groups) >> old_shift;
+                    hi_mask := num.wrapping_sub[usize](0, is_hi);
+                    g_ctrl := tag ^ (hi_mask & (tag ^ 0x80));
+                    word = word ^ ((g_ctrl ^ 0xff) << (lane << 3));
+                    hi_lane := mapindex.lowest_lane(hi_avail) & 7;
+                    @slot_init(&!all[hi_base | hi_lane], all[idx]);
+                    hi_word = hi_word ^ (hi_mask & ((tag ^ 0x80) << (hi_lane << 3)));
+                    hi_avail = hi_avail & num.wrapping_sub[usize](hi_avail, is_hi);
+                    reloc = reloc & (reloc - 1);
+                } else {
+                    home := h & mask;
+                    if home == g {
+                        word = word ^ ((tag ^ 0xff) << (lane << 3));
+                        reloc = reloc & (reloc - 1);
+                        continue;
+                    }
+                    slots_view[g] = word;
+                    slots_view[g_hi] = hi_word;
+                    dst_word := slots_view[home];
+                    avail: usize = 0;
+                    if home >= old_groups {
+                        avail = dst_word & empty_mask;
+                    } else {
+                        avail = mapindex.match_empty(dst_word);
+                    }
+                    if avail != 0 {
+                        dst_lane := mapindex.lowest_lane(avail) & 7;
+                        dst := (home << 3) | dst_lane;
+                        word = word ^ (0x7f << (lane << 3));
+                        slots_view[g] = word;
+                        slots_view[home] = mapindex.set_empty_lane(dst_word, dst_lane, tag);
+                        @slot_init(&!all[dst], @slot_take(&!all[idx]));
+                        reloc = reloc & (reloc - 1);
+                        continue;
+                    }
+                    return SlowReloc {
+                        idx,
+                        h,
+                        tag,
+                    };
+                }
+            }
+            slots_view[g] = word;
+            slots_view[g_hi] = hi_word;
+        }
+        return none;
+    }
+    @cold
+    @internal
+    fun rehash_double_copy[K: Copy + Hash + Eq, V: Copy](m: &!Map[K, V], new_groups: usize) {
+        slots := &!m.slots;
+        data := &!m.entries;
+        old_groups := slots.len;
+        mapindex.prepare_relocate(slots, new_groups);
+        if (data.len >> 3) < new_groups {
+            return;
+        }
+        old_mask := old_groups - 1;
+        old_shift := num.ctz(old_groups);
+        mask := new_groups - 1;
+        g: usize = 0;
+        for true {
+            slow := rehash_double_copy_pass[K, V](
+                &!m.slots[0..new_groups],
+                &!m.entries[..],
+                g,
+                old_groups,
+                old_mask,
+                old_shift,
+                mask,
+            ) or {
+                break;
+            };
+            relocate_chain[K, V](m, slow.idx, slow.h, slow.tag);
+            g = slow.idx >> 3;
+        }
+        m.growth_left = mapindex.max_load(new_groups) - m.live;
+    }
+}
+
+@cold
+@internal
+fun prepare_grow[K: Copy + Hash + Eq, V](m: &!Map[K, V]) -> void ! AllocErr {
+    slots_ref := &m.slots;
+    old_groups := slots_ref.len;
+    if old_groups == 0 {
+        slots := &!m.slots;
+        entries := &!m.entries;
+        bufs.grow(slots, 1)?;
+        grow_entries[K, V](entries, 8)?;
+        @buf_truncate_slots(entries, 8);
+        mapindex.fill_empty(slots, 1);
+        m.growth_left = mapindex.max_load(1);
+        return;
+    }
+    if m.live * 2 < mapindex.max_load(old_groups) {
+        rehash[K, V](m, old_groups);
+        return;
+    }
+    new_groups := num.checked_mul[usize](old_groups, 2) or {
+        return AllocErr.OutOfMemory;
+    };
+    new_slots := num.checked_mul[usize](new_groups, 8) or {
+        return AllocErr.OutOfMemory;
+    };
+    slots := &!m.slots;
+    entries := &!m.entries;
+    bufs.grow(slots, new_groups)?;
+    grow_entries[K, V](entries, new_slots)?;
+    @buf_truncate_slots(entries, new_slots);
+    comptime if @has_feature("nested_field_assignment") {
+        // Limit speculative high-group writes to one cache line; larger Copy entries use `rehash`.
+        comptime if meta.implements[V, Copy]() && meta.size_of[MapEntry[K, V]]() <= 64 {
+            rehash_double_copy[K, V](m, new_groups);
+            return;
+        }
+    }
+    rehash[K, V](m, new_groups);
+}
+
+@cold
+@internal
+fun grow_and_insert[K: Copy + Hash + Eq, V](m: &!Map[K, V], key: K, value: V, h: usize) -> ?V ! AllocErr {
+    @require_drop(value);
+    prepare_grow[K, V](m)?;
+    idx := mapindex.find_insert_slot(&!m.slots, h);
+    place_at[K, V](
+        m,
+        idx,
+        h,
+        MapEntry[K, V] {
+            key,
+            value,
+        },
+        false
+    );
+    return none;
+}
+
+@internal
+fun insert_probe_slow[K: Copy + Hash + Eq, V](
+    m: &!Map[K, V],
+    key: K,
+    value: V,
+    h: usize,
+    first_word: usize,
+    first_g: usize,
+) -> ?V ! AllocErr {
+    @require_drop(value);
+    slots := &!m.slots;
+    data := &!m.entries;
+    slots_len := slots.len;
+    if slots_len == 0 {
+        return grow_and_insert[K, V](m, key, value, h);
+    }
+    all := &!data[..];
+    if (all.len >> 3) < slots_len {
+        return grow_and_insert[K, V](m, key, value, h);
+    }
+    m_mask := slots_len - 1;
+    has_deleted := false;
+    deleted_idx: usize = 0;
+    first_avail := mapindex.match_empty_or_deleted(first_word);
+    if first_avail != 0 {
+        has_deleted = true;
+        deleted_idx = (first_g << 3) | mapindex.lowest_lane(first_avail);
+    }
+    splat := mapindex.splat_tag(mapindex.h2(h));
+    g := mapindex.next_group(first_g, 1, m_mask);
+    step: usize = 1;
+    for true {
+        g_idx := m_mask & g;
+        word := slots[g_idx];
+        matches := mapindex.match_h2_simd(word, splat);
+        if matches != 0 {
+            tail := &!all[g_idx << 3..];
+            group := &!tail[..8];
+            for matches != 0 {
+                lane := mapindex.lowest_lane(matches) & 7;
+                entry := &!group[lane];
+                if K.eq(entry.key, key) {
+                    return @mem_replace(&!entry.value, value);
+                }
+                matches = matches & (matches - 1);
+            }
+        }
+        empty := mapindex.match_empty(word);
+        if empty != 0 {
+            if !has_deleted && m.growth_left == 0 {
+                return grow_and_insert[K, V](m, key, value, h);
+            }
+            dst := deleted_idx;
+            if !has_deleted {
+                dst = (g_idx << 3) | mapindex.lowest_lane(empty);
+            }
+            place_at[K, V](
+                m,
+                dst,
+                h,
+                MapEntry[K, V] {
+                    key,
+                    value,
+                },
+                has_deleted
+            );
+            return none;
+        }
+        if !has_deleted {
+            avail := mapindex.match_empty_or_deleted(word);
+            if avail != 0 {
+                has_deleted = true;
+                deleted_idx = (g_idx << 3) | mapindex.lowest_lane(avail);
+            }
+        }
+        step = step + 1;
+        g = mapindex.next_group(g, step, m_mask);
+    }
+    return none;
+}
+
+// Inserts or replaces a value, returning its previous value.
+@internal
+@inline
+pub fun insert[K: Copy + Hash + Eq, V]<s>(m: &!Map[K, V]<s>, key: K, value: V) -> ?V ! AllocErr {
+    @require_drop(value);
+    h := K.hash(key);
+    slots := &!m.slots;
+    data := &!m.entries;
+    slots_len := slots.len;
+    if slots_len == 0 {
+        return grow_and_insert[K, V](m, key, value, h);
+    }
+    all := &!data[..];
+    data_groups := all.len >> 3;
+    if data_groups < slots_len {
+        return grow_and_insert[K, V](m, key, value, h);
+    }
+    mask := slots_len - 1;
+    tag := mapindex.h2(h);
+    splat := mapindex.splat_tag(tag);
+    g := mask & h;
+    word := slots[g];
+    matches := mapindex.match_h2_simd(word, splat);
+    if matches != 0 {
+        tail := &!all[g << 3..];
+        group := &!tail[..8];
+        for matches != 0 {
+            lane := mapindex.lowest_lane(matches) & 7;
+            entry := &!group[lane];
+            if K.eq(entry.key, key) {
+                return @mem_replace(&!entry.value, value);
+            }
+            matches = matches & (matches - 1);
+        }
+    }
+    empty := mapindex.match_empty(word);
+    if empty != 0 {
+        gl := m.growth_left;
+        if gl > 0 {
+            lane := mapindex.lowest_lane(empty) & 7;
+            tail := &!all[g << 3..];
+            group := &!tail[..8];
+            slots[g] = mapindex.set_empty_lane(word, lane, tag);
+            @slot_init(
+                &!group[lane],
+                MapEntry[K, V] {
+                    key,
+                    value,
+                }
+            );
+            m.live = m.live + 1;
+            m.growth_left = gl - 1;
+            return none;
+        }
+        return grow_and_insert[K, V](m, key, value, h);
+    }
+    return insert_probe_slow[K, V](m, key, value, h, word, g);
+}
+
+@internal
+fun put_pending[K: Copy + Hash + Eq, V](m: &!Map[K, V], p: &!?MapPair[K, V], hit: Probe, h: usize) -> bool ! AllocErr {
+    idx := hit.index;
+    reused := hit.reused_deleted;
+    if !reused && m.growth_left == 0 {
+        prepare_grow[K, V](m)?;
+        idx = mapindex.find_insert_slot(&!m.slots, h);
+    }
+    if ready := @mem_replace(p, none) {
+        let MapPair{key: incoming, value} = ready;
+        place_at[K, V](
+            m,
+            idx,
+            h,
+            MapEntry[K, V] {
+                key = incoming,
+                value,
+            },
+            reused
+        );
+        return true;
+    }
+    return false;
+}
+
+// Inserts the pair in `p` or replaces the value of its key. If allocation fails, the pair
+// stays in `p`. Returns the replaced value with the unused key.
+//
+// - **Errors:** `AllocErr` if the map can't grow.
+@internal
+pub fun insert_pending[K: Copy + Hash + Eq, V]<s>(
+    m: &!Map[K, V]<s>, p: &!?MapPair[K, V],
+) -> ?MapReplaced[K, V] ! AllocErr {
+    input := @opt_borrow(p) or {
+        return none;
+    };
+    key := input.key;
+    h := K.hash(key);
+    hit := probe_insert[K, V](m, key, h);
+    if hit.found {
+        dst := value_mut_at[K, V](m, hit.index);
+        if ready := @mem_replace(p, none) {
+            let MapPair{key: incoming, value} = ready;
+            old := @mem_replace(dst, value);
+            return MapReplaced[K, V] {
+                incoming_key = incoming,
+                previous_value = old,
+            };
+        }
+        return none;
+    }
+    _committed := put_pending[K, V](m, p, hit, h)?;
+    return none;
+}
+
+// Leaves the pending pair with the caller on a duplicate or allocation failure.
+@internal
+pub fun insert_owned_pending[K: Copy + Hash + Eq, V]<s>(
+    m: &!Map[K, V]<s>, pending: &!?MapPair[K, V],
+) -> bool ! AllocErr {
+    pair := @opt_borrow(pending) or {
+        return false;
+    };
+    key := pair.key;
+    h := K.hash(key);
+    hit := probe_insert[K, V](m, key, h);
+    if hit.found {
+        return false;
+    }
+    return put_pending[K, V](m, pending, hit, h);
+}
+
+// Inserts only a new key. Returns whether it did. Otherwise `value` is dropped.
+//
+// - **Errors:** `AllocErr` if the map can't grow.
+@internal
+@inline
+pub fun insert_if_absent[K: Copy + Hash + Eq, V]<s>(m: &!Map[K, V]<s>, key: K, value: V) -> bool ! AllocErr {
+    @require_drop(value);
+    h := K.hash(key);
+    hit := probe_insert[K, V](m, key, h);
+    if hit.found {
+        return false;
+    }
+    if hit.reused_deleted {
+        place_at[K, V](
+            m,
+            hit.index,
+            h,
+            MapEntry[K, V] {
+                key,
+                value,
+            },
+            true
+        );
+        return true;
+    }
+    if m.growth_left > 0 {
+        place_at[K, V](
+            m,
+            hit.index,
+            h,
+            MapEntry[K, V] {
+                key,
+                value,
+            },
+            false
+        );
+        return true;
+    }
+    prepare_grow[K, V](m)?;
+    idx := mapindex.find_insert_slot(&!m.slots, h);
+    place_at[K, V](
+        m,
+        idx,
+        h,
+        MapEntry[K, V] {
+            key,
+            value,
+        },
+        false
+    );
+    return true;
+}
+
+fun rejected_entry[K, V](key: K, value: V, oom: bool) -> MapInsertResult[K, V] {
+    return MapInsertResult[K, V] {
+        rejected = MapEntry[K, V] {
+            key,
+            value,
+        },
+        out_of_memory = oom,
+    };
+}
+
+// Inserts an owned value, returning it to the caller on duplicate or OOM.
+@internal
+pub fun insert_owned[K: Copy + Hash + Eq, V]<s>(m: &!Map[K, V]<s>, key: K, value: V) -> MapInsertResult[K, V] {
+    @require_drop(value);
+    h := K.hash(key);
+    hit := probe_insert[K, V](m, key, h);
+    if hit.found {
+        return rejected_entry[K, V](key, value, false);
+    }
+    idx := hit.index;
+    reused := hit.reused_deleted;
+    if !reused && m.growth_left == 0 {
+        prepare_grow[K, V](m) or (_err) {
+            return rejected_entry[K, V](key, value, true);
+        };
+        idx = mapindex.find_insert_slot(&!m.slots, h);
+    }
+    place_at[K, V](
+        m,
+        idx,
+        h,
+        MapEntry[K, V] {
+            key,
+            value,
+        },
+        reused
+    );
+    return MapInsertResult[K, V] {
+        rejected = none,
+        out_of_memory = false,
+    };
+}
+
+@internal
+fun take_at[K: Copy + Hash + Eq, V](m: &!Map[K, V], idx: usize) -> MapEntry[K, V] {
+    slots := &!m.slots;
+    data := &!m.entries;
+    g := idx >> 3;
+    lane := idx & 7;
+    word := slots[g];
+    if mapindex.match_empty(word) != 0 {
+        slots[g] = mapindex.set_lane(word, lane, 0x80);
+        m.growth_left = m.growth_left + 1;
+    } else {
+        slots[g] = mapindex.set_lane(word, lane, 0xfe);
+    }
+    m.live = m.live - 1;
+    return @slot_take(&!data[idx]);
+}
+
+// Removes an entry whose key is given in another form, and returns it. See `get_ref_by`.
+pub fun take_by[K: Copy + Hash + Eq, V, Q]<s>(
+    m: &!Map[K, V]<s>, h: usize, query: Q, eq: &fun(&K, Q) -> bool,
+) -> ?MapEntry[
+    K,
+    V
+] {
+    if m.live == 0 {
+        return none;
+    }
+    hit := probe_by_hit[K, V, Q](m, h, query, eq);
+    if !hit.found {
+        return none;
+    }
+    return take_at[K, V](m, hit.index);
+}
+
+// Removes `key` and returns its value.
+pub fun remove[K: Copy + Hash + Eq, V]<s>(m: &!Map[K, V]<s>, key: K) -> ?V {
+    if m.live == 0 {
+        return none;
+    }
+    hit := probe_find[K, V](m, key, K.hash(key));
+    if !hit.found {
+        return none;
+    }
+    entry := take_at[K, V](m, hit.index);
+    return entry.value;
+}
+
+// The end of the positions for `entry_at`. Some positions below it have no entry.
+@inline
+pub fun entry_end[K: Copy + Hash + Eq, V](m: &Map[K, V]) -> usize {
+    slots := &m.slots;
+    return slots.len << 3;
+}
+
+// First occupied slot index at or after `start`, or `none` if none remain.
+@inline
+pub fun next_entry_index[K: Copy + Hash + Eq, V](m: &Map[K, V], start: usize) -> ?usize {
+    return mapindex.next_occupied(&m.slots, start);
+}
+
+// A copy of the entry at position `i`, or `none` if there is none (unordered).
+@internal
+@inline
+pub fun entry_at[K: Copy + Hash + Eq, V: Copy](m: &Map[K, V], i: usize) -> ?MapEntry[K, V] {
+    slots := &m.slots;
+    if i >= (slots.len << 3) {
+        return none;
+    }
+    ctrl := mapindex.get_lane(slots[i >> 3], i & 7);
+    if !mapindex.is_occupied(ctrl) {
+        return none;
+    }
+    data := &m.entries;
+    return data[i];
+}
+
+// Borrows a live entry at slot position `i` (unordered).
+@internal
+@inline
+pub fun entry_ref_at[K: Copy + Hash + Eq, V]<owner>(m: &<owner>Map[K, V], i: usize) -> ?&<owner>MapEntry[K, V] {
+    slots := &m.slots;
+    if i >= (slots.len << 3) {
+        return none;
+    }
+    ctrl := mapindex.get_lane(slots[i >> 3], i & 7);
+    if !mapindex.is_occupied(ctrl) {
+        return none;
+    }
+    data := &m.entries;
+    return &data[i];
+}
+
+// Takes the live entry at slot position `i` (unordered).
+pub fun take_entry_at[K: Copy + Hash + Eq, V]<s>(m: &!Map[K, V]<s>, i: usize) -> ?MapEntry[K, V] {
+    slots := &m.slots;
+    if i >= (slots.len << 3) {
+        return none;
+    }
+    ctrl := mapindex.get_lane(slots[i >> 3], i & 7);
+    if !mapindex.is_occupied(ctrl) {
+        return none;
+    }
+    return take_at[K, V](m, i);
+}
+
+// How many entry slots are allocated.
+pub fun entry_capacity[K: Copy + Hash + Eq, V](m: &Map[K, V]) -> usize {
+    backing: &VecBuffer[MapEntry[K, V]] = &m.entries;
+    return backing.cap;
+}
+
+// How many slots the table has. At most seven of eight are used before it grows.
+pub fun slot_count[K: Copy + Hash + Eq, V](m: &Map[K, V]) -> usize {
+    backing := &m.slots;
+    return backing.len << 3;
+}

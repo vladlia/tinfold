@@ -1,0 +1,255 @@
+import bytes "std/bytes"
+import fmt "std/fmt"
+import http "std/http"
+import io "std/io"
+import proto "std/http/proto"
+import stdnet "std/net"
+import thread "std/thread"
+import vec "std/vec"
+
+fun put_bool(ok: bool) {
+    if ok {
+        io.write_stdout(b"1\n") or (_e) {
+            return;
+        };
+    } else {
+        io.write_stdout(b"0\n") or (_e) {
+            return;
+        };
+    }
+}
+
+type SrvArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun run_server(args: SrvArgs) -> bool {
+    let SrvArgs{srv, router} = args;
+    http.serve(srv, router) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun roundtrip(port: usize, req: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    vec.clear[u8](out);
+    c := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        return false;
+    };
+    defer stdnet.close_stream(c);
+    stdnet.write_all(&c, req) or (_e) {
+        return false;
+    };
+    for true {
+        vec.reserve[u8](out, 1024) or (_e) {
+            return false;
+        };
+        n := stdnet.read(&c, out) or (_e) {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+    }
+    return true;
+}
+
+fun contains(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if hay.len < needle.len {
+        return false;
+    }
+    limit := hay.len - needle.len + 1;
+    for i in 0..limit {
+        if bytes.same[u8](hay[i..(i + needle.len)], needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun test_proto_methods_and_headers() -> bool {
+    valid := [
+        (b"GET", proto.Method.Get),
+        (b"PUT", proto.Method.Put),
+        (b"HEAD", proto.Method.Head),
+        (b"POST", proto.Method.Post),
+        (b"PATCH", proto.Method.Patch),
+        (b"DELETE", proto.Method.Delete),
+        (b"OPTIONS", proto.Method.Options),
+    ];
+    for p in valid {
+        m := proto.parse_method(p.0) or {
+            return false;
+        };
+        if m != p.1 {
+            return false;
+        }
+    }
+    bad := [b"", b"G", b"FOO", b"get", b"BARR", b"PATCHX", b"BREW", b"DELETEE", b"OPTIONSX"];
+    for tok in bad {
+        if proto.parse_method(tok) is Some {
+            return false;
+        }
+    }
+    // Same-length near-miss header names must not trigger special-header flags.
+    flags := proto.no_flags();
+    proto.record_special_header(b"Hosp", b"x", &!flags);
+    proto.record_special_header(b"Connectiox", b"close", &!flags);
+    proto.record_special_header(b"Content-Lengtx", b"99", &!flags);
+    proto.record_special_header(b"Transfer-Encodinx", b"chunked", &!flags);
+    if flags.host_count != 0 || flags.says_close || flags.cl_count != 0 || flags.has_coding {
+        return false;
+    }
+    proto.record_special_header(b"hOsT", b"x", &!flags);
+    proto.record_special_header(b"cOnNeCtIoN", b"keep-alive, close", &!flags);
+    proto.record_special_header(b"cOnTeNt-LeNgTh", b"7", &!flags);
+    return flags.host_count == 1 && flags.says_close && flags.says_keep && flags.content_length == 7;
+}
+
+fun build_hdr_req(n: usize, out: &!VecBuffer[u8]) -> bool {
+    vec.clear[u8](out);
+    vec.extend[u8](out, b"GET /hdrs HTTP/1.1\r\nHost: x\r\nConnection: close\r\n") or (_e) {
+        return false;
+    };
+    for i in 2..n {
+        fmt.format(out, b"X-H-{}: v{}\r\n", [i, i]) or (_e) {
+            return false;
+        };
+    }
+    vec.extend[u8](out, b"\r\n") or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun run_fast_path_checks(port: usize) -> bool {
+    req := vec.with_cap[u8](2048) or (_e) {
+        return false;
+    };
+    resp := vec.with_cap[u8](2048) or (_e) {
+        return false;
+    };
+    ok := true;
+    r1 := roundtrip(port, b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp);
+    if !r1 || !contains(&resp, b"Content-Type: text/plain; charset=utf-8\r\n") || !contains(&resp, b"\r\n\r\nok") {
+        ok = false;
+    }
+    r2 := roundtrip(port, b"GET /json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp);
+    if !r2 || !contains(&resp, b"Content-Type: application/json; charset=utf-8\r\n") || !contains(&resp, b"\r\n\r\n{}") {
+        ok = false;
+    }
+    r3 := roundtrip(port, b"GET /ct HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp);
+    if !r3 || !contains(&resp, b"Content-Type: text/csv\r\n") || contains(&resp, b"text/plain") || !contains(
+        &resp,
+        b"\r\n\r\na,b"
+    ) {
+        ok = false;
+    }
+    // Exercise 7, 8 (fits small buffer), 9 (fallback to 64), 64 (max), and 65 (431).
+    counts := [7, 8, 9, 64];
+    for n in counts {
+        expect := vec.with_cap[u8](16) or (_e) {
+            ok = false;
+            continue;
+        };
+        fmt.format(&!expect, b"\r\n\r\n{}", [n]) or (_e) {
+            ok = false;
+            continue;
+        };
+        built := build_hdr_req(n, &!req);
+        sent := built && roundtrip(port, &req, &!resp);
+        if !sent || !contains(&resp, &expect) {
+            ok = false;
+        }
+    }
+    r8 := build_hdr_req(65, &!req) && roundtrip(port, &req, &!resp);
+    if !r8 || !contains(&resp, b"431 Request Header Fields Too Large") {
+        ok = false;
+    }
+    r9 := roundtrip(port, b"GET /full HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp);
+    if !r9 || !contains(&resp, b"431 Request Header Fields Too Large") {
+        ok = false;
+    }
+    return ok;
+}
+
+fun test_server_fast_paths() -> bool {
+    r := http.router_new();
+    http.get(&!r, b"/healthz") |_req, res| {
+        http.res_text(res, b"ok")?;
+    }
+    or (_e) {
+        return false;
+    };
+    http.get(&!r, b"/json") |_req, res| {
+        http.res_json(res, b"{}")?;
+    }
+    or (_e) {
+        return false;
+    };
+    http.get(&!r, b"/ct") |_req, res| {
+        http.res_header(res, b"Content-Type", b"text/csv")?;
+        http.res_text(res, b"a,b")?;
+    }
+    or (_e) {
+        return false;
+    };
+    http.get(&!r, b"/hdrs") |req, res| {
+        fmt.format(http.res_body(res), b"{}", [req.headers.len]) or (_e) {
+            return http.HttpErr.InternalError;
+        };
+        http.res_text(res, b"")?;
+    }
+    or (_e) {
+        return false;
+    };
+    http.get(&!r, b"/full") |_req, res| {
+        for _i in 0..64 {
+            http.res_header(res, b"X-K", b"v")?;
+        }
+        http.res_text(res, b"x")?;
+    }
+    or (_e) {
+        return false;
+    };
+    http.use_first(&!r) |_req| {
+        return none;
+    }
+    or (_e) {
+        return false;
+    };
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.max_requests = 9;
+    srv := http.bind(cfg) or (_e) {
+        return false;
+    };
+    port := http.local_port(&srv);
+    scope := thread.scope();
+    defer thread.join_all(scope);
+    sh := thread.spawn_in(
+        &!scope,
+        SrvArgs {
+            srv,
+            router = &r,
+        },
+        run_server
+    ) or (_e) {
+        return false;
+    };
+    ok := run_fast_path_checks(port);
+    srv_ok := thread.join_scoped(sh) or (_p) {
+        return false;
+    };
+    return ok && srv_ok;
+}
+
+fun main() {
+    put_bool(test_proto_methods_and_headers());
+    put_bool(test_server_fast_paths());
+}

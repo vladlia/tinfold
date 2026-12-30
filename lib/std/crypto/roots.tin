@@ -1,0 +1,200 @@
+// Trusted authorities, read from a file of PEM certificates such as the system's. Only those
+// that `std/crypto/x509` can read are kept, as DER, with a hash of each subject to find them.
+import _drop "std/drop"
+import base64 "std/base64"
+import bytes "std/bytes"
+import env "std/env"
+import fs "std/fs"
+import hash "std/hash"
+import search "std/str/search"
+import vec "std/vec"
+import x509 "std/crypto/x509"
+
+// Where systems keep their file: macOS, then Debian and Ubuntu.
+const MACOS_FILE: &Slice[u8] = b"/etc/ssl/cert.pem";
+
+const DEBIAN_FILE: &Slice[u8] = b"/etc/ssl/certs/ca-certificates.crt";
+
+const BEGIN: &Slice[u8] = b"-----BEGIN CERTIFICATE-----";
+
+const END: &Slice[u8] = b"-----END CERTIFICATE-----";
+
+// The most base64 characters in one certificate: 48 KiB, more than a chain may use.
+const MOST_CHARACTERS: usize = 65536;
+
+// Why no authorities could be read.
+pub type RootsErr error {
+    // The file is missing or can't be read.
+    Unreadable;
+    // It holds no certificate that can be used.
+    NoAuthorities;
+    OutOfMemory;
+}
+
+// The authorities' certificates, subjects, and prepared keys, one after another, and for each
+// 5 words in `index`: subject hash, cert start, cert len, subject start, subject len.
+pub type Roots struct {
+    certificates: VecBuffer[u8];
+    subjects: VecBuffer[u8];
+    index: VecBuffer[usize];
+    keys: VecBuffer[x509.PreparedKey];
+}
+
+// An empty set of authorities (zero allocation, for plain-HTTP clients).
+pub fun empty() -> Roots<out> {
+    return Roots {
+        certificates = vec.new[u8]()<out>,
+        subjects = vec.new[u8]()<out>,
+        index = vec.new[usize]()<out>,
+        keys = vec.new[x509.PreparedKey]()<out>,
+    };
+}
+
+// The authorities in `SSL_CERT_FILE`, or else in the system's file.
+pub fun system() -> Roots<out> ! RootsErr {
+    named := env.get(b"SSL_CERT_FILE") or (err) {
+        return RootsErr.OutOfMemory;
+    };
+    if path := named {
+        defer Drop.drop(path);
+        return load(&path)<out>;
+    }
+    files := [&Slice[u8]; 2] { MACOS_FILE, DEBIAN_FILE };
+    for path in files {
+        if fs.exists(path) {
+            return load(path)<out>;
+        }
+    }
+    return RootsErr.Unreadable;
+}
+
+// The authorities in the file at `path`. It wins over `SSL_CERT_FILE` and the system's file.
+pub fun load(path: &Slice[u8]) -> Roots<out> ! RootsErr {
+    with arena scratch {
+        text := fs.read_file(path)<scratch> or (err) {
+            return RootsErr.Unreadable;
+        };
+        return read(&text)<out>;
+    }
+}
+
+// The authorities in PEM `text`.
+pub fun read(text: &Slice[u8]) -> Roots<out> ! RootsErr {
+    roots := empty()<out>;
+    vec.reserve[u8](&!roots.certificates, text.len / 4 * 3) or (err) {
+        return RootsErr.OutOfMemory;
+    };
+    with arena scratch {
+        // Room for one certificate's characters and bytes in a scoped scratch arena
+        // without zero-filling untouched pages.
+        clean := vec.raw_bytes(MOST_CHARACTERS)<scratch> or (err) {
+            return RootsErr.OutOfMemory;
+        };
+        raw := vec.raw_bytes(base64.decoded_len(MOST_CHARACTERS))<scratch> or (err) {
+            return RootsErr.OutOfMemory;
+        };
+        at: usize = 0;
+        for at < text.len {
+            next := find(text, BEGIN, at) or {
+                break;
+            };
+            at = add(&!roots, text, next + BEGIN.len, &!clean, &!raw)?;
+        }
+    }
+    if vec.is_empty[usize](&roots.index) {
+        Drop.drop(roots);
+        return RootsErr.NoAuthorities;
+    }
+    return roots;
+}
+
+fun find(text: &Slice[u8], word: &Slice[u8], from: usize) -> ?usize {
+    if from >= text.len {
+        return none;
+    }
+    off := search.first(text[from..], word)?;
+    return from + off;
+}
+
+// Decodes the base64 lines from `from` up to `END`, keeps the certificate if `x509` can read
+// it, and returns where the next one may start.
+fun add<s>(roots: &!Roots<s>, text: &Slice[u8], from: usize, clean: &!Slice[u8], raw: &!Slice[u8]) -> usize ! RootsErr {
+    n: usize = 0;
+    at := from;
+    for at < text.len && text[at] != b'-' {
+        x := text[at];
+        if x != b'\n' && x != b'\r' && x != b' ' && x != b'\t' {
+            if n == clean.len {
+                return at;
+            }
+            clean[n] = x;
+            n += 1;
+        }
+        at += 1;
+    }
+    if text.len - at < END.len || !bytes.same[u8](text[at..at + END.len], END) {
+        return at;
+    }
+    len := base64.decode(raw, clean[..n], base64.Alphabet.Standard) or {
+        return at;
+    };
+    cert := x509.read(raw[..len]) or {
+        return at;
+    };
+    prepared := x509.prepare_key(&cert.key) or {
+        return at;
+    };
+    entry := &Slice[usize] {
+        hash.fnv1a(cert.subject),
+        vec.len[u8](&roots.certificates),
+        len,
+        vec.len[u8](&roots.subjects),
+        cert.subject.len
+    };
+    vec.extend[usize](&!roots.index, entry) or (err) {
+        return RootsErr.OutOfMemory;
+    };
+    vec.extend[u8](&!roots.certificates, raw[..len]) or (err) {
+        return RootsErr.OutOfMemory;
+    };
+    vec.extend[u8](&!roots.subjects, cert.subject) or (err) {
+        return RootsErr.OutOfMemory;
+    };
+    vec.push[x509.PreparedKey](&!roots.keys, prepared) or (err) {
+        return RootsErr.OutOfMemory;
+    };
+    return at + END.len;
+}
+
+// How many authorities there are.
+pub fun count(roots: &Roots) -> usize {
+    return vec.len[usize](&roots.index) / 5;
+}
+
+// The certificate of authority `i`, in DER.
+pub fun certificate<owner>(roots: &<owner>Roots, i: usize) -> &<owner>Slice[u8] {
+    start := roots.index[5 * i + 1];
+    return roots.certificates[start..start + roots.index[5 * i + 2]];
+}
+
+// The DER subject Name of authority `i`.
+pub fun subject<owner>(roots: &<owner>Roots, i: usize) -> &<owner>Slice[u8] {
+    start := roots.index[5 * i + 3];
+    return roots.subjects[start..start + roots.index[5 * i + 4]];
+}
+
+// The prepared public key of authority `i`.
+pub fun key<owner>(roots: &<owner>Roots, i: usize) -> &<owner>x509.PreparedKey {
+    return &roots.keys[i];
+}
+
+// The first authority from `from` on whose subject hashes like `name`.
+pub fun find_hash(roots: &Roots, name: &Slice[u8], from: usize) -> ?usize {
+    want := hash.fnv1a(name);
+    for i in from..count(roots) {
+        if roots.index[5 * i] == want {
+            return i;
+        }
+    }
+    return none;
+}

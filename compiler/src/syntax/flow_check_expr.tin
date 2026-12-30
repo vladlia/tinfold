@@ -1,0 +1,306 @@
+// Evaluate free-variable and purity constraints together. Helper locals
+// belong to ordinary function scopes, so only rule expressions need grounding.
+import vec "std/vec"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import tables "tables"
+import static_data "tables/static_data"
+import names "syntax/flow_check_names"
+
+type Helper struct {
+    fun_idx: usize;
+    site: Span;
+}
+
+type Context struct {
+    bound: &VecBuffer[Span];
+    module_id: usize;
+    work: &!VecBuffer[Helper];
+    rule: bool;
+    site: Span;
+}
+
+pub fun known(p: &!Parser, bound: &VecBuffer[Span], name: Span) -> bool {
+    for i in 0..bound.len {
+        if names.same(p, bound[i], name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun impure(name: Span) -> Diagnostic {
+    return diag.named(DiagCode.FlowImpure, name);
+}
+
+fun args(p: &!Parser, ctx: Context, start: usize, len: usize) -> ?Diagnostic {
+    for i in start..start + len {
+        if d := visit(p, p.arg_ids[i], ctx) {
+            return d;
+        }
+    }
+    return none;
+}
+
+fun statements(p: &!Parser, ctx: Context, start: usize, len: usize) -> ?Diagnostic {
+    for i in start..start + len {
+        if d := statement(p, ctx, chunked.at[Stmt](p.stmts, i)) {
+            return d;
+        }
+    }
+    return none;
+}
+
+fun statement(p: &!Parser, ctx: Context, stmt: Stmt) -> ?Diagnostic {
+    match stmt {
+        Local(x) -> {
+            if init := x.expr {
+                return visit(p, init, ctx);
+            }
+            return none;
+        }
+        Return(x) -> {
+            if x.has_value {
+                return visit(p, x.expr, ctx);
+            }
+            return none;
+        }
+        ExprStmt(id) -> {
+            return visit(p, id, ctx);
+        }
+        Call(x) -> {
+            return call(p, ctx, x);
+        }
+        Match(x) -> {
+            return branches(p, x, ctx);
+        }
+        If(x) -> {
+            if d := visit(p, x.cond, ctx) {
+                return d;
+            }
+            if d := statements(p, ctx, x.then_start, x.then_len) {
+                return d;
+            }
+            return statements(p, ctx, x.else_start, x.else_len);
+        }
+        _ -> {
+            return impure(ctx.site);
+        }
+    }
+}
+
+fun helper(p: &!Parser, ctx: Context, owner: usize, name: Span) -> ?Diagnostic {
+    fun_idx := names.helper(p, owner, name) or {
+        return impure(name);
+    };
+    if p.funs[fun_idx].ret_ty is TypeRef.Result {
+        return impure(name);
+    }
+    for j in 0..ctx.work.len {
+        if ctx.work[j].fun_idx == fun_idx {
+            return none;
+        }
+    }
+    vec.push[Helper](
+        ctx.work,
+        Helper {
+            fun_idx,
+            site = name,
+        }
+    ) or (_err) {
+        return diag.bare(DiagCode.Internal);
+    };
+    return none;
+}
+
+fun call(p: &!Parser, ctx: Context, x: CallExpr) -> ?Diagnostic {
+    name := p.source[x.callee.start..x.callee.end];
+    if ctx.rule && tables.flow_agg_kind(name) != FlowAggKind.None {
+        return diag.named(DiagCode.FlowAggInBody, x.callee);
+    }
+    if d := args(p, ctx, x.args_start, x.args_len) {
+        return d;
+    }
+    if allowed := builtin(name) {
+        if allowed {
+            return none;
+        }
+        return impure(x.callee);
+    }
+    return helper(p, ctx, ctx.module_id, x.callee);
+}
+
+pub fun builtin(name: &Slice[u8]) -> ?bool {
+    rows := static_data.builtins();
+    for i in 0..rows.len {
+        if tables.same_text(name, rows[i].name) {
+            return rows[i].op is IntOp | BitCount | EnumTag | Checked;
+        }
+    }
+    return none;
+}
+
+fun qualified(p: &!Parser, ctx: Context, x: QualCallExpr) -> ?Diagnostic {
+    if d := args(p, ctx, x.args_start, x.args_len) {
+        return d;
+    }
+    if chunked.at[Expr](p.exprs, x.target) is Var(name) {
+        for i in 0..p.imports.len {
+            imp := p.imports[i];
+            if imp.module_id == ctx.module_id && names.same(p, imp.alias, name) {
+                return helper(p, ctx, imp.target_mod, x.member);
+            }
+        }
+    }
+    return impure(x.member);
+}
+
+fun member(p: &!Parser, x: FieldExpr, ctx: Context) -> ?Diagnostic {
+    if chunked.at[Expr](p.exprs, x.target) is Var(name) {
+        for i in 0..p.enums.len {
+            e := p.enums[i];
+            if e.module_id == ctx.module_id && names.same(p, e.name, name) {
+                return none;
+            }
+        }
+    }
+    return visit(p, x.target, ctx);
+}
+
+fun branches(p: &!Parser, x: MatchStmt, ctx: Context) -> ?Diagnostic {
+    if d := visit(p, x.scrutinee, ctx) {
+        return d;
+    }
+    for i in x.arms_start..x.arms_start + x.arms_len {
+        arm := p.match_arms[i];
+        if guard := arm.guard {
+            if d := visit(p, guard, ctx) {
+                return d;
+            }
+        }
+        if value := arm.body_expr {
+            if d := visit(p, value, ctx) {
+                return d;
+            }
+        } else {
+            if d := statements(p, ctx, arm.body_start, arm.body_len) {
+                return d;
+            }
+        }
+    }
+    return none;
+}
+
+fun compound(p: &!Parser, e: Expr, ctx: Context) -> ?Diagnostic {
+    match e {
+        Binary(x) -> {
+            if d := visit(p, x.left, ctx) {
+                return d;
+            }
+            return visit(p, x.right, ctx);
+        }
+        MatchExpr(x) -> {
+            return branches(p, x, ctx);
+        }
+        IfExpr(x) -> {
+            if d := visit(p, x.cond, ctx) {
+                return d;
+            }
+            if d := visit(p, x.then_expr, ctx) {
+                return d;
+            }
+            return visit(p, x.else_expr, ctx);
+        }
+        StructInit(x) -> {
+            for i in x.fields_start..x.fields_start + x.fields_len {
+                if d := visit(p, p.field_inits[i].value, ctx) {
+                    return d;
+                }
+            }
+            return none;
+        }
+        Field(x) -> {
+            return member(p, x, ctx);
+        }
+        Call(x) -> {
+            return call(p, ctx, x);
+        }
+        QualCall(x) -> {
+            return qualified(p, ctx, x);
+        }
+        _ -> {
+            return impure(ctx.site);
+        }
+    }
+}
+
+fun visit(p: &!Parser, id: usize, ctx: Context) -> ?Diagnostic {
+    e := chunked.at[Expr](p.exprs, id);
+    match e {
+        Var(v) -> {
+            if ctx.rule && !known(p, ctx.bound, v) {
+                return diag.named(DiagCode.FlowUnbound, v);
+            }
+            return none;
+        }
+        Int | Bool | Byte | Char | String | ByteString | RawString | Float -> {
+            return none;
+        }
+        Cast(x) -> {
+            return visit(p, x.value, ctx);
+        }
+        Neg(x) -> {
+            return visit(p, x.operand, ctx);
+        }
+        BitNot(x) -> {
+            return visit(p, x.operand, ctx);
+        }
+        Not(x) -> {
+            return visit(p, x.operand, ctx);
+        }
+        Must(x) -> {
+            return impure(x.span);
+        }
+        BorrowMut(x) -> {
+            return impure(x);
+        }
+        PlaceBorrow(x) -> {
+            return impure(x.span);
+        }
+        Closure(x) -> {
+            return impure(x.span);
+        }
+        _ -> {
+            return compound(p, e, ctx);
+        }
+    }
+}
+
+pub fun issue(p: &!Parser, id: usize, bound: &VecBuffer[Span]) -> ?Diagnostic {
+    work := vec.new[Helper]();
+    ctx := Context {
+        bound,
+        module_id = p.module_id,
+        work = &!work,
+        rule = true,
+        site = diag.none_span(),
+    };
+    if d := visit(p, id, ctx) {
+        return d;
+    }
+    // Follow each helper once, including in mutually recursive components.
+    ctx.rule = false;
+    i: usize = 0;
+    for i < work.len {
+        item := work[i];
+        ctx.module_id = p.funs[item.fun_idx].module_id;
+        ctx.site = item.site;
+        stmts_start := p.funs[item.fun_idx].stmts_start;
+        stmts_len := p.funs[item.fun_idx].stmts_len;
+        if d := statements(p, ctx, stmts_start, stmts_len) {
+            return d;
+        }
+        i = i + 1;
+    }
+    return none;
+}

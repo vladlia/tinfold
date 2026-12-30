@@ -1,0 +1,254 @@
+// The report of a panic: the same message, source line and trace as in a
+// compiled program.
+import _native "driver/native"
+import _code "interp/code"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _diag "diagnostics/codes"
+import _render "diagnostics/render"
+import diag "diagnostics/diagnostic"
+import fmt "std/fmt"
+import machine "interp/machine"
+import floats "interp/floats"
+import mem "interp/memory"
+import mir "mir"
+import render "diagnostics/render"
+import _capabilities "tables/capabilities"
+import capabilities "tables/capabilities"
+import vec "std/vec"
+import panics "mir/panics"
+import ops "comptime/ops"
+
+// The numbers in a message.
+type Values struct {
+    n: usize;
+    m: usize;
+    k: usize;
+}
+
+fun operands(x: &Machine, i: MirInst) -> Values {
+    f := machine.frame_address(x);
+    v := Values {
+        n = 0,
+        m = 0,
+        k = 0,
+    };
+    match i.op {
+        SliceIndex | SliceStore | SliceElemAddr -> {
+            v.n = mem.load(x.m, f + i.rhs_off, 8);
+            v.m = mem.load(x.m, f + i.lhs_off + mir.slice_len_offset(), 8);
+        }
+        SubSlice -> {
+            v.n = mem.load(x.m, f + i.rhs_off, 8);
+            v.m = mem.load(x.m, f + i.callee, 8);
+            v.k = mem.load(x.m, f + i.lhs_off + mir.slice_len_offset(), 8);
+        }
+        Cast -> {
+            v.n = mem.load(x.m, f + i.lhs_off, i.rhs_off);
+            if floats.is_float(i) {
+                v.n = floats.shown(v.n, i.rhs_off);
+            }
+        }
+        HeapPush | HeapExtend -> {
+            v.n = mem.load(x.m, mem.load(x.m, f + i.lhs_off, 8) + 16, 8);
+        }
+        CheckEmpty -> {
+            v.n = mem.load(x.m, f + i.lhs_off + 8, 8);
+        }
+        ChanRelease -> {
+            v.n = x.threads.chans[mem.load(x.m, f + i.lhs_off, 8) - 1].len;
+        }
+        HeapGrow -> {
+            v.n = mem.load(x.m, f + i.rhs_off, 8);
+            v.m = mem.load(x.m, mem.load(x.m, f + i.lhs_off, 8) + 8, 8);
+        }
+        Panic -> {
+            if i.imm == panics.panic_str_boundary() {
+                v.n = mem.load(x.m, f + i.rhs_off, 8);
+            }
+        }
+        _ -> {}
+    }
+    return v;
+}
+
+// The most a report has, as in a compiled program.
+fun text_cap() -> usize {
+    return 65536;
+}
+
+fun push_refusal(x: &Machine, i: MirInst, out: &!VecBuffer[u8]) {
+    row := x.t.builtins[i.callee];
+    fmt.push_byte(out, b'`');
+    fmt.push_slice[u8](out, row.name);
+    fmt.push_byte(out, b'`');
+    needed := capabilities.capability(row.op);
+    // Nothing the caller can allow would help.
+    if needed == Capability.Never {
+        return;
+    }
+    fmt.push_slice[u8](out, b", which needs `");
+    fmt.push_slice[u8](out, capabilities.capability_name(needed));
+    fmt.push_byte(out, b'`');
+}
+
+// The text of `@panic`, what the sandbox refused, or the target of a cast.
+fun push_message(x: &Machine, i: MirInst, out: &!VecBuffer[u8]) {
+    if i.op == MirOp.Sys {
+        push_refusal(x, i, out);
+    }
+    if i.op == MirOp.Cast {
+        fmt.push_slice[u8](out, x.t.prims[i.args_start].name);
+    }
+    if i.op != MirOp.Panic {
+        return;
+    }
+    s := machine.frame_address(x) + i.lhs_off;
+    from := mem.load(x.m, s + mir.slice_addr_offset(), 8);
+    for k in 0..mem.load(x.m, s + mir.slice_len_offset(), 8) {
+        if k == text_cap() {
+            return;
+        }
+        fmt.push_byte(out, @cast(u8, mem.load(x.m, from + k, 1)));
+    }
+}
+
+fun push_diagnostic(x: &Machine, out: &!VecBuffer[u8], d: Diagnostic, message: &Slice[u8]) {
+    src := x.src;
+    src.arena = message;
+    one := [d];
+    render.render_all(out, src, one, false, x.color);
+}
+
+// The function that a compiled program would name.
+pub fun push_function(x: &Machine, out: &!VecBuffer[u8], f: usize) {
+    outer := x.p.functions.items[f].enclosing_name;
+    if outer.end > outer.start {
+        fmt.push_slice[u8](out, x.src.all[outer.start..outer.end]);
+        fmt.push_slice[u8](out, b"/closure");
+        return;
+    }
+    name := x.p.functions.names[f];
+    fmt.push_slice[u8](out, x.src.all[name.start..name.end]);
+}
+
+pub fun locate(x: &Machine, position: usize) -> Position {
+    return render.locate(x.src, position);
+}
+
+// Where frame `k` of the trace is. Frame 0 panicked. A function without room
+// for its frame is one more, at its name.
+pub fun place(x: &Machine, k: usize) -> Place {
+    depth := k;
+    if x.panic.overflowed != 0 {
+        if k == 0 {
+            f := x.panic.overflowed - 1;
+            return Place {
+                f,
+                position = @cast(usize, x.p.functions.names[f].start),
+            };
+        }
+        depth = k - 1;
+    }
+    if depth > 0 {
+        return caller(x, depth - 1);
+    }
+    return instruction_place(x, x.panic.site);
+}
+
+// The saved PC points just past the call. Count callers from the inside out.
+pub fun caller(x: &Machine, k: usize) -> Place {
+    return instruction_place(x, machine.frame_at(x, machine.depth(x) - 1 - k).pc - 1);
+}
+
+fun instruction_place(x: &Machine, at: usize) -> Place {
+    return Place {
+        f = machine.function_of(&x.p, at),
+        position = @cast(usize, x.p.code.spans[at].start),
+    };
+}
+
+// How many frames a trace has. It ends at the worker's own.
+pub fun depth(x: &Machine) -> usize {
+    n := machine.depth(x) - x.panic.boundary;
+    if x.panic.overflowed != 0 {
+        n = n + 1;
+    }
+    return n;
+}
+
+fun push_frame(x: &Machine, out: &!VecBuffer[u8], k: usize) {
+    at := place(x, k);
+    if render.is_hidden(x.src, at.position) {
+        return;
+    }
+    if k == 0 {
+        fmt.push_slice[u8](out, b"  in `");
+    } else {
+        fmt.push_slice[u8](out, b"  called from `");
+    }
+    push_function(x, out, at.f);
+    fmt.push_byte(out, b'`');
+    render.push_location(out, x.src, at.position);
+    fmt.push_byte(out, b'\n');
+}
+
+// Past the first and last frames, the middle ones become one line.
+fun push_trace(x: &Machine, out: &!VecBuffer[u8]) {
+    total := depth(x);
+    head := x.t.limits.trace_head;
+    tail := x.t.limits.trace_tail;
+    k: usize = 0;
+    for k < total {
+        if total > head + tail && k == head {
+            fmt.push_slice[u8](out, b"  ... ");
+            fmt.push_dec[usize](out, total - head - tail);
+            fmt.push_slice[u8](out, b" more frames\n");
+            k = total - tail;
+        }
+        push_frame(x, out, k);
+        k = k + 1;
+    }
+}
+
+// Renders the panic `code` at the current instruction into `x.reports.text`.
+pub fun build(x: &!Machine, code: DiagCode) {
+    out := x.reports.text;
+    vec.clear[u8](out);
+    message := vec.new[u8]()<heap>;
+    if code == DiagCode.PanicStack {
+        // This report has no source line.
+        push_diagnostic(x, out, diag.bare(code), b"");
+        _newline := vec.pop[u8](out);
+        render.push_location(out, x.src, place(x, 0).position);
+        fmt.push_byte(out, b'\n');
+    } else {
+        at := machine.current(x);
+        i := mir.unpack(x.p.code.insts[at]);
+        d := diag.at(code, x.p.code.spans[at]);
+        d.op = i.bin_op;
+        v := operands(x, i);
+        d.n = v.n;
+        d.n_signed = panics.shows_signed(i);
+        if d.n_signed && !floats.is_float(i) {
+            d.n = ops.sign_extend_u64(v.n, i.rhs_off);
+        }
+        d.m = v.m;
+        d.k = v.k;
+        push_message(x, i, &!message);
+        d.t = Span {
+            start = 0,
+            end = message.len,
+        };
+        d.u = d.t;
+        push_diagnostic(x, out, d, &message);
+    }
+    push_trace(x, out);
+    for out.len > text_cap() {
+        _byte := vec.pop[u8](out);
+    }
+}
+
+pub fun push_double(x: &!Machine) {
+    push_diagnostic(x, x.reports.text, diag.bare(DiagCode.DoublePanic), b"");
+}

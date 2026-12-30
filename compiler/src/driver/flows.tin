@@ -1,0 +1,165 @@
+// Resolve row references after every module has been parsed. Re-parse the
+// expansion in the defining module, with the same type and storage checks
+// as handwritten code. Synthesized fields point back to the declaration.
+import _report "driver/report"
+import indexes "syntax/flow_indexes"
+import names "syntax/flow_check_names"
+import bytes "std/bytes"
+import data "tables/flow_data"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import expand "syntax/flow_expand"
+import cursor "syntax/cursor"
+import lexer "syntax/lexer"
+import parser "syntax/parser"
+
+pub fun add_import(template: &!Parser, id: usize, source: &!VecBuffer[u8]) -> void ! AllocErr {
+    if template.flows.len == 0 || template.flows[template.flows.len - 1].module_id != id {
+        return;
+    }
+    bind(template, id, source, b"__flow", template.names.flow_module)?;
+    bind(template, id, source, b"__agg", data.aggregate_module())?;
+}
+
+pub fun bind(
+    template: &!Parser,
+    id: usize,
+    source: &!VecBuffer[u8],
+    name: &Slice[u8],
+    path: &Slice[u8]
+) -> void ! AllocErr {
+    start := source.len;
+    vec.extend[u8](source, name)?;
+    middle := source.len;
+    vec.extend[u8](source, path)?;
+    vec.push[ImportDecl](
+        template.imports,
+        ImportDecl {
+            module_id = id,
+            alias = diag.range(start, middle),
+            path = diag.range(middle, source.len),
+            target_mod = 0,
+            added = true,
+        }
+    )?;
+}
+
+comptime if @has_feature("nested_field_assignment") {
+    fun restore_names(p: &!Parser, index: usize, f: FlowDecl) {
+        p.structs[index].name = f.name;
+        start := p.structs[index].fields_start;
+        for i in 0..f.rels_len {
+            p.struct_fields[start + i].name = p.flow_rels[f.rels_start + i].name;
+        }
+    }
+} else {
+    fun restore_names(p: &!Parser, index: usize, f: FlowDecl) {
+        decl := p.structs[index];
+        decl.name = f.name;
+        p.structs[index] = decl;
+        for i in 0..f.rels_len {
+            field := p.struct_fields[decl.fields_start + i];
+            field.name = p.flow_rels[f.rels_start + i].name;
+            p.struct_fields[decl.fields_start + i] = field;
+        }
+    }
+}
+
+fun generate(template: &!Parser, f: FlowDecl, r: &!Report, t: Tables, text: &!VecBuffer[u8]) -> void ! Fail {
+    all := r.all;
+    tokens := vec.new[Token]();
+    lexer.lex_at(all[f.span.start..f.span.end], f.span.start, &!tokens, t, template.pending)?;
+    p := cursor.retarget(template, f.module_id, &all, &tokens, template.prog, template.recover);
+    expand.emit(&!p, f, r.arena, t.prims, text)?;
+}
+
+fun parse_generated(template: &!Parser, f: FlowDecl, all: &Slice[u8], tokens: &Slice[Token]) -> void ! Fail {
+    p := cursor.retarget(template, f.module_id, all, tokens, template.prog, false);
+    index := p.structs.len;
+    parser.parse(&!p)?;
+    if p.structs.len != index + 1 || p.structs[index].fields_len < f.rels_len {
+        return diag.fail(p.pending, diag.at(DiagCode.Internal, f.name));
+    }
+    restore_names(&!p, index, f);
+}
+
+pub fun expand_all(template: &!Parser, r: &!Report, t: Tables) -> void ! Fail {
+    for i in 0..template.flows.len {
+        f := template.flows[i];
+        text := vec.new[u8]();
+        tokens := vec.new[Token]();
+        generate(template, f, r, t, &!text)?;
+        lexer.lex_at(&text, r.all.len, &!tokens, t, template.pending)?;
+        vec.extend[u8](r.all, &text) or (_err) {
+            return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+        };
+        all := r.all;
+        parse_generated(template, f, &all, &tokens)?;
+    }
+    for i in 0..template.flow_rels.len {
+        rel := template.flow_rels[i];
+        if !rel.is_inline {
+            named_index(template, rel, r, t)?;
+        }
+    }
+}
+
+// Use the already resolved implicit Flow import. Keep module imports
+// contiguous for the cycle checker even when the row module has no flows.
+fun import_indexed(p: &!Parser, owner: usize, id: usize) -> void ! Fail {
+    for i in 0..p.imports.len {
+        imp := p.imports[i];
+        if imp.module_id != owner || !bytes.same[u8](p.source[imp.alias.start..imp.alias.end], b"__flow") {
+            continue;
+        }
+        imp.module_id = id;
+        at := p.imports.len;
+        for j in 0..p.imports.len {
+            existing := p.imports[j];
+            if existing.module_id == id {
+                if names.same(p, existing.alias, imp.alias) {
+                    return;
+                }
+                at = j + 1;
+            }
+        }
+        vec.push[ImportDecl](p.imports, imp) or (_err) {
+            return diag.fail(p.pending, diag.bare(DiagCode.Internal));
+        };
+        j := p.imports.len - 1;
+        for j > at {
+            p.imports[j] = p.imports[j - 1];
+            j = j - 1;
+        }
+        p.imports[at] = imp;
+        return;
+    }
+    return diag.fail(p.pending, diag.bare(DiagCode.Internal));
+}
+
+// A named row owns its Indexed implementation. Its bounds and any
+// imported traits resolve there, and the normal orphan rules still apply.
+fun named_index(template: &!Parser, rel: FlowRelDecl, r: &!Report, t: Tables) -> void ! Fail {
+    all := r.all;
+    p := cursor.retarget(template, template.module_id, &all, template.tokens, template.prog, template.recover);
+    f := p.flows[rel.flow_idx];
+    text := vec.new[u8]();
+    row := names.row(&!p, rel) or {
+        return;
+    };
+    indexes.emit(&!p, f, rel, &!text)?;
+    if text.len == 0 {
+        return;
+    }
+    if row.module_id != f.module_id {
+        import_indexed(&!p, f.module_id, row.module_id)?;
+    }
+    tokens := vec.new[Token]();
+    lexer.lex_at(&text, r.all.len, &!tokens, t, template.pending)?;
+    vec.extend[u8](r.all, &text) or (_err) {
+        return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+    };
+    source := r.all;
+    q := cursor.retarget(template, row.module_id, &source, &tokens, template.prog, false);
+    parser.parse(&!q)?;
+}

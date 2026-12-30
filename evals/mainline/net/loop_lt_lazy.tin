@@ -1,0 +1,399 @@
+import bytes "std/bytes"
+import io "std/io"
+import net "std/net/loop"
+import stdnet "std/net"
+import process "std/process"
+import thread "std/thread"
+import vec "std/vec"
+
+fun put_bool(ok: bool) {
+    if ok {
+        io.write_stdout(b"1\n") or (_e) {
+            return;
+        };
+    } else {
+        io.write_stdout(b"0\n") or (_e) {
+            return;
+        };
+    }
+}
+
+type EchoMode struct {
+    pause_on_open: bool;
+    abort_on_open: bool;
+}
+
+fun serve_echo(seat: net.Seat[EchoMode]) -> usize {
+    mode := net.seat_app[EchoMode](&seat);
+    l := net.join[EchoMode](seat) or (_e) {
+        return 1;
+    };
+    defer net.close(l);
+    stopped := false;
+    open_conns: usize = 0;
+    seen_conns: usize = 0;
+    paused_conn: ?net.Conn = none;
+    for !stopped || open_conns > 0 {
+        net.wait(&!l) or (_e) {
+            return 1;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Opened(c) -> {
+                    open_conns = open_conns + 1;
+                    seen_conns = seen_conns + 1;
+                    if mode.abort_on_open && seen_conns == 1 {
+                        net.abort(&!l, c);
+                    } else if mode.pause_on_open && paused_conn is None {
+                        net.pause(&!l, c);
+                        paused_conn = c;
+                    }
+                }
+                net.Event.Received(r) -> {
+                    data := net.received(&l, r);
+                    net.send(&!l, r.conn, data) or (_e) {
+                        net.abort(&!l, r.conn);
+                        continue;
+                    };
+                    if data.len > 0 && data[data.len - 1] == 255 {
+                        net.finish(&!l, r.conn);
+                    }
+                }
+                net.Event.Ended(c) -> {
+                    if pc := paused_conn {
+                        if pc.slot == c.slot && pc.gen == c.gen {
+                            paused_conn = none;
+                        }
+                    }
+                    net.finish(&!l, c);
+                }
+                net.Event.Closed(cl) -> {
+                    if open_conns > 0 {
+                        open_conns = open_conns - 1;
+                    }
+                    if pc := paused_conn {
+                        if pc.slot == cl.conn.slot && pc.gen == cl.conn.gen {
+                            paused_conn = none;
+                        }
+                    }
+                }
+                net.Event.Stop -> {
+                    stopped = true;
+                }
+                _ -> {}
+            }
+        }
+        if mode.pause_on_open {
+            if pc := paused_conn {
+                net.resume(&!l, pc);
+                paused_conn = none;
+            }
+        }
+    }
+    return 0;
+}
+
+type SrvArg struct {
+    listener: TcpListener;
+    on: net.ServeOn;
+    mode: EchoMode;
+}
+
+fun run_srv(arg: SrvArg) -> bool {
+    let SrvArg{listener, on, mode} = arg;
+    net.serve_on[EchoMode](listener, on, &mode, serve_echo) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun read_exact(conn: &TcpStream, need: usize, out: &!VecBuffer[u8]) -> bool {
+    vec.clear[u8](out);
+    vec.reserve[u8](out, need) or (_e) {
+        return false;
+    };
+    for out.len < need {
+        n := stdnet.read(conn, out) or (_e) {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun read_to_eof(conn: &TcpStream, out: &!VecBuffer[u8]) -> bool {
+    vec.clear[u8](out);
+    for true {
+        vec.reserve[u8](out, 1024) or (_e) {
+            return false;
+        };
+        n := stdnet.read(conn, out) or (_e) {
+            return false;
+        };
+        if n == 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun run_delayed_and_sizes(port: usize, buf: &!VecBuffer[u8]) -> bool {
+    c := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        return false;
+    };
+    defer stdnet.close_stream(c);
+    target := process.clock_ms() + 15;
+    for process.clock_ms() < target {}
+    if !send_all_ok(&c, b"delayed") || !read_exact(&c, 7, buf) || !bytes.same[u8](buf[0..buf.len], b"delayed") {
+        return false;
+    }
+    // Exact 16 KiB boundary and unaligned tails: 16383, 16384, 16385, 32771.
+    sizes := [16383, 16384, 16385, 32771];
+    payload := vec.with_cap[u8](32771) or (_e) {
+        return false;
+    };
+    for sz in sizes {
+        vec.clear[u8](&!payload);
+        for k in 0..sz {
+            vec.push[u8](&!payload, @cast(u8, k % 251)) or (_e) {
+                return false;
+            };
+        }
+        if !send_all_ok(&c, &payload) || !read_exact(&c, sz, buf) || !bytes.same[u8](buf[0..buf.len], &payload) {
+            return false;
+        }
+    }
+    return send_all_ok(&c, b"CLOSE:end\xff") && read_to_eof(&c, buf) && bytes.same[u8](
+        buf[0..buf.len],
+        b"CLOSE:end\xff"
+    );
+}
+
+fun test_lazy_and_lt_sizes(threads: usize) -> bool {
+    listener := stdnet.listen(b"127.0.0.1", 0) or (_e) {
+        return false;
+    };
+    port := stdnet.local_port(&listener) or (_e) {
+        stdnet.close_listener(listener);
+        return false;
+    };
+    // 25 accepts with 16 slots/worker exercises RELEASE_BATCH (8) + partial trailing flush on shutdown.
+    on := net.ServeOn {
+        threads,
+        clients = 16,
+        accepts = 25,
+        loop = net.Config {
+            connections = 16,
+            receive = 65536,
+            send = 65536,
+        },
+    };
+    scope := thread.scope();
+    defer thread.join_all(scope);
+    sh := thread.spawn_in(
+        &!scope,
+        SrvArg {
+            listener,
+            on,
+            mode = EchoMode {
+                pause_on_open = false,
+                abort_on_open = false,
+            },
+        },
+        run_srv
+    ) or (_e) {
+        return false;
+    };
+    buf := vec.with_cap[u8](40000) or (_e) {
+        _s := thread.join_scoped(sh) or (_p) {
+            return false;
+        };
+        return false;
+    };
+    // 1. Short immediate request+close (hits REG_LAZY eager read + zero epoll_ctl).
+    ok := true;
+    for _i in 0..20 {
+        c := stdnet.connect(b"127.0.0.1", port) or (_e) {
+            ok = false;
+            break;
+        };
+        stdnet.write_all(&c, b"CLOSE:ok\xff") or (_e) {
+            stdnet.close_stream(c);
+            ok = false;
+            break;
+        };
+        if !read_to_eof(&c, &!buf) || !bytes.same[u8](&buf, b"CLOSE:ok\xff") {
+            stdnet.close_stream(c);
+            ok = false;
+            break;
+        }
+        stdnet.close_stream(c);
+    }
+    // 2. Delayed send forces REG_LAZY -> EAGAIN -> kernel ADD -> LT read and 16 KiB boundaries.
+    if ok {
+        ok = run_delayed_and_sizes(port, &!buf);
+    }
+    // 5. Four more short connections to reach accepts=25 and drain pending_releases < 8.
+    for _j in 0..4 {
+        c := stdnet.connect(b"127.0.0.1", port) or (_e) {
+            ok = false;
+            break;
+        };
+        stdnet.write_all(&c, b"CLOSE:z\xff") or (_e) {
+            stdnet.close_stream(c);
+            ok = false;
+            break;
+        };
+        if !read_to_eof(&c, &!buf) || !bytes.same[u8](&buf, b"CLOSE:z\xff") {
+            ok = false;
+        }
+        stdnet.close_stream(c);
+    }
+    srv_ok := thread.join_scoped(sh) or (_p) {
+        return false;
+    };
+    return ok && srv_ok;
+}
+
+fun send_all_ok(c: &TcpStream, data: &Slice[u8]) -> bool {
+    stdnet.write_all(c, data) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun test_pause_on_open() -> bool {
+    listener := stdnet.listen(b"127.0.0.1", 0) or (_e) {
+        return false;
+    };
+    port := stdnet.local_port(&listener) or (_e) {
+        stdnet.close_listener(listener);
+        return false;
+    };
+    on := net.ServeOn {
+        threads = 1,
+        clients = 2,
+        accepts = 2,
+        loop = net.Config {
+            connections = 2,
+            receive = 4096,
+            send = 4096,
+        },
+    };
+    scope := thread.scope();
+    defer thread.join_all(scope);
+    sh := thread.spawn_in(
+        &!scope,
+        SrvArg {
+            listener,
+            on,
+            mode = EchoMode {
+                pause_on_open = true,
+                abort_on_open = false,
+            },
+        },
+        run_srv
+    ) or (_e) {
+        return false;
+    };
+    buf := vec.with_cap[u8](64) or (_e) {
+        _s := thread.join_scoped(sh) or (_p) {
+            return false;
+        };
+        return false;
+    };
+    ok := true;
+    for _i in 0..2 {
+        c := stdnet.connect(b"127.0.0.1", port) or (_e) {
+            ok = false;
+            break;
+        };
+        stdnet.write_all(&c, b"CLOSE:pr\xff") or (_e) {
+            stdnet.close_stream(c);
+            ok = false;
+            break;
+        };
+        if !read_to_eof(&c, &!buf) || !bytes.same[u8](&buf, b"CLOSE:pr\xff") {
+            ok = false;
+        }
+        stdnet.close_stream(c);
+    }
+    srv_ok := thread.join_scoped(sh) or (_p) {
+        return false;
+    };
+    return ok && srv_ok;
+}
+
+fun test_abort_on_open() -> bool {
+    listener := stdnet.listen(b"127.0.0.1", 0) or (_e) {
+        return false;
+    };
+    port := stdnet.local_port(&listener) or (_e) {
+        stdnet.close_listener(listener);
+        return false;
+    };
+    on := net.ServeOn {
+        threads = 1,
+        clients = 2,
+        accepts = 2,
+        loop = net.Config {
+            connections = 2,
+            receive = 4096,
+            send = 4096,
+        },
+    };
+    scope := thread.scope();
+    defer thread.join_all(scope);
+    sh := thread.spawn_in(
+        &!scope,
+        SrvArg {
+            listener,
+            on,
+            mode = EchoMode {
+                pause_on_open = false,
+                abort_on_open = true,
+            },
+        },
+        run_srv
+    ) or (_e) {
+        return false;
+    };
+    ok := false;
+    c1 := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        _s := thread.join_scoped(sh) or (_p) {
+            return false;
+        };
+        return false;
+    };
+    stdnet.close_stream(c1);
+    buf := vec.with_cap[u8](64) or (_e) {
+        _s := thread.join_scoped(sh) or (_p) {
+            return false;
+        };
+        return false;
+    };
+    c2 := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        _s := thread.join_scoped(sh) or (_p) {
+            return false;
+        };
+        return false;
+    };
+    ok = send_all_ok(&c2, b"CLOSE:a2\xff") && read_to_eof(&c2, &!buf) && bytes.same[u8](&buf, b"CLOSE:a2\xff");
+    stdnet.close_stream(c2);
+    srv_ok := thread.join_scoped(sh) or (_p) {
+        return false;
+    };
+    return ok && srv_ok;
+}
+
+fun main() {
+    put_bool(test_lazy_and_lt_sizes(1));
+    put_bool(test_lazy_and_lt_sizes(2));
+    put_bool(test_pause_on_open());
+    put_bool(test_abort_on_open());
+}

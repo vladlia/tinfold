@@ -1,0 +1,418 @@
+// Pure-Tinfold `.expect` suite runner (`tinfold eval [dir] [--interpret]`).
+import bytes "std/bytes"
+import dir "std/dir"
+import env "std/env"
+import fmt "std/fmt"
+import fs "std/fs"
+import io "std/io"
+import num "std/num"
+import process "std/process"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import rootpaths "driver/paths"
+import manifest "driver/manifest"
+
+type ExpectCase struct {
+    has_exit: bool;
+    exit_code: u8;
+    has_stdout: bool;
+    stdout_want: Span;
+    has_stderr: bool;
+    stderr_want: Span;
+    stderr_contains: Span;
+    file_override: Span;
+    command_override: Span;
+    source_root_entry: bool;
+    unsupported: bool;
+    bad_line: Span;
+}
+
+fun empty_expect() -> ExpectCase {
+    return ExpectCase {
+        has_exit = false,
+        exit_code = 0,
+        has_stdout = false,
+        stdout_want = diag.none_span(),
+        has_stderr = false,
+        stderr_want = diag.none_span(),
+        stderr_contains = diag.none_span(),
+        file_override = diag.none_span(),
+        command_override = diag.none_span(),
+        source_root_entry = false,
+        unsupported = false,
+        bad_line = diag.none_span(),
+    };
+}
+
+fun hex_nibble(c: u8) -> ?u8 {
+    if c >= b'0' && c <= b'9' {
+        return c - b'0';
+    }
+    if c >= b'a' && c <= b'f' {
+        return c - b'a' + 10;
+    }
+    if c >= b'A' && c <= b'F' {
+        return c - b'A' + 10;
+    }
+    return none;
+}
+
+fun decode_hex(hex: &Slice[u8], out: &!VecBuffer[u8]) -> ?Span {
+    if hex.len % 2 != 0 {
+        return none;
+    }
+    start := out.len;
+    i: usize = 0;
+    for i < hex.len {
+        hi := hex_nibble(hex[i])?;
+        lo := hex_nibble(hex[i + 1])?;
+        fmt.push_byte(out, (hi << 4) | lo);
+        i = i + 2;
+    }
+    return diag.range(start, out.len);
+}
+
+fun read_heredoc(data: &Slice[u8], start_pos: usize, delim: &Slice[u8], out: &!VecBuffer[u8]) -> (usize, Span) {
+    pos := start_pos;
+    start := out.len;
+    for pos < data.len {
+        lend := pos;
+        for lend < data.len && data[lend] != b'\n' {
+            lend = lend + 1;
+        }
+        bl := data[pos..lend];
+        if bl.len > 0 && bl[bl.len - 1] == b'\r' {
+            bl = bl[0..bl.len - 1];
+        }
+        pos = lend + 1;
+        if bytes.same[u8](bl, delim) {
+            break;
+        }
+        fmt.push_slice[u8](out, bl);
+        fmt.push_byte(out, b'\n');
+    }
+    return (pos, diag.range(start, out.len));
+}
+
+fun fail_directive(ex: &!ExpectCase, line: &Slice[u8], out: &!VecBuffer[u8]) {
+    if !ex.unsupported {
+        start := out.len;
+        fmt.push_slice[u8](out, line);
+        ex.unsupported = true;
+        ex.bad_line = diag.range(start, out.len);
+    }
+}
+
+fun parse_expect_line(line: &Slice[u8], data: &Slice[u8], pos: usize, ex: &!ExpectCase, out: &!VecBuffer[u8]) -> usize {
+    if line.len == 0 || line[0] == b'#' {
+        return pos;
+    }
+    if bytes.starts_with[u8](line, b"exit=") {
+        if v := num.parse_uint[usize](line[5..line.len], 10) {
+            ex.has_exit = true;
+            ex.exit_code = @cast(u8, v);
+            return pos;
+        }
+        fail_directive(ex, line, out);
+        return pos;
+    }
+    if bytes.starts_with[u8](line, b"command=") {
+        start := out.len;
+        fmt.push_slice[u8](out, line[8..line.len]);
+        ex.command_override = diag.range(start, out.len);
+        return pos;
+    }
+    if bytes.starts_with[u8](line, b"file=") {
+        start := out.len;
+        fmt.push_slice[u8](out, line[5..line.len]);
+        ex.file_override = diag.range(start, out.len);
+        return pos;
+    }
+    if bytes.same[u8](line, b"source_root=entry") {
+        ex.source_root_entry = true;
+        return pos;
+    }
+    if bytes.same[u8](line, b"isolate=true") || bytes.same[u8](line, b"isolate=false") {
+        return pos;
+    }
+    if bytes.starts_with[u8](line, b"stderr_contains=") {
+        start := out.len;
+        fmt.push_slice[u8](out, line[16..line.len]);
+        ex.stderr_contains = diag.range(start, out.len);
+        return pos;
+    }
+    if bytes.starts_with[u8](line, b"stdout_hex=") {
+        if sp := decode_hex(line[11..line.len], out) {
+            ex.has_stdout = true;
+            ex.stdout_want = sp;
+            return pos;
+        }
+        fail_directive(ex, line, out);
+        return pos;
+    }
+    if bytes.starts_with[u8](line, b"stderr_hex=") {
+        if sp := decode_hex(line[11..line.len], out) {
+            ex.has_stderr = true;
+            ex.stderr_want = sp;
+            return pos;
+        }
+        fail_directive(ex, line, out);
+        return pos;
+    }
+    if bytes.starts_with[u8](line, b"stdout <<") && line.len > 9 {
+        hd := read_heredoc(data, pos, line[9..line.len], out);
+        ex.has_stdout = true;
+        ex.stdout_want = hd.1;
+        return hd.0;
+    }
+    if bytes.starts_with[u8](line, b"stderr <<") && line.len > 9 {
+        hd := read_heredoc(data, pos, line[9..line.len], out);
+        ex.has_stderr = true;
+        ex.stderr_want = hd.1;
+        return hd.0;
+    }
+    fail_directive(ex, line, out);
+    return pos;
+}
+
+fun parse_expect(data: &Slice[u8], out: &!VecBuffer[u8]) -> ExpectCase {
+    ex := empty_expect();
+    pos: usize = 0;
+    for pos < data.len {
+        end := pos;
+        for end < data.len && data[end] != b'\n' {
+            end = end + 1;
+        }
+        line := data[pos..end];
+        pos = end + 1;
+        if line.len > 0 && line[line.len - 1] == b'\r' {
+            line = line[0..line.len - 1];
+        }
+        pos = parse_expect_line(line, data, pos, &!ex, out);
+    }
+    return ex;
+}
+
+fun contains_bytes(haystack: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if haystack.len < needle.len {
+        return false;
+    }
+    for i in 0..haystack.len - needle.len + 1 {
+        if bytes.same[u8](haystack[i..i + needle.len], needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun eval_matches(ex: ExpectCase, ex_text: &Slice[u8], got_code: u8, got_out: &Slice[u8], got_err: &Slice[u8]) -> bool {
+    if got_code != ex.exit_code {
+        return false;
+    }
+    if ex.has_stdout && !bytes.same[u8](got_out, ex_text[ex.stdout_want.start..ex.stdout_want.end]) {
+        return false;
+    }
+    if ex.has_stderr && !bytes.same[u8](got_err, ex_text[ex.stderr_want.start..ex.stderr_want.end]) {
+        return false;
+    }
+    if ex.stderr_contains.end > ex.stderr_contains.start {
+        return contains_bytes(got_err, ex_text[ex.stderr_contains.start..ex.stderr_contains.end]);
+    }
+    return true;
+}
+
+fun resolve_eval_source(
+    suite_root: &Slice[u8],
+    expect_full_path: &Slice[u8],
+    ex: ExpectCase,
+    ex_text: &Slice[u8],
+    src_path: &!VecBuffer[u8]
+) -> bool {
+    if ex.file_override.end > ex.file_override.start {
+        ov := ex_text[ex.file_override.start..ex.file_override.end];
+        rootpaths.join(suite_root, ov, b"", src_path) or (_err) {
+            return false;
+        };
+        return true;
+    }
+    if expect_full_path.len <= 7 {
+        return false;
+    }
+    fmt.push_slice[u8](src_path, expect_full_path[0..expect_full_path.len - 7]);
+    fmt.push_slice[u8](src_path, b".tin");
+    return true;
+}
+
+fun run_one_eval(
+    exe_path: &Slice[u8],
+    home_dir: &Slice[u8],
+    suite_root: &Slice[u8],
+    manifest_path: &Slice[u8],
+    rel_expect: &Slice[u8],
+    interpret: bool,
+    out_log: &!VecBuffer[u8]
+) -> usize {
+    expect_full := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 1;
+    };
+    rootpaths.join(suite_root, rel_expect, b"", &!expect_full) or (_err) {
+        return 1;
+    };
+    data := fs.read_file(&expect_full) or (_err) {
+        return 1;
+    };
+    ex_text := vec.new[u8]();
+    ex := parse_expect(&data, &!ex_text);
+    if ex.unsupported {
+        fmt.push_slice[u8](out_log, b"FAIL ");
+        fmt.push_slice[u8](out_log, rel_expect);
+        fmt.push_slice[u8](out_log, b" (unsupported directive: ");
+        fmt.push_slice[u8](out_log, ex_text[ex.bad_line.start..ex.bad_line.end]);
+        fmt.push_slice[u8](out_log, b")\n");
+        return 1;
+    }
+    if !ex.has_exit {
+        fmt.push_slice[u8](out_log, b"FAIL ");
+        fmt.push_slice[u8](out_log, rel_expect);
+        fmt.push_slice[u8](out_log, b" (missing exit= directive)\n");
+        return 1;
+    }
+    src_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 1;
+    };
+    if !resolve_eval_source(suite_root, &expect_full, ex, &ex_text, &!src_path) {
+        return 1;
+    }
+    home_flag := vec.new[u8]();
+    fmt.push_slice[u8](&!home_flag, b"--home=");
+    fmt.push_slice[u8](&!home_flag, home_dir);
+    args := [&Slice[u8]; 10] { b"", b"", b"", b"", b"", b"", b"", b"", b"", b"" };
+    argc: usize = 0;
+    if ex.command_override.end > ex.command_override.start {
+        args[argc] = ex_text[ex.command_override.start..ex.command_override.end];
+    } else {
+        args[argc] = b"run";
+    }
+    argc = argc + 1;
+    args[argc] = &home_flag;
+    argc = argc + 1;
+    if interpret {
+        args[argc] = b"--interpret";
+        argc = argc + 1;
+    }
+    if !ex.source_root_entry {
+        args[argc] = b"--source-root";
+        argc = argc + 1;
+        args[argc] = suite_root;
+        argc = argc + 1;
+    }
+    if manifest_path.len > 0 {
+        args[argc] = b"--manifest";
+        argc = argc + 1;
+        args[argc] = manifest_path;
+        argc = argc + 1;
+    }
+    args[argc] = &src_path;
+    argc = argc + 1;
+    got_out := vec.new[u8]();
+    got_err := vec.new[u8]();
+    got_code := process.run_captured(exe_path, args[0..argc], &!got_out, &!got_err);
+    if eval_matches(ex, &ex_text, got_code, &got_out, &got_err) {
+        fmt.push_slice[u8](out_log, b"PASS ");
+        fmt.push_slice[u8](out_log, rel_expect);
+        fmt.push_byte(out_log, b'\n');
+        return 0;
+    }
+    fmt.push_slice[u8](out_log, b"FAIL ");
+    fmt.push_slice[u8](out_log, rel_expect);
+    fmt.push_slice[u8](out_log, b" (expected exit ");
+    fmt.push_dec[usize](out_log, @cast(usize, ex.exit_code));
+    fmt.push_slice[u8](out_log, b", got ");
+    fmt.push_dec[usize](out_log, @cast(usize, got_code));
+    fmt.push_slice[u8](out_log, b")\n");
+    return 1;
+}
+
+pub fun run_standalone(home_dir: &Slice[u8]) -> u8 {
+    interpret := false;
+    no_manifest := false;
+    target := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    has_target := false;
+    seen_cmd := false;
+    count := env.arg_count();
+    for i in 0..count {
+        a := env.arg(i) or (_err) {
+            continue;
+        };
+        if !seen_cmd {
+            if bytes.starts_with[u8](&a, b"--home=") {
+                continue;
+            }
+            seen_cmd = true;
+            continue;
+        }
+        if bytes.same[u8](&a, b"--interpret") {
+            interpret = true;
+        } else if bytes.same[u8](&a, b"--no-manifest") {
+            no_manifest = true;
+        } else if bytes.same[u8](&a, b"--evals") {
+            continue;
+        } else if a.len > 0 && a[0] != b'-' && !has_target {
+            if !fs.canonical_path(&a, &!target) {
+                return 2;
+            }
+            has_target = true;
+        }
+    }
+    if !has_target && !fs.canonical_path(b"evals", &!target) && !fs.canonical_path(b".", &!target) {
+        return 2;
+    }
+    exe_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    rootpaths.join(home_dir, b"bin/tinfold", b"", &!exe_path) or (_err) {
+        return 2;
+    };
+    if !fs.exists(&exe_path) {
+        vec.clear[u8](&!exe_path);
+        rootpaths.join(home_dir, b"build/release2/tinfold", b"", &!exe_path) or (_err) {
+            return 2;
+        };
+    }
+    mpath := vec.new[u8]();
+    if !no_manifest {
+        _found := manifest.find_manifest_upward(&target, &!mpath);
+    }
+    files := dir.list_files_with_ext(&target, b".expect") or (_err) {
+        return 2;
+    };
+    total := dir.path_len(&files);
+    passed: usize = 0;
+    failed: usize = 0;
+    log := vec.new[u8]();
+    for i in 0..total {
+        ep := dir.path_get(&files, i);
+        rc := run_one_eval(&exe_path, home_dir, &target, &mpath, ep, interpret, &!log);
+        if rc == 0 {
+            passed = passed + 1;
+        } else {
+            failed = failed + 1;
+        }
+    }
+    fmt.push_dec[usize](&!log, passed);
+    fmt.push_byte(&!log, b'/');
+    fmt.push_dec[usize](&!log, passed + failed);
+    fmt.push_slice[u8](&!log, b" evals passed\n");
+    io.write_stdout(&log) or (_err) {
+        return 1;
+    };
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,429 @@
+// TLS 1.3 handshake message serialization and parsing (RFC 8446 §4, docs/TLS13-SPEC.md §5.4).
+import bytes "std/bytes"
+import chain "std/crypto/chain"
+import ecdsa "std/crypto/ecdsa"
+import messages "std/tls/messages"
+import rsa "std/crypto/rsa"
+import tables "std/tls/tables"
+
+pub const MAX_HRR_COOKIE: usize = 4096;
+
+pub const MAX_CERT_MSG: usize = 67584; // 4-byte header + body (fits 65,536 B DER + framing)
+
+pub const HS_SCRATCH_BYTES: usize = 73728; // 72 KiB
+
+// Why parsing or validating a handshake message failed.
+pub type HsErr error {
+    NoCommonCipher;
+    Damaged;
+    BadSignature;
+}
+
+// Serializes a TLS 1.3 ClientHello handshake message (including 4-byte header) into `out`.
+// Returns its byte length, or `none` if it does not fit `out`.
+pub fun write_client_hello(
+    out: &!Slice[u8],
+    random: &[
+        u8;
+        32
+    ],
+    session_id: &[
+        u8;
+        32
+    ],
+    eph_pub: &[
+        u8;
+        32
+    ],
+    host: &Slice[u8],
+    alpn: &Slice[u8],
+    cookie: &Slice[u8],
+) -> ?usize {
+    return messages.write_client_hello(out, random, session_id, eph_pub, host, alpn, cookie);
+}
+
+// --- Parsing helpers ---
+fun read_u16(src: &Slice[u8], at: usize) -> u16 {
+    return (@cast(u16, src[at]) << 8) | @cast(u16, src[at + 1]);
+}
+
+pub fun read_u24(src: &Slice[u8], at: usize) -> usize {
+    return (@cast(usize, src[at]) << 16) | (@cast(usize, src[at + 1]) << 8) | @cast(usize, src[at + 2]);
+}
+
+pub type ServerHelloParsed struct {
+    is_hrr: bool;
+    server_pub: [
+        u8;
+        32
+    ];
+    cookie_start: usize;
+    cookie_len: usize;
+}
+
+type ShExtState struct {
+    is_hrr: bool;
+    got_ver: bool;
+    got_ks: bool;
+    got_cookie: bool;
+    server_pub: [
+        u8;
+        32
+    ];
+    cookie_start: usize;
+    cookie_len: usize;
+}
+
+fun parse_sh_header(
+    body: &Slice[u8],
+    expected_sid: &[
+        u8;
+        32
+    ],
+    allow_hrr: bool
+) -> bool ! HsErr {
+    // Min: version(2) + random(32) + sid_len(1) + cipher(2) + comp(1) + ext_len(2) = 40.
+    if body.len < 40 || read_u16(body, 0) != tables.LEGACY_VERSION {
+        return HsErr.Damaged;
+    }
+    is_hrr := bytes.same[u8](body[2..34], tables.HRR_RANDOM[..]);
+    if is_hrr && !allow_hrr {
+        return HsErr.Damaged;
+    }
+    sid_len := @cast(usize, body[34]);
+    if sid_len != 32 || body.len < 35 + sid_len + 5 {
+        return HsErr.Damaged;
+    }
+    if !bytes.same[u8](body[35..67], expected_sid[..]) {
+        return HsErr.Damaged;
+    }
+    if read_u16(body, 67) != tables.CIPHER_CHACHA20_POLY1305 {
+        return HsErr.NoCommonCipher;
+    }
+    if body[69] != 0 {
+        return HsErr.Damaged;
+    }
+    ext_total := @cast(usize, read_u16(body, 70));
+    if 72 + ext_total != body.len {
+        return HsErr.Damaged;
+    }
+    return is_hrr;
+}
+
+fun parse_sh_key_share(st: &!ShExtState, edata: &Slice[u8]) -> void ! HsErr {
+    // RFC 8446 §4.2.8: cookie-only HRR must not carry any key_share extension.
+    if st.is_hrr {
+        return HsErr.NoCommonCipher;
+    }
+    if st.got_ks || edata.len != 36 {
+        return HsErr.Damaged;
+    }
+    if read_u16(edata, 0) != tables.GROUP_X25519 || read_u16(edata, 2) != 32 {
+        return HsErr.NoCommonCipher;
+    }
+    bytes.copy[u8](&!st.server_pub[..], edata[4..36]);
+    st.got_ks = true;
+}
+
+fun parse_sh_cookie(st: &!ShExtState, edata: &Slice[u8], pos: usize) -> void ! HsErr {
+    if !st.is_hrr || st.got_cookie || edata.len < 3 {
+        return HsErr.Damaged;
+    }
+    clen := @cast(usize, read_u16(edata, 0));
+    if clen == 0 || clen > MAX_HRR_COOKIE || clen + 2 != edata.len {
+        return HsErr.Damaged;
+    }
+    st.cookie_start = pos + 2;
+    st.cookie_len = clen;
+    st.got_cookie = true;
+}
+
+fun parse_sh_ext(st: &!ShExtState, etype: u16, edata: &Slice[u8], pos: usize) -> void ! HsErr {
+    if etype == tables.EXT_SUPPORTED_VERSIONS {
+        if st.got_ver || edata.len != 2 {
+            return HsErr.Damaged;
+        }
+        if read_u16(edata, 0) != tables.TLS13_VERSION {
+            return HsErr.NoCommonCipher;
+        }
+        st.got_ver = true;
+    } else if etype == tables.EXT_KEY_SHARE {
+        parse_sh_key_share(st, edata)?;
+    } else if etype == tables.EXT_COOKIE {
+        parse_sh_cookie(st, edata, pos)?;
+    } else {
+        return HsErr.Damaged;
+    }
+}
+
+// Validates a ServerHello or cookie-only HelloRetryRequest body (without 4-byte HS header).
+pub fun parse_server_hello(
+    body: &Slice[u8],
+    expected_sid: &[
+        u8;
+        32
+    ],
+    allow_hrr: bool,
+) -> ServerHelloParsed ! HsErr {
+    is_hrr := parse_sh_header(body, expected_sid, allow_hrr)?;
+    st := ShExtState {
+        is_hrr,
+        got_ver = false,
+        got_ks = false,
+        got_cookie = false,
+        server_pub = [
+            0;
+            32
+        ],
+        cookie_start = 0,
+        cookie_len = 0,
+    };
+    pos: usize = 72;
+    for pos < body.len {
+        if body.len - pos < 4 {
+            return HsErr.Damaged;
+        }
+        etype := read_u16(body, pos);
+        elen := @cast(usize, read_u16(body, pos + 2));
+        pos = pos + 4;
+        if body.len - pos < elen {
+            return HsErr.Damaged;
+        }
+        parse_sh_ext(&!st, etype, body[pos..pos + elen], pos)?;
+        pos = pos + elen;
+    }
+    if !st.got_ver {
+        return HsErr.NoCommonCipher;
+    }
+    if st.is_hrr {
+        if !st.got_cookie {
+            return HsErr.NoCommonCipher;
+        }
+    } else if !st.got_ks {
+        return HsErr.NoCommonCipher;
+    }
+    return ServerHelloParsed {
+        is_hrr = st.is_hrr,
+        server_pub = st.server_pub,
+        cookie_start = st.cookie_start,
+        cookie_len = st.cookie_len,
+    };
+}
+
+fun parse_ee_groups(edata: &Slice[u8]) -> bool {
+    // RFC 8446 §4.2.7: validate vector framing, ignore contents.
+    if edata.len < 2 {
+        return false;
+    }
+    glen := @cast(usize, read_u16(edata, 0));
+    return glen > 0 && (glen % 2) == 0 && glen + 2 == edata.len;
+}
+
+fun parse_ee_alpn(edata: &Slice[u8], offered_alpn: &Slice[u8]) -> bool {
+    if offered_alpn.len == 0 || edata.len < 4 {
+        return false;
+    }
+    list_len := @cast(usize, read_u16(edata, 0));
+    if list_len + 2 != edata.len {
+        return false;
+    }
+    plen := @cast(usize, edata[2]);
+    if plen == 0 || 1 + plen != list_len {
+        return false;
+    }
+    return bytes.same[u8](edata[3..3 + plen], offered_alpn);
+}
+
+// Validates EncryptedExtensions body (without 4-byte HS header).
+// Sets `*alpn_ok` to true iff the server echoed the offered ALPN protocol.
+pub fun parse_encrypted_extensions(body: &Slice[u8], offered_alpn: &Slice[u8], alpn_ok: &!bool) -> bool {
+    *alpn_ok = false;
+    if body.len < 2 {
+        return false;
+    }
+    ext_total := @cast(usize, read_u16(body, 0));
+    if 2 + ext_total != body.len {
+        return false;
+    }
+    pos: usize = 2;
+    seen_sni := false;
+    seen_groups := false;
+    seen_alpn := false;
+    for pos < body.len {
+        if body.len - pos < 4 {
+            return false;
+        }
+        etype := read_u16(body, pos);
+        elen := @cast(usize, read_u16(body, pos + 2));
+        pos = pos + 4;
+        if body.len - pos < elen {
+            return false;
+        }
+        edata := body[pos..pos + elen];
+        if etype == tables.EXT_SERVER_NAME {
+            if seen_sni || elen != 0 {
+                return false;
+            }
+            seen_sni = true;
+        } else if etype == tables.EXT_SUPPORTED_GROUPS {
+            if seen_groups || !parse_ee_groups(edata) {
+                return false;
+            }
+            seen_groups = true;
+        } else if etype == tables.EXT_ALPN {
+            if seen_alpn || !parse_ee_alpn(edata, offered_alpn) {
+                return false;
+            }
+            seen_alpn = true;
+        } else {
+            return false;
+        }
+        pos = pos + elen;
+    }
+    *alpn_ok = seen_alpn;
+    return true;
+}
+
+// Validates initial-handshake CertificateRequest body (RFC 8446 §4.3.2).
+pub fun parse_cert_request(body: &Slice[u8]) -> bool {
+    if body.len < 3 || body[0] != 0 {
+        return false;
+    }
+    ext_total := @cast(usize, read_u16(body, 1));
+    if 3 + ext_total != body.len {
+        return false;
+    }
+    pos: usize = 3;
+    seen_sig_algs := false;
+    seen_types := [u16; _] { 0; 16 };
+    seen_count: usize = 0;
+    for pos < body.len {
+        if body.len - pos < 4 {
+            return false;
+        }
+        etype := read_u16(body, pos);
+        elen := @cast(usize, read_u16(body, pos + 2));
+        pos = pos + 4;
+        if body.len - pos < elen {
+            return false;
+        }
+        for i in 0..seen_count {
+            if seen_types[i] == etype {
+                return false;
+            }
+        }
+        if seen_count >= 16 {
+            return false;
+        }
+        seen_types[seen_count] = etype;
+        seen_count = seen_count + 1;
+        if etype == tables.EXT_SIGNATURE_ALGORITHMS {
+            if elen < 4 {
+                return false;
+            }
+            slen := @cast(usize, read_u16(body, pos));
+            if slen == 0 || (slen % 2) != 0 || slen + 2 != elen {
+                return false;
+            }
+            seen_sig_algs = true;
+        }
+        pos = pos + elen;
+    }
+    return seen_sig_algs;
+}
+
+// Extracts up to 6 DER certificate slices from a TLS 1.3 Certificate message body.
+// Returns the certificate count, or `none` on framing/limit errors.
+pub fun parse_certificate_list(
+    body: &Slice[u8],
+    out: &![
+        &Slice[u8];
+        6
+    ]
+) -> ?usize {
+    if body.len < 4 || body[0] != 0 {
+        return none;
+    }
+    list_len := read_u24(body, 1);
+    if 4 + list_len != body.len || list_len == 0 {
+        return none;
+    }
+    pos: usize = 4;
+    count: usize = 0;
+    for pos < body.len {
+        if count >= 6 || body.len - pos < 5 {
+            return none;
+        }
+        clen := read_u24(body, pos);
+        pos = pos + 3;
+        if clen == 0 || body.len - pos < clen + 2 {
+            return none;
+        }
+        out[count] = body[pos..pos + clen];
+        count = count + 1;
+        pos = pos + clen;
+        // Per-certificate extensions: reject unsolicited non-empty extensions.
+        ext_len := @cast(usize, read_u16(body, pos));
+        pos = pos + 2;
+        if ext_len != 0 || body.len - pos < ext_len {
+            return none;
+        }
+    }
+    if count == 0 {
+        return none;
+    }
+    return count;
+}
+
+// Verifies a TLS 1.3 server CertificateVerify body against `leaf_key` and the transcript digest
+// BEFORE CertificateVerify (RFC 8446 §4.4.3).
+pub fun verify_cert_verify(
+    body: &Slice[u8],
+    leaf_key: &chain.LeafKey,
+    transcript_digest: &[
+        u8;
+        32
+    ],
+) -> void ! HsErr {
+    if body.len < 4 {
+        return HsErr.Damaged;
+    }
+    scheme_id := read_u16(body, 0);
+    sig_len := @cast(usize, read_u16(body, 2));
+    if 4 + sig_len != body.len || sig_len == 0 {
+        return HsErr.Damaged;
+    }
+    sig := body[4..body.len];
+    row := tables.find_handshake_scheme(scheme_id) or {
+        return HsErr.Damaged;
+    };
+    // 64 spaces + "TLS 1.3, server CertificateVerify\0" (34 bytes) + 32-byte digest = 130 bytes.
+    msg := [u8; _] { 0x20; 130 };
+    label := b"TLS 1.3, server CertificateVerify\x00";
+    bytes.copy[u8](&!msg[64..98], label);
+    bytes.copy[u8](&!msg[98..130], transcript_digest[..]);
+    ok := false;
+    match leaf_key {
+        chain.LeafKey.Rsa(rk) -> {
+            if row.family != tables.KeyFamily.Rsa {
+                return HsErr.BadSignature;
+            }
+            ok = rsa.verify_pss(rk, row.hash, msg[..], sig);
+        }
+        chain.LeafKey.P256(pt) -> {
+            if row.family != tables.KeyFamily.Ec || row.curve != ecdsa.Curve.P256 {
+                return HsErr.BadSignature;
+            }
+            ok = ecdsa.verify(ecdsa.Curve.P256, pt[..], row.hash, msg[..], sig);
+        }
+        chain.LeafKey.P384(pt) -> {
+            if row.family != tables.KeyFamily.Ec || row.curve != ecdsa.Curve.P384 {
+                return HsErr.BadSignature;
+            }
+            ok = ecdsa.verify(ecdsa.Curve.P384, pt[..], row.hash, msg[..], sig);
+        }
+    }
+    if !ok {
+        return HsErr.BadSignature;
+    }
+}

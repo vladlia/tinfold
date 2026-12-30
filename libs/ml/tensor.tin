@@ -1,0 +1,617 @@
+import tensor_rt "std/tensor_rt"
+import simd "std/simd"
+import num "std/num"
+import vec "std/vec"
+import plans "ml/tensor/plans"
+// Depth-major panels group four rows (left) or columns (right).
+import meta "std/meta"
+import s "std/simd"
+
+pub type Block = [
+    f32;
+    4
+];
+
+pub type HalfBlock = [
+    u16;
+    4
+];
+
+pub type ByteBlock = [
+    u8;
+    4
+];
+
+pub type NibbleBlock = [
+    u8;
+    2
+];
+
+// Validate both panel types even when a dimension unrolls to zero.
+fun block_bits[T]() -> usize {
+    id := meta.type_id[T]().id;
+    if id == meta.type_id[Block]().id {
+        return 32;
+    }
+    if id == meta.type_id[HalfBlock]().id {
+        return 16;
+    }
+    if id == meta.type_id[ByteBlock]().id {
+        return 8;
+    }
+    if id == meta.type_id[NibbleBlock]().id {
+        return 4;
+    }
+    meta.error("expected a four-lane FP32, FP16, FP8 or packed FP4 block");
+    return 0;
+}
+
+@inline
+fun decode[T: Copy, const Bits: usize](x: T) -> s.F32x4 {
+    comptime if Bits == 32 {
+        return s.from_array(x);
+    } else comptime if Bits == 16 {
+        return s.unpack_f16(x);
+    } else comptime if Bits == 8 {
+        return s.unpack_f8(x);
+    } else {
+        return s.unpack_f4(x);
+    }
+}
+
+@inline
+pub fun tile[const R: usize, const C: usize](
+    a: &Slice[
+        [
+            Block;
+            R
+        ]
+    ],
+    b: &Slice[
+        [
+            Block;
+            C
+        ]
+    ]
+) -> [
+    [
+        Block;
+        C
+    ];
+    R * 4
+] {
+    return tile_packed[Block, Block, R, C](a, b);
+}
+
+pub fun tile_packed[A: Copy, B: Copy, const R: usize, const C: usize](
+    a: &Slice[
+        [
+            A;
+            R
+        ]
+    ],
+    b: &Slice[
+        [
+            B;
+            C
+        ]
+    ]
+) -> [
+    [
+        Block;
+        C
+    ];
+    R * 4
+] {
+    _left_bits := comptime block_bits[A]();
+    _right_bits := comptime block_bits[B]();
+    if a.len != b.len {
+        @panic("panel depth mismatch");
+    }
+    zero := s.splat(0.0);
+    acc: [
+        [
+            s.F32x4;
+            C
+        ];
+        R * 4
+    ] = [
+        [
+            zero;
+            C
+        ];
+        R * 4
+    ];
+    right := [s.F32x4; _] { zero; C };
+    for p in 0..a.len {
+        comptime for j in 0..C {
+            right[j] = decode[B, block_bits[B]()](b[p][j]);
+        }
+        comptime for g in 0..R {
+            x := decode[A, block_bits[A]()](a[p][g]);
+            comptime for j in 0..C {
+                y := right[j];
+                comptime for lane in 0..4 {
+                    row := comptime (g * 4 + lane);
+                    acc[row][j] = s.fma(y, s.broadcast[lane](x), acc[row][j]);
+                }
+            }
+        }
+    }
+    out: [
+        [
+            Block;
+            C
+        ];
+        R * 4
+    ] = [
+        [
+            [
+                0.0;
+                4
+            ];
+            C
+        ];
+        R * 4
+    ];
+    comptime for i in 0..(R * 4) {
+        comptime for j in 0..C {
+            out[i][j] = s.to_array(acc[i][j]);
+        }
+    }
+    return out;
+}
+
+pub fun dot4(a: &Slice[f32], b: &Slice[f32]) -> ?f32 {
+    if a.len != b.len {
+        return none;
+    }
+    return simd.dot4(a, b);
+}
+
+// y <- alpha*x + y. Validate shapes before the first write.
+pub fun axpy(alpha: f32, x: &Slice[f32], y: &!Slice[f32]) -> bool {
+    return simd.axpy(alpha, x, y);
+}
+
+// Ordered comparison leaves NaN payloads and signed zeros untouched.
+pub fun relu(y: &!Slice[f32]) {
+    simd.relu(y);
+}
+
+pub type TensorErr error {
+    ShapeMismatch;
+    InvalidLayout;
+    EmptyReduction;
+    AliasingConflict;
+    Overflow;
+    OutOfMemory;
+    BackendUnavailable;
+}
+
+pub type View2[T] struct {
+    priv data: &Slice[T];
+    priv rows: usize;
+    priv cols: usize;
+    priv stride: usize;
+}
+
+pub type MutView2[T] struct {
+    priv data: &!Slice[T];
+    priv rows: usize;
+    priv cols: usize;
+    priv stride: usize;
+}
+
+pub type Mat[T]<s> struct {
+    priv data: VecBuffer[T]<s>;
+    priv rows: usize;
+    priv cols: usize;
+}
+
+fun validate(len: usize, rows: usize, cols: usize, stride: usize) -> void ! TensorErr {
+    if stride < cols {
+        return TensorErr.InvalidLayout;
+    }
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    off := num.checked_mul[usize](rows - 1, stride) or {
+        return TensorErr.Overflow;
+    };
+    end := num.checked_add[usize](off, cols) or {
+        return TensorErr.Overflow;
+    };
+    if end > len {
+        return TensorErr.InvalidLayout;
+    }
+}
+
+pub fun view2[T](data: &Slice[T], rows: usize, cols: usize, stride: usize) -> View2[T] ! TensorErr {
+    validate(data.len, rows, cols, stride)?;
+    return View2[T] {
+        data,
+        rows,
+        cols,
+        stride,
+    };
+}
+
+pub fun row_major[T](data: &Slice[T], rows: usize, cols: usize) -> View2[T] ! TensorErr {
+    return view2[T](data, rows, cols, cols);
+}
+
+pub fun mut_view2[T](data: &!Slice[T], rows: usize, cols: usize, stride: usize) -> MutView2[T] ! TensorErr {
+    validate(data.len, rows, cols, stride)?;
+    return MutView2[T] {
+        data,
+        rows,
+        cols,
+        stride,
+    };
+}
+
+pub fun row_major_mut[T](data: &!Slice[T], rows: usize, cols: usize) -> MutView2[T] ! TensorErr {
+    return mut_view2[T](data, rows, cols, cols);
+}
+
+pub fun mat_as_slice[T](m: &Mat[T]) -> &Slice[T] {
+    return &m.data;
+}
+
+pub fun mat_as_mut_slice[T]<s>(m: &!Mat[T]<s>) -> &!Slice[T] {
+    return &!m.data;
+}
+
+pub fun mat_view[T](m: &Mat[T]) -> View2[T] {
+    return View2[T] {
+        data = &m.data,
+        rows = m.rows,
+        cols = m.cols,
+        stride = m.cols,
+    };
+}
+
+pub fun mat_mut_view[T]<s>(m: &!Mat[T]<s>) -> MutView2[T] {
+    return MutView2[T] {
+        data = &!m.data,
+        rows = m.rows,
+        cols = m.cols,
+        stride = m.cols,
+    };
+}
+
+fun start(rows: usize, cols: usize, stride: usize, r0: usize, r1: usize, c0: usize, c1: usize) -> usize ! TensorErr {
+    if r0 > r1 || r1 > rows || c0 > c1 || c1 > cols {
+        return TensorErr.InvalidLayout;
+    }
+    if r0 == r1 || c0 == c1 {
+        return 0;
+    }
+    return r0 * stride + c0;
+}
+
+pub fun subview2[T](v: View2[T], r0: usize, r1: usize, c0: usize, c1: usize) -> View2[T] ! TensorErr {
+    offset := start(v.rows, v.cols, v.stride, r0, r1, c0, c1)?;
+    return view2[T](v.data[offset..], r1 - r0, c1 - c0, v.stride);
+}
+
+pub fun subview2_mut[T](v: MutView2[T], r0: usize, r1: usize, c0: usize, c1: usize) -> MutView2[T] ! TensorErr {
+    offset := start(v.rows, v.cols, v.stride, r0, r1, c0, c1)?;
+    return mut_view2[T](v.data[offset..], r1 - r0, c1 - c0, v.stride);
+}
+
+pub fun product(
+    c: MutView2[f32],
+    a: View2[f32],
+    b: View2[f32],
+    bias: &Slice[f32],
+    flags: usize,
+    lanes: usize,
+    tile_rows: usize,
+    tile_cols: usize
+) -> void ! TensorErr {
+    if a.cols != b.rows || a.rows != c.rows || b.cols != c.cols || ((flags & 1) != 0 && bias.len != c.cols) {
+        return TensorErr.ShapeMismatch;
+    }
+    // Only epilogue bits and an optional single backend (possibly pinned)
+    // can enter the data path. Higher descriptor values include commands.
+    backend := flags >> 4;
+    path := backend & 63;
+    if (flags & 12) != 0 || backend >= 128 || (backend != 0 && !(path == 1 || path == 2 || path == 4 || path == 8)) {
+        return TensorErr.InvalidLayout;
+    }
+    inputs := [&Slice[f32]; 3] { a.data, b.data, bias };
+    plan := [usize; 10] { c.rows, c.cols, a.cols, a.stride, b.stride, c.stride, flags, lanes, tile_rows, tile_cols };
+    status := tensor_rt.dense(inputs, c.data, plan);
+    if status == 4 {
+        return TensorErr.BackendUnavailable;
+    }
+    if status == 2 {
+        return TensorErr.AliasingConflict;
+    }
+    if status != 0 {
+        return TensorErr.InvalidLayout;
+    }
+}
+
+pub fun storage(count: usize) -> VecBuffer[f32]<out> ! TensorErr {
+    _bytes := num.checked_mul[usize](count, 4) or {
+        return TensorErr.Overflow;
+    };
+    data := vec.alloc[f32](count)<out> or (err) {
+        return TensorErr.OutOfMemory;
+    };
+    return data;
+}
+
+pub fun fresh_product(
+    a: View2[f32],
+    b: View2[f32],
+    bias: &Slice[f32],
+    flags: usize,
+    lanes: usize,
+    tile_rows: usize,
+    tile_cols: usize
+) -> Mat[f32]<out> ! TensorErr {
+    if a.cols != b.rows || ((flags & 1) != 0 && bias.len != b.cols) {
+        return TensorErr.ShapeMismatch;
+    }
+    mat := matrix(a.rows, b.cols)<out>?;
+    product(mat_mut_view[f32](&!mat), a, b, bias, flags, lanes, tile_rows, tile_cols)?;
+    return mat;
+}
+
+pub fun matrix(rows: usize, cols: usize) -> Mat[f32]<out> ! TensorErr {
+    count := num.checked_mul[usize](rows, cols) or {
+        return TensorErr.Overflow;
+    };
+    data := storage(count)<out>?;
+    return Mat[f32] {
+        data,
+        rows,
+        cols,
+    };
+}
+
+pub type Shape2 trait {
+    fun dimensions(v: &Self) -> [
+        usize;
+        3
+    ];
+}
+
+impl[T] Shape2 for View2[T] {
+    fun dimensions(v: &Self) -> [
+        usize;
+        3
+    ] {
+        return [v.rows, v.cols, v.stride];
+    }
+}
+
+impl[T] Shape2 for MutView2[T] {
+    fun dimensions(v: &Self) -> [
+        usize;
+        3
+    ] {
+        return [v.rows, v.cols, v.stride];
+    }
+}
+
+impl[T] Shape2 for Mat[T] {
+    fun dimensions(v: &Self) -> [
+        usize;
+        3
+    ] {
+        return [v.rows, v.cols, v.cols];
+    }
+}
+
+pub fun rows[T: Shape2](v: &T) -> usize {
+    return T.dimensions(v)[0];
+}
+
+pub fun cols[T: Shape2](v: &T) -> usize {
+    return T.dimensions(v)[1];
+}
+
+pub fun stride[T: Shape2](v: &T) -> usize {
+    return T.dimensions(v)[2];
+}
+
+@inline
+pub fun read(v: View2[f32], i: usize, j: usize) -> f32 {
+    return v.data[i * v.stride + j];
+}
+
+@inline
+pub fun write(v: MutView2[f32], i: usize, j: usize, x: f32) {
+    data := v.data;
+    data[i * v.stride + j] = x;
+}
+
+@inline
+pub fun maximum(a: f32, b: f32) -> f32 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+@inline
+pub fun minimum(a: f32, b: f32) -> f32 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+@inline
+pub fun root(a: f32) -> f32 {
+    return s.to_array(s.sqrt(s.splat(a)))[0];
+}
+
+@inline
+pub fun fused(a: f32, b: f32, c: f32) -> f32 {
+    return s.fma_scalar(a, b, c);
+}
+
+pub fun destination(v: MutView2[f32]) -> &!Slice[f32] {
+    return v.data;
+}
+
+pub fun shared(v: &MutView2[f32]) -> View2[f32] {
+    data: &Slice[f32] = v.data;
+    return View2[f32] {
+        data,
+        rows = v.rows,
+        cols = v.cols,
+        stride = v.stride,
+    };
+}
+
+pub fun occupied(v: View2[f32]) -> &Slice[f32] {
+    if v.rows == 0 || v.cols == 0 {
+        return v.data[..0];
+    }
+    return v.data[..(v.rows - 1) * v.stride + v.cols];
+}
+
+pub fun disjoint(dst: &Slice[f32], src: &Slice[f32], exact: bool) -> void ! TensorErr {
+    result := tensor_rt.overlap(dst, src);
+    if result == 2 || (result == 1 && !exact) {
+        return TensorErr.AliasingConflict;
+    }
+}
+
+pub fun readonly(data: &!Slice[f32]) -> &Slice[f32] {
+    return data[..];
+}
+
+pub type Operation enum[u8] {
+    Elementwise = 0;
+    Reduction = 1;
+    Matmul = 2;
+    MatmulBias = 3;
+    MatmulRelu = 4;
+    MatmulBiasRelu = 5;
+}
+
+pub type MatmulShape struct {
+    rows: usize;
+    cols: usize;
+    depth: usize;
+}
+
+pub type Workload struct {
+    priv bound: usize;
+    priv command: usize;
+}
+
+pub fun workload(rank: usize, bound: usize, ops: &Slice[Operation]) -> Workload ! TensorErr {
+    if rank == 0 || rank > 2 || ops.len == 0 {
+        return TensorErr.ShapeMismatch;
+    }
+    command: usize = 0;
+    for i in 0..ops.len {
+        op := ops[i];
+        if op is Elementwise | Reduction {
+            continue;
+        }
+        if rank != 2 {
+            return TensorErr.ShapeMismatch;
+        }
+        command = command | 4;
+        if op is MatmulBias | MatmulBiasRelu {
+            command = command | 1;
+        }
+    }
+    return Workload {
+        bound,
+        command,
+    };
+}
+
+pub type Backend enum[u8] {
+    Auto = 0;
+    Scalar = 1;
+    Vector = 2;
+    Sme2 = 4;
+    Gpu = 8;
+}
+
+pub type MatmulPlan struct {
+    priv shape: MatmulShape;
+    priv backend: usize;
+}
+
+pub type Warmup enum[u8] {
+    Light = 0;
+    Full = 1;
+}
+
+pub fun wait_prepared() {
+    _status := plans.select[f32](0, 0, 0, 15);
+}
+
+pub fun prepare[T](w: Workload) -> void ! TensorErr {
+    prepare_with[T](w, Warmup.Light)?;
+}
+
+pub fun prepare_with[T](w: Workload, level: Warmup) -> void ! TensorErr {
+    command := w.command;
+    if level == Warmup.Full && command != 0 {
+        command = command | 2;
+    }
+    if command == 0 {
+        return;
+    }
+    status := plans.select[T](w.bound, w.bound, w.bound, command);
+    if status == 1 {
+        return TensorErr.BackendUnavailable;
+    }
+    if status == 0 {
+        return TensorErr.Overflow;
+    }
+}
+
+pub fun matmul_plan[T](shape: MatmulShape) -> MatmulPlan ! TensorErr {
+    return matmul_plan_on[T](shape, Backend.Auto)?;
+}
+
+pub fun matmul_plan_on[T](shape: MatmulShape, path: Backend) -> MatmulPlan ! TensorErr {
+    code: usize = 8;
+    if path != Backend.Auto {
+        code = @cast(usize, path) + 300;
+    }
+    backend := plans.select[T](shape.rows, shape.cols, shape.depth, code);
+    if backend == 1 {
+        return TensorErr.BackendUnavailable;
+    }
+    if backend == 0 {
+        return TensorErr.Overflow;
+    }
+    return MatmulPlan {
+        shape,
+        backend,
+    };
+}
+
+@inline
+fun check_plan(plan: MatmulPlan, a: View2[f32], b: View2[f32]) -> void ! TensorErr {
+    s := plan.shape;
+    if s.rows != a.rows || s.cols != b.cols || s.depth != a.cols {
+        return TensorErr.ShapeMismatch;
+    }
+}
+
+pub fun execute(plan: MatmulPlan, a: View2[f32], b: View2[f32], c: MutView2[f32]) -> void ! TensorErr {
+    check_plan(plan, a, b)?;
+    product(c, a, b, [], plan.backend, 0, 0, 0)?;
+}
+
+pub fun execute_relu(plan: MatmulPlan, a: View2[f32], b: View2[f32], bias: &Slice[f32], c: MutView2[f32]) -> void ! TensorErr {
+    check_plan(plan, a, b)?;
+    product(c, a, b, bias, plan.backend | 3, 0, 0, 0)?;
+}

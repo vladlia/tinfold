@@ -1,0 +1,454 @@
+// Handles the loop's events for a client's DNS, TLS, and HTTP connections.
+import bytes "std/bytes"
+import calls "std/http/client/calls"
+import chunks "std/http/chunks"
+import mem "std/mem"
+import message "std/http/client/message"
+import net "std/net/loop"
+import process "std/process"
+import record "std/tls/record"
+import redirect "std/http/client/redirect"
+import state "std/http/client/state"
+import tls_core "std/tls/core"
+import wire "std/http/proto"
+
+type Client = state.Client;
+
+type ClientErr = state.ClientErr;
+
+type LanePhase = state.LanePhase;
+
+// Returns false for an event that isn't about this client.
+pub fun take(c: &!Client, l: &!net.Loop, ev: net.Event) -> bool {
+    if conn := net.conn_of(ev) {
+        at := state.lane_of(c, conn) or {
+            return false;
+        };
+        handle(c, l, at, ev);
+        // Its bytes were copied or dropped, and a reply such as a redirect may hold credentials.
+        if ev is Received(got) {
+            net.wipe_received(l, got);
+        }
+    } else if ev is Expired(e) {
+        slot := state.call_of(c, e.timer) or {
+            return false;
+        };
+        calls.give_up(c, l, slot, ClientErr.TimedOut);
+    } else {
+        return false;
+    }
+    calls.run_waiting(c, l);
+    return true;
+}
+
+fun handle_received(c: &!Client, l: &!net.Loop, at: usize, phase: LanePhase, got: net.Received) {
+    if phase == LanePhase.Resolving {
+        receive_dns(c, at, net.received(l, got));
+    } else if phase is Handshaking | Head | Body {
+        if c.lanes[at].is_tls {
+            receive_tls(c, l, at, net.received(l, got));
+        } else {
+            receive_plain(c, l, at, net.received(l, got));
+        }
+    } else if phase is Holding | Idle && c.lanes[at].is_tls {
+        receive_tls_idle(c, l, at, net.received(l, got));
+    } else {
+        end(c, l, at, false);
+    }
+}
+
+fun handle_ended(c: &!Client, l: &!net.Loop, at: usize, phase: LanePhase) {
+    if phase == LanePhase.Resolving {
+        finish_dns(c, l, at);
+        return;
+    }
+    until_end := phase == LanePhase.Body && c.lanes[at].head.framing is UntilEnd;
+    if c.lanes[at].is_tls {
+        end(c, l, at, until_end && tls_core.is_peer_closed(&c.tls_cores[at]));
+    } else {
+        end(c, l, at, until_end);
+    }
+}
+
+fun handle(c: &!Client, l: &!net.Loop, at: usize, ev: net.Event) {
+    phase := c.lanes[at].phase;
+    if ev is Closed {
+        c.lanes[at].gone = true;
+    }
+    if phase is Resolving | Connecting | Handshaking | Head | Body && calls.is_late(c, @cast(usize, c.lanes[at].call)) {
+        calls.give_up(c, l, @cast(usize, c.lanes[at].call), ClientErr.TimedOut);
+        return;
+    }
+    match ev {
+        net.Event.Opened(conn) -> {
+            if phase == LanePhase.Connecting {
+                if c.lanes[at].is_tls {
+                    calls.start_tls(c, l, at);
+                } else {
+                    net.clear_deadline(l, conn);
+                    calls.begin(c, l, at);
+                }
+            }
+        }
+        net.Event.Received(got) -> {
+            handle_received(c, l, at, phase, got);
+        }
+        net.Event.Room(_conn) -> {
+            if phase is Handshaking | Head | Body | Holding | Idle {
+                calls.drive_send(c, l, at);
+            }
+        }
+        net.Event.Ended(_conn) -> {
+            handle_ended(c, l, at, phase);
+        }
+        net.Event.Closed(_closed) -> {
+            if phase == LanePhase.Resolving {
+                finish_dns(c, l, at);
+            } else if phase == LanePhase.Connecting {
+                if !calls.connect_next_addr(c, l, at) {
+                    calls.give_up(c, l, @cast(usize, c.lanes[at].call), ClientErr.Connect);
+                }
+            } else {
+                end(c, l, at, false);
+            }
+        }
+        _ -> {
+            expire(c, l, at);
+        }
+    }
+}
+
+fun expire(c: &!Client, l: &!net.Loop, at: usize) {
+    lane := &c.lanes[at];
+    if lane.phase == LanePhase.Connecting {
+        net.abort(l, lane.conn);
+        c.lanes[at].gone = true;
+        if !calls.connect_next_addr(c, l, at) {
+            calls.give_up(c, l, @cast(usize, lane.call), ClientErr.TimedOut);
+        }
+    } else if lane.phase is Resolving | Handshaking {
+        calls.give_up(c, l, @cast(usize, lane.call), ClientErr.TimedOut);
+    } else if lane.phase == LanePhase.Idle && process.clock_ms() >= lane.idle_since_ms + c.cfg.idle_ms {
+        calls.drop_lane(c, l, at);
+    }
+}
+
+fun end(c: &!Client, l: &!net.Loop, at: usize, is_complete: bool) {
+    c.lanes[at].keep = false;
+    if is_complete {
+        calls.succeed(c, l, at);
+        return;
+    }
+    match c.lanes[at].phase {
+        LanePhase.Resolving | LanePhase.Connecting | LanePhase.Handshaking -> {
+            calls.give_up(c, l, @cast(usize, c.lanes[at].call), ClientErr.Connect);
+        }
+        LanePhase.Head | LanePhase.Body -> {
+            calls.lose(c, l, at);
+        }
+        LanePhase.Holding -> {}
+        _ -> {
+            calls.drop_lane(c, l, at);
+        }
+    }
+}
+
+// --- DNS resolution ---
+fun receive_dns(c: &!Client, at: usize, data: &Slice[u8]) {
+    len := @cast(usize, c.lanes[at].resolve_len);
+    avail := 34 - len;
+    take := data.len;
+    if take > avail {
+        take = avail;
+    }
+    for i in 0..take {
+        c.lanes[at].resolve_buf[len + i] = data[i];
+    }
+    if take > 0 {
+        c.lanes[at].resolve_len = @cast(u8, len + take);
+    }
+}
+
+fun finish_dns(c: &!Client, l: &!net.Loop, at: usize) {
+    slot := @cast(usize, c.lanes[at].call);
+    if !c.lanes[at].gone {
+        net.abort(l, c.lanes[at].conn);
+        c.lanes[at].gone = true;
+    }
+    len := @cast(usize, c.lanes[at].resolve_len);
+    if len < 2 {
+        calls.give_up(c, l, slot, ClientErr.Connect);
+        return;
+    }
+    status := c.lanes[at].resolve_buf[0];
+    count := c.lanes[at].resolve_buf[1];
+    // Evaluate status before count so transient errors (`status == 2, count == 0`) report Connect.
+    if status == 2 || count > 8 || len != 2 + @cast(usize, count) * 4 {
+        calls.give_up(c, l, slot, ClientErr.Connect);
+        return;
+    }
+    if status == 1 || count == 0 {
+        calls.give_up(c, l, slot, ClientErr.UnknownName);
+        return;
+    }
+    addr_bytes := @cast(usize, count) * 4;
+    for i in 0..addr_bytes {
+        c.lanes[at].addrs[i] = c.lanes[at].resolve_buf[2 + i];
+    }
+    c.lanes[at].addr_count = count;
+    c.lanes[at].addr_idx = 0;
+    if !calls.connect_next_addr(c, l, at) {
+        calls.give_up(c, l, slot, ClientErr.Connect);
+    }
+}
+
+// --- TLS receive ---
+fun receive_tls(c: &!Client, l: &!net.Loop, at: usize, data: &Slice[u8]) {
+    slot := @cast(usize, c.lanes[at].call);
+    sbase := at * record.STEADY_CAP;
+    hbase := at * c.tls_hs_stride;
+    pos: usize = 0;
+    for pos < data.len {
+        if !(c.lanes[at].phase is Handshaking | Head | Body) {
+            return;
+        }
+        was_handshaking := c.lanes[at].phase == LanePhase.Handshaking;
+        n := feed_tls_once(c, at, sbase, hbase, data[pos..]) or (err) {
+            calls.give_up(c, l, slot, calls.map_tls_err(err));
+            return;
+        };
+        pos = pos + n;
+        calls.drive_send(c, l, at);
+        if was_handshaking && tls_core.is_open(&c.tls_cores[at]) {
+            state.discard_tls_hs(c, at);
+            net.clear_deadline(l, c.lanes[at].conn);
+            calls.begin(c, l, at);
+        }
+        plain_len := state.tls_recv_slice(c, at).len;
+        if plain_len > 0 {
+            if c.lanes[at].phase is Head | Body {
+                // Copy plaintext slice out of `tls_steady` into reply buffer via `receive_plain`.
+                plain_start := sbase + @cast(usize, c.tls_cores[at].plain_start);
+                receive_plain_from_tls(c, l, at, plain_start, plain_len);
+                consume_plain(c, at, plain_start, plain_len);
+                if !(c.lanes[at].phase is Head | Body) {
+                    if pos < data.len && c.lanes[at].phase is Holding | Idle {
+                        receive_tls_idle(c, l, at, data[pos..]);
+                    }
+                    return;
+                }
+            } else {
+                consume_plain(c, at, sbase + @cast(usize, c.tls_cores[at].plain_start), plain_len);
+                end(c, l, at, false);
+                return;
+            }
+        } else if n == 0 {
+            // Progress invariant violated; fail safely rather than dropping unread ciphertext.
+            calls.give_up(c, l, slot, ClientErr.Damaged);
+            return;
+        }
+        // Clean TLS close_notify completes UntilEnd body immediately without waiting for TCP EOF.
+        if tls_core.is_peer_closed(&c.tls_cores[at]) {
+            if c.lanes[at].phase == LanePhase.Body && c.lanes[at].head.framing is UntilEnd {
+                c.lanes[at].keep = false;
+                calls.succeed(c, l, at);
+            } else if c.lanes[at].phase is Head | Body {
+                end(c, l, at, false);
+            }
+            return;
+        }
+    }
+}
+
+fun receive_tls_idle(c: &!Client, l: &!net.Loop, at: usize, data: &Slice[u8]) {
+    sbase := at * record.STEADY_CAP;
+    hbase := at * c.tls_hs_stride;
+    pos: usize = 0;
+    for pos < data.len {
+        n := feed_tls_once(c, at, sbase, hbase, data[pos..]) or (_e) {
+            end(c, l, at, false);
+            return;
+        };
+        pos = pos + n;
+        calls.drive_send(c, l, at);
+        plain_len := state.tls_recv_slice(c, at).len;
+        if plain_len > 0 {
+            consume_plain(c, at, sbase + @cast(usize, c.tls_cores[at].plain_start), plain_len);
+        }
+        if plain_len > 0 || tls_core.is_peer_closed(&c.tls_cores[at]) || n == 0 {
+            end(c, l, at, false);
+            return;
+        }
+    }
+}
+
+fun feed_tls_once(c: &!Client, at: usize, sbase: usize, hbase: usize, chunk: &Slice[u8]) -> usize ! tls_core.TlsErr {
+    bufs := tls_core.Bufs {
+        recv = &!c.tls_steady[sbase..sbase + record.RECV_CAP],
+        out = &!c.tls_steady[sbase + record.RECV_CAP..sbase + record.STEADY_CAP],
+        hs = &!c.tls_hs[hbase..hbase + c.tls_hs_stride],
+    };
+    return tls_core.receive(&!c.tls_cores[at], &!bufs, &c.roots, chunk);
+}
+
+// --- Replies ---
+fun receive_plain(c: &!Client, l: &!net.Loop, at: usize, data: &Slice[u8]) {
+    seen := c.lanes[at].have;
+    state.ensure_reply(c, seen + data.len) or (err) {
+        calls.give_up(c, l, @cast(usize, c.lanes[at].call), err);
+        return;
+    };
+    memory := state.reply_memory(c, at);
+    bytes.copy[u8](&!memory[seen..], data);
+    c.lanes[at].have = seen + data.len;
+    c.lanes[at].answered = true;
+    finish_receive(c, l, at, seen);
+}
+
+// Forgets decrypted bytes once they're copied out. They may hold credentials, such as a
+// redirect's Location.
+fun consume_plain(c: &!Client, at: usize, start: usize, len: usize) {
+    mem.wipe(&!c.tls_steady[start..start + len]);
+    tls_core.consume_received(&!c.tls_cores[at], len);
+}
+
+fun receive_plain_from_tls(c: &!Client, l: &!net.Loop, at: usize, src_start: usize, src_len: usize) {
+    seen := c.lanes[at].have;
+    state.ensure_reply(c, seen + src_len) or (err) {
+        calls.give_up(c, l, @cast(usize, c.lanes[at].call), err);
+        return;
+    };
+    base := at * c.reply_stride + seen;
+    for i in 0..src_len {
+        c.replies[base + i] = c.tls_steady[src_start + i];
+    }
+    c.lanes[at].have = seen + src_len;
+    c.lanes[at].answered = true;
+    finish_receive(c, l, at, seen);
+}
+
+fun finish_receive(c: &!Client, l: &!net.Loop, at: usize, seen: usize) {
+    status := advance(c, l, at, seen) or (err) {
+        calls.give_up(c, l, @cast(usize, c.lanes[at].call), err);
+        return;
+    };
+    if status == 1 {
+        calls.succeed(c, l, at);
+    }
+}
+
+// Returns: 0 = need more bytes, 1 = reply complete, 2 = redirected (lane released, call re-queued).
+fun advance(c: &!Client, l: &!net.Loop, at: usize, seen: usize) -> usize ! ClientErr {
+    if c.lanes[at].phase == LanePhase.Head {
+        h := read_head(c, l, at, seen)?;
+        if h == 0 {
+            return 0;
+        }
+        if h == 2 {
+            return 2;
+        }
+    }
+    if read_body(c, at)? {
+        return 1;
+    }
+    return 0;
+}
+
+fun is_redirect_status(status: u16) -> bool {
+    return status is 301 | 302 | 303 | 307 | 308;
+}
+
+fun read_head(c: &!Client, l: &!net.Loop, at: usize, seen: usize) -> usize ! ClientErr {
+    to_head := c.calls[@cast(usize, c.lanes[at].call)].method == wire.Method.Head;
+    for true {
+        raw := state.lane_bytes(c, at, 0, c.lanes[at].have);
+        size := message.head_end(raw, seen) or 0;
+        if size > c.cfg.max_head || (size == 0 && raw.len > c.cfg.max_head) {
+            return ClientErr.TooLarge;
+        }
+        if size == 0 {
+            return 0;
+        }
+        head := message.parse_response_head(raw[..size], to_head) or (_e) {
+            return ClientErr.Damaged;
+        };
+        if head.status == 101 {
+            return ClientErr.Damaged;
+        }
+        if head.status >= 200 {
+            // Check eligible redirects immediately after parsing ResponseHead (docs/TLS13-SPEC.md §7.3).
+            if c.cfg.redirects > 0 && is_redirect_status(head.status) {
+                redir := redirect.try_redirect(c, l, at, size, head)?;
+                if redir {
+                    return 2;
+                }
+            }
+            lane := &!c.lanes[at];
+            lane.phase = LanePhase.Body;
+            lane.head_len = size;
+            lane.body_end = size;
+            lane.head = head;
+            lane.chunks = chunks.new();
+            lane.keep = head.keep_alive;
+            return 1;
+        }
+        cut(c, at, 0, size);
+        seen = 0;
+    }
+    return 0;
+}
+
+fun cut(c: &!Client, at: usize, from: usize, to: usize) {
+    left := c.lanes[at].have - to;
+    memory := state.reply_memory(c, at);
+    for i in 0..left {
+        memory[from + i] = memory[to + i];
+    }
+    // The moved bytes' old copy may hold credentials, such as a redirect's Location.
+    mem.wipe(&!memory[from + left..c.lanes[at].have]);
+    c.lanes[at].have = from + left;
+}
+
+fun read_body(c: &!Client, at: usize) -> bool ! ClientErr {
+    lane := c.lanes[at];
+    most := lane.head_len + c.cfg.max_reply;
+    body_end := lane.have;
+    is_complete := false;
+    match lane.head.framing {
+        message.Framing.Empty -> {
+            body_end = lane.head_len;
+            is_complete = true;
+        }
+        message.Framing.Length(size) -> {
+            if size > c.cfg.max_reply {
+                return ClientErr.TooLarge;
+            }
+            is_complete = lane.have >= lane.head_len + size;
+            if is_complete {
+                body_end = lane.head_len + size;
+            }
+        }
+        message.Framing.UntilEnd -> {}
+        message.Framing.Chunked -> {
+            memory := state.reply_memory(c, at);
+            got := chunks.unpack(&!lane.chunks, memory, lane.body_end, lane.body_end, lane.have) or (_e) {
+                return ClientErr.Damaged;
+            };
+            cut(c, at, got.end, got.used);
+            body_end = got.end;
+            is_complete = chunks.is_done(&lane.chunks);
+        }
+    }
+    if body_end > most {
+        return ClientErr.TooLarge;
+    }
+    if lane.head.framing is Chunked && chunks.remaining(&lane.chunks) > most - body_end {
+        return ClientErr.TooLarge;
+    }
+    c.lanes[at].chunks = lane.chunks;
+    c.lanes[at].body_end = body_end;
+    if is_complete && c.lanes[at].have > body_end {
+        c.lanes[at].keep = false;
+    }
+    return is_complete;
+}

@@ -1,0 +1,475 @@
+// The instructions of an `asm` block: names, forms, the order of reads and writes, and
+// their text in the template (docs/ASSEMBLY.md).
+import asmemit "check/asm_emit"
+import asmops "check/asm_operands"
+import asmsyntax "syntax/assembly"
+import asmtables "tables/assembly"
+import asmwrites "check/asm_writes"
+import bytes "std/bytes"
+import checkslots "check/slots"
+import diag "diagnostics/diagnostic"
+import fmt "std/fmt"
+import num "std/num"
+
+// The most operands an instruction has.
+const MAX_OPERANDS: usize = 6;
+
+pub fun text(c: &!Checker, span: Span) -> &Slice[u8] {
+    return checkslots.span_text(c, span);
+}
+
+fun is_slice_param(c: &!Checker, b: &AsmBlock, i: usize) -> bool {
+    ty := c.sig_params[b.sig.params_start + i];
+    return ty.kind is SliceU8 | MutSlice;
+}
+
+// The registers that parameters take: a slice takes two, its address and its length.
+pub fun param_operands(c: &!Checker, b: &AsmBlock) -> usize {
+    return param_operand(c, b, b.fdecl.params_len);
+}
+
+// The operand number of parameter `i`, after the outputs.
+fun param_operand(c: &!Checker, b: &AsmBlock, i: usize) -> usize {
+    n: usize = 0;
+    for k in 0..i {
+        n = n + 1;
+        if is_slice_param(c, b, k) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+pub fun is_condition(b: &AsmBlock, name: &Slice[u8]) -> bool {
+    return asmops.is_condition(b, name);
+}
+
+pub fun resolve(c: &!Checker, b: &AsmBlock, span: Span) -> AsmName {
+    return asmops.resolve(c, b, span);
+}
+
+pub fun push_label(c: &!Checker, b: &AsmBlock, span: Span) {
+    asmemit.push_label(c, b, span);
+}
+
+fun fits(c: &!Checker, b: &AsmBlock, code: u8, at: usize, f: AsmForm) -> bool {
+    piece := c.asm_pieces[at];
+    if asmops.is_vec_code(code) {
+        return asmops.vec_fits(c, b, code, piece);
+    }
+    if code is b'w' | b'p' {
+        return asmops.is_register(c, b, piece) && !asmops.is_zero(c, b, piece);
+    }
+    if code is b'W' | b'R' | b'U' {
+        if b.target == Target.LinuxX64 {
+            return asmops.gp32_fits(c, b, piece);
+        }
+        return asmops.is_register(c, b, piece) && (code == b'R' || !asmops.is_zero(c, b, piece));
+    }
+    if code == b'N' {
+        return piece.kind == AsmPieceKind.Number || asmops.gp32_fits(c, b, piece);
+    }
+    if code is b'r' | b'u' {
+        return asmops.is_register(c, b, piece);
+    }
+    if code == b'n' {
+        return piece.kind == AsmPieceKind.Number || asmops.is_register(c, b, piece);
+    }
+    if code == b'i' {
+        return piece.kind == AsmPieceKind.Number;
+    }
+    if code is b'm' | b'M' | b'a' | b'A' {
+        return piece.kind == AsmPieceKind.Address && address_fits(c, b, at, f);
+    }
+    if piece.kind != AsmPieceKind.Name {
+        return false;
+    }
+    kind := resolve(c, b, piece.span).kind;
+    return code == b'c' && kind == AsmNameKind.Condition || code == b'l' && kind == AsmNameKind.Label;
+}
+
+// AArch64 adds a number after a comma, `[b, 8]`, and `!` or a post-index number change the
+// register. x86-64 adds an index times a scale and a number with `+`.
+fun address_fits(c: &!Checker, b: &AsmBlock, at: usize, f: AsmForm) -> bool {
+    piece := c.asm_pieces[at];
+    bang := piece.value & asmsyntax.ADDRESS_BANG != 0;
+    numbers: usize = 0;
+    indexes: usize = 0;
+    for k in at + 1..at + 1 + piece.count {
+        part := c.asm_pieces[k];
+        if part.kind == AsmPieceKind.Number {
+            numbers = numbers + 1;
+        } else if !asmops.is_register(c, b, part) || part.kind == AsmPieceKind.Length || asmops.is_zero(c, b, part) {
+            return false;
+        } else if part.kind == AsmPieceKind.Index {
+            indexes = indexes + 1;
+            if part.value >= 64 || b.row.scales & asmwrites.bit(part.value) == 0 {
+                return false;
+            }
+        }
+    }
+    if numbers > 1 || indexes > 1 {
+        return false;
+    }
+    if b.target == Target.MacosArm64 {
+        arm := piece.value & asmsyntax.ADDRESS_PLUS == 0 && bang == f.writeback;
+        return arm && (!bang || numbers == 1) && (!f.post_index || piece.count == 1);
+    }
+    return piece.value & (asmsyntax.ADDRESS_BANG | asmsyntax.ADDRESS_COMMA) == 0;
+}
+
+// The operands of the instruction at `at`, as piece indexes.
+fun operands(
+    c: &!Checker,
+    at: usize,
+    out: &![
+        usize;
+        MAX_OPERANDS
+    ]
+) -> usize ! Fail {
+    n: usize = 0;
+    k := at + 1;
+    for k <= at + c.asm_pieces[at].count {
+        if n == MAX_OPERANDS {
+            return diag.fail(c.pending, diag.named(DiagCode.AsmOperands, c.asm_pieces[at].span));
+        }
+        out[n] = k;
+        n = n + 1;
+        k = k + c.asm_pieces[k].count + 1;
+    }
+    return n;
+}
+
+// Every name must be known, and `.len` must follow a slice. An unknown last operand of a
+// branch is a missing label.
+fun check_names(
+    c: &!Checker,
+    b: &AsmBlock,
+    at: usize,
+    ops: &[
+        usize;
+        MAX_OPERANDS
+    ],
+    n: usize
+) -> void ! Fail {
+    for i in 0..n {
+        first := ops[i];
+        last := first + c.asm_pieces[first].count;
+        for k in first..last + 1 {
+            piece := c.asm_pieces[k];
+            if piece.kind is Name | Index | Length | Vector {
+                check_name(c, b, piece, i + 1 == n && is_jump(c, b, at))?;
+            }
+        }
+    }
+}
+
+fun check_name(c: &!Checker, b: &AsmBlock, piece: AsmPiece, label: bool) -> void ! Fail {
+    name := asmops.resolve_piece(c, b, piece);
+    if name.kind == AsmNameKind.Unknown && label {
+        return diag.fail(c.pending, diag.named(DiagCode.AsmLabelMissing, piece.span));
+    }
+    length_ok := name.kind == AsmNameKind.Param && is_slice_param(c, b, name.index);
+    if name.kind == AsmNameKind.Unknown || piece.kind == AsmPieceKind.Length && !length_ok {
+        return diag.fail(c.pending, diag.named(DiagCode.AsmUnknownName, piece.span));
+    }
+}
+
+fun is_jump(c: &!Checker, b: &AsmBlock, at: usize) -> bool {
+    mnemonic := text(c, c.asm_pieces[at].span);
+    forms := asmtables.forms();
+    for i in 0..forms.len {
+        if forms[i].target == b.target && forms[i].jump != Jump.None && bytes.same[u8](forms[i].mnemonic, mnemonic) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun find_form(
+    c: &!Checker,
+    b: &AsmBlock,
+    at: usize,
+    ops: &[
+        usize;
+        MAX_OPERANDS
+    ],
+    n: usize
+) -> AsmForm ! Fail {
+    span := c.asm_pieces[at].span;
+    mnemonic := text(c, span);
+    known := false;
+    forms := asmtables.forms();
+    for i in 0..forms.len {
+        f := forms[i];
+        if f.target == b.target && bytes.same[u8](f.mnemonic, mnemonic) {
+            known = true;
+            if f.operands.len == n && all_fit(c, b, f, ops) {
+                return f;
+            }
+        }
+    }
+    code := DiagCode.AsmUnknownInstruction;
+    if known {
+        code = DiagCode.AsmOperands;
+    }
+    d := diag.named(code, span);
+    d.b = b.span;
+    return diag.fail(c.pending, d);
+}
+
+fun all_fit(
+    c: &!Checker,
+    b: &AsmBlock,
+    f: AsmForm,
+    ops: &[
+        usize;
+        MAX_OPERANDS
+    ]
+) -> bool {
+    for i in 0..f.operands.len {
+        if !fits(c, b, f.operands[i], ops[i], f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// An access that changes its address register can't load into it or store from it, and
+// `ldp` loads two different registers.
+fun check_distinct(
+    c: &!Checker,
+    b: &AsmBlock,
+    f: AsmForm,
+    ops: &[
+        usize;
+        MAX_OPERANDS
+    ],
+    n: usize
+) -> void ! Fail {
+    for i in 0..n {
+        piece := c.asm_pieces[ops[i]];
+        for j in 0..i {
+            other := c.asm_pieces[ops[j]];
+            if asmops.is_write_code(f.operands[j]) && asmops.is_write_code(f.operands[i]) && asmops.same_register(
+                c,
+                b,
+                piece,
+                other
+            ) {
+                return diag.fail(c.pending, diag.named(DiagCode.AsmSameRegister, piece.span));
+            }
+        }
+        changes := f.writeback || f.post_index;
+        if changes && f.operands[i] == b'm' {
+            base := c.asm_pieces[ops[i] + 1];
+            for j in 0..i {
+                is_data := f.operands[j] is b'w' | b'r' | b'W' | b'R';
+                if is_data && asmops.same_register(c, b, base, c.asm_pieces[ops[j]]) {
+                    return diag.fail(c.pending, diag.named(DiagCode.AsmSameRegister, base.span));
+                }
+            }
+        }
+    }
+}
+
+// Reads need the flags they use; then the instruction sets or clobbers them.
+fun use_flags(c: &!Checker, b: &!AsmBlock, f: AsmForm, span: Span) -> void ! Fail {
+    carry := f.flags is Reads | ReadsCarry | Updates | UpdatesCarry;
+    zero := f.flags is Reads | ReadsZero;
+    overflow := f.flags == Flags.UpdatesOverflow;
+    if carry && !b.carry || zero && !b.zero || overflow && !b.overflow {
+        return diag.fail(c.pending, diag.named(DiagCode.AsmFlags, span));
+    }
+    apply_flags(b, f.flags);
+}
+
+fun apply_flags(b: &!AsmBlock, flags: Flags) {
+    match flags {
+        Sets | Updates -> {
+            b.carry = true;
+            b.zero = true;
+            b.overflow = true;
+        }
+        SetsZero -> {
+            b.zero = true;
+            b.overflow = true;
+        }
+        SetsZeroOnly -> {
+            b.carry = false;
+            b.zero = true;
+            b.overflow = false;
+        }
+        SetsCarryZero -> {
+            b.carry = true;
+            b.zero = true;
+            b.overflow = false;
+        }
+        SetsCarryOnly -> {
+            b.carry = true;
+            b.zero = false;
+            b.overflow = false;
+        }
+        UpdatesCarry -> {
+            b.carry = true;
+        }
+        UpdatesOverflow -> {
+            b.overflow = true;
+        }
+        Clobbers -> {
+            b.carry = false;
+            b.zero = false;
+            b.overflow = false;
+        }
+        _ -> {}
+    }
+}
+
+fun write_operands(
+    c: &!Checker,
+    b: &!AsmBlock,
+    f: AsmForm,
+    ops: &[
+        usize;
+        MAX_OPERANDS
+    ],
+    n: usize
+) {
+    // VEX instructions (`v*`) on x86-64 zero the upper 128 bits of the destination YMM register.
+    is_vex := b.target == Target.LinuxX64 && f.mnemonic.len > 0 && f.mnemonic[0] == b'v';
+    for i in 0..n {
+        piece := c.asm_pieces[ops[i]];
+        asmops.mark_vec_wide(c, b, f.operands[i], piece);
+        if asmops.is_write_code(f.operands[i]) && piece.kind is Name | Vector | Length {
+            writes_ymm := f.operands[i] == b'y' || is_vex;
+            asmops.write(b, asmops.resolve_piece(c, b, piece), writes_ymm);
+        } else if piece.kind == AsmPieceKind.Address && (f.writeback || f.post_index) {
+            base := c.asm_pieces[ops[i] + 1];
+            asmops.write(b, asmops.resolve_piece(c, b, base), false);
+        }
+    }
+    if is_vex && f.operands.len == 0 {
+        // `vzeroupper` zeroes bits 128..255 of all 16 YMM registers.
+        b.vec_written = b.vec_written | asmwrites.YMM_UPPER_ALL;
+        b.vec_used = b.vec_used | asmwrites.VEC_ALL;
+        b.vec_wide_used = b.vec_wide_used | asmwrites.VEC_ALL;
+    }
+}
+
+pub fun lower_instruction(c: &!Checker, b: &!AsmBlock, at: usize) -> void ! Fail {
+    ops := [usize; MAX_OPERANDS] { 0, 0, 0, 0, 0, 0 };
+    n := operands(c, at, &!ops)?;
+    check_names(c, b, at, &ops, n)?;
+    f := find_form(c, b, at, &ops, n)?;
+    use_flags(c, b, f, c.asm_pieces[at].span)?;
+    check_distinct(c, b, f, &ops, n)?;
+    // An instruction reads its operands (including implicit reads like `mulx`'s `rdx`) before writing any.
+    if n != 2 || !asmops.is_xor_self(c, b, f.mnemonic, c.asm_pieces[ops[0]], c.asm_pieces[ops[1]]) {
+        for i in 0..n {
+            use_operand(c, b, f.operands[i], ops[i], f)?;
+        }
+    }
+    asmops.implicit_reads(c, b, f, c.asm_pieces[at].span)?;
+    write_operands(c, b, f, &ops, n);
+    asmops.implicit_writes(b, f);
+    b.memory = b.memory || f.memory != Memory.None;
+    b.stores = b.stores || f.memory == Memory.Writes;
+    if f.jump != Jump.None {
+        label := c.asm_pieces[ops[n - 1]];
+        asmwrites.jump(c, b, resolve(c, b, label.span).index, at, f.jump)?;
+    }
+    push_instruction(c, b, at, f, &ops, n);
+}
+
+fun push_instruction(
+    c: &!Checker,
+    b: &AsmBlock,
+    at: usize,
+    f: AsmForm,
+    ops: &[
+        usize;
+        MAX_OPERANDS
+    ],
+    n: usize
+) {
+    fmt.push_slice[u8](c.asm_text, text(c, c.asm_pieces[at].span));
+    for i in 0..n {
+        if i == 0 {
+            fmt.push_byte(c.asm_text, b' ');
+        } else {
+            fmt.push_slice[u8](c.asm_text, b", ");
+        }
+        emit_operand(c, b, ops[i], f.operands[i]);
+    }
+    fmt.push_byte(c.asm_text, b'\n');
+}
+
+fun emit_operand(c: &!Checker, b: &AsmBlock, at: usize, code: u8) {
+    low32 := code is b'W' | b'R' | b'U' | b'N';
+    piece := c.asm_pieces[at];
+    if piece.kind == AsmPieceKind.Address {
+        base_res := resolve(c, b, c.asm_pieces[at + 1].span);
+        base_op: usize = 0;
+        if base_res.kind == AsmNameKind.Param {
+            base_op = param_operand(c, b, base_res.index);
+        }
+        idx_res := AsmName {
+            kind = AsmNameKind.Unknown,
+            index = 0,
+        };
+        idx_op: usize = 0;
+        for k in at + 2..at + 1 + piece.count {
+            part := c.asm_pieces[k];
+            if part.kind == AsmPieceKind.Index {
+                idx_res = resolve(c, b, part.span);
+                if idx_res.kind == AsmNameKind.Param {
+                    idx_op = param_operand(c, b, idx_res.index);
+                }
+            }
+        }
+        asmemit.push_address(c, b, at, base_res, base_op, idx_res, idx_op, code);
+        return;
+    }
+    resolved := asmops.resolve_piece(c, b, piece);
+    param_op: usize = 0;
+    if resolved.kind == AsmNameKind.Param {
+        param_op = param_operand(c, b, resolved.index);
+    }
+    asmemit.push_operand(c, b, at, resolved, param_op, low32);
+}
+
+// Reads must follow a write, and numbers must fit.
+fun use_operand(c: &!Checker, b: &!AsmBlock, code: u8, at: usize, f: AsmForm) -> void ! Fail {
+    piece := c.asm_pieces[at];
+    if piece.kind == AsmPieceKind.Number {
+        return check_number(c, piece, f);
+    }
+    if piece.kind == AsmPieceKind.Address {
+        for k in at + 1..at + 1 + piece.count {
+            part := c.asm_pieces[k];
+            if part.kind == AsmPieceKind.Number {
+                check_number(c, part, f)?;
+            } else {
+                asmops.read(c, b, part.span)?;
+            }
+        }
+        return;
+    }
+    if piece.kind is Name | Vector && asmops.is_read_code(code) {
+        asmops.read_piece(c, b, piece, code == b'Y')?;
+    }
+}
+
+fun check_number(c: &!Checker, piece: AsmPiece, f: AsmForm) -> void ! Fail {
+    size := piece.value;
+    limit := f.most;
+    if piece.value >> 63 == 1 {
+        size = num.wrapping_sub[usize](0, piece.value);
+        limit = f.below;
+    } else if size < f.min_imm {
+        return diag.fail(c.pending, diag.named(DiagCode.AsmImmediate, piece.span));
+    }
+    if size > limit || size % f.step != 0 {
+        return diag.fail(c.pending, diag.named(DiagCode.AsmImmediate, piece.span));
+    }
+}

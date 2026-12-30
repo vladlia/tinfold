@@ -1,0 +1,421 @@
+import vec "std/vec"
+// Generic type-reference unification for function and impl inference.
+import scopes "check/scopes"
+import compatible "check/compatibility"
+import flowcheck "check/flow"
+import asttype "syntax/asttype"
+import chunked "std/chunked"
+import checklookup "check/lookup"
+import checkslots "check/slots"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import typeintern "check/intern"
+
+fun bind_inferred(c: &!Checker, params: BlockRange, name: &Slice[u8], actual: TypeId, inferred: &!VecBuffer[?TypeId]) {
+    idx := checklookup.tparam_index(c, params, name) or {
+        return;
+    };
+    if prev := inferred[idx] {
+        if compatible.same_shape(c, prev, actual) {
+            inferred[idx] = scopes.unify(c, prev, actual);
+            return;
+        }
+        if prev.kind == TypeKind.MutRef && actual.kind == TypeKind.Ref {
+            if mir.same_type(c.mut_refs[prev.id], c.refs[actual.id]) {
+                inferred[idx] = actual;
+            }
+        }
+        if prev.kind == TypeKind.MutSlice && actual.kind == TypeKind.SliceU8 {
+            if mir.same_type(c.slices[prev.id], c.slices[actual.id]) {
+                inferred[idx] = actual;
+            }
+        }
+        return;
+    }
+    inferred[idx] = actual;
+}
+
+// A borrowed buffer may also be passed where a slice is expected.
+fun slice_element(c: &!Checker, actual: TypeId, mutable: bool) -> ?TypeId {
+    if actual.kind == TypeKind.MutSlice || (!mutable && actual.kind == TypeKind.SliceU8) {
+        // Text has no element type to infer.
+        if c.slices[actual.id].kind == TypeKind.Str {
+            return none;
+        }
+        return c.slices[actual.id];
+    }
+    if !typeintern.is_ref(actual) || (mutable && actual.kind != TypeKind.MutRef) {
+        return none;
+    }
+    target := typeintern.ref_inner(c, actual);
+    if target.kind == TypeKind.Buffer {
+        return c.buffers[target.id];
+    }
+    return none;
+}
+
+fun sync_element(c: &!Checker, kind: ContainerKind, actual: TypeId) -> ?TypeId {
+    match kind {
+        Channel -> {
+            if actual.kind == TypeKind.Channel {
+                return c.sync_elems[actual.id];
+            }
+        }
+        Sender -> {
+            if actual.kind == TypeKind.Sender {
+                return c.sync_elems[actual.id];
+            }
+        }
+        Receiver -> {
+            if actual.kind == TypeKind.Receiver {
+                return c.sync_elems[actual.id];
+            }
+        }
+        Mutex -> {
+            if actual.kind == TypeKind.Mutex {
+                return c.sync_elems[actual.id];
+            }
+        }
+        Guard -> {
+            if actual.kind == TypeKind.Guard {
+                return c.sync_elems[actual.id];
+            }
+        }
+        _ -> {}
+    }
+    return none;
+}
+
+fun container_element(c: &!Checker, kind: ContainerKind, actual: TypeId) -> ?TypeId {
+    match kind {
+        Slice -> {
+            return slice_element(c, actual, false);
+        }
+        MutSlice -> {
+            return slice_element(c, actual, true);
+        }
+        Buffer -> {
+            if actual.kind == TypeKind.Buffer {
+                return c.buffers[actual.id];
+            }
+        }
+        Atomic -> {
+            if actual.kind == TypeKind.Atomic {
+                return typeintern.atomic_elem_type(actual.id);
+            }
+        }
+        Thread -> {
+            if actual.kind == TypeKind.Thread {
+                return c.threads[actual.id];
+            }
+        }
+        Scoped -> {
+            if actual.kind == TypeKind.Scoped {
+                return c.scoped_threads[actual.id];
+            }
+        }
+        Ref | MutRef -> {
+            if typeintern.is_ref(actual) {
+                return typeintern.ref_inner(c, actual);
+            }
+            if kind == ContainerKind.Ref && actual.kind == TypeKind.SliceU8 {
+                return actual;
+            }
+        }
+        _ -> {
+            return sync_element(c, kind, actual);
+        }
+    }
+    return none;
+}
+
+fun container_item(c: &!Checker, name: Span, inner: ?usize) -> TypeRef {
+    if idx := inner {
+        return c.type_refs[idx];
+    }
+    return asttype.named_type_ref(name);
+}
+
+fun unify_container(
+    c: &!Checker,
+    params: BlockRange,
+    kind: ContainerKind,
+    elem: TypeRef,
+    actual: TypeId,
+    inferred: &!VecBuffer[?TypeId]
+) {
+    // A slice argument can infer the element of a reference to VecBuffer[T].
+    if (kind is Ref | MutRef) && asttype.is_container(elem, ContainerKind.Buffer) {
+        from_shared := actual.kind == TypeKind.SliceU8 && c.slices[actual.id].kind != TypeKind.Str;
+        if from_shared || (kind == ContainerKind.Ref && actual.kind == TypeKind.MutSlice) {
+            if elem is TypeRef.Container(buf) {
+                item := container_item(c, buf.name, buf.inner);
+                type_ref(c, params, item, c.slices[actual.id], inferred);
+            }
+            return;
+        }
+    }
+    if inner := container_element(c, kind, actual) {
+        type_ref(c, params, elem, inner, inferred);
+    }
+}
+
+fun unify_function(c: &!Checker, params: BlockRange, id: usize, actual: TypeId, inferred: &!VecBuffer[?TypeId]) {
+    if actual.kind != TypeKind.Fun {
+        return;
+    }
+    ft := c.fun_types[actual.id];
+    fd := c.fun_type_decls[id];
+    if ft.params_len != fd.params_len {
+        return;
+    }
+    for i in 0..fd.params_len {
+        type_ref(c, params, c.type_refs[fd.params_start + i], c.sig_params[ft.params_start + i], inferred);
+    }
+    if fd.has_ret {
+        type_ref(c, params, c.type_refs[fd.ret], ft.ret, inferred);
+    }
+}
+
+fun unify_array(
+    c: &!Checker,
+    params: BlockRange,
+    inner: usize,
+    len_expr: usize,
+    actual: TypeId,
+    inferred: &!VecBuffer[?TypeId]
+) {
+    if actual.kind != TypeKind.Array {
+        return;
+    }
+    ad := c.array_defs[actual.id];
+    type_ref(c, params, c.type_refs[inner], ad.elem, inferred);
+    if chunked.at[Expr](c.exprs, len_expr) is Expr.Var(vspan) {
+        bind_inferred(
+            c,
+            params,
+            checkslots.span_text(c, vspan),
+            TypeId {
+                kind = TypeKind.ConstUsize,
+                id = ad.len,
+            },
+            inferred
+        );
+    }
+}
+
+fun instance_args(c: &!Checker, tref: TypeRef, count: usize, actual: TypeId) -> ?usize {
+    head := asttype.path(tref);
+    if actual.kind == TypeKind.Struct {
+        sd := c.struct_defs[actual.id];
+        if sd.args_len != count {
+            return none;
+        }
+        if row := flowcheck.target(c, tref) {
+            if sd.decl == row {
+                return sd.args_start;
+            }
+            return none;
+        }
+        decl := checklookup.find_struct_template(c, checkslots.span_text(c, head))?;
+        if sd.decl == decl {
+            return sd.args_start;
+        }
+    }
+    if actual.kind is Enum | PayloadEnum {
+        ed := c.enum_defs[actual.id];
+        if ed.args_len != count {
+            return none;
+        }
+        kind := SymKind.EnumTemplate;
+        if actual.kind == TypeKind.PayloadEnum {
+            kind = SymKind.PayloadEnumTemplate;
+        }
+        decl := checklookup.find_nominal(c, kind, checkslots.span_text(c, head))?;
+        if ed.decl == decl {
+            return ed.args_start;
+        }
+    }
+    return none;
+}
+
+fun unify_args(
+    c: &!Checker,
+    params: BlockRange,
+    start: usize,
+    count: usize,
+    actual: usize,
+    inferred: &!VecBuffer[?TypeId]
+) {
+    for i in 0..count {
+        type_ref(c, params, c.type_refs[start + i], c.inst_args[actual + i], inferred);
+    }
+}
+
+fun unify_fields(c: &!Checker, params: BlockRange, tref: TypeRef, actual: TypeId, inferred: &!VecBuffer[?TypeId]) {
+    if actual.kind != TypeKind.Struct {
+        return;
+    }
+    def := c.struct_defs[actual.id];
+    if tref is TypeRef.Tuple(t) && def.is_tuple && def.args_len == t.args_len {
+        unify_args(c, params, t.args_start, t.args_len, def.args_start, inferred);
+    }
+    if tref is TypeRef.Record(r) && !def.is_tuple && c.struct_decls[def.decl].anonymous {
+        sd := c.struct_decls[r.decl];
+        if sd.bit_word is Some(word) && def.bit_word is Some(kind) {
+            type_ref(c, params, c.type_refs[word], mir.prim(kind), inferred);
+        }
+        if sd.fields_len == def.fields_len {
+            for i in 0..sd.fields_len {
+                field := c.struct_fdefs[def.fields_start + i];
+                type_ref(c, params, c.struct_fields[sd.fields_start + i].ty, field.ty, inferred);
+            }
+        }
+    }
+}
+
+pub fun type_ref(c: &!Checker, params: BlockRange, tref: TypeRef, actual: TypeId, inferred: &!VecBuffer[?TypeId]) {
+    match tref {
+        Bare(name) -> {
+            bind_inferred(c, params, checkslots.span_text(c, name), actual, inferred);
+        }
+        Path(p) -> {
+            if p.args_len == 0 {
+                if !p.qualified && p.backing.len != 0 {
+                    bind_inferred(c, params, checkslots.span_text(c, p.name), actual, inferred);
+                }
+                return;
+            }
+            if start := instance_args(c, tref, p.args_len, actual) {
+                unify_args(c, params, p.args_start, p.args_len, start, inferred);
+            }
+        }
+        Result(r) -> {
+            if actual.kind != TypeKind.Result {
+                return;
+            }
+            rd := c.result_defs[actual.id];
+            type_ref(c, params, c.type_refs[r.err], rd.err, inferred);
+            type_ref(c, params, c.type_refs[r.ok], rd.ok, inferred);
+        }
+        Opt(o) -> {
+            if actual.kind == TypeKind.Optional {
+                actual = c.optionals[actual.id];
+            }
+            type_ref(c, params, c.type_refs[o.inner], actual, inferred);
+        }
+        Container(t) -> {
+            elem := container_item(c, t.name, t.inner);
+            unify_container(c, params, t.kind, elem, actual, inferred);
+        }
+        Function(f) -> {
+            unify_function(c, params, f.fun_id, actual, inferred);
+        }
+        Array(a) -> {
+            unify_array(c, params, a.inner, a.len_expr, actual, inferred);
+        }
+        Record | Tuple -> {
+            unify_fields(c, params, tref, actual, inferred);
+        }
+        ConstExpr(_e) -> {}
+    }
+}
+
+pub fun check_unknown_arg_names(c: &!Checker, args_start: usize, limit: usize) -> void ! Fail {
+    for i in 0..limit {
+        eid := c.arg_ids[args_start + i];
+        match chunked.at[Expr](c.exprs, eid) {
+            PlaceBorrow(pb) -> {
+                eid = pb.target;
+            }
+            _ -> {}
+        }
+        match chunked.at[Expr](c.exprs, eid) {
+            Var(vname) -> {
+                if _l := checklookup.find_local(c, vname) {
+                    continue;
+                }
+                text := checkslots.span_text(c, vname);
+                if _fn := checklookup.find_sym(c, SymKind.Fun, c.current_mod, text) {
+                    continue;
+                }
+                if _gf := checklookup.find_sym(c, SymKind.GenericFun, c.current_mod, text) {
+                    continue;
+                }
+                return diag.fail(c.pending, diag.named(DiagCode.UnknownName, vname));
+            }
+            _ -> {}
+        }
+    }
+}
+
+// Re-unify after coercion. Probing supplies expected types for literals,
+// but only typed operands carry every storage refinement.
+fun refine_arguments(
+    c: &!Checker,
+    owner: usize,
+    params: BlockRange,
+    start: usize,
+    fields: bool,
+    args: &!VecBuffer[TypeId],
+    actual: &Slice[TypeId]
+) {
+    if params.len == 0 {
+        return;
+    }
+    inferred := vec.new[?TypeId]();
+    for i in 0..params.len {
+        checkslots.grow_push[?TypeId](c, &!inferred, none);
+    }
+    saved := c.current_mod;
+    c.current_mod = owner;
+    for i in 0..actual.len {
+        if fields {
+            type_ref(c, params, c.struct_fields[start + i].ty, actual[i], &!inferred);
+        } else {
+            type_ref(c, params, c.params[start + i].ty, actual[i], &!inferred);
+        }
+    }
+    c.current_mod = saved;
+    for i in 0..params.len {
+        if refined := inferred[i] {
+            if compatible.same_shape(c, args[i], refined) {
+                args[i] = refined;
+            }
+        }
+    }
+}
+
+pub fun refine(c: &!Checker, f: &FunDecl, args: &!VecBuffer[TypeId], actual: &Slice[TypeId], start: usize) {
+    if actual.len == 0 {
+        return;
+    }
+    params := BlockRange {
+        start = f.tparams_start,
+        len = f.tparams_len,
+    };
+    refine_arguments(c, f.module_id, params, f.params_start, false, args, actual);
+    // References refine their type variables above. Only owning arguments
+    // additionally require per-operand cleanup types in the instance key.
+    for i in 0..actual.len {
+        if typeintern.is_ref(actual[i]) || mir.same_type(c.sig_params[start + i], actual[i]) {
+            continue;
+        }
+        for j in 0..actual.len {
+            checkslots.grow_push[TypeId](c, args, actual[j]);
+        }
+        return;
+    }
+}
+
+pub fun fields(c: &!Checker, def: StructDef, actual: &Slice[TypeId], args: &!VecBuffer[TypeId]) {
+    sd := c.struct_decls[def.decl];
+    params := BlockRange {
+        start = sd.tparams_start,
+        len = sd.tparams_len,
+    };
+    for i in 0..def.args_len {
+        checkslots.grow_push[TypeId](c, args, c.inst_args[def.args_start + i]);
+    }
+    refine_arguments(c, sd.module_id, params, sd.fields_start, true, args, actual);
+}

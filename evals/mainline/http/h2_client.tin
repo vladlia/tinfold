@@ -1,0 +1,116 @@
+import _drop "std/drop"
+import bytes "std/bytes"
+import env "std/env"
+import h2 "std/http/h2"
+import hpack "std/http/h2/hpack"
+import io "std/io"
+import vec "std/vec"
+import wire "std/http/proto"
+
+fun assert(ok: bool) {
+    if !ok {
+        io.eprintln("assertion failed")!;
+        env.exit(1);
+    }
+}
+
+fun test_hpack_huffman_and_response() {
+    // RFC 7541 C.4.1 Huffman vector: "www.example.com" = f1 e3 c2 e5 f2 3a 6b a0 ab 90 f4 ff
+    huff_in := [u8; 12] { 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff };
+    out := vec.new[u8]();
+    defer Drop.drop(out);
+    hpack.decode_huffman(huff_in[..], &!out, 64)!;
+    assert(bytes.same[u8](&out, b"www.example.com"));
+
+    // Decode response header block:
+    // 0x20 (table size update = 0), 0x88 (:status: 200), 0x00 + "apns-id" + "uuid-1"
+    block := vec.new[u8]();
+    defer Drop.drop(block);
+    vec.push[u8](&!block, 0x20)!;
+    vec.push[u8](&!block, 0x88)!;
+    vec.push[u8](&!block, 0x00)!;
+    vec.push[u8](&!block, 7)!;
+    vec.extend[u8](&!block, b"apns-id")!;
+    vec.push[u8](&!block, 6)!;
+    vec.extend[u8](&!block, b"uuid-1")!;
+
+    hdrs := vec.new[u8]();
+    defer Drop.drop(hdrs);
+    status := hpack.decode_response(&block, 1024, &!hdrs)!;
+    assert(status == 200);
+    assert(bytes.same[u8](&hdrs, b"apns-id: uuid-1\r\n"));
+}
+
+fun test_h2_apns_flow() {
+    conn := h2.open(4096, 65536);
+    defer Drop.drop(conn);
+
+    out := vec.new[u8]();
+    defer Drop.drop(out);
+    h2.write_preface(&!out)!;
+    assert(bytes.starts_with[u8](&out, h2.CLIENT_PREFACE));
+
+    req_hdrs := [wire.Header; 2] {
+        wire.Header { name = b"authorization", value = b"bearer jwt.tok" },
+        wire.Header { name = b"apns-topic", value = b"com.soulwish.app" },
+    };
+    sid := h2.write_request(
+        &!conn,
+        wire.Method.Post,
+        b"api.push.apple.com",
+        b"/3/device/deadbeef",
+        req_hdrs[..],
+        b"{\"aps\":{\"alert\":\"hi\"}}",
+        &!out
+    )!;
+    assert(sid == 1);
+
+    // Simulate server sending: SETTINGS + PING + HEADERS(:status 200) + DATA("ok", END_STREAM)
+    server_in := vec.new[u8]();
+    defer Drop.drop(server_in);
+    h2.write_frame(&!server_in, h2.FRAME_SETTINGS, 0, 0, b"")!;
+    ping_data := [u8; 8] { 1, 2, 3, 4, 5, 6, 7, 8 };
+    h2.write_frame(&!server_in, h2.FRAME_PING, 0, 0, ping_data[..])!;
+    h2.write_frame(&!server_in, h2.FRAME_HEADERS, h2.FLAG_END_HEADERS, 1, b"\x88")!;
+    h2.write_frame(&!server_in, h2.FRAME_DATA, h2.FLAG_END_STREAM, 1, b"{\"ok\":true}")!;
+
+    ctrl := vec.new[u8]();
+    defer Drop.drop(ctrl);
+    reply_hdrs := vec.new[u8]();
+    defer Drop.drop(reply_hdrs);
+    reply_body := vec.new[u8]();
+    defer Drop.drop(reply_body);
+
+    res := h2.feed(&!conn, &server_in, &!ctrl, &!reply_hdrs, &!reply_body)!;
+    assert(res.consumed == server_in.len);
+    match res.event {
+        h2.Event.ResponseDone(code) -> { assert(code == 200); }
+        h2.Event.NeedMore -> { assert(false); }
+    }
+    assert(bytes.same[u8](&reply_body, b"{\"ok\":true}"));
+    // ctrl must contain SETTINGS ACK (9 B) + PING ACK (17 B) + connection WINDOW_UPDATE (13 B) = 39 B
+    assert(ctrl.len == 39);
+
+    // Test trailing HEADERS (without :status) after DATA
+    sid2 := h2.write_request(&!conn, wire.Method.Get, b"api.push.apple.com", b"/", req_hdrs[..0], b"", &!out)!;
+    assert(sid2 == 3);
+    vec.clear[u8](&!server_in);
+    vec.clear[u8](&!reply_hdrs);
+    vec.clear[u8](&!reply_body);
+    h2.write_frame(&!server_in, h2.FRAME_HEADERS, h2.FLAG_END_HEADERS, 3, b"\x88")!;
+    h2.write_frame(&!server_in, h2.FRAME_DATA, 0, 3, b"hi")!;
+    // Trailer: literal "x-t: 1" with END_HEADERS | END_STREAM
+    h2.write_frame(&!server_in, h2.FRAME_HEADERS, h2.FLAG_END_HEADERS | h2.FLAG_END_STREAM, 3, b"\x00\x03x-t\x011")!;
+    res2 := h2.feed(&!conn, &server_in, &!ctrl, &!reply_hdrs, &!reply_body)!;
+    match res2.event {
+        h2.Event.ResponseDone(code) -> { assert(code == 200); }
+        h2.Event.NeedMore -> { assert(false); }
+    }
+    assert(bytes.same[u8](&reply_hdrs, b"x-t: 1\r\n"));
+}
+
+fun main() {
+    test_hpack_huffman_and_response();
+    test_h2_apns_flow();
+    io.println("ok")!;
+}

@@ -1,0 +1,190 @@
+// Reserves memory for pooled and one-shot HTTP/HTTPS clients.
+enable @internals
+
+import hs "std/tls/handshake"
+import net "std/net/loop"
+import num "std/num"
+import record "std/tls/record"
+import roots_mod "std/crypto/roots"
+import state "std/http/client/state"
+import tls "std/tls"
+import tls_core "std/tls/core"
+import url "std/url"
+import vec "std/vec"
+import wire "std/http/proto"
+
+type Client = state.Client;
+
+type ClientErr = state.ClientErr;
+
+type Config = state.Config;
+
+type ClientBufs = state.ClientBufs;
+
+type LanePhase = state.LanePhase;
+
+const MOST_CALLS: usize = 1024;
+
+const MOST_BYTES: usize = 0x10000000000;
+
+const MOST_REDIRECTS: usize = 64;
+
+fun is_valid(cfg: &Config) -> bool {
+    for size in [cfg.max_request, cfg.max_head, cfg.max_reply] {
+        if size > MOST_BYTES {
+            return false;
+        }
+    }
+    if cfg.connections == 0 || cfg.connections > MOST_CALLS {
+        return false;
+    }
+    if cfg.waiting > MOST_CALLS || cfg.redirects > MOST_REDIRECTS {
+        return false;
+    }
+    return state.is_limit(cfg.connect_ms) && state.is_limit(cfg.timeout_ms) && cfg.idle_ms <= state.A_DAY_MS;
+}
+
+fun no_server() -> state.Server {
+    return state.Server {
+        scheme = url.Scheme.Http,
+        host_slot = 0,
+        len = 0,
+        port = 0,
+    };
+}
+
+fun no_call() -> state.CallSlot {
+    return state.CallSlot {
+        gen = 1,
+        phase = state.CallPhase.Free,
+        order = 0,
+        method = wire.Method.Get,
+        size = 0,
+        target_start = 0,
+        target_end = 0,
+        user_hdr_start = 0,
+        user_hdr_end = 0,
+        body_start = 0,
+        body_end = 0,
+        redirects = 0,
+        server = no_server(),
+        lane = 0,
+        timer = net.Timer {
+            slot = 0,
+            gen = 0,
+        },
+        until_ms = 0,
+        retried = false,
+        streaming = false,
+        stream_chunked = false,
+        stream_has_body = false,
+        stream_rem = 0,
+        stream_done = true,
+        err = none,
+    };
+}
+
+@internal
+fun allocate_bufs(cfg: &Config, req_stride: usize, rep_stride: usize, has_tls: bool) -> ClientBufs ! AllocErr {
+    count := cfg.connections + cfg.waiting;
+    calls := vec.with_cap[state.CallSlot](count)?;
+    vec.fill[state.CallSlot](&!calls, no_call(), count)?;
+    lanes := vec.with_cap[state.Lane](cfg.connections)?;
+    free := state.new_lane(
+        net.Conn {
+            slot = 0,
+            gen = 0,
+        },
+        no_server()
+    );
+    free.phase = LanePhase.Free;
+    vec.fill[state.Lane](&!lanes, free, cfg.connections)?;
+    tls_cores := vec.new[tls_core.TlsCore]();
+    tls_steady := vec.new[u8]();
+    tls_hs := vec.new[u8]();
+    tls_hs_stride: usize = 0;
+    if has_tls {
+        tls_cores = vec.with_cap[tls_core.TlsCore](cfg.connections)?;
+        vec.fill[tls_core.TlsCore](&!tls_cores, tls_core.empty_core(), cfg.connections)?;
+        tls_steady = vec.raw_bytes(cfg.connections * record.STEADY_CAP)?;
+        tls_hs_stride = num.align_up[usize](hs.HS_SCRATCH_BYTES, @sys_page_size());
+        tls_hs = vec.raw_bytes(cfg.connections * tls_hs_stride)?;
+    }
+    redirect_url := vec.new[u8]();
+    redirect_scratch := vec.new[u8]();
+    if cfg.redirects > 0 {
+        redirect_url = vec.raw_bytes(state.REDIRECT_URL_CAP)?;
+        redirect_scratch = vec.raw_bytes(cfg.max_request)?;
+    }
+    requests := vec.raw_bytes(count * req_stride)?;
+    replies := vec.raw_bytes(cfg.connections * rep_stride)?;
+    hosts := vec.raw_bytes((count + cfg.connections) * state.MOST_HOST)?;
+    return ClientBufs {
+        calls,
+        lanes,
+        requests,
+        replies,
+        hosts,
+        tls_cores,
+        tls_steady,
+        tls_hs,
+        tls_hs_stride,
+        redirect_url,
+        redirect_scratch,
+    };
+}
+
+@internal
+fun open_pooled(cfg: Config, roots: tls.Roots, has_tls: bool) -> Client ! ClientErr {
+    if !is_valid(&cfg) {
+        tls.close_roots(roots);
+        return ClientErr.InvalidConfig;
+    }
+    request_stride := num.align_up[usize](cfg.max_request, @sys_page_size());
+    reply_stride := num.align_up[usize](cfg.max_head + cfg.max_reply + state.SPARE, @sys_page_size());
+    b := allocate_bufs(&cfg, request_stride, reply_stride, has_tls) or (_e) {
+        tls.close_roots(roots);
+        return ClientErr.OutOfMemory;
+    };
+    return state.build_client(cfg, false, has_tls, roots, request_stride, reply_stride, b);
+}
+
+// Reserves memory for a plain-HTTP pooled client (zero TLS RSS).
+pub fun open(cfg: Config) -> Client ! ClientErr {
+    return open_pooled(cfg, roots_mod.empty()<heap>, false);
+}
+
+// Reserves memory for an HTTPS-capable pooled client with caller-owned `roots`.
+pub fun open_with_roots(cfg: Config, roots: tls.Roots) -> Client ! ClientErr {
+    return open_pooled(cfg, roots, true);
+}
+
+// Reserves memory for an HTTPS-capable pooled client using system roots.
+pub fun open_https(cfg: Config) -> Client ! ClientErr {
+    if !is_valid(&cfg) {
+        return ClientErr.InvalidConfig;
+    }
+    roots := tls.system_roots() or (e) {
+        if e == tls.TlsErr.OutOfMemory {
+            return ClientErr.OutOfMemory;
+        }
+        return ClientErr.TlsCertificate;
+    };
+    return open_pooled(cfg, roots, true);
+}
+
+// Creates a client for a single request. Its buffers start small and grow as needed.
+@internal
+pub fun open_oneshot(cfg: Config, roots: tls.Roots, has_tls: bool) -> Client ! ClientErr {
+    if !is_valid(&cfg) || cfg.connections != 1 || cfg.waiting != 0 {
+        tls.close_roots(roots);
+        return ClientErr.InvalidConfig;
+    }
+    request_stride := state.min_u(cfg.max_request, state.ONESHOT_START_BYTES);
+    reply_stride := state.min_u(cfg.max_head + cfg.max_reply + state.SPARE, state.ONESHOT_START_BYTES);
+    b := allocate_bufs(&cfg, request_stride, reply_stride, has_tls) or (_e) {
+        tls.close_roots(roots);
+        return ClientErr.OutOfMemory;
+    };
+    return state.build_client(cfg, true, has_tls, roots, request_stride, reply_stride, b);
+}

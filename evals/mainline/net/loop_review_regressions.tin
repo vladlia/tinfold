@@ -1,0 +1,450 @@
+import io "std/io"
+import net "std/net/loop"
+import process "std/process"
+import ring "std/ring"
+import stdnet "std/net"
+
+fun put_bool(ok: bool) {
+    if ok {
+        io.write_stdout(b"1\n") or (_e) {
+            return;
+        };
+    } else {
+        io.write_stdout(b"0\n") or (_e) {
+            return;
+        };
+    }
+}
+
+fun test_send_cap_limit() -> bool {
+    l1 := net.open(
+        net.Config {
+            connections = 1,
+            receive = 4096,
+            send = 4294967296,
+        }
+    ) or (err) {
+        if err != net.LoopErr.InvalidConfig {
+            return false;
+        }
+        l2 := net.open(
+            net.Config {
+                connections = 1,
+                receive = 4096,
+                send = 18446744073709551615,
+            }
+        ) or (err2) {
+            return err2 == net.LoopErr.InvalidConfig;
+        };
+        net.close(l2);
+        return false;
+    };
+    net.close(l1);
+    return false;
+}
+
+fun test_watch_immediate_exit_gen() -> bool {
+    l := net.open(
+        net.Config {
+            connections = 4,
+            receive = 4096,
+            send = 4096,
+        }
+    ) or (_e) {
+        return false;
+    };
+    defer net.close(l);
+    // PID 99999999 does not exist (ESRCH -> immediate exit).
+    w1 := net.watch(&!l, 99999999) or (_e) {
+        return false;
+    };
+    w2 := net.watch(&!l, 99999999) or (_e) {
+        return false;
+    };
+    return w1.slot != w2.slot || w1.gen != w2.gen;
+}
+
+fun test_handover_release() -> bool {
+    with arena r(4096, 65536) {
+        l := net.open(
+            net.Config {
+                connections = 4,
+                receive = 4096,
+                send = 4096,
+            }
+        )<r> or (_e) {
+            return false;
+        };
+        defer net.close(l);
+        ends := ring.open(128)<r> or (_e) {
+            return false;
+        };
+        tx := ring.take_sender(&!ends) or {
+            return false;
+        };
+        rx := ring.take_receiver(&!ends) or {
+            return false;
+        };
+        defer ring.close_receiver(&!rx);
+        ho := net.handover_open(tx, 1) or (_e) {
+            return false;
+        };
+        sp1 := net.socketpair() or (_e) {
+            return false;
+        };
+        defer net.close_accepted(
+            net.AcceptedConn {
+                fd = sp1.b_fd,
+            }
+        );
+        sp2 := net.socketpair() or (_e) {
+            return false;
+        };
+        defer net.close_accepted(
+            net.AcceptedConn {
+                fd = sp2.b_fd,
+            }
+        );
+        a1 := net.AcceptedConn {
+            fd = sp1.a_fd,
+        };
+        a2 := net.AcceptedConn {
+            fd = sp2.a_fd,
+        };
+        if !net.hand_over(&!l, a1, &!ho) {
+            net.close_accepted(a1);
+            net.close_accepted(a2);
+            return false;
+        }
+        // Capacity 1 is full until released.
+        if net.hand_over(&!l, a2, &!ho) {
+            net.close_accepted(a1);
+            net.close_accepted(a2);
+            return false;
+        }
+        net.handover_release(&!ho);
+        ok := net.hand_over(&!l, a2, &!ho);
+        net.close_accepted(a1);
+        net.close_accepted(a2);
+        return ok;
+    }
+}
+
+fun test_event_queue_full_and_compact() -> bool {
+    l := net.open(
+        net.Config {
+            connections = 2,
+            receive = 4096,
+            send = 4096,
+        }
+    ) or (_e) {
+        return false;
+    };
+    defer net.close(l);
+    hit_full := false;
+    // Without draining `next`, repeated adopt/abort must return LoopErr.Full.
+    for _i in 0..80 {
+        sp := net.socketpair() or (_e) {
+            return false;
+        };
+        c := net.adopt(&!l, sp.a_fd, net.AdoptMode.ReadWrite) or (err) {
+            net.close_accepted(
+                net.AcceptedConn {
+                    fd = sp.a_fd,
+                }
+            );
+            net.close_accepted(
+                net.AcceptedConn {
+                    fd = sp.b_fd,
+                }
+            );
+            hit_full = err == net.LoopErr.Full;
+            break;
+        };
+        net.abort(&!l, c);
+        net.close_accepted(
+            net.AcceptedConn {
+                fd = sp.b_fd,
+            }
+        );
+    }
+    if !hit_full {
+        return false;
+    }
+    // Drain all events, then repeat past queue capacity while draining each pair.
+    for true {
+        _ev := net.next(&!l) or {
+            break;
+        };
+    }
+    for _i in 0..100 {
+        sp := net.socketpair() or (_e) {
+            return false;
+        };
+        c := net.adopt(&!l, sp.a_fd, net.AdoptMode.ReadWrite) or (_e) {
+            net.close_accepted(
+                net.AcceptedConn {
+                    fd = sp.a_fd,
+                }
+            );
+            net.close_accepted(
+                net.AcceptedConn {
+                    fd = sp.b_fd,
+                }
+            );
+            return false;
+        };
+        net.abort(&!l, c);
+        net.close_accepted(
+            net.AcceptedConn {
+                fd = sp.b_fd,
+            }
+        );
+        for true {
+            _ev := net.next(&!l) or {
+                break;
+            };
+        }
+    }
+    return true;
+}
+
+fun test_listener_park_and_wake() -> bool {
+    l := net.open(
+        net.Config {
+            connections = 2,
+            receive = 4096,
+            send = 4096,
+        }
+    ) or (_e) {
+        return false;
+    };
+    defer net.close(l);
+    listener := net.listen(&!l, b"127.0.0.1", 0) or (_e) {
+        return false;
+    };
+    port := net.local_port(&l, listener) or (_e) {
+        return false;
+    };
+    c1 := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        return false;
+    };
+    defer stdnet.close_stream(c1);
+    c2 := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        return false;
+    };
+    defer stdnet.close_stream(c2);
+    opened: ?net.Conn = none;
+    for _i in 0..8 {
+        net.wait(&!l) or (_e) {
+            return false;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Opened(c) -> {
+                    opened = c;
+                }
+                _ -> {}
+            }
+        }
+        if _o := opened {
+            break;
+        }
+    }
+    first := opened or {
+        return false;
+    };
+    // Close first connection; parked listener must wake and accept c2.
+    net.abort(&!l, first);
+    got_second := false;
+    for _i in 0..8 {
+        net.wait(&!l) or (_e) {
+            return false;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Opened(_c) -> {
+                    got_second = true;
+                }
+                _ -> {}
+            }
+        }
+        if got_second {
+            break;
+        }
+    }
+    return got_second;
+}
+
+fun test_undelivered_accepted_close() -> bool {
+    l := net.open(
+        net.Config {
+            connections = 4,
+            receive = 4096,
+            send = 4096,
+        }
+    ) or (_e) {
+        return false;
+    };
+    listener := net.accept_for(&!l, b"127.0.0.1", 0) or (_e) {
+        net.close(l);
+        return false;
+    };
+    port := net.local_port(&l, listener) or (_e) {
+        net.close(l);
+        return false;
+    };
+    c := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        net.close(l);
+        return false;
+    };
+    defer stdnet.close_stream(c);
+    net.wait(&!l) or (_e) {
+        net.close(l);
+        return false;
+    };
+    // Intentionally close without calling `next`, exercising teardown of Accepted fds.
+    net.close(l);
+    return true;
+}
+
+fun test_local_port_closed() -> bool {
+    l := net.open(
+        net.Config {
+            connections = 4,
+            receive = 4096,
+            send = 4096,
+        }
+    ) or (_e) {
+        return false;
+    };
+    defer net.close(l);
+    listener := net.listen(&!l, b"127.0.0.1", 0) or (_e) {
+        return false;
+    };
+    net.abort(&!l, listener);
+    _p := net.local_port(&l, listener) or (err) {
+        return err == net.LoopErr.Closed;
+    };
+    return false;
+}
+
+fun test_zero_byte_chan_wait() -> bool {
+    with arena r(4096, 65536) {
+        l := net.open(
+            net.Config {
+                connections = 4,
+                receive = 4096,
+                send = 4096,
+            }
+        )<r> or (_e) {
+            return false;
+        };
+        defer net.close(l);
+        ends := ring.open(64)<r> or (_e) {
+            return false;
+        };
+        tx := ring.take_sender(&!ends) or {
+            return false;
+        };
+        rx := ring.take_receiver(&!ends) or {
+            return false;
+        };
+        defer ring.close_receiver(&!rx);
+        ch := net.add_sender(&!l, tx) or (_e) {
+            return false;
+        };
+        // Fill ring completely with 0-byte records so even a 0-byte reservation cannot fit.
+        hit_full := false;
+        for _i in 0..32 {
+            opt := net.chan_reserve(&!l, ch, 0) or (_e) {
+                return false;
+            };
+            if _b := opt {
+                net.chan_commit(&!l, ch);
+            } else {
+                hit_full = true;
+                break;
+            }
+        }
+        if !hit_full {
+            return false;
+        }
+        // Release one message on receiver; loop must wake and report Message for ch.
+        if _m := ring.receive(&!rx) {
+            ring.release(&!rx);
+        } else {
+            return false;
+        }
+        net.poll(&!l) or (_e) {
+            return false;
+        };
+        got := false;
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Message(c) -> {
+                    if c.slot == ch.slot && c.gen == ch.gen {
+                        got = true;
+                    }
+                }
+                _ -> {}
+            }
+        }
+        return got;
+    }
+}
+
+fun test_duplicate_watch_rejected() -> bool {
+    l := net.open(
+        net.Config {
+            connections = 4,
+            receive = 4096,
+            send = 4096,
+        }
+    ) or (_e) {
+        return false;
+    };
+    defer net.close(l);
+    pid := process.spawn_start(b"sleep\0000.5\000") or {
+        return false;
+    };
+    _w1 := net.watch(&!l, pid) or (_e) {
+        _st := process.wait(pid) or {
+            return false;
+        };
+        return false;
+    };
+    rejected := false;
+    _w2 := net.watch(&!l, pid) or (err) {
+        rejected = err == net.LoopErr.WatchFailed;
+        _st := process.wait(pid) or {
+            return false;
+        };
+        return rejected;
+    };
+    _st := process.wait(pid) or {
+        return false;
+    };
+    return false;
+}
+
+fun main() {
+    put_bool(test_send_cap_limit());
+    put_bool(test_watch_immediate_exit_gen());
+    put_bool(test_handover_release());
+    put_bool(test_event_queue_full_and_compact());
+    put_bool(test_listener_park_and_wake());
+    put_bool(test_undelivered_accepted_close());
+    put_bool(test_local_port_closed());
+    put_bool(test_zero_byte_chan_wait());
+    put_bool(test_duplicate_watch_rejected());
+}

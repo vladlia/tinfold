@@ -1,0 +1,524 @@
+// Type arguments, constant arguments and container resolution.
+import constraints "check/constraints"
+import ref_tags "check/ref_tags"
+import _lowering "check/lowering"
+import chunked "std/chunked"
+import enums "check/enums"
+import asttype "syntax/asttype"
+import bytes "std/bytes"
+import arraytypes "check/array_types"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import tables "tables"
+import vec "std/vec"
+import symbols "symbols"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import namespaces "check/namespaces"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import ide_rec "ide/record"
+import ct_query "check/comptime_query"
+import coerce "check/coerce"
+
+pub fun resolve_elem_name(c: &!Checker, span: Span) -> TypeId ! Fail {
+    name := checkslots.span_text(c, span);
+    if bytes.same[u8](name, c.t.names.self_type) {
+        if st := c.self_ty {
+            return st;
+        }
+    }
+    if bound := checklookup.find_type_param(c, name) {
+        return bound;
+    }
+    if kind := checklookup.primitive(c, name, 0) {
+        if kind != TypeKind.Void {
+            return mir.prim(kind);
+        }
+    }
+    if ty := checklookup.find_named_type(c, name) {
+        if _ide := c.ide {
+            ide_rec.record_type_ref(c, span, ty);
+        }
+        return ty;
+    }
+    if decl := checklookup.find_struct_template(c, name) {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityStructArgs, span, span, c.struct_decls[decl].tparams_len, 0)
+        );
+    }
+    return diag.fail(c.pending, diag.named(DiagCode.UnknownType, span));
+}
+
+// Resolves `count` type references from `type_refs[start]` into `out`.
+pub fun resolve_type_args[L: Lowering](c: &!Checker, start: usize, count: usize, out: &!VecBuffer[TypeId]) -> void ! Fail {
+    for k in 0..count {
+        vec.push[TypeId](out, Lowering.value_type[L](c, c.type_refs[start + k])?) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+}
+
+fun resolve_const_arg[L: Lowering](c: &!Checker, arg: TypeRef) -> TypeId ! Fail {
+    usize_ty := mir.prim(TypeKind.Usize);
+    if arg is TypeRef.ConstExpr(e) {
+        val := Lowering.constant[L](c, e.expr, usize_ty, e.name)?;
+        return TypeId {
+            kind = TypeKind.ConstUsize,
+            id = val.scalar,
+        };
+    }
+    if arg is TypeRef.Bare(span) {
+        text := checkslots.span_text(c, span);
+        if cp := checklookup.find_const_param(c, text) {
+            return TypeId {
+                kind = TypeKind.ConstUsize,
+                id = cp,
+            };
+        }
+        if cl := ct_query.find_comptime_local(c, span) {
+            if !mir.same_type(cl.ty, usize_ty) {
+                return diag.fail(c.pending, checkdiag.mismatch(c, span, usize_ty, cl.ty));
+            }
+            return TypeId {
+                kind = TypeKind.ConstUsize,
+                id = cl.scalar,
+            };
+        }
+        if cid := checklookup.find_const(c, text) {
+            cv := eval_const_decl[L](c, cid)?;
+            if !mir.same_type(cv.ty, usize_ty) {
+                return diag.fail(c.pending, checkdiag.mismatch(c, span, usize_ty, cv.ty));
+            }
+            return TypeId {
+                kind = TypeKind.ConstUsize,
+                id = cv.scalar,
+            };
+        }
+        if _l := checklookup.find_local(c, span) {
+            return diag.fail(c.pending, diag.at(DiagCode.ComptimeNotConst, span));
+        }
+        if c.in_comptime && ct_query.has_outer_local(c, span) {
+            return diag.fail(c.pending, diag.at(DiagCode.ComptimeNotConst, span));
+        }
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, span));
+    }
+    if arg is TypeRef.Path(p) && p.qualified {
+        q := asttype.path(arg);
+        if cid := checklookup.find_const(c, checkslots.span_text(c, q)) {
+            cv := eval_const_decl[L](c, cid)?;
+            if !mir.same_type(cv.ty, usize_ty) {
+                return diag.fail(c.pending, checkdiag.mismatch(c, q, usize_ty, cv.ty));
+            }
+            return TypeId {
+                kind = TypeKind.ConstUsize,
+                id = cv.scalar,
+            };
+        }
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.ComptimeNotConst, asttype.name(arg)));
+}
+
+pub fun try_resolve_trait_arg(c: &!Checker, arg: TypeRef) -> ?TypeId {
+    sp := asttype.path(arg);
+    text := checkslots.span_text(c, sp);
+    if bytes.same[u8](text, c.t.names.copy_bound) {
+        return TypeId {
+            kind = TypeKind.TraitRef,
+            id = 4294967295,
+        };
+    }
+    if tid := checklookup.find_trait(c, text) {
+        return TypeId {
+            kind = TypeKind.TraitRef,
+            id = tid,
+        };
+    }
+    return none;
+}
+
+pub fun resolve_generic_args[L: Lowering](
+    c: &!Checker,
+    tparams_start: usize,
+    tparams_len: usize,
+    args_start: usize,
+    args_len: usize,
+    out: &!VecBuffer[TypeId]
+) -> void ! Fail {
+    for k in 0..args_len {
+        arg := c.type_refs[args_start + k];
+        if k < tparams_len && c.decl_param_const[tparams_start + k] {
+            ty := resolve_const_arg[L](c, arg)?;
+            vec.push[TypeId](out, ty) or (err) {
+                return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+            };
+        } else {
+            if arg is TypeRef.ConstExpr {
+                return diag.fail(c.pending, diag.named(DiagCode.UnknownType, asttype.name(arg)));
+            }
+            ty := Lowering.value_type[L](c, arg) or (err) {
+                if tr := try_resolve_trait_arg(c, arg) {
+                    vec.push[TypeId](out, tr) or (_e) {
+                        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+                    };
+                    continue;
+                }
+                return err;
+            };
+            vec.push[TypeId](out, ty) or (err) {
+                return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+            };
+        }
+    }
+}
+
+pub fun has_const_param(c: &Checker, start: usize, count: usize) -> bool {
+    for k in 0..count {
+        if c.decl_param_const[start + k] {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun same_type_list(c: &!Checker, start: usize, args: &Slice[TypeId]) -> bool {
+    for k in 0..args.len {
+        if !mir.same_type(c.inst_args[start + k], args[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Appends `args` to `inst_args` and returns where they start.
+pub fun store_inst_args(c: &!Checker, args: &Slice[TypeId]) -> usize {
+    start := c.inst_args.len;
+    for k in 0..args.len {
+        checkslots.grow_push[TypeId](c, c.inst_args, args[k]);
+    }
+    return start;
+}
+
+// Equal anonymous shapes can originate at distinct declarations.
+pub fun same_decl(c: &!Checker, decl: usize, other: usize) -> bool {
+    if decl == other {
+        return true;
+    }
+    a := c.struct_decls[decl];
+    b := c.struct_decls[other];
+    if !a.anonymous || !b.anonymous || a.fields_len != b.fields_len {
+        return false;
+    }
+    for i in 0..a.fields_len {
+        x := checkslots.span_text(c, c.struct_fields[a.fields_start + i].name);
+        y := checkslots.span_text(c, c.struct_fields[b.fields_start + i].name);
+        if !bytes.same[u8](x, y) {
+            return false;
+        }
+    }
+    return bytes.same[u8](constraints.pair_key(c, a), constraints.pair_key(c, b));
+}
+
+pub fun find_struct_instance(c: &!Checker, decl: usize, args: &Slice[TypeId]) -> ?usize {
+    void_ty := mir.prim(TypeKind.Void);
+    if i := typeintern.find_interned(c, symbols.list_key(TypeTable.StructInst, void_ty, decl, args)) {
+        if c.struct_defs[i].args_len == args.len && same_type_list(c, c.struct_defs[i].args_start, args) {
+            return i;
+        }
+    } else {
+        return none;
+    }
+    // A hash collision with another argument list: fall back to a scan.
+    for i in c.struct_decls.len..c.struct_defs.len {
+        sdef := c.struct_defs[i];
+        if sdef.is_tuple || sdef.args_len != args.len || !same_decl(c, decl, sdef.decl) {
+            continue;
+        }
+        if same_type_list(c, sdef.args_start, args) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun find_enum_instance(c: &!Checker, decl: usize, args: &Slice[TypeId]) -> ?usize {
+    void_ty := mir.prim(TypeKind.Void);
+    if i := typeintern.find_interned(c, symbols.list_key(TypeTable.EnumInst, void_ty, decl, args)) {
+        if same_type_list(c, c.enum_defs[i].args_start, args) {
+            return i;
+        }
+    } else {
+        return none;
+    }
+    for i in c.enum_decls.len..c.enum_defs.len {
+        udef := c.enum_defs[i];
+        if udef.decl == decl && same_type_list(c, udef.args_start, args) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun enum_template(c: &!Checker, name: Span) -> ?usize {
+    spelling := checkslots.span_text(c, name);
+    if decl := checklookup.find_payload_template(c, spelling) {
+        return decl;
+    }
+    return checklookup.find_nominal(c, SymKind.EnumTemplate, spelling);
+}
+
+pub fun tuple_field_span(c: &!Checker, idx: usize) -> Span {
+    start := c.names.len;
+    push_usize_digits(c, idx);
+    return diag.range(start, c.names.len);
+}
+
+fun push_usize_digits(c: &!Checker, n: usize) {
+    if n >= 10 {
+        push_usize_digits(c, n / 10);
+    }
+    checkslots.grow_push[u8](c, c.names, b'0' + @cast(u8, n % 10));
+}
+
+pub fun find_tuple_instance(c: &!Checker, elems: &Slice[TypeId]) -> ?usize {
+    void_ty := mir.prim(TypeKind.Void);
+    if i := typeintern.find_interned(c, symbols.list_key(TypeTable.Tuple, void_ty, 0, elems)) {
+        sd := c.struct_defs[i];
+        if sd.is_tuple && sd.args_len == elems.len && same_type_list(c, sd.args_start, elems) {
+            return i;
+        }
+    } else {
+        return none;
+    }
+    for i in c.struct_decls.len..c.struct_defs.len {
+        sd := c.struct_defs[i];
+        if sd.is_tuple && sd.args_len == elems.len && same_type_list(c, sd.args_start, elems) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun eval_enum_discriminant[L: Lowering](c: &!Checker, expr_id: usize, repr: TypeId, span: Span) -> usize ! Fail {
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Expr.Int(isp) -> {
+            return coerce.parse_int_for_type(c, isp, repr);
+        }
+        _ -> {}
+    }
+    val := Lowering.constant[L](c, expr_id, repr, span)?;
+    return val.scalar;
+}
+
+pub fun eval_const_decl[L: Lowering](c: &!Checker, cid: usize) -> ConstVal ! Fail {
+    for c.const_state.len <= cid {
+        checkslots.grow_push[u8](c, c.const_state, 0);
+        checkslots.grow_push[ConstVal](
+            c,
+            c.const_vals,
+            ConstVal {
+                ty = mir.prim(TypeKind.Void),
+                rodata_off = 0,
+                width = 0,
+                scalar = 0,
+                is_rodata_slice = false,
+                is_static_slice = false,
+                is_static_ptr = false,
+                is_static_value = false,
+                blob_id = 0,
+                slice_len = 0,
+            }
+        );
+    }
+    if c.const_state[cid] == 2 {
+        return c.const_vals[cid];
+    }
+    cd := c.traits.const_decls[cid];
+    if c.const_state[cid] == 1 {
+        ct_query.report_cycle(c, QueryKind.Const, cid, cd.name)?;
+    }
+    c.const_state[cid] = 1;
+    checkslots.grow_push[QueryEntry](
+        c,
+        c.query_stack,
+        QueryEntry {
+            kind = QueryKind.Const,
+            id = cid,
+            name = cd.name,
+        }
+    );
+    saved := c.current_mod;
+    c.current_mod = cd.module_id;
+    cty := arraytypes.initialized[L](c, cd.ty, cd.expr) or (err) {
+        c.current_mod = saved;
+        _p := vec.pop[QueryEntry](c.query_stack);
+        c.const_state[cid] = 0;
+        return err;
+    };
+    val := Lowering.constant[L](c, cd.expr, cty, cd.name) or (err) {
+        c.current_mod = saved;
+        _p := vec.pop[QueryEntry](c.query_stack);
+        c.const_state[cid] = 0;
+        return err;
+    };
+    c.current_mod = saved;
+    _p := vec.pop[QueryEntry](c.query_stack);
+    c.const_vals[cid] = val;
+    c.const_state[cid] = 2;
+    return val;
+}
+
+// Resolves a function's parameter types and appends them to `sig_params` as
+// one contiguous run, returning its start. Resolving a function-typed
+// parameter interns its own parameter types, so collect first, push after.
+pub fun resolve_param_types[L: Lowering](c: &!Checker, f: &FunDecl) -> usize ! Fail {
+    ptys := vec.with_cap[TypeId](f.params_len) or (alloc_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    allow_scope := bytes.same[u8](checkslots.span_text(c, f.name), c.t.names.thread_join_all);
+    for j in 0..f.params_len {
+        pd := c.params[f.params_start + j];
+        // `check_storage_param_bindings` has accepted the parameter's own tag.
+        pty := Lowering.value_type[L](c, ref_tags.untagged(pd.ty))?;
+        if !allow_scope {
+            coerce.forbid_scope_type(c, pty, pd.name)?;
+        }
+        vec.push[TypeId](&!ptys, pty) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    pstart := c.sig_params.len;
+    for j in 0..ptys.len {
+        checkslots.grow_push[TypeId](c, c.sig_params, ptys[j]);
+    }
+    return pstart;
+}
+
+fun is_void_name(c: &!Checker, name: &Slice[u8]) -> bool {
+    kind := tables.find_prim(c.t.prims, name) or {
+        return false;
+    };
+    return kind == TypeKind.Void;
+}
+
+pub fun resolve_type_alias[L: Lowering](c: &!Checker, aid: usize) -> TypeId ! Fail {
+    ta := c.traits.type_aliases[aid];
+    enums.reject_cycle(c, QueryKind.TypeAlias, aid, ta.name)?;
+    checkslots.grow_push[QueryEntry](
+        c,
+        c.query_stack,
+        QueryEntry {
+            kind = QueryKind.TypeAlias,
+            id = aid,
+            name = ta.name,
+        }
+    );
+    saved := c.current_mod;
+    c.current_mod = ta.module_id;
+    res := Lowering.value_type[L](c, ta.target);
+    c.current_mod = saved;
+    _p := vec.pop[QueryEntry](c.query_stack);
+    return res;
+}
+
+pub fun resolve_container[L: Lowering](c: &!Checker, kind: ContainerKind, name: Span, inner: ?usize) -> TypeId ! Fail {
+    elem := mir.prim(TypeKind.Void);
+    if idx := inner {
+        elem = Lowering.value_type[L](c, c.type_refs[idx])?;
+    } else if kind is Ref | MutRef {
+        elem = named_type[L](c, name, false)?;
+    } else if !(kind is Thread | Scoped) || !is_void_name(c, checkslots.span_text(c, name)) {
+        elem = resolve_elem_name(c, name)?;
+    }
+    if elem.kind == TypeKind.Str {
+        return text_view(c, kind, name);
+    }
+    return intern_container(c, kind, elem, name);
+}
+
+fun text_view(c: &!Checker, kind: ContainerKind, name: Span) -> TypeId ! Fail {
+    if kind == ContainerKind.Ref {
+        return typeintern.text_type(c);
+    }
+    if kind == ContainerKind.MutRef {
+        return typeintern.mut_text_type(c);
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.StrUnsized, name));
+}
+
+fun intern_container(c: &!Checker, kind: ContainerKind, elem: TypeId, name: Span) -> TypeId ! Fail {
+    if kind == ContainerKind.Ref {
+        return typeintern.intern_ref(c, elem);
+    }
+    if kind == ContainerKind.MutRef {
+        return typeintern.intern_mut_ref(c, elem);
+    }
+    if kind == ContainerKind.Atomic {
+        return typeintern.intern_atomic(c, elem, name);
+    }
+    coerce.forbid_scope_type(c, elem, name)?;
+    match kind {
+        Slice -> {
+            return typeintern.intern_slice(c, elem);
+        }
+        MutSlice -> {
+            return typeintern.intern_mut_slice(c, elem);
+        }
+        Buffer -> {
+            return typeintern.intern_buffer(c, elem);
+        }
+        Thread -> {
+            return typeintern.intern_thread(c, elem);
+        }
+        Scoped -> {
+            return typeintern.intern_scoped(c, elem);
+        }
+        Channel -> {
+            return typeintern.intern_sync(c, TypeKind.Channel, TypeTable.Channel, elem, name);
+        }
+        Sender -> {
+            return typeintern.intern_sync(c, TypeKind.Sender, TypeTable.Sender, elem, name);
+        }
+        Receiver -> {
+            return typeintern.intern_sync(c, TypeKind.Receiver, TypeTable.Receiver, elem, name);
+        }
+        Mutex -> {
+            return typeintern.intern_sync(c, TypeKind.Mutex, TypeTable.Mutex, elem, name);
+        }
+        Guard -> {
+            return typeintern.intern_sync(c, TypeKind.Guard, TypeTable.Guard, elem, name);
+        }
+        _ -> {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        }
+    }
+}
+
+// A named type in value position. `str` has no size, so only `&` may hold it.
+pub fun resolve_named_type[L: Lowering](c: &!Checker, span: Span, allow_void: bool) -> TypeId ! Fail {
+    return sized(c, named_type[L](c, span, allow_void)?, span);
+}
+
+fun sized(c: &!Checker, ty: TypeId, span: Span) -> TypeId ! Fail {
+    if ty.kind == TypeKind.Str {
+        return diag.fail(c.pending, diag.at(DiagCode.StrUnsized, span));
+    }
+    return ty;
+}
+
+// `resolve_elem_name` where a value of the type is held, not only borrowed.
+pub fun resolve_sized_name(c: &!Checker, span: Span) -> TypeId ! Fail {
+    return sized(c, resolve_elem_name(c, span)?, span);
+}
+
+fun named_type[L: Lowering](c: &!Checker, span: Span, allow_void: bool) -> TypeId ! Fail {
+    name := namespaces.builtin_name(c, checkslots.span_text(c, span));
+    if allow_void && is_void_name(c, name) {
+        return mir.prim(TypeKind.Void);
+    }
+    if aid := checklookup.find_type_alias(c, name) {
+        return resolve_type_alias[L](c, aid);
+    }
+    return resolve_elem_name(c, span);
+}

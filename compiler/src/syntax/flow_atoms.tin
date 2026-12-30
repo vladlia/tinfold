@@ -1,0 +1,214 @@
+import c "syntax/cursor"
+import _scratch "syntax/scratch"
+import body "syntax/body"
+import diag "diagnostics/diagnostic"
+import chunked "std/chunked"
+import tables "tables"
+
+// Only a whole call can be a relation. In particular f(x) > y is a guard.
+fun candidate(p: &!Parser, at: usize) -> bool {
+    if at + 1 >= p.tokens.len || p.tokens[at].kind != TokenKind.Ident {
+        return false;
+    }
+    if p.tokens[at + 1].kind == TokenKind.LBrace {
+        return true;
+    }
+    if p.tokens[at + 1].kind != TokenKind.LParen {
+        return false;
+    }
+    depth: usize = 1;
+    for i in (at + 2)..p.tokens.len {
+        if p.tokens[i].kind == TokenKind.LParen {
+            depth = depth + 1;
+        } else if p.tokens[i].kind == TokenKind.RParen {
+            depth = depth - 1;
+            if depth == 0 {
+                return i + 1 < p.tokens.len && p.tokens[i + 1].kind is Semi | Comma;
+            }
+        }
+    }
+    return false;
+}
+
+pub fun conjunct(p: &!Parser, sc: &!ParseScratch) -> FlowBodyItem ! Fail {
+    first := c.peek(p);
+    at := p.pos;
+    neg := first.kind == TokenKind.Bang;
+    if neg {
+        at = at + 1;
+    }
+    if !candidate(p, at) {
+        expr := body.parse_expr(p, sc)?;
+        return FlowBodyItem {
+            kind = FlowBodyKind.Guard,
+            guard_expr = expr,
+            span = diag.range(first.span.start, p.tokens[p.pos - 1].span.end),
+            atom = FlowAtom {
+                rel_name = diag.none_span(),
+                is_named = false,
+                args_start = 0,
+                args_len = 0,
+                has_rest = false,
+                span = diag.none_span(),
+            },
+        };
+    }
+    kind := FlowBodyKind.PosAtom;
+    if neg {
+        _bang := c.advance_as(p, FormatRole.Prefix);
+        kind = FlowBodyKind.NegAtom;
+    }
+    a := atom(p, sc, false)?;
+    id: usize = 0;
+    if !a.is_named {
+        id = as_call(p, a);
+        if neg {
+            id = c.push_expr(
+                p,
+                Expr.Not(
+                    UnaryExpr {
+                        operand = id,
+                        span = first.span,
+                    }
+                )
+            );
+        }
+    }
+    return FlowBodyItem {
+        kind,
+        atom = a,
+        guard_expr = id,
+        span = diag.range(first.span.start, a.span.end),
+    };
+}
+
+fun as_call(p: &!Parser, a: FlowAtom) -> usize {
+    start := p.arg_ids.len;
+    for i in 0..a.args_len {
+        c.push_item[usize](p, p.arg_ids, p.flow_args[a.args_start + i].expr_id);
+    }
+    return c.push_expr(
+        p,
+        Expr.Call(
+            CallExpr {
+                callee = a.rel_name,
+                targs_start = 0,
+                targs_len = 0,
+                args_start = start,
+                args_len = a.args_len,
+                span = a.span,
+            }
+        )
+    );
+}
+
+pub fun atom(p: &!Parser, sc: &!ParseScratch, head: bool) -> FlowAtom ! Fail {
+    name := c.expect(p, TokenKind.Ident)?;
+    named := c.peek_kind(p) == TokenKind.LBrace;
+    close := TokenKind.RParen;
+    if named {
+        _brace := c.advance_as(p, FormatRole.FlowBrace);
+        close = TokenKind.RBrace;
+    } else {
+        _open := c.expect_as(p, TokenKind.LParen, FormatRole.SuffixOpen)?;
+    }
+    start := p.flow_args.len;
+    rest := false;
+    for c.peek_kind(p) != close {
+        if named && c.peek_kind(p) == TokenKind.DotDot {
+            _dots := c.advance_as(p, FormatRole.PatternRest);
+            rest = true;
+        } else {
+            arg := argument(p, sc, named, head)?;
+            c.push_item[FlowArg](p, p.flow_args, arg);
+        }
+        if c.peek_kind(p) != TokenKind.Comma {
+            break;
+        }
+        _comma := c.advance(p);
+        if rest {
+            break;
+        }
+    }
+    end := c.expect_close(p, close)?;
+    if named && end.kind == TokenKind.RBrace {
+        c.mark_format(p, p.pos - 1, FormatRole.FlowClose);
+    }
+    return FlowAtom {
+        rel_name = name.span,
+        is_named = named,
+        args_start = start,
+        args_len = p.flow_args.len - start,
+        has_rest = rest,
+        span = diag.range(name.span.start, end.span.end),
+    };
+}
+
+fun argument(p: &!Parser, sc: &!ParseScratch, named: bool, head: bool) -> FlowArg ! Fail {
+    field := diag.none_span();
+    if named {
+        key := c.expect(p, TokenKind.Ident)?;
+        field = key.span;
+        if c.peek_kind(p) != TokenKind.Equal {
+            id := c.push_expr(p, Expr.Var(field));
+            return basic(field, id, field, FlowTermKind.Expr);
+        }
+        _eq := c.advance(p);
+    }
+    start := p.pos;
+    tok := c.peek(p);
+    if tok.kind == TokenKind.Underscore {
+        _blank := c.advance(p);
+        var_id := c.push_expr(p, Expr.Var(tok.span));
+        return basic(field, var_id, tok.span, FlowTermKind.Wildcard);
+    }
+    id := body.parse_expr(p, sc)?;
+    sp := diag.range(tok.span.start, p.tokens[p.pos - 1].span.end);
+    arg := basic(field, id, sp, FlowTermKind.Expr);
+    if head && chunked.at[Expr](p.exprs, id) is Call(call) {
+        agg := tables.flow_agg_kind(p.source[call.callee.start..call.callee.end]);
+        if agg != FlowAggKind.None && call.targs_len == 0 {
+            return aggregate(p, start, arg, call, agg);
+        }
+    }
+    return arg;
+}
+
+fun basic(field: Span, id: usize, span: Span, kind: FlowTermKind) -> FlowArg {
+    return FlowArg {
+        field_name = field,
+        term_kind = kind,
+        expr_id = id,
+        agg_kind = FlowAggKind.None,
+        value_span = span,
+        span,
+    };
+}
+
+fun aggregate(p: &!Parser, start: usize, arg: FlowArg, call: CallExpr, agg: FlowAggKind) -> FlowArg ! Fail {
+    arity: usize = 1;
+    if agg == FlowAggKind.Count {
+        arity = 0;
+    }
+    if arity != call.args_len {
+        d := diag.at(DiagCode.ArityBuiltin, arg.span);
+        d.a = call.callee;
+        d.n = arity;
+        d.m = call.args_len;
+        return diag.fail(p.pending, d);
+    }
+    result := arg;
+    result.term_kind = FlowTermKind.Agg;
+    result.agg_kind = agg;
+    result.expr_id = 0;
+    result.value_span = diag.none_span();
+    if arity == 1 {
+        result.expr_id = p.arg_ids[call.args_start];
+        last := p.pos - 2;
+        if p.tokens[last].kind == TokenKind.Comma {
+            last = last - 1;
+        }
+        result.value_span = diag.range(p.tokens[start + 2].span.start, p.tokens[last].span.end);
+    }
+    return result;
+}

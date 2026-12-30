@@ -1,0 +1,168 @@
+// Requests that a program answers after their handlers returned (docs/HTTP.md, section 7).
+import mem "std/mem"
+import net "std/net/loop"
+import vec "std/vec"
+import cs "std/http/conns"
+import engine "std/http/engine"
+import input "std/http/input"
+import reply "std/http/reply"
+import wire "std/http/proto"
+import ht "std/http/types"
+
+// The body of a request that waits for its answer.
+pub fun later_body(h: &cs.Http, t: cs.Ticket) -> ?&Slice[u8] {
+    if !cs.is_waiting(h, t) {
+        return none;
+    }
+    c := h.clients[t.conn.slot];
+    data := input.data(&h.input, t.conn.slot);
+    return data[c.later_body..c.later_size];
+}
+
+// Overwrites the body of a request that waits for its answer, once the program has used it, since
+// it may hold a password. The server keeps no other copy of it. False if the client has gone.
+pub fun wipe_body(h: &!cs.Http, t: cs.Ticket) -> bool {
+    if !cs.is_waiting(h, t) {
+        return false;
+    }
+    c := h.clients[t.conn.slot];
+    input.wipe_part(&!h.input, t.conn.slot, c.later_body, c.later_size);
+    return true;
+}
+
+// Who owns a request that waits for its answer, or 0.
+pub fun owner(h: &cs.Http, t: cs.Ticket) -> u64 {
+    if !cs.is_waiting(h, t) {
+        return 0;
+    }
+    return h.clients[t.conn.slot].owner;
+}
+
+// How long a request waited for a place before its body was read.
+pub fun waited_ms(h: &cs.Http, t: cs.Ticket) -> usize {
+    if !cs.is_waiting(h, t) {
+        return 0;
+    }
+    return h.clients[t.conn.slot].waited_ms;
+}
+
+// Where the program puts the body of its answer. It may do so in pieces.
+pub fun later_reply(h: &!cs.Http, t: cs.Ticket) -> ?&!VecBuffer[u8] {
+    if !cs.is_waiting(h, t) {
+        return none;
+    }
+    cs.ensure_rest(h, t.conn.slot);
+    rests := &!h.rests;
+    return &!rests[t.conn.slot];
+}
+
+fun add_headers(out: &!ht.Reply, status: wire.Status, headers: &Slice[wire.Header]) -> bool {
+    res := ht.make_response(status, out);
+    for i in 0..headers.len {
+        ht.res_header(&!res, headers[i].name, headers[i].value) or (_e) {
+            return false;
+        };
+    }
+    return true;
+}
+
+fun build_answer(h: &!cs.Http, slot: usize, status: wire.Status, headers: &Slice[wire.Header]) -> bool {
+    c := h.clients[slot];
+    reply.clear(&!h.out);
+    if slot < vec.len[VecBuffer[u8]](&h.rests) {
+        rests := &!h.rests;
+        h.out.body = mem.replace[VecBuffer[u8]](&!rests[slot], vec.new[u8]()<heap>);
+    }
+    shape := reply.Shape {
+        version = if c.http10 {
+            wire.Version.Http10
+        } else {
+            wire.Version.Http11
+        },
+        keep = c.keep && !h.stopping,
+        head_only = c.head_only,
+    };
+    if add_headers(&!h.out, status, headers) && reply.finish(&!h.out, shape, status, true) {
+        return shape.keep;
+    }
+    shape.keep = false;
+    reply.build_status(&!h.out, shape, wire.Status.InternalServerError);
+    return false;
+}
+
+// Sends what is in `later_reply`. Returns `false` if the client has gone.
+pub fun answer_with(h: &!cs.Http, t: cs.Ticket, status: wire.Status, headers: &Slice[wire.Header]) -> bool {
+    if !cs.is_waiting(h, t) {
+        return false;
+    }
+    slot := t.conn.slot;
+    keep := build_answer(h, slot, status, headers);
+    input.drop_first(&!h.input, slot, h.clients[slot].later_size);
+    cs.enter(h, t.conn, cs.Phase.Idle);
+    engine.send_reply(h, t.conn, keep);
+    push_within_cap(&!h.again, t.conn);
+    return true;
+}
+
+// Sends what is in `later_reply`. Returns `false` if the client has gone. An empty
+// `content_type` adds no header.
+pub fun answer(h: &!cs.Http, t: cs.Ticket, status: wire.Status, content_type: &Slice[u8]) -> bool {
+    header := [wire.Header; 1] {
+        wire.Header {
+            name = b"Content-Type",
+            value = content_type,
+        }
+    };
+    count: usize = 1;
+    if content_type.len == 0 {
+        count = 0;
+    }
+    return answer_with(h, t, status, header[0..count]);
+}
+
+// Whether the client hasn't taken the whole answer yet.
+pub fun is_sending(h: &cs.Http, t: cs.Ticket) -> bool {
+    if t.loop_id != net.id(&h.loop) || !cs.is_current(h, t.conn) {
+        return false;
+    }
+    c := h.clients[t.conn.slot];
+    return c.served == t.request + 1 && c.phase is Replying | Closing;
+}
+
+// The head of a request that waits for its answer. Its headers go to `space`.
+pub fun later_head(h: &cs.Http, t: cs.Ticket, space: &!Slice[wire.Header]) -> ?wire.RequestHead {
+    if !cs.is_waiting(h, t) {
+        return none;
+    }
+    c := h.clients[t.conn.slot];
+    data := input.data(&h.input, t.conn.slot);
+    return wire.parse_request_head(data[0..c.later_size], h.limits.max_header_bytes, space) or (_e) {
+        return none;
+    };
+}
+
+// Sends the body from byte `at` to one of the program's own connections, as much as the
+// system takes now. `Room` says when to go on. Returns the position after it.
+pub fun pass_body(h: &!cs.Http, t: cs.Ticket, to: net.Conn, at: usize) -> usize ! net.SendErr {
+    if !cs.is_waiting(h, t) {
+        return net.SendErr.Closed;
+    }
+    c := h.clients[t.conn.slot];
+    data := input.data(&h.input, t.conn.slot);
+    body := data[c.later_body..c.later_size];
+    return at + net.send_some(&!h.loop, to, body[at..body.len])?;
+}
+
+// Adds what an own connection received to the reply, but for the first `skip` bytes.
+pub fun add_received(h: &!cs.Http, t: cs.Ticket, got: net.Received, skip: usize) -> bool {
+    if !cs.is_waiting(h, t) {
+        return false;
+    }
+    data := net.received(&h.loop, got);
+    cs.ensure_rest(h, t.conn.slot);
+    rests := &!h.rests;
+    vec.extend[u8](&!rests[t.conn.slot], data[skip..data.len]) or (_e) {
+        return false;
+    };
+    return true;
+}

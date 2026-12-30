@@ -1,0 +1,484 @@
+// Source code link resolution, O(N) #sym: declaration indexing, and SHA-256 verification.
+import _drop "std/drop"
+import _rows "tables/rows"
+import bytes "std/bytes"
+import fs "std/fs"
+import sha256 "std/sha256"
+import strbuf "std/strbuf"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import lexer "syntax/lexer"
+import token "syntax/token"
+import tables "tables"
+import model "model"
+import util "util"
+
+pub type DeclEntry struct {
+    name: VecBuffer[u8];
+    start_line: usize;
+    end_line: usize;
+}
+
+pub type IndexedFile struct {
+    rel_path: VecBuffer[u8];
+    sha256_hex: VecBuffer[u8];
+    line_count: usize;
+    decls: VecBuffer[DeclEntry];
+}
+
+pub type SymbolIndex struct {
+    files: VecBuffer[IndexedFile];
+    links: VecBuffer[model.SourceLink];
+}
+
+type LineCursor struct {
+    offset: usize;
+    line: usize;
+}
+
+pub fun new_index() -> SymbolIndex {
+    return SymbolIndex {
+        files = vec.new[IndexedFile](),
+        links = vec.new[model.SourceLink](),
+    };
+}
+
+fun advance_line(text: &Slice[u8], cur: &!LineCursor, target: usize) -> usize {
+    lim := target;
+    if lim > text.len {
+        lim = text.len;
+    }
+    if lim < cur.offset {
+        cur.offset = 0;
+        cur.line = 1;
+    }
+    for cur.offset < lim {
+        if text[cur.offset] == b'\n' {
+            cur.line = cur.line + 1;
+        }
+        cur.offset = cur.offset + 1;
+    }
+    return cur.line;
+}
+
+fun count_lines(text: &Slice[u8]) -> usize {
+    if text.len == 0 {
+        return 0;
+    }
+    lines: usize = 1;
+    for i in 0..text.len {
+        if text[i] == b'\n' && i + 1 < text.len {
+            lines = lines + 1;
+        }
+    }
+    return lines;
+}
+
+fun find_decl_end_token(toks: &Slice[Token], start_idx: usize) -> usize {
+    braces: usize = 0;
+    brackets: usize = 0;
+    for i in start_idx..toks.len {
+        k := toks[i].kind;
+        if k is Eof {
+            return i;
+        } else if k is LParen | LBracket {
+            brackets = brackets + 1;
+        } else if k is RParen | RBracket {
+            if brackets > 0 {
+                brackets = brackets - 1;
+            }
+        } else if k is LBrace {
+            braces = braces + 1;
+        } else if k is RBrace {
+            if braces <= 1 {
+                return i;
+            }
+            braces = braces - 1;
+        } else if k is Semi && braces == 0 && brackets == 0 {
+            return i;
+        }
+    }
+    if toks.len > 0 {
+        return toks.len - 1;
+    }
+    return 0;
+}
+
+fun index_tin_decls(source: &Slice[u8], t: Tables, out: &!VecBuffer[DeclEntry]) -> void ! AllocErr {
+    toks := vec.new[Token]();
+    pending := diag.new_pending();
+    lexer.lex_source(source, &!toks, none, t, &!pending) or (_err) {
+        return;
+    };
+    cur := LineCursor {
+        offset = 0,
+        line = 1,
+    };
+    depth: usize = 0;
+    i: usize = 0;
+    for i < toks.len {
+        k := toks[i].kind;
+        if k is Eof {
+            break;
+        }
+        if depth == 0 {
+            decl_start_idx := i;
+            j := i;
+            for j < toks.len && toks[j].kind is AtInline | AtCold | AtInternal | AtCLayout | KwPub {
+                j = j + 1;
+            }
+            if j < toks.len && toks[j].kind is KwFun | KwType | KwConst {
+                name_idx := j + 1;
+                if name_idx < toks.len && toks[name_idx].kind is Ident {
+                    sp := toks[name_idx].span;
+                    end_idx := find_decl_end_token(&toks, name_idx);
+                    sline := advance_line(source, &!cur, toks[decl_start_idx].span.start);
+                    eline := advance_line(source, &!cur, toks[end_idx].span.end);
+                    vec.push[DeclEntry](
+                        out,
+                        DeclEntry {
+                            name = model.clone_bytes(source[sp.start..sp.end])<heap>?,
+                            start_line = sline,
+                            end_line = eline,
+                        }
+                    )?;
+                    if toks[j].kind is KwType {
+                        index_trait_members(source, &toks, source[sp.start..sp.end], name_idx, end_idx, &!cur, out)?;
+                    }
+                    i = end_idx + 1;
+                    continue;
+                }
+            } else if j < toks.len && toks[j].kind is KwImpl {
+                end_idx := find_decl_end_token(&toks, j);
+                index_impl_members(source, &toks, j, end_idx, &!cur, out)?;
+                i = end_idx + 1;
+                continue;
+            } else if j < toks.len && toks[j].kind is Ident && bytes.same[u8](
+                source[toks[j].span.start..toks[j].span.end],
+                b"alias"
+            ) {
+                end_idx := find_decl_end_token(&toks, j);
+                // `alias parent.Name = target` -> take last Ident before `=`
+                name_sp: ?Span = none;
+                for a in (j + 1)..end_idx {
+                    if toks[a].kind is Equal {
+                        break;
+                    }
+                    if toks[a].kind is Ident {
+                        name_sp = toks[a].span;
+                    }
+                }
+                if sp := name_sp {
+                    sline := advance_line(source, &!cur, toks[decl_start_idx].span.start);
+                    eline := advance_line(source, &!cur, toks[end_idx].span.end);
+                    vec.push[DeclEntry](
+                        out,
+                        DeclEntry {
+                            name = model.clone_bytes(source[sp.start..sp.end])<heap>?,
+                            start_line = sline,
+                            end_line = eline,
+                        }
+                    )?;
+                }
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        if k is LBrace {
+            depth = depth + 1;
+        } else if k is RBrace && depth > 0 {
+            depth = depth - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fun index_trait_members(
+    source: &Slice[u8],
+    toks: &Slice[Token],
+    trait_name: &Slice[u8],
+    start_idx: usize,
+    end_idx: usize,
+    cur: &!LineCursor,
+    out: &!VecBuffer[DeclEntry]
+) -> void ! AllocErr {
+    is_trait := false;
+    body_start := start_idx;
+    for k in start_idx..end_idx {
+        if toks[k].kind is KwTrait {
+            is_trait = true;
+        }
+        if toks[k].kind is LBrace {
+            body_start = k + 1;
+            break;
+        }
+    }
+    if !is_trait {
+        return;
+    }
+    m := body_start;
+    for m < end_idx {
+        if toks[m].kind is KwFun && m + 1 < end_idx && toks[m + 1].kind is Ident {
+            msp := toks[m + 1].span;
+            mend := find_decl_end_token(toks, m + 1);
+            full := vec.new[u8]()<heap>;
+            vec.extend[u8](&!full, trait_name)?;
+            vec.push[u8](&!full, b'.')?;
+            vec.extend[u8](&!full, source[msp.start..msp.end])?;
+            sline := advance_line(source, cur, toks[m].span.start);
+            eline := advance_line(source, cur, toks[mend].span.end);
+            vec.push[DeclEntry](
+                out,
+                DeclEntry {
+                    name = full,
+                    start_line = sline,
+                    end_line = eline,
+                }
+            )?;
+            m = mend + 1;
+            continue;
+        }
+        m = m + 1;
+    }
+}
+
+fun index_impl_members(
+    source: &Slice[u8],
+    toks: &Slice[Token],
+    start_idx: usize,
+    end_idx: usize,
+    cur: &!LineCursor,
+    out: &!VecBuffer[DeclEntry]
+) -> void ! AllocErr {
+    for_idx: ?usize = none;
+    body_start: usize = end_idx;
+    for k in start_idx..end_idx {
+        if toks[k].kind is KwFor && for_idx is None {
+            for_idx = k;
+        }
+        if toks[k].kind is LBrace {
+            body_start = k + 1;
+            break;
+        }
+    }
+    fi := for_idx or {
+        return;
+    };
+    if fi == 0 || fi + 1 >= body_start {
+        return;
+    }
+    trait_span: ?Span = none;
+    brack: usize = 0;
+    for k in (start_idx + 1)..fi {
+        if toks[k].kind is LBracket {
+            brack = brack + 1;
+        } else if toks[k].kind is RBracket && brack > 0 {
+            brack = brack - 1;
+        } else if brack == 0 && toks[k].kind is Ident {
+            trait_span = toks[k].span;
+        }
+    }
+    tsp := trait_span or {
+        return;
+    };
+    if !(toks[fi + 1].kind is Ident) {
+        return;
+    }
+    target_sp := toks[fi + 1].span;
+    m := body_start;
+    for m < end_idx {
+        if toks[m].kind is KwFun && m + 1 < end_idx && toks[m + 1].kind is Ident {
+            msp := toks[m + 1].span;
+            mend := find_decl_end_token(toks, m + 1);
+            full := vec.new[u8]()<heap>;
+            vec.extend[u8](&!full, source[target_sp.start..target_sp.end])?;
+            vec.push[u8](&!full, b'.')?;
+            vec.extend[u8](&!full, source[tsp.start..tsp.end])?;
+            vec.push[u8](&!full, b'.')?;
+            vec.extend[u8](&!full, source[msp.start..msp.end])?;
+            sline := advance_line(source, cur, toks[m].span.start);
+            eline := advance_line(source, cur, toks[mend].span.end);
+            vec.push[DeclEntry](
+                out,
+                DeclEntry {
+                    name = full,
+                    start_line = sline,
+                    end_line = eline,
+                }
+            )?;
+            m = mend + 1;
+            continue;
+        }
+        m = m + 1;
+    }
+}
+
+fun file_kind(rel_path: &Slice[u8]) -> &Slice[u8] {
+    if util.has_suffix(rel_path, b".tin") {
+        return b"tin";
+    }
+    if util.has_suffix(rel_path, b".md") {
+        return b"md";
+    }
+    return b"text";
+}
+
+fun ensure_indexed(idx: &!SymbolIndex, repo_root: &Slice[u8], rel_path: &Slice[u8], t: Tables) -> usize ! model.GenErr {
+    for i in 0..vec.len(&idx.files) {
+        f := &idx.files[i];
+        if bytes.same[u8](&f.rel_path, rel_path) {
+            return i;
+        }
+    }
+    full_path := fs.join(repo_root, rel_path);
+    // Verify canonicalized path stays inside canonical repo root (blocks symlink escapes)
+    canon_root := vec.new[u8]();
+    canon_file := vec.new[u8]();
+    if fs.canonical_path(repo_root, &!canon_root) && fs.canonical_path(strbuf.as_slice(&full_path), &!canon_file) {
+        if !bytes.starts_with[u8](&canon_file, &canon_root) {
+            return model.GenErr.Link;
+        }
+    }
+    raw := fs.read_file(strbuf.as_slice(&full_path)) or (_err) {
+        return model.GenErr.Link;
+    };
+    digest := sha256.hash(&raw);
+    hex_buf := sha256.to_hex(&digest);
+    decls := vec.new[DeclEntry<_>]()<heap>;
+    if util.has_suffix(rel_path, b".tin") {
+        index_tin_decls(&raw, t, &!decls) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    }
+    entry := IndexedFile {
+        rel_path = model.clone_bytes(rel_path)<heap> or (_err) {
+            return model.GenErr.Alloc;
+        },
+        sha256_hex = model.clone_bytes(hex_buf[..])<heap> or (_err) {
+            return model.GenErr.Alloc;
+        },
+        line_count = count_lines(&raw),
+        decls,
+    };
+    pos := vec.len(&idx.files);
+    vec.push[IndexedFile](&!idx.files, entry) or (_err) {
+        return model.GenErr.Alloc;
+    };
+    return pos;
+}
+
+fun parse_line_fragment(rest: &Slice[u8], line_count: usize) -> (usize, usize) ! model.GenErr {
+    dash: ?usize = none;
+    for k in 0..rest.len {
+        if rest[k] == b'-' {
+            dash = k;
+            break;
+        }
+    }
+    if dpos := dash {
+        s_num := util.parse_usize(rest[0..dpos]) or {
+            return model.GenErr.Link;
+        };
+        after := rest[(dpos + 1)..rest.len];
+        if bytes.starts_with[u8](after, b"L") {
+            after = after[1..after.len];
+        }
+        e_num := util.parse_usize(after) or {
+            return model.GenErr.Link;
+        };
+        if s_num == 0 || e_num < s_num || e_num > line_count {
+            return model.GenErr.Link;
+        }
+        return (s_num, e_num);
+    }
+    s_num := util.parse_usize(rest) or {
+        return model.GenErr.Link;
+    };
+    if s_num == 0 || s_num > line_count {
+        return model.GenErr.Link;
+    }
+    return (s_num, s_num);
+}
+
+fun resolve_sym_fragment(f_ref: &IndexedFile, target: &Slice[u8]) -> (usize, usize) ! model.GenErr {
+    if target.len == 0 {
+        return model.GenErr.Link;
+    }
+    matches: usize = 0;
+    s_line: usize = 0;
+    e_line: usize = 0;
+    for d in 0..vec.len(&f_ref.decls) {
+        decl := &f_ref.decls[d];
+        if bytes.same[u8](&decl.name, target) {
+            matches = matches + 1;
+            s_line = decl.start_line;
+            e_line = decl.end_line;
+        }
+    }
+    if matches != 1 {
+        return model.GenErr.Link;
+    }
+    return (s_line, e_line);
+}
+
+pub fun register_source_link(
+    idx: &!SymbolIndex,
+    repo_root: &Slice[u8],
+    rel_path: &Slice[u8],
+    fragment: &Slice[u8],
+    t: Tables
+) -> usize ! model.GenErr {
+    if util.has_parent_segment(rel_path) {
+        return model.GenErr.Link;
+    }
+    fi := ensure_indexed(idx, repo_root, rel_path, t)?;
+    f_ref := &idx.files[fi];
+    has_lines := false;
+    start_line: usize = 0;
+    end_line: usize = 0;
+    sym_name := vec.new[u8]()<heap>;
+    if bytes.starts_with[u8](fragment, b"sym:") {
+        target := fragment[4..fragment.len];
+        span := resolve_sym_fragment(f_ref, target)?;
+        has_lines = true;
+        start_line = span.0;
+        end_line = span.1;
+        vec.extend[u8](&!sym_name, target) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else if bytes.starts_with[u8](fragment, b"L") {
+        span := parse_line_fragment(fragment[1..fragment.len], f_ref.line_count)?;
+        has_lines = true;
+        start_line = span.0;
+        end_line = span.1;
+    }
+    for i in 0..vec.len(&idx.links) {
+        l := &idx.links[i];
+        if bytes.same[u8](&l.path, rel_path) && l.has_lines == has_lines && l.start_line == start_line && l.end_line == end_line && bytes.same[
+            u8
+        ](&l.symbol, &sym_name) {
+            return l.id;
+        }
+    }
+    id := vec.len(&idx.links) + 1;
+    link := model.SourceLink {
+        id,
+        path = model.clone_bytes(rel_path)<heap> or (_err) {
+            return model.GenErr.Alloc;
+        },
+        sha256 = model.clone_bytes(&f_ref.sha256_hex)<heap> or (_err) {
+            return model.GenErr.Alloc;
+        },
+        has_lines,
+        start_line,
+        end_line,
+        symbol = sym_name,
+        kind = model.clone_bytes(file_kind(rel_path))<heap> or (_err) {
+            return model.GenErr.Alloc;
+        },
+    };
+    vec.push[model.SourceLink](&!idx.links, link) or (_err) {
+        return model.GenErr.Alloc;
+    };
+    return id;
+}

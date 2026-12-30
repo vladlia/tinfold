@@ -1,0 +1,185 @@
+// Which clients give way to those that wait for a slot or a place (docs/HTTP.md, section 5).
+import net "std/net/loop"
+import vec "std/vec"
+import cs "std/http/conns"
+import input "std/http/input"
+import shares "std/http/shares"
+
+fun longest_idle(h: &cs.Http) -> ?net.Conn {
+    best: ?net.Conn = none;
+    best_ms: usize = 0;
+    for i in 0..vec.len[cs.Client](&h.clients) {
+        c := h.clients[i];
+        if c.phase == cs.Phase.Idle && !cs.is_new(h, i) && (best is None || c.since_ms < best_ms) {
+            best = net.Conn {
+                slot = i,
+                gen = c.gen,
+            };
+            best_ms = c.since_ms;
+        }
+    }
+    return best;
+}
+
+// Closes an idle client for one that waits.
+pub fun give_way(h: &!cs.Http, conn: net.Conn) {
+    h.crowded = false;
+    cs.finish(h, conn);
+}
+
+// The client that began its request first, of those that take too long for one.
+fun slowest(h: &cs.Http) -> ?net.Conn {
+    best: ?net.Conn = none;
+    best_ms: usize = 0;
+    for i in 0..vec.len[cs.Client](&h.clients) {
+        c := h.clients[i];
+        due := cs.deadline(h, i) or h.now_ms + 1;
+        if c.phase is Head | Body && due <= h.now_ms && (best is None || c.since_ms < best_ms) {
+            best = net.Conn {
+                slot = i,
+                gen = c.gen,
+            };
+            best_ms = c.since_ms;
+        }
+    }
+    return best;
+}
+
+// Another client waits for a slot. If nobody can be closed for it now, those without a
+// whole request get less time.
+pub fun make_room(h: &!cs.Http) {
+    if conn := longest_idle(h) {
+        give_way(h, conn);
+        return;
+    }
+    h.crowded = true;
+    if conn := slowest(h) {
+        cs.abort(h, conn);
+        return;
+    }
+    hurry(h);
+}
+
+// Applies the time limits for when others wait.
+pub fun hurry(h: &!cs.Http) {
+    for i in 0..vec.len[cs.Client](&h.clients) {
+        c := h.clients[i];
+        if c.phase is Idle | Head | Body {
+            cs.enter(
+                h,
+                net.Conn {
+                    slot = i,
+                    gen = c.gen,
+                },
+                c.phase
+            );
+        }
+    }
+}
+
+// --- Places ---
+// Whether the client's request may start or go on. Those that wait go first, also before
+// the next request of a client that still has a place.
+pub fun can_start(h: &cs.Http, slot: usize) -> bool {
+    if h.clients[slot].started {
+        return true;
+    }
+    return h.queued == 0 && (input.has_place(&h.input, slot) || input.has_free_place(&h.input));
+}
+
+// Whether a client waits for a place and one is free.
+pub fun can_grant(h: &cs.Http) -> bool {
+    return h.queued > 0 && input.has_free_place(&h.input);
+}
+
+// Where counting places can stop: at that count a client can no longer come first.
+fun can_win_below(found: bool, fewest: usize, earlier: bool, clients: usize) -> usize {
+    if !found {
+        return clients;
+    }
+    if earlier {
+        return fewest + 1;
+    }
+    return fewest;
+}
+
+// Whether `owner` is the one in `known`.
+fun same_owner(known: ?u64, owner: u64) -> bool {
+    if o := known {
+        return o == owner;
+    }
+    return false;
+}
+
+// How many places the owner of `c` holds, as far as it matters for coming first.
+fun places_of(h: &cs.Http, c: cs.Client, best: ?u64, fewest: usize, found: bool, earlier: bool) -> usize {
+    if same_owner(best, c.owner) {
+        return fewest;
+    }
+    all := vec.len[cs.Client](&h.clients);
+    return shares.holding(&h.clients, &h.input, c.owner, can_win_below(found, fewest, earlier, all));
+}
+
+// The client whose owner holds the fewest places, and of those the one that has waited
+// longest, if there is a place for it. Without owners, that is the longest wait.
+pub fun next_in_line(h: &cs.Http) -> ?net.Conn {
+    if !can_grant(h) {
+        return none;
+    }
+    first: ?net.Conn = none;
+    turn: usize = 0;
+    fewest: usize = 0;
+    // The owner of `first`, whose count other requests of the same owner share.
+    best: ?u64 = none;
+    // The last owner that lost, and the count at which counting stopped.
+    lost: ?u64 = none;
+    lost_at: usize = 0;
+    for i in 0..vec.len[cs.Client](&h.clients) {
+        c := h.clients[i];
+        if c.phase != cs.Phase.Queued {
+            continue;
+        }
+        count: usize = 0;
+        if c.owning {
+            if same_owner(lost, c.owner) && lost_at > fewest {
+                // Its owner holds at least as many places as when it lost, more than the best.
+                continue;
+            }
+            count = places_of(h, c, best, fewest, first is Some, c.turn < turn);
+        }
+        if first is Some && !(count < fewest || (count == fewest && c.turn < turn)) {
+            if c.owning {
+                lost = c.owner;
+                lost_at = count;
+            }
+            continue;
+        }
+        first = net.Conn {
+            slot = i,
+            gen = c.gen,
+        };
+        turn = c.turn;
+        fewest = count;
+        best = none;
+        if c.owning {
+            best = c.owner;
+        }
+    }
+    return first;
+}
+
+// Gives a free place to a client that waits. Its request can go on.
+pub fun grant_place(h: &!cs.Http, conn: net.Conn) {
+    slot := conn.slot;
+    h.clients[slot].waited_ms = h.now_ms - h.clients[slot].since_ms;
+    h.clients[slot].started = true;
+    input.take_place(&!h.input, slot);
+    cs.enter(h, conn, cs.Phase.Idle);
+}
+
+// Returns the place of a client that has to wait for its next request. False if it has
+// sent too much to go without one.
+pub fun leave_place(h: &!cs.Http, slot: usize) -> bool {
+    input.release_place(&!h.input, slot);
+    return !input.has_place(&h.input, slot);
+}

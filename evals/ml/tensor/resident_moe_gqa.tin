@@ -1,0 +1,112 @@
+import cfg "ml/tensor/config"
+import d "ml/tensor/decoder"
+import m "ml/tensor/moe"
+import p "ml/tensor/packed"
+import r "ml/tensor/resident"
+import t "ml/tensor"
+import vec "std/vec"
+
+fun identity() -> r.Matrix {
+    data := vec.alloc[f32](192 * 192)!;
+    for i in 0..192 { data[i * 192 + i] = 1.0; }
+    view := t.row_major[f32](&data, 192, 192)!;
+    projection := p.projection[t.Block](&view)!;
+    return r.upload_projection(&projection)!;
+}
+
+fun gain() -> r.Matrix {
+    data := vec.alloc[f32](192)!;
+    for i in 0..192 { data[i] = 1.0; }
+    return r.upload(&data, 1, 192)!;
+}
+
+// Only the first half of the visible prefix has a nonzero score.
+// Put the key in the partial feature tile of each 48-wide KV head.
+fun cache(keys: bool, half: usize) -> r.Matrix {
+    data := vec.alloc[f32](515 * 96)!;
+    for i in 0..half {
+        if keys {
+            data[i * 96 + 47] = 8.0;
+            data[i * 96 + 95] = -4.0;
+        } else {
+            for j in 0..96 { data[i * 96 + j] = @cast(f32, j + 1) / 32.0; }
+        }
+    }
+    // The pending row must be overwritten and the following row masked.
+    for i in 0..192 { data[(2 * half - 1) * 96 + i] = 16.0; }
+    return r.upload(&data, 515, 96)!;
+}
+
+fun layer(half: usize) -> m.MoEBlock {
+    return m.MoEBlock {
+        q = identity(),
+        k = r.zeros(192, 96)!,
+        v = r.zeros(192, 96)!,
+        o = identity(),
+        gate = r.zeros(4 * 192, 16)!,
+        up = r.zeros(4 * 192, 16)!,
+        down = r.zeros(4 * 16, 192)!,
+        input_gain = gain(),
+        post_gain = gain(),
+        keys = cache(true, half),
+        values = cache(false, half),
+        router = r.zeros(192, 4)!,
+    };
+}
+
+fun check(row: &Slice[f32], input: &Slice[f32]) {
+    for h in 0..4 {
+        key: f32 = 8.0;
+        if h >= 2 { key = -4.0; }
+        // Unit input magnitude and epsilon 3 give a normalized magnitude
+        // of 0.5. Equal counts at each score reduce softmax to sigmoid.
+        mass := d.sigmoid(input[h * 48] * 0.5 * key / t.root(48.0));
+        for j in 0..48 {
+            i := h * 48 + j;
+            value := @cast(f32, (h / 2) * 48 + j + 1) / 32.0;
+            delta := row[i] - (input[i] + mass * value);
+            if !(delta >= -0.00001 && delta <= 0.00001) { @panic("wrong grouped attention output"); }
+        }
+    }
+}
+
+fun grouped(half: usize) {
+    layers := vec.with_cap[m.MoEBlock](1)!;
+    vec.push(&!layers, layer(half))!;
+    input := vec.alloc[f32](192)!;
+    for i in 0..192 {
+        input[i] = 1.0;
+        if (i / 48) % 2 == 1 { input[i] = -1.0; }
+    }
+    x := r.upload(&input, 1, 192)!;
+    angles := vec.alloc[f32](24)!;
+    for i in 0..24 { angles[i] = 1.0; }
+    co := r.upload(&angles, 1, 24)!;
+    si := r.zeros(1, 24)!;
+    m.blocks(&!layers, &!x, &co, &si, 2 * half - 1, 1, 4, 2, 3.0, 4)!;
+    row := vec.alloc[f32](192)!;
+    r.download(&x, &!row)!;
+    check(&row, &input);
+
+    // 4 KiB accommodates local pairs and ordinary attention but not split partials.
+    // Replaying the same position must overwrite the prior suffix.
+    old := cfg.budget();
+    cfg.set_budget(cfg.Memory {
+        decoded = old.decoded, staging = 4096, resident = old.resident,
+    })!;
+    y := r.upload(&input, 1, 192)!;
+    m.blocks(&!layers, &!y, &co, &si, 2 * half - 1, 1, 4, 2, 3.0, 4)!;
+    other := vec.alloc[f32](192)!;
+    r.download(&y, &!other)!;
+    cfg.set_budget(old)!;
+    for i in 0..192 {
+        if row[i] != other[i] { @panic("grouped attention changed reduction"); }
+    }
+}
+
+fun main() {
+    cfg.configure([t.Backend.Auto], [], t.Backend.Gpu, cfg.Trace.Off) or (err) { return; };
+    grouped(127); // ordinary vector
+    grouped(129); // one dispatch with threadgroup partials
+    grouped(257); // split scan and merge
+}

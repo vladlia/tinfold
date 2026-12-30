@@ -1,0 +1,293 @@
+// A thread with many clients and few requests at once: a client without a whole request
+// costs a slot, and only for a while if others wait for one.
+import http "std/http"
+import io "std/io"
+import loop "std/net/loop"
+import net "std/net"
+import process "std/process"
+import thread "std/thread"
+import vec "std/vec"
+
+const HOLD: usize = 1;
+
+const RELEASE: usize = 2;
+
+type State struct {
+    held: ?http.Ticket;
+}
+
+fun answer_text(h: &!http.Http, t: http.Ticket, text: &Slice[u8]) {
+    if body := http.later_reply(h, t) {
+        vec.extend[u8](body, text)!;
+    }
+    _sent := http.answer(h, t, http.Status.Ok, b"");
+}
+
+fun begin(h: &!http.Http, st: &!State, later: http.LaterRequest) {
+    if later.tag == HOLD && st.held is None {
+        st.held = later.ticket;
+        return;
+    }
+    waited := http.waited_ms(h, later.ticket) >= 50;
+    answer_text(
+        h,
+        later.ticket,
+        if waited {
+            b"waited"
+        } else {
+            b"at once"
+        }
+    );
+}
+
+// Ends the held request after a while, so that its place becomes free.
+fun program(seat: loop.Seat[http.Site[usize]]) -> usize {
+    site := http.site[usize](&seat);
+    h := http.join[usize](seat)!;
+    defer http.close_thread(h);
+    st := State {
+        held = none,
+    };
+    for !http.is_done(&h) {
+        http.wait(&!h) or (_e) {
+            return 1;
+        };
+        for true {
+            ev := http.next(&!h, site.router) or {
+                break;
+            };
+            match ev {
+                http.Event.Later(later) -> {
+                    begin(&!h, &!st, later);
+                    if st.held is Some {
+                        _timer := loop.start_timer(http.own_loop(&!h), process.clock_ms() + *site.app)!;
+                    }
+                }
+                http.Event.Own(_ev) -> {
+                    if t := st.held {
+                        answer_text(&!h, t, b"held");
+                    }
+                }
+                _ -> {}
+            }
+        }
+    }
+    return 0;
+}
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+    hold_ms: usize;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv, router, hold_ms} = args;
+    http.serve_with[usize](srv, router, &hold_ms, program) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun say(label: &Slice[u8], ok: bool) {
+    io.write_stdout(label)!;
+    io.write_stdout(
+        if ok {
+            b": yes\n"
+        } else {
+            b": NO\n"
+        }
+    )!;
+}
+
+fun dial(port: usize) -> net.TcpStream {
+    return net.connect(b"127.0.0.1", port)!;
+}
+
+fun wait_ms(ms: usize) {
+    end := process.clock_ms() + ms;
+    for process.clock_ms() < end {}
+}
+
+fun contains(data: &Slice[u8], want: &Slice[u8]) -> bool {
+    for i in 0..data.len {
+        if data.len - i >= want.len {
+            same := true;
+            for j in 0..want.len {
+                same = same && data[i + j] == want[j];
+            }
+            if same {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Reads until the reply has `want`, or the server closes.
+fun hears(c: &net.TcpStream, want: &Slice[u8]) -> bool {
+    out := vec.with_cap[u8](4096)<heap>!;
+    for !contains(&out, want) {
+        got := net.read(c, &!out) or (_e) {
+            return false;
+        };
+        if got == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+const LIGHT: &Slice[u8] = b"GET /light HTTP/1.1\r\nHost: x\r\n\r\n";
+
+const HI: &Slice[u8] = b"GET /hi HTTP/1.1\r\nHost: x\r\n\r\n";
+
+const HOLDING: &Slice[u8] = b"POST /hold HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+
+const SIZED: &Slice[u8] = b"POST /release HTTP/1.1\r\nHost: x\r\nContent-Length: 50000\r\n\r\n";
+
+fun send_body(c: &net.TcpStream) {
+    body := vec.new[u8]()<heap>;
+    vec.fill[u8](&!body, b'x', 50000)!;
+    net.write_all(c, &body)!;
+}
+
+fun wait_for_a_place(port: usize) {
+    holder := dial(port);
+    defer net.close_stream(holder);
+    net.write_all(&holder, HOLDING)!;
+    wait_ms(30);
+    second := dial(port);
+    defer net.close_stream(second);
+    net.write_all(&second, SIZED)!;
+    send_body(&second);
+    third := dial(port);
+    defer net.close_stream(third);
+    net.write_all(&third, HI)!;
+    light := dial(port);
+    defer net.close_stream(light);
+    start := process.clock_ms();
+    net.write_all(&light, LIGHT)!;
+    say(b"a light request needs no place", hears(&light, b"light") && process.clock_ms() - start < 400);
+    net.write_all(&light, b"POST /light HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n")!;
+    say(b"it can't have a body", hears(&light, b"413"));
+    say(b"the first request ends", hears(&holder, b"held"));
+    say(b"the next one gets its place and its whole body", hears(&second, b"waited"));
+    say(b"then the one after it", hears(&third, b"hi"));
+}
+
+// The first client sends two requests at once. The second client came before the other one.
+fun take_turns(port: usize) {
+    greedy := dial(port);
+    defer net.close_stream(greedy);
+    net.write_all(&greedy, HOLDING)!;
+    net.write_all(&greedy, HOLDING)!;
+    wait_ms(30);
+    second := dial(port);
+    defer net.close_stream(second);
+    net.write_all(&second, SIZED)!;
+    say(b"a client's first request ends", hears(&greedy, b"held"));
+    wait_ms(100);
+    send_body(&second);
+    say(b"then it is another client's turn", hears(&second, b"waited"));
+    say(b"then its second request", hears(&greedy, b"waited"));
+}
+
+fun wait_too_long(port: usize) {
+    holder := dial(port);
+    defer net.close_stream(holder);
+    net.write_all(&holder, HOLDING)!;
+    wait_ms(30);
+    late := dial(port);
+    defer net.close_stream(late);
+    net.write_all(&late, HI)!;
+    say(b"a request can wait too long", hears(&late, b"503 Service Unavailable\r\n"));
+    gone := dial(port);
+    net.write_all(&gone, HI)!;
+    wait_ms(20);
+    net.close_stream(gone);
+    say(b"the first request still ends", hears(&holder, b"held"));
+    net.write_all(&holder, HI)!;
+    say(b"a client that left keeps no place", hears(&holder, b"hi"));
+}
+
+// Its server has a single slot, and `part` isn't a whole request.
+fun give_way(port: usize, part: &Slice[u8]) -> bool {
+    slow := dial(port);
+    defer net.close_stream(slow);
+    net.write_all(&slow, part)!;
+    wait_ms(20);
+    start := process.clock_ms();
+    other := dial(port);
+    defer net.close_stream(other);
+    net.write_all(&other, HI)!;
+    return hears(&other, b"hi") && process.clock_ms() - start < 5000;
+}
+
+fun stop_in_the_head(port: usize) {
+    say(b"half a head gives way", give_way(port, b"GET /hi HTTP/1.1\r\nHo"));
+}
+
+fun stop_in_the_body(port: usize) {
+    say(b"half a body gives way", give_way(port, SIZED));
+}
+
+// There is a slot for both clients, but only one place.
+fun stall_with_a_place(port: usize) {
+    say(b"a stalled body gives up its place", give_way(port, SIZED));
+}
+
+fun with_server(cfg: http.ServerConfig, router: &http.Router, hold_ms: usize, visit: fun(usize) -> void) {
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    running := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv,
+            router,
+            hold_ms,
+        },
+        run_server
+    )!;
+    visit(port);
+    say(b"server ends", thread.join_scoped(running)!);
+}
+
+fun main() {
+    r := http.router_new();
+    http.use_light(&!r, b"/light")!;
+    http.get(&!r, b"/light") |_req, res| {
+        http.res_text(res, b"light")?;
+    }!;
+    http.get(&!r, b"/hi") |_req, res| {
+        http.res_text(res, b"hi")?;
+    }!;
+    http.post(&!r, b"/hold") |_req, res| {
+        http.res_later(res, HOLD);
+    }!;
+    http.post(&!r, b"/release") |_req, res| {
+        http.res_later(res, RELEASE);
+    }!;
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.connections = 8;
+    cfg.requests = 1;
+    cfg.max_requests = 4;
+    with_server(cfg, &r, 600, wait_for_a_place);
+    cfg.max_requests = 2;
+    with_server(cfg, &r, 300, take_turns);
+    short := cfg;
+    short.wait_ms = 60;
+    short.max_requests = 3;
+    with_server(short, &r, 500, wait_too_long);
+    crowded := cfg;
+    crowded.connections = 1;
+    crowded.max_requests = 2;
+    with_server(crowded, &r, 1, stop_in_the_head);
+    with_server(crowded, &r, 1, stop_in_the_body);
+    crowded.connections = 2;
+    with_server(crowded, &r, 1, stall_with_a_place);
+}

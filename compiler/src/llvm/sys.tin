@@ -1,0 +1,497 @@
+import procwords "tables/process"
+import mir "mir"
+import tensorwords "tables/tensor"
+// LLVM lowering for system intrinsics and byte output.
+import _tablerows "tables/rows"
+import simd "llvm/simd"
+import sys_loop "llvm/sys_loop"
+import gen "llvm/builder"
+import mem "llvm/memory"
+
+fun sys_arg(g: &!Gen, inst: MirInst, i: usize) -> usize {
+    return g.call_args[inst.args_start + i].offset;
+}
+
+// An optional result: tag 1 and the value when `r` is non-negative.
+fun store_opt(g: &!Gen, inst: MirInst, r: usize, width: usize) {
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    some := gen.new_inner(g);
+    done := gen.new_inner(g);
+    neg := mem.icmp(g, b"slt", 8, gen.v(r), gen.k(0));
+    gen.br_if(g, neg, done, some, false);
+    gen.start(g, some);
+    mem.stf(g, 1, gen.k(1), inst.dst_off);
+    mem.stf(g, width, gen.v(mem.resize(g, r, 8, width)), inst.dst_off + inst.rhs_off);
+    gen.start(g, done);
+}
+
+pub type SliceArg struct {
+    addr: usize;
+    len: usize;
+}
+
+// Loads the address and length of slice argument `i`.
+fun slice_args(g: &!Gen, inst: MirInst, i: usize) -> SliceArg {
+    off := sys_arg(g, inst, i);
+    return SliceArg {
+        addr = mem.ldf_ptr(g, off + mir.slice_addr_offset()),
+        len = mem.ldf(g, 8, off + mir.slice_len_offset()),
+    };
+}
+
+// `<name>(ptr <addr>, i64 <len>)` for a slice argument, returning the call's value.
+fun call_with_slice(g: &!Gen, inst: MirInst, ret: ?&Slice[u8], name: &Slice[u8]) -> usize {
+    s := slice_args(g, inst, 0);
+    n := gen.call_rt(g, ret, name);
+    gen.arg_ptr(g, gen.tmp_ref(s.addr), true);
+    gen.arg_i64(g, gen.v(s.len), false);
+    gen.end_call(g);
+    return n;
+}
+
+fun emit_sys_write(g: &!Gen, inst: MirInst) {
+    fd := mem.ldf(g, 8, sys_arg(g, inst, 0));
+    s := slice_args(g, inst, 1);
+    r := gen.call_rt(g, b"i8", g.rt.fn_write_all);
+    gen.arg_i64(g, gen.v(fd), true);
+    gen.arg_ptr(g, gen.tmp_ref(s.addr), true);
+    gen.arg_i64(g, gen.v(s.len), false);
+    gen.end_call(g);
+    mem.stf(g, 1, gen.v(r), inst.dst_off);
+}
+
+fun emit_replace_file(g: &!Gen, inst: MirInst) {
+    path := slice_args(g, inst, 0);
+    contents := slice_args(g, inst, 1);
+    result := gen.call_rt(g, b"i8", g.rt.fn_replace_file);
+    gen.arg_ptr(g, gen.tmp_ref(path.addr), true);
+    gen.arg_i64(g, gen.v(path.len), true);
+    gen.arg_ptr(g, gen.tmp_ref(contents.addr), true);
+    gen.arg_i64(g, gen.v(contents.len), false);
+    gen.end_call(g);
+    mem.stf(g, 1, gen.v(result), inst.dst_off);
+}
+
+fun emit_sys_open(g: &!Gen, inst: MirInst) {
+    s := slice_args(g, inst, 0);
+    mode := mem.resize(g, mem.ldf(g, 1, sys_arg(g, inst, 1)), 1, 8);
+    r := gen.call_rt(g, b"i64", g.rt.fn_open);
+    gen.arg_ptr(g, gen.tmp_ref(s.addr), true);
+    gen.arg_i64(g, gen.v(s.len), true);
+    gen.arg_i64(g, gen.v(mode), false);
+    gen.end_call(g);
+    store_opt(g, inst, r, 8);
+}
+
+// A routine taking one word argument; returns its result.
+fun call_word(g: &!Gen, ret: ?&Slice[u8], name: &Slice[u8], arg: Val) -> usize {
+    r := gen.call_rt(g, ret, name);
+    gen.arg_i64(g, arg, false);
+    gen.end_call(g);
+    return r;
+}
+
+// A routine taking a word and a pointer.
+fun call_word_ptr(g: &!Gen, ret: ?&Slice[u8], name: &Slice[u8], inst: MirInst) -> usize {
+    a := mem.ldf(g, 8, sys_arg(g, inst, 0));
+    p := mem.ldf_ptr(g, sys_arg(g, inst, 1));
+    r := gen.call_rt(g, ret, name);
+    gen.arg_i64(g, gen.v(a), true);
+    gen.arg_ptr(g, gen.tmp_ref(p), false);
+    gen.end_call(g);
+    return r;
+}
+
+fun emit_stack_capture(g: &!Gen, inst: MirInst) {
+    buf := mem.ldf_ptr(g, sys_arg(g, inst, 0));
+    r := gen.call_rt_notail(g, b"i64", g.rt.fn_stack_capture);
+    gen.arg_ptr(g, gen.tmp_ref(buf), false);
+    gen.end_call(g);
+    mem.stf(g, 8, gen.v(r), inst.dst_off);
+}
+
+fun emit_sys_slice_word_opt(g: &!Gen, inst: MirInst, fn_name: &Slice[u8]) {
+    s := slice_args(g, inst, 0);
+    w := mem.ldf(g, 8, sys_arg(g, inst, 1));
+    r := gen.call_rt(g, b"i64", fn_name);
+    gen.arg_ptr(g, gen.tmp_ref(s.addr), true);
+    gen.arg_i64(g, gen.v(s.len), true);
+    gen.arg_i64(g, gen.v(w), false);
+    gen.end_call(g);
+    store_opt(g, inst, r, 8);
+}
+
+fun emit_sys_word_opt(g: &!Gen, inst: MirInst, fn_name: &Slice[u8]) {
+    r := call_word(g, b"i64", fn_name, gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0))));
+    store_opt(g, inst, r, 8);
+}
+
+fun emit_sys_nullary(g: &!Gen, inst: MirInst, ret: ?&Slice[u8], width: usize, fn_name: &Slice[u8]) {
+    r := gen.call_rt(g, ret, fn_name);
+    gen.end_call(g);
+    if width > 0 {
+        mem.stf(g, width, gen.v(r), inst.dst_off);
+    }
+}
+
+fun emit_sys_poll_read(g: &!Gen, inst: MirInst) {
+    fd := mem.ldf(g, 8, sys_arg(g, inst, 0));
+    timeout := mem.ldf(g, 8, sys_arg(g, inst, 1));
+    r := gen.call_rt(g, b"i64", g.rt.fn_poll_read);
+    gen.arg_i64(g, gen.v(fd), true);
+    gen.arg_i64(g, gen.v(timeout), false);
+    gen.end_call(g);
+    mem.stf(g, 8, gen.v(r), inst.dst_off);
+}
+
+fun emit_sys_read_dir(g: &!Gen, inst: MirInst) {
+    handle := mem.ldf(g, 8, sys_arg(g, inst, 0));
+    dst := slice_args(g, inst, 1);
+    r := gen.call_rt(g, b"i64", g.rt.fn_read_dir);
+    gen.arg_i64(g, gen.v(handle), true);
+    gen.arg_ptr(g, gen.tmp_ref(dst.addr), true);
+    gen.arg_i64(g, gen.v(dst.len), false);
+    gen.end_call(g);
+    mem.stf(g, 8, gen.v(r), inst.dst_off);
+}
+
+fun emit_sys_tcp(g: &!Gen, inst: MirInst, op: Builtin) {
+    match op {
+        SysTcpListen -> {
+            emit_sys_slice_word_opt(g, inst, g.rt.fn_tcp_listen);
+        }
+        SysTcpLocalPort -> {
+            emit_sys_word_opt(g, inst, g.rt.fn_tcp_local_port);
+        }
+        SysTcpAccept -> {
+            emit_sys_word_opt(g, inst, g.rt.fn_tcp_accept);
+        }
+        SysTcpConnect -> {
+            emit_sys_slice_word_opt(g, inst, g.rt.fn_tcp_connect);
+        }
+        SysTcpRead -> {
+            store_opt(g, inst, call_word_ptr(g, b"i64", g.rt.fn_tcp_read, inst), 8);
+        }
+        SysProfileCopies -> {
+            enabled := mem.resize(g, mem.ldf(g, 1, sys_arg(g, inst, 0)), 1, 8);
+            _r := call_word(g, none, g.rt.fn_profile_copies, gen.v(enabled));
+        }
+        SysSigintTrap -> {
+            emit_sys_nullary(g, inst, none, 0, g.rt.fn_sigint_trap);
+        }
+        SysSigintReceived -> {
+            emit_sys_nullary(g, inst, b"i8", 1, g.rt.fn_sigint_received);
+        }
+        SysSigintReset -> {
+            emit_sys_nullary(g, inst, none, 0, g.rt.fn_sigint_reset);
+        }
+        SysReadSome -> {
+            mem.stf(g, 8, gen.v(call_word_ptr(g, b"i64", g.rt.fn_read_some, inst)), inst.dst_off);
+        }
+        SysPollRead -> {
+            emit_sys_poll_read(g, inst);
+        }
+        SysFileStamp -> { mem.stf(g, 8, gen.v(call_with_slice(g, inst, b"i64", g.rt.fn_file_stamp)), inst.dst_off); }
+        SysOpenDir -> {
+            mem.stf(g, 8, gen.v(call_with_slice(g, inst, b"i64", g.rt.fn_open_dir)), inst.dst_off);
+        }
+        SysCloseDir -> {
+            _r := call_word(g, none, g.rt.fn_close_dir, gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0))));
+        }
+        SysReadDir -> {
+            emit_sys_read_dir(g, inst);
+        }
+        _ -> {
+            emit_proc(g, inst, op);
+        }
+    }
+}
+
+fun emit_confine(g: &!Gen, inst: MirInst) {
+    folders := slice_args(g, inst, 0);
+    memory := mem.ldf(g, 8, sys_arg(g, inst, 1));
+    r := gen.call_rt(g, b"i64", procwords.confine_symbol());
+    gen.arg_ptr(g, gen.tmp_ref(folders.addr), true);
+    gen.arg_i64(g, gen.v(folders.len), true);
+    gen.arg_i64(g, gen.v(memory), false);
+    gen.end_call(g);
+    mem.stf(g, 8, gen.v(r), inst.dst_off);
+}
+
+fun emit_proc(g: &!Gen, inst: MirInst, op: Builtin) {
+    match op {
+        SysProcStart -> {
+            spec := slice_args(g, inst, 0);
+            out := slice_args(g, inst, 1);
+            r := gen.call_rt(g, b"i64", procwords.proc_start_symbol());
+            gen.arg_ptr(g, gen.tmp_ref(spec.addr), true);
+            gen.arg_i64(g, gen.v(spec.len), true);
+            gen.arg_ptr(g, gen.tmp_ref(out.addr), true);
+            gen.arg_i64(g, gen.v(out.len), false);
+            gen.end_call(g);
+            mem.stf(g, 8, gen.v(r), inst.dst_off);
+        }
+        SysProcStop -> {
+            _r := call_word(g, none, procwords.proc_stop_symbol(), gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0))));
+        }
+        SysProcReap -> {
+            r := call_word(g, b"i64", procwords.proc_reap_symbol(), gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0))));
+            mem.stf(g, 8, gen.v(r), inst.dst_off);
+        }
+        SysDieAfter -> {
+            _r := call_word(g, none, procwords.die_after_symbol(), gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0))));
+        }
+        SysLimitMemory -> {
+            _r := call_word(g, none, procwords.limit_memory_symbol(), gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0))));
+        }
+        SysConfinement -> {
+            emit_sys_nullary(g, inst, b"i64", 8, procwords.confinement_symbol());
+        }
+        SysConfine -> {
+            emit_confine(g, inst);
+        }
+        SysKeepPrivate -> {
+            emit_sys_nullary(g, inst, none, 0, procwords.keep_private_symbol());
+        }
+        SysProcWatchOpen -> {
+            emit_sys_nullary(g, inst, b"i64", 8, procwords.proc_watch_open_symbol());
+        }
+        SysProcWatchAdd -> {
+            wfd := mem.ldf(g, 8, sys_arg(g, inst, 0));
+            pid := mem.ldf(g, 8, sys_arg(g, inst, 1));
+            r := gen.call_rt(g, b"i64", procwords.proc_watch_add_symbol());
+            gen.arg_i64(g, gen.v(wfd), true);
+            gen.arg_i64(g, gen.v(pid), false);
+            gen.end_call(g);
+            mem.stf(g, 8, gen.v(r), inst.dst_off);
+        }
+        SysProcWatchDel -> {
+            wfd := mem.ldf(g, 8, sys_arg(g, inst, 0));
+            pfd := mem.ldf(g, 8, sys_arg(g, inst, 1));
+            _r := gen.call_rt(g, none, procwords.proc_watch_del_symbol());
+            gen.arg_i64(g, gen.v(wfd), true);
+            gen.arg_i64(g, gen.v(pfd), false);
+            gen.end_call(g);
+        }
+        SysProcWatchWait -> {
+            wfd := mem.ldf(g, 8, sys_arg(g, inst, 0));
+            timeout := mem.ldf(g, 8, sys_arg(g, inst, 1));
+            out := slice_args(g, inst, 2);
+            r := gen.call_rt(g, b"i64", procwords.proc_watch_wait_symbol());
+            gen.arg_i64(g, gen.v(wfd), true);
+            gen.arg_i64(g, gen.v(timeout), true);
+            gen.arg_ptr(g, gen.tmp_ref(out.addr), true);
+            gen.arg_i64(g, gen.v(out.len), false);
+            gen.end_call(g);
+            mem.stf(g, 8, gen.v(r), inst.dst_off);
+        }
+        SysProcWatchClose -> {
+            _r := call_word(g, none, procwords.proc_watch_close_symbol(), gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0))));
+        }
+        _ -> {
+            sys_loop.emit(g, inst, op);
+        }
+    }
+}
+
+// `name(bytes, len, buffer)`, for calls that fill a caller's buffer.
+fun call_bytes_into(g: &!Gen, inst: MirInst, ret: &Slice[u8], width: usize, name: &Slice[u8]) {
+    s := slice_args(g, inst, 0);
+    output := mem.ldf_ptr(g, sys_arg(g, inst, 1));
+    r := gen.call_rt(g, ret, name);
+    gen.arg_ptr(g, gen.tmp_ref(s.addr), true);
+    gen.arg_i64(g, gen.v(s.len), true);
+    gen.arg_ptr(g, gen.tmp_ref(output), false);
+    gen.end_call(g);
+    mem.stf(g, width, gen.v(r), inst.dst_off);
+}
+
+pub fun emit_sys(g: &!Gen, inst: MirInst) {
+    op := g.builtins[inst.callee].op;
+    match op {
+        SysWrite -> {
+            emit_sys_write(g, inst);
+        }
+        SysReplaceFile -> {
+            emit_replace_file(g, inst);
+        }
+        SysOpen -> {
+            emit_sys_open(g, inst);
+        }
+        SysFileSize -> {
+            emit_sys_word_opt(g, inst, g.rt.fn_file_size);
+        }
+        SysRead -> {
+            mem.stf(g, 1, gen.v(call_word_ptr(g, b"i8", g.rt.fn_read_fill, inst)), inst.dst_off);
+        }
+        SysFileClose -> {
+            fd := gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0)));
+            mem.stf(g, 1, gen.v(call_word(g, b"i8", g.rt.fn_file_close, fd)), inst.dst_off);
+        }
+        SysClose -> {
+            _r := call_word(g, none, g.rt.fn_close, gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0))));
+        }
+        SysExit -> {
+            code := mem.resize(g, mem.ldf(g, 1, sys_arg(g, inst, 0)), 1, 8);
+            _r := call_word(g, none, g.rt.fn_exit, gen.v(code));
+        }
+        SysArgCount -> {
+            emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_arg_count);
+        }
+        SysArgLen -> {
+            idx := gen.v(mem.ldf(g, 8, sys_arg(g, inst, 0)));
+            mem.stf(g, 8, gen.v(call_word(g, b"i64", g.rt.fn_arg_len, idx)), inst.dst_off);
+        }
+        SysArgCopy -> {
+            _r := call_word_ptr(g, none, g.rt.fn_arg_copy, inst);
+        }
+        SysCanonicalPath -> {
+            call_bytes_into(g, inst, b"i8", 1, g.rt.fn_canonical_path);
+        }
+        TensorBatching -> {
+            emit_sys_nullary(g, inst, b"i64", 8, tensorwords.batching_symbol());
+        }
+        SysClockMs -> {
+            emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_clock_ms);
+        }
+        SysGetpid -> {
+            emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_getpid);
+        }
+        SysSpawn -> {
+            store_opt(g, inst, call_with_slice(g, inst, b"i64", g.rt.fn_spawn), 1);
+        }
+        SysExec -> {
+            _r := call_with_slice(g, inst, none, g.rt.fn_exec);
+        }
+        StackCapture -> {
+            emit_stack_capture(g, inst);
+        }
+        _ -> {
+            emit_extra(g, inst, op);
+        }
+    }
+}
+
+pub fun emit_print(g: &!Gen, inst: MirInst) {
+    _r := gen.call_rt(g, b"i8", g.rt.fn_write_all);
+    gen.arg_i64(g, gen.k(1), true);
+    gen.arg_ptr(g, mem.addr(g, inst.lhs_off), true);
+    gen.arg_i64(g, gen.k(inst.dst_width), false);
+    gen.end_call(g);
+}
+
+fun emit_extra(g: &!Gen, inst: MirInst, op: Builtin) {
+    match op {
+        SysTempDir -> {
+            made := call_with_slice(g, inst, b"i8", g.rt.fn_temp_dir);
+            mem.stf(g, 1, gen.v(made), inst.dst_off);
+        }
+        SysClockUs -> { emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_clock_us); }
+        SysUnixTime -> { emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_unix_time); }
+        SysUnixTimeMs -> { emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_unix_time_ms); }
+        SysRandom -> {
+            filled := call_with_slice(g, inst, b"i8", g.rt.fn_random);
+            mem.stf(g, 1, gen.v(filled), inst.dst_off);
+        }
+        Wipe -> {
+            _r := call_with_slice(g, inst, none, g.rt.fn_wipe);
+        }
+        SysHostTarget -> {
+            emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_host_target);
+        }
+        SysCpuFeatures -> {
+            emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_cpu_features);
+        }
+        SysCpuCount -> {
+            emit_sys_nullary(g, inst, b"i64", 8, g.rt.fn_cpu_count);
+        }
+        SysEnvGet -> {
+            call_bytes_into(g, inst, b"i64", 8, g.rt.fn_env_get);
+        }
+        SysSpawnStart -> {
+            store_opt(g, inst, call_with_slice(g, inst, b"i64", g.rt.fn_spawn_start), 8);
+        }
+        SysWait -> {
+            pid := mem.ldf(g, 8, sys_arg(g, inst, 0));
+            store_opt(g, inst, call_word(g, b"i64", g.rt.fn_wait, gen.v(pid)), 1);
+        }
+        TensorOverlap -> {
+            a := slice_args(g, inst, 0);
+            b := slice_args(g, inst, 1);
+            n := gen.call_rt(g, b"i64", tensorwords.overlap_symbol());
+            gen.arg_ptr(g, gen.tmp_ref(a.addr), true);
+            gen.arg_i64(g, gen.v(a.len), true);
+            gen.arg_ptr(g, gen.tmp_ref(b.addr), true);
+            gen.arg_i64(g, gen.v(b.len), false);
+            gen.end_call(g);
+            mem.stf(g, 8, gen.v(n), inst.dst_off);
+        }
+        TensorLibOpen | TensorSliceAddr | TensorLibCall -> {
+            emit_tensor_lib(g, inst, op);
+        }
+        TensorPanels -> {
+            emit_panels(g, inst);
+        }
+        TensorProduct | TensorDense | TensorChain | TensorResident -> {
+            inputs := mem.addr(g, sys_arg(g, inst, 0));
+            output := mem.addr(g, sys_arg(g, inst, 1));
+            plan := mem.addr(g, sys_arg(g, inst, 2));
+            result := gen.call_rt(g, b"i64", tensorwords.product_symbol());
+            gen.arg_ptr(g, inputs, true);
+            gen.arg_ptr(g, output, true);
+            gen.arg_ptr(g, plan, false);
+            gen.end_call(g);
+            mem.stf(g, 8, gen.v(result), inst.dst_off);
+        }
+        _ -> {
+            if !simd.emit(g, inst, op) {
+                emit_sys_tcp(g, inst, op);
+            }
+        }
+    }
+}
+
+fun emit_tensor_lib(g: &!Gen, inst: MirInst, op: Builtin) {
+    match op {
+        TensorLibOpen -> {
+            opened := call_with_slice(g, inst, b"i8", tensorwords.lib_open_symbol());
+            mem.stf(g, 1, gen.v(opened), inst.dst_off);
+        }
+        TensorSliceAddr -> {
+            s := slice_args(g, inst, 0);
+            addr := gen.def(g);
+            gen.put(g, b"ptrtoint ptr ");
+            gen.put_tmp(g, s.addr);
+            gen.put(g, b" to i64");
+            gen.eol(g);
+            mem.stf(g, 8, gen.v(addr), inst.dst_off);
+        }
+        _ -> {
+            code := mem.ldf(g, 8, sys_arg(g, inst, 0));
+            s := slice_args(g, inst, 1);
+            r := gen.call_rt(g, b"i64", tensorwords.lib_call_symbol());
+            gen.arg_i64(g, gen.v(code), true);
+            gen.arg_ptr(g, gen.tmp_ref(s.addr), true);
+            gen.arg_i64(g, gen.v(s.len), false);
+            gen.end_call(g);
+            mem.stf(g, 8, gen.v(r), inst.dst_off);
+        }
+    }
+}
+
+fun emit_panels(g: &!Gen, inst: MirInst) {
+    a := mem.addr(g, sys_arg(g, inst, 0));
+    dst := mem.addr(g, sys_arg(g, inst, 1));
+    plan := mem.addr(g, sys_arg(g, inst, 2));
+    left := mem.addr(g, sys_arg(g, inst, 3));
+    right := mem.addr(g, sys_arg(g, inst, 4));
+    result := gen.call_rt(g, b"i64", tensorwords.panels_symbol());
+    gen.arg_ptr(g, a, true);
+    gen.arg_ptr(g, dst, true);
+    gen.arg_ptr(g, plan, true);
+    gen.arg_ptr(g, left, true);
+    gen.arg_ptr(g, right, true);
+    gen.arg_i64(g, gen.k(inst.rhs_off), false);
+    gen.end_call(g);
+    mem.stf(g, 8, gen.v(result), inst.dst_off);
+}

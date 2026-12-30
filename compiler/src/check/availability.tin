@@ -1,0 +1,184 @@
+// Flow-sensitive availability bitmask and unified slot join for locals.
+import ctype "check/properties"
+import checkdiag "check/diagnostics"
+import diag "diagnostics/diagnostic"
+import scopes "check/scopes"
+import _state "check/state"
+
+pub const UNINIT: u8 = 1;
+
+pub const LIVE: u8 = 2;
+
+pub const MOVED: u8 = 4;
+
+pub fun live_slot(name: Span, ty: TypeId, place: MirPlace) -> LocalSlot {
+    return LocalSlot {
+        name,
+        ty,
+        declared_ty = ty,
+        declared_stmt = 0,
+        place,
+        avail = LIVE,
+        fallback_linear = none,
+        moved_fields = 0,
+        moved_at = diag.none_span(),
+        init_at = diag.none_span(),
+        drop_flag = none,
+        shadowed = 0,
+        is_arena = false,
+    };
+}
+
+pub fun uninit_slot(name: Span, ty: TypeId, stmt_id: usize, place: MirPlace) -> LocalSlot {
+    return LocalSlot {
+        name,
+        ty,
+        declared_ty = ty,
+        declared_stmt = stmt_id + 1,
+        place,
+        avail = UNINIT,
+        fallback_linear = none,
+        moved_fields = 0,
+        moved_at = diag.none_span(),
+        init_at = diag.none_span(),
+        drop_flag = none,
+        shadowed = 0,
+        is_arena = false,
+    };
+}
+
+pub fun is_live(slot: &LocalSlot) -> bool {
+    return (slot.avail & LIVE) != 0;
+}
+
+pub fun is_only_live(slot: &LocalSlot) -> bool {
+    return slot.avail == LIVE;
+}
+
+pub fun check_initialized(c: &!Checker, slot: &LocalSlot, use_span: Span) -> void ! Fail {
+    if slot.avail == LIVE {
+        return;
+    }
+    if slot.avail == UNINIT {
+        return diag.fail(c.pending, checkdiag.uninit_use(*slot, use_span, false));
+    }
+    if (slot.avail & UNINIT) != 0 {
+        return diag.fail(c.pending, checkdiag.uninit_use(*slot, use_span, true));
+    }
+    return diag.fail(c.pending, checkdiag.moved_use(*slot, use_span));
+}
+
+pub fun check_whole_value(c: &!Checker, slot: &LocalSlot, use_span: Span) -> void ! Fail {
+    check_initialized(c, slot, use_span)?;
+    if slot.moved_fields != 0 {
+        return diag.fail(c.pending, checkdiag.moved_use(*slot, use_span));
+    }
+}
+
+pub fun check_field(c: &!Checker, slot: &LocalSlot, fi: usize, use_span: Span) -> void ! Fail {
+    check_initialized(c, slot, use_span)?;
+    if ctype.field_is_moved(*slot, fi) {
+        return diag.fail(c.pending, checkdiag.moved_use(*slot, use_span));
+    }
+}
+
+fun manual_linear_mismatch(c: &!Checker, a: &LocalSlot, b: &LocalSlot) -> void ! Fail {
+    live_a := is_live(a);
+    live_b := is_live(b);
+    live := a;
+    dead := b;
+    if !live_a {
+        live = b;
+        dead = a;
+    }
+    if live_a != live_b {
+        if can_own := live.fallback_linear {
+            if !can_own {
+                return;
+            }
+            at := dead.moved_at;
+            if at.end == 0 {
+                at = live.init_at;
+            }
+            return diag.fail(c.pending, diag.at(DiagCode.LinearInWildcard, at));
+        }
+        if (dead.avail & UNINIT) != 0 && (dead.avail & MOVED) == 0 {
+            at := live.init_at;
+            if at.end == 0 {
+                at = live.name;
+            }
+            return diag.fail(c.pending, diag.with_sec(diag.named(DiagCode.InitializedOnSomePaths, a.name), at));
+        }
+    }
+    moved_at := a.moved_at;
+    if moved_at.end == 0 {
+        moved_at = b.moved_at;
+    }
+    return diag.fail(c.pending, diag.with_sec(diag.named(DiagCode.ConsumedOnSomePaths, a.name), moved_at));
+}
+
+fun join_avail(a: &LocalSlot, b: &LocalSlot, live_a: bool, live_b: bool) -> u8 {
+    avail := a.avail | b.avail;
+    if live_a != live_b {
+        live := a;
+        if !live_a {
+            live = b;
+        }
+        if can_own := live.fallback_linear {
+            if !can_own {
+                return avail & (UNINIT | MOVED);
+            }
+        }
+    }
+    return avail;
+}
+
+fun first_span(a: Span, b: Span) -> Span {
+    if a.end != 0 {
+        return a;
+    }
+    return b;
+}
+
+pub fun join_slot(c: &!Checker, a: &LocalSlot, b: &LocalSlot) -> LocalSlot ! Fail {
+    live_a := is_live(a);
+    live_b := is_live(b);
+    linear_live := (live_a && ctype.is_linear(c, a.ty)) || (live_b && ctype.is_linear(c, b.ty));
+    if a.drop_flag is None && linear_live {
+        if live_a != live_b || (live_a && a.moved_fields != b.moved_fields) {
+            manual_linear_mismatch(c, a, b)?;
+        }
+    }
+    avail := join_avail(a, b, live_a, live_b);
+    mf: usize = 0;
+    if (avail & LIVE) != 0 {
+        mf = a.moved_fields | b.moved_fields;
+    }
+    fallback: ?bool = none;
+    if fa := a.fallback_linear {
+        if fb := b.fallback_linear {
+            fallback = fa || fb;
+        }
+    }
+    joined_ty := a.ty;
+    if live_a && live_b {
+        joined_ty = scopes.join(c, a.ty, b.ty);
+    } else if live_b {
+        joined_ty = b.ty;
+    }
+    return LocalSlot {
+        name = a.name,
+        ty = joined_ty,
+        declared_ty = a.declared_ty,
+        declared_stmt = a.declared_stmt,
+        place = a.place,
+        avail,
+        fallback_linear = fallback,
+        moved_fields = mf,
+        moved_at = first_span(a.moved_at, b.moved_at),
+        init_at = first_span(a.init_at, b.init_at),
+        drop_flag = a.drop_flag,
+        shadowed = a.shadowed,
+        is_arena = a.is_arena,
+    };
+}

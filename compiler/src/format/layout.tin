@@ -1,0 +1,303 @@
+// Measure delimiter groups once, then render with a stack of indentation levels.
+import vec "std/vec"
+import utf8 "std/utf8"
+import gaps "format/spacing"
+import pieces "format/pieces"
+
+type Measure struct {
+    index: usize;
+    column: usize;
+    lines: usize;
+}
+
+type RenderState struct {
+    out: &!VecBuffer[u8];
+    column: usize;
+    indent: usize;
+    groups: &!VecBuffer[bool];
+    token_index: usize;
+    declaration: FormatRole;
+    seen_token: bool;
+    trailing: bool;
+}
+
+fun requires_lines(p: Piece) -> bool {
+    return p.kind == TokenKind.LBrace && (p.role is Plain | LiteralBrace);
+}
+
+// Include punctuation and selectors that share the line after a closing delimiter.
+fun trailing_width(source: &Slice[u8], parts: &!VecBuffer[Piece], close: usize) -> usize {
+    width: usize = 0;
+    for i in (close + 1)..parts.len {
+        next := parts[i];
+        if _comment := next.comment {
+            break;
+        }
+        if gaps.is_declaration(next) || gaps.opens(next) {
+            break;
+        }
+        if gaps.syntax_gap(source, parts[i - 1], next) != Gap.Tight {
+            break;
+        }
+        width = width + next.columns;
+        if width >= 120 {
+            break;
+        }
+    }
+    return width;
+}
+
+fun measure(source: &Slice[u8], parts: &!VecBuffer[Piece]) -> void ! AllocErr {
+    stack := vec.new[Measure]();
+    column: usize = 0;
+    lines: usize = 0;
+    for i in 0..parts.len {
+        p := parts[i];
+        if i > 0 {
+            gap := gaps.flat_gap(source, parts[i - 1], p);
+            if gap == Gap.Space {
+                column = column + 1;
+            }
+            if gaps.is_line(gap) {
+                lines = lines + 1;
+            }
+        }
+        if gaps.opens(p) {
+            vec.push[Measure](
+                &!stack,
+                Measure {
+                    index = i,
+                    column,
+                    lines,
+                }
+            )?;
+        }
+        column = column + p.columns;
+        if p.multiline {
+            lines = lines + 1;
+        }
+        if gaps.closes(p) {
+            opened := vec.pop[Measure](&!stack) or {
+                return;
+            };
+            op := parts[opened.index];
+            op.empty = i == opened.index + 1;
+            op.width = column - opened.column + trailing_width(source, parts, i);
+            op.forced = !op.empty && (requires_lines(op) || opened.lines != lines);
+            if op.forced {
+                lines = lines + 1;
+            }
+            parts[opened.index] = op;
+        }
+    }
+}
+
+fun declaration_gap(previous: FormatRole, next: FormatRole) -> Gap {
+    if previous == FormatRole.Import && next == FormatRole.Import {
+        return Gap.Line;
+    }
+    return Gap.Blank;
+}
+
+fun token_gap(source: &Slice[u8], left: Piece, right: Piece, r: &!RenderState, inner: bool, closing: bool) -> Gap {
+    if gaps.is_declaration(right) && !gaps.opens(left) {
+        return declaration_gap(r.declaration, right.role);
+    }
+    if closing {
+        return Gap.Line;
+    }
+    comma := left.kind == TokenKind.Comma && !(left.role is ClauseComma | FlowComma | AssignComma);
+    if inner && (gaps.opens(left) || left.role == FormatRole.FlowSemi || comma) {
+        return Gap.Line;
+    }
+    return gaps.syntax_gap(source, left, right);
+}
+
+// A top-level break belongs before the next declaration's leading comments.
+fun comment_gap(parts: &!VecBuffer[Piece], i: usize, r: &!RenderState) -> Gap {
+    if parts[i].joined {
+        return Gap.Space;
+    }
+    if !r.seen_token || (!r.trailing && r.token_index != i - 1) {
+        return Gap.Line;
+    }
+    for j in (i + 1)..parts.len {
+        next := parts[j];
+        if _comment := next.comment {
+            continue;
+        }
+        if gaps.is_declaration(next) {
+            return declaration_gap(r.declaration, next.role);
+        }
+        break;
+    }
+    return Gap.Line;
+}
+
+fun boundary(
+    source: &Slice[u8],
+    parts: &!VecBuffer[Piece],
+    i: usize,
+    r: &!RenderState,
+    inner: bool,
+    closing_broken: bool
+) -> Gap {
+    if i == 0 {
+        return Gap.Tight;
+    }
+    p := parts[i];
+    prev := parts[i - 1];
+    if _comment := p.comment {
+        return comment_gap(parts, i, r);
+    }
+    if _comment := prev.comment {
+        if r.seen_token && r.trailing {
+            gap := token_gap(source, parts[r.token_index], p, r, inner, closing_broken);
+            if gaps.is_line(gap) {
+                return gap;
+            }
+        }
+        return gaps.flat_gap(source, prev, p);
+    }
+    return token_gap(source, prev, p, r, inner, closing_broken);
+}
+
+fun write_gap(r: &!RenderState, gap: Gap) -> void ! AllocErr {
+    if gap == Gap.Space {
+        vec.push[u8](r.out, b' ')?;
+        r.column = r.column + 1;
+    }
+    if gaps.is_line(gap) {
+        vec.push[u8](r.out, b'\n')?;
+        if gap == Gap.Blank {
+            vec.push[u8](r.out, b'\n')?;
+        }
+        r.column = r.indent * 4;
+        for _i in 0..r.column {
+            vec.push[u8](r.out, b' ')?;
+        }
+    }
+}
+
+fun write_piece(r: &!RenderState, text: &Slice[u8], p: Piece) -> void ! AllocErr {
+    vec.extend[u8](r.out, text)?;
+    if !p.multiline {
+        r.column = r.column + p.columns;
+        return;
+    }
+    for i in 0..text.len {
+        b := text[i];
+        if b is b'\n' | b'\r' {
+            r.column = 0;
+        } else {
+            if !utf8.continuation(b) {
+                r.column = r.column + 1;
+            }
+        }
+    }
+}
+
+fun inner_group(r: &!RenderState) -> bool {
+    if r.groups.len == 0 {
+        return false;
+    }
+    return r.groups[r.groups.len - 1];
+}
+
+fun pop_group(r: &!RenderState) -> bool {
+    broken := vec.pop[bool](r.groups) or {
+        return false;
+    };
+    if broken {
+        r.indent = r.indent - 1;
+    }
+    return broken;
+}
+
+fun push_group(r: &!RenderState, p: Piece) -> void ! AllocErr {
+    broken := p.forced || (!p.empty && r.column + p.width > 120);
+    vec.push[bool](r.groups, broken)?;
+    if broken {
+        r.indent = r.indent + 1;
+    }
+}
+
+// Measure a rule body as a whole after :-, then individual conjuncts after commas.
+// Clause separators can break independently of the surrounding block.
+fun wrap_clause(source: &Slice[u8], parts: &!VecBuffer[Piece], i: usize, column: usize) -> bool {
+    if i == 0 || !(parts[i - 1].role is ClauseComma | RuleDefRole | FlowComma) {
+        return false;
+    }
+    width := column;
+    for j in i..parts.len {
+        p := parts[j];
+        if gaps.flat_gap(source, parts[j - 1], p) == Gap.Space {
+            width = width + 1;
+        }
+        width = width + p.columns;
+        if width > 120 {
+            return true;
+        }
+        if p.role == FormatRole.FlowComma && parts[i - 1].role == FormatRole.FlowComma {
+            break;
+        }
+        if p.role == FormatRole.ClauseComma || requires_lines(p) || p.kind == TokenKind.Semi {
+            break;
+        }
+    }
+    return false;
+}
+
+fun render_piece(source: &Slice[u8], parts: &!VecBuffer[Piece], i: usize, r: &!RenderState) -> void ! AllocErr {
+    p := parts[i];
+    inner := inner_group(r);
+    closing_broken := false;
+    if gaps.closes(p) {
+        closing_broken = pop_group(r);
+    }
+    gap := boundary(source, parts, i, r, inner, closing_broken);
+    if wrap_clause(source, parts, i, r.column) {
+        r.indent = r.indent + 1;
+        write_gap(r, Gap.Line)?;
+        r.indent = r.indent - 1;
+    } else {
+        write_gap(r, gap)?;
+    }
+    if gaps.opens(p) {
+        push_group(r, p)?;
+    }
+    write_piece(r, pieces.spelling(source, p), p)?;
+    if _comment := p.comment {
+        r.trailing = r.seen_token && p.joined && (r.trailing || r.token_index == i - 1);
+    } else {
+        r.token_index = i;
+        r.seen_token = true;
+        r.trailing = false;
+        if gaps.is_declaration(p) {
+            r.declaration = p.role;
+        } else if p.kind == TokenKind.RBrace && r.indent == 0 {
+            r.declaration = FormatRole.Declaration;
+        }
+    }
+}
+
+pub fun render(source: &Slice[u8], parts: &!VecBuffer[Piece], out: &!VecBuffer[u8]) -> void ! AllocErr {
+    measure(source, parts)?;
+    stack := vec.new[bool]();
+    r := RenderState {
+        out,
+        column = 0,
+        indent = 0,
+        groups = &!stack,
+        token_index = 0,
+        declaration = FormatRole.Plain,
+        seen_token = false,
+        trailing = false,
+    };
+    for i in 0..parts.len {
+        render_piece(source, parts, i, &!r)?;
+    }
+    if parts.len > 0 {
+        vec.push[u8](out, b'\n')?;
+    }
+}

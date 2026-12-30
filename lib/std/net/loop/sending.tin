@@ -1,0 +1,134 @@
+// Sends bytes to a connection: `send` queues a copy of what the system doesn't take,
+// and `send_some` leaves the rest with the caller.
+enable @internals
+
+import io "std/net/loop/io"
+import reg "std/net/loop/reg"
+import ty "std/net/loop/types"
+
+const MOST_PER_CALL: usize = 262144;
+
+// Returns how many bytes were sent. If some are left, `Room` says when to go on.
+@internal
+pub fun send_some(l: &!LoopState, conn: Conn, data: &Slice[u8]) -> usize ! SendErr {
+    if !io.can_send(l, conn) {
+        return SendErr.Closed;
+    }
+    idx := conn.slot;
+    sent: usize = 0;
+    if l.slots[idx].send_len == 0 && l.slots[idx].kind != ty.kind_connecting() {
+        sent = write_direct(l, idx, data)?;
+    }
+    if sent < data.len {
+        l.slots[idx].extra = l.slots[idx].extra | ty.extra_wants_room();
+        if (l.slots[idx].flags & ty.flag_writable()) != 0 {
+            io.push_rw(l, idx);
+        } else if !reg.sync_lt_interest(l, idx) {
+            io.close_slot(l, idx, CloseReason.IoError, true);
+            return SendErr.Closed;
+        }
+    }
+    return sent;
+}
+
+@internal
+fun write_direct(l: &!LoopState, idx: usize, data: &Slice[u8]) -> usize ! SendErr {
+    fd := @cast(usize, l.slots[idx].fd);
+    most := ty.min_u(data.len, MOST_PER_CALL);
+    sent: usize = 0;
+    for sent < most && (l.slots[idx].flags & ty.flag_writable()) != 0 {
+        n := @sys_loop_write(fd, data[sent..most]);
+        if n > 0 {
+            sent = sent + @cast(usize, n);
+        } else if n == -1 {
+            l.slots[idx].flags = l.slots[idx].flags & (255 - ty.flag_writable());
+        } else if n != -3 {
+            io.close_slot(l, idx, io.write_failure(n), true);
+            return SendErr.Closed;
+        }
+    }
+    return sent;
+}
+
+fun copy_into(dst: &!Slice[u8], dst_at: usize, src: &Slice[u8]) {
+    for i in 0..src.len {
+        dst[dst_at + i] = src[i];
+    }
+}
+
+fun queue_send_bytes(l: &!LoopState, idx: usize, data: &Slice[u8]) {
+    base := idx * l.send_stride;
+    head := @cast(usize, l.slots[idx].send_head);
+    cur_len := @cast(usize, l.slots[idx].send_len);
+    cap := l.send_cap;
+    write_pos := (head + cur_len) % cap;
+    first := cap - write_pos;
+    if first > data.len {
+        first = data.len;
+    }
+    copy_into(&!l.send_slab, base + write_pos, data[0..first]);
+    high_end := write_pos + first;
+    if first < data.len {
+        copy_into(&!l.send_slab, base, data[first..data.len]);
+        high_end = cap;
+    }
+    if high_end > @cast(usize, l.slots[idx].send_high) {
+        l.slots[idx].send_high = @cast(u32, high_end);
+    }
+    l.slots[idx].send_len = @cast(u32, cur_len + data.len);
+}
+
+// Sends `data`, and queues a copy of what the system doesn't take now.
+//
+// - **Errors:** `Full` or `TooLarge` if it doesn't fit into the send buffer, and nothing was
+//   sent. `Closed` if the connection is closed or can't send.
+@internal
+pub fun send(l: &!LoopState, conn: Conn, data: &Slice[u8]) -> void ! SendErr {
+    if !io.can_send(l, conn) {
+        return SendErr.Closed;
+    }
+    idx := conn.slot;
+    flags := l.slots[idx].flags;
+    if data.len > l.send_cap {
+        return SendErr.TooLarge;
+    }
+    if data.len == 0 {
+        return;
+    }
+    queued := @cast(usize, l.slots[idx].send_len);
+    if data.len > l.send_cap - queued {
+        return SendErr.Full;
+    }
+    if queued == 0 && l.slots[idx].kind != ty.kind_connecting() && (flags & ty.flag_writable()) != 0 {
+        fd := @cast(usize, l.slots[idx].fd);
+        n := @sys_loop_write(fd, data);
+        if n == @cast(i64, data.len) {
+            return;
+        }
+        if n > 0 {
+            queue_send_bytes(l, idx, data[@cast(usize, n)..data.len]);
+            io.push_rw(l, idx);
+            return;
+        }
+        if n == -1 {
+            l.slots[idx].flags = l.slots[idx].flags & (255 - ty.flag_writable());
+            queue_send_bytes(l, idx, data);
+            if !reg.sync_lt_interest(l, idx) {
+                io.close_slot(l, idx, CloseReason.IoError, true);
+                return SendErr.Closed;
+            }
+            return;
+        }
+        if n == -3 {
+            queue_send_bytes(l, idx, data);
+            io.push_rw(l, idx);
+            return;
+        }
+        io.close_slot(l, idx, io.write_failure(n), true);
+        return SendErr.Closed;
+    }
+    queue_send_bytes(l, idx, data);
+    if l.slots[idx].kind != ty.kind_connecting() && (l.slots[idx].flags & ty.flag_writable()) != 0 {
+        io.push_rw(l, idx);
+    }
+}

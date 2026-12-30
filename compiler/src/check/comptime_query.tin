@@ -1,0 +1,544 @@
+import callscope "check/callscope"
+import ast_errors "check/ast_errors"
+// Comptime query helpers: cycle-chain diagnostics, boundary validation,
+// and VM outcome to Diagnostic conversion (docs/COMPTIME.md).
+import vec "std/vec"
+import bytes "std/bytes"
+import fmt "std/fmt"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import checkslots "check/slots"
+import checkdiag "check/diagnostics"
+import ctype "check/properties"
+import typeintern "check/intern"
+import _ct_eval "comptime/eval"
+import vmem "comptime/mem"
+
+pub fun push_arena_text(c: &!Checker, text: &Slice[u8]) -> Span {
+    start := c.names.len;
+    fmt.push_slice[u8](c.names, text);
+    return diag.range(start, c.names.len);
+}
+
+pub type CycleInfo struct {
+    chain: Span;
+    has_layout: bool;
+}
+
+// Formats the active query cycle from the first occurrence of `(kind, id)`
+// to the top of `c.query_stack` and returns whether a layout query is involved.
+pub fun format_cycle(c: &!Checker, kind: QueryKind, id: usize, name: Span) -> CycleInfo {
+    first: usize = 0;
+    found := false;
+    for i in 0..c.query_stack.len {
+        e := c.query_stack[i];
+        if e.kind == kind && e.id == id {
+            first = i;
+            found = true;
+            break;
+        }
+    }
+    has_layout := kind == QueryKind.StructLayout || kind == QueryKind.PayloadEnumLayout;
+    start := c.names.len;
+    if found {
+        for i in first..c.query_stack.len {
+            e := c.query_stack[i];
+            if e.kind is StructLayout | PayloadEnumLayout {
+                has_layout = true;
+            }
+            if i > first {
+                fmt.push_slice[u8](c.names, b" -> ");
+            }
+            fmt.push_slice[u8](c.names, checkslots.span_text(c, e.name));
+        }
+        fmt.push_slice[u8](c.names, b" -> ");
+    }
+    fmt.push_slice[u8](c.names, checkslots.span_text(c, name));
+    return CycleInfo {
+        chain = diag.range(start, c.names.len),
+        has_layout,
+    };
+}
+
+pub fun has_const_in_cycle(c: &Checker, kind: QueryKind, id: usize) -> bool {
+    first: usize = c.query_stack.len;
+    for i in 0..c.query_stack.len {
+        e := c.query_stack[i];
+        if e.kind == kind && e.id == id {
+            first = i;
+            break;
+        }
+    }
+    for i in first..c.query_stack.len {
+        if c.query_stack[i].kind == QueryKind.Const {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun report_cycle(c: &!Checker, kind: QueryKind, id: usize, name: Span) -> void ! Fail {
+    info := format_cycle(c, kind, id, name);
+    code := DiagCode.ComptimeConstCycle;
+    if info.has_layout {
+        code = DiagCode.ComptimeLayoutCycle;
+    }
+    d := diag.named(code, name);
+    d.t = info.chain;
+    return diag.fail(c.pending, d);
+}
+
+pub fun find_comptime_local(c: &Checker, span: Span) -> ?ConstVal {
+    if c.comptime_locals.len <= c.stage.local_base {
+        return none;
+    }
+    // Spliced runtime captures may share a spelling with a planner local.
+    binding := callscope.splice_target(c, span);
+    name := c.source[binding.start..binding.end];
+    i := c.comptime_locals.len;
+    for i > c.stage.local_base {
+        i = i - 1;
+        cl := c.comptime_locals[i];
+        sp := cl.name;
+        if bytes.same[u8](c.source[sp.start..sp.end], name) {
+            return cl.val;
+        }
+    }
+    return none;
+}
+
+pub fun has_outer_local(c: &Checker, span: Span) -> bool {
+    outer := c.comptime_outer_locals or {
+        return false;
+    };
+    name := c.source[span.start..span.end];
+    for i in 0..c.comptime_outer_local_count {
+        sp := outer[i].name;
+        if bytes.same[u8](c.source[sp.start..sp.end], name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Result boundary classification for Stage 1A/1B:
+//   0 = pointer-free value (rodata/scalar)
+//   1 = rodata `&Slice[u8]`
+//   2 = published `&<static>Slice[T]` (tag_static)
+//   3 = published `&T<static>` (tag_static)
+pub fun check_result_type(c: &!Checker, ty: TypeId, span: Span, bytes_out: &Slice[u8]) -> u8 ! Fail {
+    if ctype.is_linear(c, ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeLinearResult, span, ty));
+    }
+    if ty.kind == TypeKind.SliceU8 {
+        if bytes_out.len >= mir.slice_width() {
+            ptr := vmem.read_u64(bytes_out, mir.slice_addr_offset(), 8);
+            len := vmem.read_u64(bytes_out, mir.slice_len_offset(), 8);
+            tag := vmem.ptr_tag(ptr);
+            if tag == vmem.tag_static() {
+                return 2;
+            }
+            if (len == 0 || tag == vmem.tag_rodata()) && c.slices[ty.id].kind is U8 | Str {
+                return 1;
+            }
+        }
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeNonStaticBorrow, span, ty));
+    }
+    if ty.kind == TypeKind.Ref {
+        if bytes_out.len >= 8 {
+            ptr := vmem.read_u64(bytes_out, 0, 8);
+            if vmem.ptr_tag(ptr) == vmem.tag_static() {
+                return 3;
+            }
+        }
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeNonStaticBorrow, span, ty));
+    }
+    check_pointer_free(c, ty, span)?;
+    return 0;
+}
+
+// Validates that `ty` can be published as immutable static data (Stage 1B):
+// rejects linear/Drop (E0712), mutable refs/slices (E0713), callables (E0715),
+// and `any` (E0714). Allows immutable `&T` and `&Slice[T]` (provenance checked
+// dynamically at publish time -> E0714).
+fun reject_unpublishable_head(c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    if ctype.is_linear(c, ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeLinearResult, span, ty));
+    }
+    if ty.kind is MutRef | MutSlice {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeMutRefResult, span, ty));
+    }
+    if ty.kind is Fun | FunRef | FunHeap {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeCallableResult, span, ty));
+    }
+    if ctype.is_move_only(c, ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeResource, span, ty));
+    }
+    if ty.kind == TypeKind.Any {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeNonStaticBorrow, span, ty));
+    }
+}
+
+pub fun check_publishable_type(c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    seen := vec.new[TypeId]();
+    check_publishable(c, ty, span, &!seen)?;
+}
+
+fun already_seen(c: &!Checker, ty: TypeId, seen: &!VecBuffer[TypeId]) -> bool {
+    if !(ty.kind is Struct | PayloadEnum) {
+        return false;
+    }
+    for i in 0..seen.len {
+        if mir.same_type(seen[i], ty) {
+            return true;
+        }
+    }
+    checkslots.grow_push[TypeId](c, seen, ty);
+    return false;
+}
+
+// Recursive enums can reach the same type through static references. Revisit
+// neither their declarations nor their payloads when validating the graph.
+fun check_publishable(c: &!Checker, ty: TypeId, span: Span, seen: &!VecBuffer[TypeId]) -> void ! Fail {
+    if already_seen(c, ty, seen) {
+        return;
+    }
+    reject_unpublishable_head(c, ty, span)?;
+    match ty.kind {
+        Ref -> {
+            check_publishable(c, c.refs[ty.id], span, seen)?;
+        }
+        SliceU8 -> {
+            check_publishable(c, c.slices[ty.id], span, seen)?;
+        }
+        Optional -> {
+            check_pointer_free(c, c.optionals[ty.id], span)?;
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            check_pointer_free(c, r.ok, span)?;
+            check_pointer_free(c, r.err, span)?;
+        }
+        Array -> {
+            check_publishable(c, c.array_defs[ty.id].elem, span, seen)?;
+        }
+        Struct -> {
+            sd := c.struct_defs[ty.id];
+            for i in 0..sd.fields_len {
+                check_publishable(c, c.struct_fdefs[sd.fields_start + i].ty, span, seen)?;
+            }
+        }
+        PayloadEnum -> {
+            check_publishable_enum(c, c.enum_defs[ty.id], span, seen)?;
+        }
+        _ -> {}
+    }
+}
+
+fun check_publishable_enum(c: &!Checker, ed: EnumDef, span: Span, seen: &!VecBuffer[TypeId]) -> void ! Fail {
+    for i in 0..ed.variants_len {
+        vd := c.enum_vdefs[ed.variants_start + i];
+        if vd.has_payload {
+            check_publishable(c, vd.payload, span, seen)?;
+        }
+    }
+}
+
+fun reject_non_pointer_free_kind(c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    if ty.kind is MutRef | MutSlice {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeMutRefResult, span, ty));
+    }
+    if ty.kind is Ref | SliceU8 | Any {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeNonStaticBorrow, span, ty));
+    }
+    if ty.kind is Fun | FunRef | FunHeap {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeCallableResult, span, ty));
+    }
+}
+
+fun check_pointer_free(c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    if ctype.is_linear(c, ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeLinearResult, span, ty));
+    }
+    reject_non_pointer_free_kind(c, ty, span)?;
+    match ty.kind {
+        Optional -> {
+            check_pointer_free(c, c.optionals[ty.id], span)?;
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            check_pointer_free(c, r.ok, span)?;
+            check_pointer_free(c, r.err, span)?;
+        }
+        Array -> {
+            check_pointer_free(c, c.array_defs[ty.id].elem, span)?;
+        }
+        Struct -> {
+            sd := c.struct_defs[ty.id];
+            for i in 0..sd.fields_len {
+                check_pointer_free(c, c.struct_fdefs[sd.fields_start + i].ty, span)?;
+            }
+        }
+        PayloadEnum -> {
+            ud := c.enum_defs[ty.id];
+            for i in 0..ud.variants_len {
+                vd := c.enum_vdefs[ud.variants_start + i];
+                if vd.has_payload {
+                    check_pointer_free(c, vd.payload, span)?;
+                }
+            }
+        }
+        _ -> {}
+    }
+}
+
+pub fun report_vm_failure(
+    c: &!Checker,
+    outcome: VmOutcome,
+    site_span: Span,
+    ty: TypeId,
+    msg: &Slice[u8],
+    trace: &Slice[u8]
+) -> void ! Fail {
+    sp := site_span;
+    if sp.end <= sp.start {
+        sp = outcome.fail_span;
+    }
+    match outcome.status {
+        AstBudget | AstMalformed | AstOutside | AstInvalid -> {
+            return ast_errors.report(c, outcome.status, sp);
+        }
+        NonStaticBorrow -> {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ComptimeNonStaticBorrow, sp, ty));
+        }
+        DisallowedOp -> {
+            d := diag.at(DiagCode.ComptimeDisallowedOp, sp);
+            d.t = push_arena_text(c, msg);
+            d.u = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        IndirectCall -> {
+            d := diag.at(DiagCode.ComptimeIndirectCall, sp);
+            d.t = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        FuelExceeded -> {
+            d := diag.at(DiagCode.ComptimeFuelExceeded, sp);
+            d.t = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        DepthExceeded -> {
+            d := diag.at(DiagCode.ComptimeDepthExceeded, sp);
+            d.t = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        MemExceeded -> {
+            d := diag.at(DiagCode.ComptimeMemExceeded, sp);
+            d.t = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        UserError -> {
+            if outcome.fail_span.end > outcome.fail_span.start {
+                sp = outcome.fail_span;
+            }
+            d := diag.at(DiagCode.ComptimeUserError, sp);
+            d.t = push_arena_text(c, msg);
+            d.u = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        InvalidSpan -> {
+            d := diag.at(DiagCode.ComptimeInvalidSpan, outcome.fail_span);
+            d.t = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        Panic -> {
+            d := diag.at(DiagCode.ComptimePanic, sp);
+            d.t = push_arena_text(c, msg);
+            d.u = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        Trap -> {
+            d := diag.at(DiagCode.ComptimeTrap, sp);
+            d.t = push_arena_text(c, msg);
+            d.u = push_arena_text(c, trace);
+            return diag.fail(c.pending, d);
+        }
+        _ -> {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        }
+    }
+}
+
+pub fun is_aggregate(ty: TypeId) -> bool {
+    return ty.kind is Struct | Array | PayloadEnum | Optional | Result;
+}
+
+pub fun materialize_const_val(c: &!Checker, val: ConstVal) -> TypedPlace {
+    if val.is_static_slice {
+        dst := checkslots.alloc_slot(c, val.ty);
+        inst := checkslots.dst_inst(MirOp.StoreStaticSlice, dst.offset, mir.slice_width(), val.blob_id);
+        inst.rhs_off = val.rodata_off;
+        inst.imm = val.slice_len;
+        _i := checkslots.emit_inst(c, inst);
+        return TypedPlace {
+            place = dst,
+            ty = val.ty,
+        };
+    }
+    if val.is_static_ptr {
+        dst := checkslots.alloc_slot(c, val.ty);
+        inst := checkslots.dst_inst(MirOp.StoreStaticPtr, dst.offset, 8, val.blob_id);
+        inst.imm = val.rodata_off;
+        _i := checkslots.emit_inst(c, inst);
+        return TypedPlace {
+            place = dst,
+            ty = val.ty,
+        };
+    }
+    if val.is_static_value {
+        ptr_slot := checkslots.alloc_slot(c, mir.prim(TypeKind.Usize));
+        pinst := checkslots.dst_inst(MirOp.StoreStaticPtr, ptr_slot.offset, 8, val.blob_id);
+        pinst.imm = val.rodata_off;
+        _p := checkslots.emit_inst(c, pinst);
+        dst := checkslots.alloc_slot(c, val.ty);
+        _ld := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.LoadPtr, dst.offset, val.width, ptr_slot.offset));
+        return TypedPlace {
+            place = dst,
+            ty = val.ty,
+        };
+    }
+    if val.is_rodata_slice {
+        dst := checkslots.alloc_slot(c, val.ty);
+        inst := checkslots.dst_inst(MirOp.StoreSlice, dst.offset, mir.slice_width(), val.rodata_off);
+        inst.imm = val.slice_len;
+        _i := checkslots.emit_inst(c, inst);
+        return TypedPlace {
+            place = dst,
+            ty = val.ty,
+        };
+    }
+    if val.width == 0 {
+        dst := checkslots.alloc_slot(c, val.ty);
+        return TypedPlace {
+            place = dst,
+            ty = val.ty,
+        };
+    }
+    if val.width <= 8 && !is_aggregate(val.ty) {
+        dst := checkslots.alloc_slot(c, val.ty);
+        inst := checkslots.dst_inst(MirOp.StoreConst, dst.offset, val.width, 0);
+        inst.imm = val.scalar;
+        _i := checkslots.emit_inst(c, inst);
+        return TypedPlace {
+            place = dst,
+            ty = val.ty,
+        };
+    }
+    dst := checkslots.alloc_slot(c, val.ty);
+    inst := checkslots.dst_inst(MirOp.StoreRodata, dst.offset, val.width, val.rodata_off);
+    _i := checkslots.emit_inst(c, inst);
+    return TypedPlace {
+        place = dst,
+        ty = val.ty,
+    };
+}
+
+pub fun scalar_const(ty: TypeId, width: usize, scalar: usize) -> ConstVal {
+    return ConstVal {
+        ty,
+        rodata_off = 0,
+        width,
+        scalar,
+        is_rodata_slice = false,
+        is_static_slice = false,
+        is_static_ptr = false,
+        is_static_value = false,
+        blob_id = 0,
+        slice_len = 0,
+    };
+}
+
+fun extract_static_elem(c: &!Checker, blob_id: usize, elem_off: usize, elem_ty: TypeId) -> ConstVal {
+    blob := c.static_blobs[blob_id];
+    abs_off := blob.bytes_start + elem_off;
+    sb := c.static_bytes;
+    if elem_ty.kind == TypeKind.SliceU8 {
+        ptr := vmem.read_u64(&sb, abs_off + mir.slice_addr_offset(), 8);
+        slen := vmem.read_u64(&sb, abs_off + mir.slice_len_offset(), 8);
+        if vmem.ptr_tag(ptr) == vmem.tag_static() {
+            return ConstVal {
+                ty = elem_ty,
+                rodata_off = vmem.ptr_off(ptr),
+                width = mir.slice_width(),
+                scalar = 0,
+                is_rodata_slice = false,
+                is_static_slice = true,
+                is_static_ptr = false,
+                is_static_value = false,
+                blob_id = vmem.ptr_id(ptr),
+                slice_len = slen,
+            };
+        }
+        return ConstVal {
+            ty = elem_ty,
+            rodata_off = vmem.ptr_off(ptr),
+            width = mir.slice_width(),
+            scalar = 0,
+            is_rodata_slice = true,
+            is_static_slice = false,
+            is_static_ptr = false,
+            is_static_value = false,
+            blob_id = 0,
+            slice_len = slen,
+        };
+    }
+    if elem_ty.kind == TypeKind.Ref {
+        ptr := vmem.read_u64(&sb, abs_off, 8);
+        return ConstVal {
+            ty = elem_ty,
+            rodata_off = vmem.ptr_off(ptr),
+            width = 8,
+            scalar = 0,
+            is_rodata_slice = false,
+            is_static_slice = false,
+            is_static_ptr = true,
+            is_static_value = false,
+            blob_id = vmem.ptr_id(ptr),
+            slice_len = 0,
+        };
+    }
+    w := typeintern.type_width(c, elem_ty);
+    if w <= 8 && !is_aggregate(elem_ty) {
+        sc: usize = 0;
+        if w > 0 {
+            sc = vmem.read_u64(&sb, abs_off, w);
+        }
+        return scalar_const(elem_ty, w, sc);
+    }
+    return ConstVal {
+        ty = elem_ty,
+        rodata_off = elem_off,
+        width = w,
+        scalar = 0,
+        is_rodata_slice = false,
+        is_static_slice = false,
+        is_static_ptr = false,
+        is_static_value = true,
+        blob_id,
+        slice_len = 0,
+    };
+}
+
+pub fun extract_seq_elem(c: &!Checker, seq_val: ConstVal, elem_ty: TypeId, elem_stride: usize, idx: usize) -> ConstVal {
+    elem_off := seq_val.rodata_off + idx * elem_stride;
+    if seq_val.is_static_slice {
+        return extract_static_elem(c, seq_val.blob_id, elem_off, elem_ty);
+    }
+    val := scalar_const(elem_ty, typeintern.type_width(c, elem_ty), 0);
+    val.rodata_off = elem_off;
+    if val.width > 0 && val.width <= 8 {
+        rod := c.rodata;
+        val.scalar = vmem.read_u64(&rod, elem_off, val.width);
+    }
+    return val;
+}

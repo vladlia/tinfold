@@ -1,0 +1,280 @@
+// Direct single-worker accept for `serve` / `serve_on` when `threads == 1`.
+enable @internals
+
+import api "std/net/loop/api"
+import atomic "std/atomic"
+import io "std/net/loop/io"
+import process "std/process"
+import ty "std/net/loop/types"
+
+// The state of a loop that doesn't accept clients for `serve`.
+pub fun empty_direct() -> DirectAccept {
+    return DirectAccept {
+        enabled = false,
+        listener_fd = none,
+        readable = false,
+        rest_until_ms = none,
+        max_clients = 0,
+        active_clients = 0,
+        accepts_limit = 0,
+        accepted_total = 0,
+        pending_fd = none,
+        asked = false,
+        failed_flag = none,
+        listener_closed_flag = none,
+        stop_watched_flag = none,
+        pending_fd_slot = none,
+    };
+}
+
+// Starts to watch the listener. Returns `false` if the system refuses.
+@internal
+pub fun register_listener(l: &!LoopState) -> bool {
+    if !l.direct.enabled {
+        return true;
+    }
+    fd := l.direct.listener_fd or {
+        return true;
+    };
+    if !@sys_loop_adopt(fd) {
+        return false;
+    }
+    if !@sys_loop_ctl(l.loop_fd, (fd << 4) | 1, ty.direct_listener_token()) {
+        return false;
+    }
+    return true;
+}
+
+// Closes the listener, so that no more clients come.
+@internal
+pub fun close_listener(l: &!LoopState) {
+    fd := l.direct.listener_fd or {
+        return;
+    };
+    _rm := @sys_loop_ctl(l.loop_fd, (fd << 4) | 5, 0);
+    @sys_close(fd);
+    l.direct.listener_fd = none;
+    l.direct.readable = false;
+    l.direct.rest_until_ms = none;
+    if flag := l.direct.listener_closed_flag {
+        atomic.store[bool](flag, true);
+    }
+}
+
+// Closes the client that waits for a slot.
+@internal
+pub fun close_pending(l: &!LoopState) {
+    if fd := l.direct.pending_fd {
+        if slot := l.direct.pending_fd_slot {
+            atomic.store[usize](slot, 0);
+        }
+        @sys_close(fd);
+        l.direct.pending_fd = none;
+        l.direct.asked = false;
+    }
+}
+
+// Closes the listener and the client that waits.
+@internal
+pub fun close_all(l: &!LoopState) {
+    if !l.direct.enabled {
+        return;
+    }
+    close_listener(l);
+    close_pending(l);
+}
+
+@internal
+fun fail_listener(l: &!LoopState) {
+    close_listener(l);
+    if flag := l.direct.failed_flag {
+        atomic.store[bool](flag, true);
+    }
+    if !l.stop_reported {
+        l.stop_pending = true;
+    }
+}
+
+// Notes that the listener is ready or has failed.
+@internal
+pub fun handle_event(l: &!LoopState, ev_flags: usize) {
+    if !l.direct.enabled || l.direct.listener_fd is None {
+        return;
+    }
+    if (ev_flags & ty.ev_err()) != 0 {
+        fail_listener(l);
+        return;
+    }
+    if (ev_flags & (ty.ev_read() | ty.ev_eof())) != 0 {
+        l.direct.readable = true;
+    }
+}
+
+// Lets the listener go on after a rest.
+pub fun check_resting(l: &!LoopState, now_ms: usize) {
+    if !l.direct.enabled {
+        return;
+    }
+    until := l.direct.rest_until_ms or {
+        return;
+    };
+    if @cast(usize, until) <= now_ms {
+        l.direct.rest_until_ms = none;
+        if l.direct.listener_fd is Some {
+            l.direct.readable = true;
+        }
+    }
+}
+
+// When the listener's rest ends.
+pub fun earliest_rest_ms(l: &LoopState) -> ?usize {
+    if !l.direct.enabled {
+        return none;
+    }
+    until := l.direct.rest_until_ms or {
+        return none;
+    };
+    return @cast(usize, until);
+}
+
+fun can_accept_more(l: &LoopState) -> bool {
+    return l.direct.active_clients < l.direct.max_clients && io.has_free_slot(l);
+}
+
+fun accept_active(l: &LoopState) -> bool {
+    return l.direct.enabled && !l.stop_reported && !l.stop_pending;
+}
+
+// Whether there is something to accept or to report without waiting.
+pub fun has_work(l: &LoopState) -> bool {
+    if !l.direct.enabled {
+        return false;
+    }
+    if l.direct.listener_fd is None && l.direct.pending_fd is None && l.direct.active_clients == 0 && !l.stop_reported {
+        return true;
+    }
+    if !accept_active(l) || l.pending_closed_len > 0 {
+        return false;
+    }
+    if l.direct.pending_fd is Some {
+        return can_accept_more(l) && ty.has_event_room(l, 2);
+    }
+    return l.direct.listener_fd is Some && l.direct.readable && l.direct.rest_until_ms is None && ty.has_event_room(
+        l,
+        8
+    );
+}
+
+@internal
+fun admit_fd(l: &!LoopState, cfd: usize) {
+    if conn := io.insert_handed_fd(l, cfd) {
+        l.direct.active_clients = l.direct.active_clients + 1;
+        _ok := ty.enqueue_event(l, api.Event.Opened(conn));
+    } else {
+        @sys_close(cfd);
+    }
+}
+
+// Strict Closed-before-Opened ordering: only promote once all deferred Closed events have been enqueued.
+@internal
+pub fun promote_pending(l: &!LoopState) {
+    if !accept_active(l) || l.pending_closed_len > 0 {
+        return;
+    }
+    pfd := l.direct.pending_fd or {
+        return;
+    };
+    if !can_accept_more(l) || !ty.has_event_room(l, 2) {
+        return;
+    }
+    l.direct.pending_fd = none;
+    l.direct.asked = false;
+    if slot := l.direct.pending_fd_slot {
+        atomic.store[usize](slot, 0);
+    }
+    admit_fd(l, pfd);
+    if l.direct.listener_fd is Some {
+        l.direct.readable = true;
+    }
+}
+
+@internal
+fun handle_accepted_fd(l: &!LoopState, cfd: usize) -> bool {
+    l.direct.accepted_total = l.direct.accepted_total + 1;
+    hit_limit := l.direct.accepts_limit > 0 && l.direct.accepted_total >= l.direct.accepts_limit;
+    if can_accept_more(l) {
+        admit_fd(l, cfd);
+        if hit_limit {
+            close_listener(l);
+            return false;
+        }
+        return true;
+    }
+    l.direct.pending_fd = cfd;
+    if slot := l.direct.pending_fd_slot {
+        atomic.store[usize](slot, cfd + 1);
+    }
+    if !l.direct.asked {
+        l.direct.asked = true;
+        _ok := ty.enqueue_event(l, api.Event.Crowded);
+    }
+    if hit_limit {
+        close_listener(l);
+    }
+    return false;
+}
+
+// Accepts clients until none is left, no slot is free, or the turn has had its share.
+@internal
+pub fun drain(l: &!LoopState) {
+    if !accept_active(l) || !l.direct.readable || l.direct.rest_until_ms is Some {
+        return;
+    }
+    if l.direct.pending_fd is Some || l.pending_closed_len > 0 {
+        return;
+    }
+    lfd := l.direct.listener_fd or {
+        return;
+    };
+    accepted: usize = 0;
+    for accepted < 32 {
+        if l.direct.accepts_limit > 0 && l.direct.accepted_total >= l.direct.accepts_limit {
+            close_listener(l);
+            return;
+        }
+        if !ty.has_event_room(l, 8) {
+            return;
+        }
+        raw := @sys_loop_accept(lfd);
+        if raw >= 0 {
+            accepted = accepted + 1;
+            if !handle_accepted_fd(l, @cast(usize, raw)) {
+                return;
+            }
+            continue;
+        }
+        if raw == -1 {
+            l.direct.readable = false;
+            return;
+        }
+        if raw == -2 {
+            l.direct.rest_until_ms = @cast(u64, process.clock_ms() + 1000);
+            return;
+        }
+        if raw == -3 {
+            continue;
+        }
+        fail_listener(l);
+        return;
+    }
+}
+
+// Stops the loop once the listener and all clients are closed.
+pub fun check_drained(l: &!LoopState) {
+    if !l.direct.enabled || l.stop_reported {
+        return;
+    }
+    if l.direct.listener_fd is None && l.direct.pending_fd is None && l.direct.active_clients == 0 {
+        l.stop_pending = true;
+    }
+}

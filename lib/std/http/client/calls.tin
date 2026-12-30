@@ -1,0 +1,483 @@
+// Gives requests a connection, drives DNS/TLS/HTTP sends, and ends requests.
+enable @internals
+
+import bytes "std/bytes"
+import host "std/crypto/host"
+import message "std/http/client/message"
+import net "std/net/loop"
+import process "std/process"
+import record "std/tls/record"
+import requests "std/http/client/requests"
+import state "std/http/client/state"
+import tls_core "std/tls/core"
+import transport "std/http/client/transport"
+import url "std/url"
+import vec "std/vec"
+
+type Client = state.Client;
+
+type ClientErr = state.ClientErr;
+
+type Phase = state.CallPhase;
+
+type LanePhase = state.LanePhase;
+
+const MAX_RESOLVING: usize = 2;
+
+// --- Starting ---
+fun is_digits_and_dots(s: &Slice[u8]) -> bool {
+    if s.len == 0 {
+        return false;
+    }
+    for b in s {
+        if !(bytes.is_digit(b) || b == b'.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Validates URL and normalizes DNS hostnames into `host_out`.
+pub fun parse_and_normalize(raw_url: &Slice[u8], host_out: &!Slice[u8]) -> url.Url ! ClientErr {
+    to := url.parse(raw_url) or (_e) {
+        return ClientErr.BadAddress;
+    };
+    if to.scheme == url.Scheme.Http && is_digits_and_dots(to.host) {
+        bytes.copy[u8](&!host_out[..to.host.len], to.host);
+        return to;
+    }
+    norm_len := host.normalize_dns(to.host, host_out) or {
+        if to.scheme == url.Scheme.Https {
+            return ClientErr.BadAddress;
+        }
+        return ClientErr.UnknownName;
+    };
+    if norm_len == 0 {
+        return ClientErr.BadAddress;
+    }
+    return to;
+}
+
+fun write(c: &!Client, slot: usize, request: &message.Request, to: &url.Url) -> message.WrittenRequest ! ClientErr {
+    if c.growable && request.body.len > 0 && request.body.len + 512 > c.request_stride {
+        _g := requests.grow_request(c, request.body.len + 512) or (_e) {
+            return ClientErr.OutOfMemory;
+        };
+    }
+    for true {
+        memory := requests.request_memory(c, slot);
+        avail := c.request_stride;
+        if c.cfg.max_request < avail {
+            avail = c.cfg.max_request;
+        }
+        written := message.write_request_meta(&!memory[..avail], request, to) or (_e) {
+            return ClientErr.BadRequest;
+        };
+        if w := written {
+            return w;
+        }
+        grew := requests.grow_request(c, c.request_stride * 2) or (_e) {
+            return ClientErr.OutOfMemory;
+        };
+        if !grew {
+            return ClientErr.TooLarge;
+        }
+    }
+    return ClientErr.TooLarge;
+}
+
+@internal
+pub fun clear_request(c: &!Client, slot: usize, wiped: usize, used: usize) {
+    requests.wipe_request(c, slot, wiped);
+    if !c.growable && used > KEPT_BYTES {
+        @sys_pages_discard(requests.request_memory(c, slot));
+    }
+}
+
+// Writes a request and starts it, or lets it wait for a connection.
+pub fun start(c: &!Client, l: &!net.Loop, request: &message.Request) -> state.Call ! ClientErr {
+    host_buf := [u8; _] { 0; 253 };
+    to := parse_and_normalize(request.url, &!host_buf[..])?;
+    if to.scheme == url.Scheme.Https && !c.has_tls {
+        return ClientErr.Unsupported;
+    }
+    host_len := to.host.len;
+    if host_len > 0 && to.host[host_len - 1] == b'.' && !host.is_ipv4_literal(to.host) {
+        host_len = host_len - 1;
+    }
+    wait_ms := request.timeout_ms or c.cfg.timeout_ms;
+    if !state.is_limit(wait_ms) {
+        return ClientErr.BadRequest;
+    }
+    slot := state.first_call(c, Phase.Free) or {
+        return ClientErr.Full;
+    };
+    until_ms := process.clock_ms() + wait_ms;
+    timer := net.start_timer(l, until_ms) or (_e) {
+        return ClientErr.Full;
+    };
+    w := write(c, slot, request, &to) or (err) {
+        net.stop_timer(l, timer);
+        // A request that failed wiped what it wrote.
+        clear_request(c, slot, 0, c.cfg.max_request);
+        return err;
+    };
+    gen := c.calls[slot].gen;
+    call := state.CallSlot {
+        gen,
+        phase = Phase.Waiting,
+        order = state.take_order(c),
+        method = request.method,
+        size = w.size,
+        target_start = w.target_start,
+        target_end = w.target_end,
+        user_hdr_start = w.user_hdr_start,
+        user_hdr_end = w.user_hdr_end,
+        body_start = w.body_start,
+        body_end = w.body_end,
+        redirects = 0,
+        server = state.keep_server(c, slot, to.scheme, host_buf[..host_len], to.port),
+        lane = 0,
+        timer,
+        until_ms,
+        retried = false,
+        streaming = false,
+        stream_chunked = false,
+        stream_has_body = false,
+        stream_rem = 0,
+        stream_done = true,
+        err = none,
+    };
+    c.calls[slot] = call;
+    run_waiting(c, l);
+    return state.Call {
+        slot,
+        gen,
+    };
+}
+
+// --- Connections ---
+fun idle_to(c: &Client, l: &net.Loop, server: state.Server) -> ?usize {
+    now_ms := process.clock_ms();
+    for i in 0..vec.len[state.Lane](&c.lanes) {
+        lane := &c.lanes[i];
+        is_usable := lane.phase == LanePhase.Idle && now_ms < lane.idle_since_ms + c.cfg.idle_ms;
+        if is_usable && !net.is_ended(l, lane.conn) && state.is_same(c, lane.server, server) {
+            if !lane.is_tls || (tls_core.is_open(&c.tls_cores[i]) && !tls_core.is_peer_closed(&c.tls_cores[i])) {
+                return i;
+            }
+        }
+    }
+    return none;
+}
+
+fun is_lent_to(c: &Client, server: state.Server) -> bool {
+    lent := c.lent or {
+        return false;
+    };
+    lane := &c.lanes[@cast(usize, c.calls[lent].lane)];
+    return lane.keep && !lane.gone && state.is_same(c, lane.server, server);
+}
+
+pub fun is_late(c: &Client, slot: usize) -> bool {
+    return process.clock_ms() >= c.calls[slot].until_ms;
+}
+
+// Picks the oldest waiting call that can make progress right now (skipping DNS-needing
+// calls when both resolver slots are already busy).
+fun next_runnable_waiting(c: &Client, l: &net.Loop, dns_busy: bool) -> ?usize {
+    best: ?usize = none;
+    least: usize = 0;
+    for i in 0..vec.len[state.CallSlot](&c.calls) {
+        call := &c.calls[i];
+        if call.phase != Phase.Waiting {
+            continue;
+        }
+        if dns_busy && !is_late(c, i) {
+            needs_dns := !host.is_ipv4_literal(state.host(c, call.server));
+            has_idle := !call.retried && idle_to(c, l, call.server) is Some;
+            if needs_dns && !has_idle {
+                continue;
+            }
+        }
+        if best is None || call.order < least {
+            best = i;
+            least = call.order;
+        }
+    }
+    return best;
+}
+
+// Gives connections to waiting requests in order without letting busy DNS slots stall
+// IPv4-literal or idle-reusable requests.
+pub fun run_waiting(c: &!Client, l: &!net.Loop) {
+    for true {
+        dns_busy := state.count_resolving(c) >= MAX_RESOLVING;
+        slot := next_runnable_waiting(c, l, dns_busy) or {
+            return;
+        };
+        call := c.calls[slot];
+        if is_late(c, slot) {
+            fail(c, l, slot, ClientErr.TimedOut);
+            continue;
+        }
+        if !call.retried {
+            if at := idle_to(c, l, call.server) {
+                net.clear_deadline(l, c.lanes[at].conn);
+                c.lanes[at].reused = true;
+                assign(c, slot, at);
+                begin(c, l, at);
+                continue;
+            }
+            if is_lent_to(c, call.server) {
+                return;
+            }
+        }
+        at := state.first_lane(c, LanePhase.Free) or {
+            make_room(c, l);
+            return;
+        };
+        connect(c, l, slot, at);
+    }
+}
+
+fun make_room(c: &!Client, l: &!net.Loop) {
+    if state.first_lane(c, LanePhase.Closing) is None {
+        if at := state.first_lane(c, LanePhase.Idle) {
+            drop_lane(c, l, at);
+        }
+    }
+}
+
+fun assign(c: &!Client, slot: usize, at: usize) {
+    c.calls[slot].phase = Phase.Running;
+    c.calls[slot].lane = @cast(u16, at);
+    c.lanes[at].call = @cast(u16, slot);
+}
+
+fun compute_connect_until(c: &Client, slot: usize) -> usize {
+    now_ms := process.clock_ms();
+    until := now_ms + c.cfg.connect_ms;
+    if c.calls[slot].until_ms < until {
+        until = c.calls[slot].until_ms;
+    }
+    return until;
+}
+
+fun connect(c: &!Client, l: &!net.Loop, slot: usize, at: usize) {
+    server := c.calls[slot].server;
+    connect_until := compute_connect_until(c, slot);
+    h := state.host(c, server);
+    if is_digits_and_dots(h) {
+        conn := net.connect(l, h, @cast(usize, server.port)) or (_e) {
+            fail(c, l, slot, ClientErr.Connect);
+            return;
+        };
+        net.set_deadline(l, conn, connect_until);
+        lane := state.new_lane(conn, state.lend_server(c, server, at));
+        lane.connect_until_ms = connect_until;
+        c.lanes[at] = lane;
+        assign(c, slot, at);
+        return;
+    }
+    conn := net.resolve(l, h) or (err) {
+        if err == net.LoopErr.InvalidConfig {
+            fail(c, l, slot, ClientErr.UnknownName);
+        } else if err == net.LoopErr.Full {
+            fail(c, l, slot, ClientErr.Full);
+        } else {
+            fail(c, l, slot, ClientErr.Connect);
+        }
+        return;
+    };
+    net.set_deadline(l, conn, connect_until);
+    lane := state.new_lane(conn, state.lend_server(c, server, at));
+    lane.phase = LanePhase.Resolving;
+    lane.connect_until_ms = connect_until;
+    c.lanes[at] = lane;
+    assign(c, slot, at);
+}
+
+fun format_ipv4(ip: &Slice[u8], out: &!Slice[u8]) -> usize {
+    pos: usize = 0;
+    for i in 0..4 {
+        if i > 0 {
+            out[pos] = b'.';
+            pos = pos + 1;
+        }
+        v := @cast(usize, ip[i]);
+        if v >= 100 {
+            out[pos] = b'0' + @cast(u8, v / 100);
+            pos = pos + 1;
+            out[pos] = b'0' + @cast(u8, (v / 10) % 10);
+            pos = pos + 1;
+            out[pos] = b'0' + @cast(u8, v % 10);
+            pos = pos + 1;
+        } else if v >= 10 {
+            out[pos] = b'0' + @cast(u8, v / 10);
+            pos = pos + 1;
+            out[pos] = b'0' + @cast(u8, v % 10);
+            pos = pos + 1;
+        } else {
+            out[pos] = b'0' + @cast(u8, v);
+            pos = pos + 1;
+        }
+    }
+    return pos;
+}
+
+// Attempts to connect to the next resolved IPv4 address on lane `at`.
+// Returns `false` if no addresses remain or the connect deadline has expired.
+pub fun connect_next_addr(c: &!Client, l: &!net.Loop, at: usize) -> bool {
+    for true {
+        lane := c.lanes[at];
+        if lane.addr_idx >= lane.addr_count {
+            return false;
+        }
+        now_ms := process.clock_ms();
+        if now_ms >= lane.connect_until_ms {
+            return false;
+        }
+        idx := @cast(usize, lane.addr_idx);
+        c.lanes[at].addr_idx = lane.addr_idx + 1;
+        left := @cast(usize, lane.addr_count) - idx;
+        rem := lane.connect_until_ms - now_ms;
+        budget := rem / left;
+        if budget == 0 {
+            budget = 1;
+        }
+        attempt_until := now_ms + budget;
+        if attempt_until > lane.connect_until_ms {
+            attempt_until = lane.connect_until_ms;
+        }
+        ip_buf := [u8; _] { 0; 16 };
+        ip_len := format_ipv4(lane.addrs[idx * 4..idx * 4 + 4], &!ip_buf[..]);
+        conn := net.connect(l, ip_buf[..ip_len], @cast(usize, lane.server.port)) or (_e) {
+            continue;
+        };
+        net.set_deadline(l, conn, attempt_until);
+        c.lanes[at].conn = conn;
+        c.lanes[at].gone = false;
+        c.lanes[at].phase = LanePhase.Connecting;
+        return true;
+    }
+    return false;
+}
+
+// Starts the TLS 1.3 handshake on a newly opened TCP connection.
+pub fun start_tls(c: &!Client, l: &!net.Loop, at: usize) {
+    slot := @cast(usize, c.lanes[at].call);
+    sbase := at * record.STEADY_CAP;
+    hbase := at * c.tls_hs_stride;
+    h_slice := state.host(c, c.lanes[at].server);
+    host_copy := [u8; _] { 0; 253 };
+    bytes.copy[u8](&!host_copy[..h_slice.len], h_slice);
+    bufs := tls_core.Bufs {
+        recv = &!c.tls_steady[sbase..sbase + record.RECV_CAP],
+        out = &!c.tls_steady[sbase + record.RECV_CAP..sbase + record.STEADY_CAP],
+        hs = &!c.tls_hs[hbase..hbase + c.tls_hs_stride],
+    };
+    tls_core.init(&!c.tls_cores[at], &!bufs, host_copy[..h_slice.len], b"http/1.1") or (err) {
+        give_up(c, l, slot, transport.map_tls_err(err));
+        return;
+    };
+    c.lanes[at].tls_active = true;
+    c.lanes[at].phase = LanePhase.Handshaking;
+    net.set_deadline(l, c.lanes[at].conn, c.lanes[at].connect_until_ms);
+    transport.drive_send(c, l, at);
+}
+
+// Starts to send the HTTP request on an open plain or TLS connection.
+pub fun begin(c: &!Client, l: &!net.Loop, at: usize) {
+    lane := &!c.lanes[at];
+    lane.phase = LanePhase.Head;
+    lane.sent = 0;
+    lane.answered = false;
+    transport.drive_send(c, l, at);
+}
+
+pub fun drive_send(c: &!Client, l: &!net.Loop, at: usize) {
+    transport.drive_send(c, l, at);
+}
+
+pub fun map_tls_err(e: tls_core.TlsErr) -> ClientErr {
+    return transport.map_tls_err(e);
+}
+
+pub fun drop_lane(c: &!Client, l: &!net.Loop, at: usize) {
+    transport.drop_lane(c, l, at);
+}
+
+// --- Endings ---
+// Ends a call. Its request is wiped now: with the reply in, or the call failed, nothing sends it
+// again, and it may hold a password.
+fun finish(c: &!Client, l: &!net.Loop, slot: usize, err: ?ClientErr) {
+    clear_request(c, slot, c.calls[slot].size, c.calls[slot].size);
+    c.calls[slot].size = 0;
+    net.stop_timer(l, c.calls[slot].timer);
+    c.calls[slot].order = state.take_order(c);
+    c.calls[slot].phase = Phase.Finished;
+    c.calls[slot].err = err;
+}
+
+pub fun succeed(c: &!Client, l: &!net.Loop, at: usize) {
+    slot := @cast(usize, c.lanes[at].call);
+    if !transport.can_reuse_lane(c, l, at) {
+        c.lanes[at].keep = false;
+    }
+    c.lanes[at].phase = LanePhase.Holding;
+    finish(c, l, slot, none);
+}
+
+fun fail(c: &!Client, l: &!net.Loop, slot: usize, err: ClientErr) {
+    finish(c, l, slot, err);
+    c.calls[slot].timer = net.start_timer(l, process.clock_ms()) or (_e) c.calls[slot].timer;
+}
+
+pub fun give_up(c: &!Client, l: &!net.Loop, slot: usize, err: ClientErr) {
+    phase := c.calls[slot].phase;
+    if phase is Waiting | Running {
+        fail(c, l, slot, err);
+    }
+    if phase == Phase.Running {
+        transport.drop_lane(c, l, @cast(usize, c.calls[slot].lane));
+    }
+}
+
+pub fun lose(c: &!Client, l: &!net.Loop, at: usize) {
+    lane := &c.lanes[at];
+    slot := @cast(usize, lane.call);
+    call := &!c.calls[slot];
+    if !lane.reused || lane.answered || call.retried || call.streaming || call.method is Post | Patch {
+        give_up(c, l, slot, ClientErr.Closed);
+        return;
+    }
+    call.retried = true;
+    call.phase = Phase.Waiting;
+    transport.drop_lane(c, l, at);
+}
+
+pub fun release(c: &!Client, l: &!net.Loop, slot: usize) {
+    call := c.calls[slot];
+    net.stop_timer(l, call.timer);
+    clear_request(c, slot, call.size, call.size);
+    c.calls[slot].phase = Phase.Free;
+    c.calls[slot].gen = call.gen + 1;
+    if call.phase != Phase.Waiting && call.err is None {
+        leave_lane(c, l, @cast(usize, call.lane));
+    }
+    run_waiting(c, l);
+}
+
+fun leave_lane(c: &!Client, l: &!net.Loop, at: usize) {
+    lane := &c.lanes[at];
+    if lane.phase != LanePhase.Holding || !transport.can_reuse_lane(c, l, at) {
+        transport.drop_lane(c, l, at);
+        return;
+    }
+    transport.give_back(c, at);
+    now_ms := process.clock_ms();
+    c.lanes[at].phase = LanePhase.Idle;
+    c.lanes[at].idle_since_ms = now_ms;
+    net.set_deadline(l, c.lanes[at].conn, now_ms + c.cfg.idle_ms);
+}

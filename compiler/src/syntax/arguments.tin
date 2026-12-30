@@ -1,0 +1,429 @@
+import tables "tables"
+import bytes "std/bytes"
+import chunked "std/chunked"
+import asttype "syntax/asttype"
+import vec "std/vec"
+import parsecursor "syntax/cursor"
+import scratch "syntax/scratch"
+import parsestorage "syntax/storage"
+import parsetype "syntax/types"
+import _grammar "syntax/grammar"
+
+// A trailing literal can replace the parentheses. Like a trailing closure,
+// it becomes the last positional argument before the optional scope.
+pub fun parse_arg_list[G: BodyGrammar](p: &!Parser, sc: &!ParseScratch) -> BlockRange ! Fail {
+    if parsecursor.peek_kind(p) == TokenKind.LexemeLiteral {
+        return parsecursor.append_lexeme_arg(
+            p,
+            BlockRange {
+                start = p.arg_ids.len,
+                len = 0,
+            }
+        );
+    }
+    args := expr_list[G](p, sc, TokenKind.LParen, TokenKind.RParen)?;
+    dest: ?usize = none;
+    if scope := parsecursor.parse_call_scope(p) {
+        dest = parsecursor.push_expr(p, Expr.ArenaArg(scope));
+    }
+    if parsecursor.peek_kind(p) == TokenKind.LexemeLiteral {
+        args = parsecursor.append_lexeme_arg(p, args);
+    } else if starts_trailing_closure(p) {
+        args = append_closure[G](p, sc, args)?;
+    }
+    if id := dest {
+        parsecursor.push_item[usize](p, p.arg_ids, id);
+        return BlockRange {
+            start = args.start,
+            len = args.len + 1,
+        };
+    }
+    return args;
+}
+
+// A closure body can add argument lists, so copy the original arguments first.
+fun append_closure[G: BodyGrammar](p: &!Parser, sc: &!ParseScratch, args: BlockRange) -> BlockRange ! Fail {
+    closure := parse_closure[G](p, sc)?;
+    start := p.arg_ids.len;
+    for i in 0..args.len {
+        parsecursor.push_item[usize](p, p.arg_ids, p.arg_ids[args.start + i]);
+    }
+    parsecursor.push_item[usize](p, p.arg_ids, closure);
+    return BlockRange {
+        start,
+        len = p.arg_ids.len - start,
+    };
+}
+
+// After a call's `)`: `|params|` or `||` directly followed by `{` or `->`.
+// `f(x) | y` and `f() || g()` never have `{` there, so they stay operators.
+fun starts_trailing_closure(p: &Parser) -> bool {
+    i := p.pos;
+    first := p.tokens[i].kind;
+    if first == TokenKind.OrOr {
+        return opens_closure_body(p, i + 1);
+    }
+    if first != TokenKind.Pipe {
+        return false;
+    }
+    j := i + 1;
+    depth: usize = 0;
+    for j < p.tokens.len {
+        kind := p.tokens[j].kind;
+        if kind is LBrace | LBracket {
+            depth = depth + 1;
+        }
+        if depth > 0 {
+            if kind is RBrace | RBracket {
+                depth = depth - 1;
+            }
+            j = j + 1;
+            continue;
+        }
+        if kind == TokenKind.Pipe {
+            return opens_closure_body(p, j + 1);
+        }
+        if kind is RBrace | Semi | Eof {
+            return false;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+fun opens_closure_body(p: &Parser, i: usize) -> bool {
+    if i >= p.tokens.len {
+        return false;
+    }
+    kind := p.tokens[i].kind;
+    return kind is LBrace | Arrow;
+}
+
+// One closure parameter: `name` or `name: T`.
+fun parse_closure_param(p: &!Parser, sc: &!ParseScratch) -> void ! Fail {
+    name := parsecursor.expect(p, TokenKind.Ident)?;
+    if parsecursor.peek_kind(p) != TokenKind.Colon {
+        parsecursor.push_item[ParamDecl](
+            p,
+            p.params,
+            ParamDecl {
+                is_ast = false,
+                name = name.span,
+                ty = asttype.empty_type_ref(),
+                storage_tag = none,
+                inferred = true,
+            }
+        );
+        return;
+    }
+    _c := parsecursor.advance(p);
+    base := parsetype.parse_base_type_ref(p, sc)?;
+    if base is TypeRef.Bare | TypeRef.Path {
+        base = parsestorage.with_backing(p, base)?;
+    }
+    tag := parsestorage.ref_loan_tag(base);
+    ty := parsetype.parse_error_suffix(p, sc, base)?;
+    parsecursor.push_item[ParamDecl](
+        p,
+        p.params,
+        ParamDecl {
+            is_ast = false,
+            name = name.span,
+            ty,
+            storage_tag = tag,
+            inferred = false,
+        }
+    );
+}
+
+// `|a, b: T| expr`, `|a| -> R { ... }` or `|| { ... }`.
+pub fun parse_closure[G: BodyGrammar](p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    open := parsecursor.advance_as(p, FormatRole.ClosureOpen);
+    params_start := p.params.len;
+    list := open.span;
+    if open.kind == TokenKind.Pipe {
+        for parsecursor.peek_kind(p) != TokenKind.Pipe {
+            parse_closure_param(p, sc)?;
+            if parsecursor.peek_kind(p) != TokenKind.Comma {
+                break;
+            }
+            _cm := parsecursor.advance(p);
+        }
+        close := parsecursor.expect_as(p, TokenKind.Pipe, FormatRole.ClosureClose)?;
+        list.end = close.span.end;
+    }
+    params_len := p.params.len - params_start;
+    has_ret := false;
+    ret_ty: usize = 0;
+    if parsecursor.peek_kind(p) == TokenKind.Arrow {
+        _ar := parsecursor.advance(p);
+        ty := parsetype.parse_type_ref(p, sc)?;
+        ret_ty = parsetype.store_type(p, ty);
+        has_ret = true;
+    }
+    prev := p.allow_struct_lit;
+    p.allow_struct_lit = true;
+    is_expr_body := !has_ret && parsecursor.peek_kind(p) != TokenKind.LBrace;
+    exprs_base := chunked.len[Expr](p.exprs);
+    stmts_base := chunked.len[Stmt](p.stmts);
+    body := parse_closure_body[G](p, sc, open.span, has_ret) or (err) {
+        p.allow_struct_lit = prev;
+        return err;
+    };
+    p.allow_struct_lit = prev;
+    return parsecursor.push_expr(
+        p,
+        Expr.Closure(
+            ClosureExpr {
+                is_expr_body,
+                params_start,
+                params_len,
+                has_ret,
+                ret_ty,
+                exprs_base,
+                exprs_end = chunked.len[Expr](p.exprs),
+                stmts_base,
+                stmts_start = body.start,
+                stmts_len = body.len,
+                span = list,
+            }
+        )
+    );
+}
+
+// A block body, or an expression body stored as one `return` statement.
+fun parse_closure_body[G: BodyGrammar](p: &!Parser, s: &!ParseScratch, span: Span, has_ret: bool) -> BlockRange ! Fail {
+    if has_ret || parsecursor.peek_kind(p) == TokenKind.LBrace {
+        return BodyGrammar.block[G](p, s);
+    }
+    expr_id := BodyGrammar.expression[G](p, s)?;
+    start := chunked.len[Stmt](p.stmts);
+    parsecursor.push_stmt(
+        p,
+        Stmt.Return(
+            ReturnStmt {
+                has_value = true,
+                expr = expr_id,
+                span,
+            }
+        )
+    );
+    return BlockRange {
+        start,
+        len = 1,
+    };
+}
+
+fun expr_list[G: BodyGrammar](p: &!Parser, sc: &!ParseScratch, open: TokenKind, close: TokenKind) -> BlockRange ! Fail {
+    role := FormatRole.Plain;
+    if open == TokenKind.LParen {
+        role = FormatRole.SuffixOpen;
+    }
+    _lp := parsecursor.expect_as(p, open, role)?;
+    prev := p.allow_struct_lit;
+    p.allow_struct_lit = true;
+    base := sc.args.len;
+    for parsecursor.peek_kind(p) != close {
+        if parsecursor.ends_open_list(p) {
+            break;
+        }
+        arg_start := p.pos;
+        arg_span := parsecursor.peek(p).span;
+        arg_id := BodyGrammar.expression[G](p, sc) or (err) {
+            if !p.recover {
+                p.allow_struct_lit = prev;
+                vec.truncate[usize](sc.args, base);
+                return err;
+            }
+            parsecursor.record_error(p, p.pending.diag);
+            parsecursor.sync_list(p, close);
+            if p.pos == arg_start && parsecursor.peek_kind(p) != close && !parsecursor.is_unclosed_stopper(
+                parsecursor.peek_kind(p)
+            ) && parsecursor.peek_kind(p) != TokenKind.Comma {
+                parsecursor.skip_token(p);
+            }
+            parsecursor.push_item[usize](p, sc.args, parsecursor.push_expr(p, Expr.Error(arg_span)));
+            if parsecursor.peek_kind(p) == TokenKind.Comma {
+                _comma := parsecursor.advance(p);
+                continue;
+            }
+            break;
+        };
+        parsecursor.push_item[usize](p, sc.args, arg_id);
+        if parsecursor.peek_kind(p) != TokenKind.Comma {
+            break;
+        }
+        _comma := parsecursor.advance(p);
+    }
+    p.allow_struct_lit = prev;
+    _rp := parsecursor.expect_close(p, close) or (err) {
+        vec.truncate[usize](sc.args, base);
+        return err;
+    };
+    return scratch.flush_args(p, sc, base);
+}
+
+pub fun parse_intrinsic[G: BodyGrammar](p: &!Parser, sc: &!ParseScratch, tok: Token) -> usize ! Fail {
+    _t := parsecursor.advance(p);
+    if bytes.same[u8](p.source[tok.span.start..tok.span.end], tables.splice_name()) {
+        return parse_splice[G](p, sc, tok.span);
+    }
+    if bytes.same[u8](p.source[tok.span.start..tok.span.end], tables.variant_name()) {
+        _lp := parsecursor.expect_as(p, TokenKind.LParen, FormatRole.SuffixOpen)?;
+        ty := parsetype.parse_type_ref(p, sc)?;
+        _cm := parsecursor.expect(p, TokenKind.Comma)?;
+        vname := parsecursor.expect(p, TokenKind.Ident)?;
+        rp := parsecursor.expect(p, TokenKind.RParen)?;
+        has_payload := false;
+        payload: usize = 0;
+        end_pos := rp.span.end;
+        if parsecursor.peek_kind(p) == TokenKind.LParen {
+            _lp2 := parsecursor.advance_as(p, FormatRole.SuffixOpen);
+            payload = BodyGrammar.expression[G](p, sc)?;
+            rp2 := parsecursor.expect(p, TokenKind.RParen)?;
+            has_payload = true;
+            end_pos = rp2.span.end;
+        }
+        return parsecursor.push_expr(
+            p,
+            Expr.VariantCtor(
+                VariantCtorExpr {
+                    ty = parsetype.store_type(p, ty),
+                    var_name = vname.span,
+                    has_payload,
+                    payload,
+                    span = Span {
+                        start = tok.span.start,
+                        end = end_pos,
+                    },
+                }
+            )
+        );
+    }
+    targs_start: usize = 0;
+    targs_len: usize = 0;
+    if targs := parsetype.try_type_args(p, sc, TokenKind.LParen)? {
+        targs_start = targs.start;
+        targs_len = targs.len;
+    }
+    args := parse_arg_list[G](p, sc)?;
+    return parsecursor.push_expr(
+        p,
+        Expr.Call(
+            CallExpr {
+                callee = tok.span,
+                targs_start,
+                targs_len,
+                args_start = args.start,
+                args_len = args.len,
+                span = tok.span,
+            }
+        )
+    );
+}
+
+fun parse_splice[G: BodyGrammar](p: &!Parser, sc: &!ParseScratch, name: Span) -> usize ! Fail {
+    _open := parsecursor.expect_as(p, TokenKind.LParen, FormatRole.SuffixOpen)?;
+    base := sc.args.len;
+    first := BodyGrammar.expression[G](p, sc) or (err) {
+        vec.truncate[usize](sc.args, base);
+        return err;
+    };
+    parsecursor.push_item[usize](p, sc.args, first);
+    for parsecursor.peek_kind(p) == TokenKind.Comma {
+        _comma := parsecursor.advance(p);
+        expr := BodyGrammar.expression[G](p, sc) or (err) {
+            vec.truncate[usize](sc.args, base);
+            return err;
+        };
+        parsecursor.push_item[usize](p, sc.args, expr);
+        _arrow := parsecursor.expect(p, TokenKind.Arrow) or (err) {
+            vec.truncate[usize](sc.args, base);
+            return err;
+        };
+        target := parsecursor.expect(p, TokenKind.Ident) or (err) {
+            vec.truncate[usize](sc.args, base);
+            return err;
+        };
+        parsecursor.push_item[usize](p, sc.args, parsecursor.push_expr(p, Expr.Var(target.span)));
+    }
+    _close := parsecursor.expect_close(p, TokenKind.RParen) or (err) {
+        vec.truncate[usize](sc.args, base);
+        return err;
+    };
+    args := scratch.flush_args(p, sc, base);
+    return parsecursor.push_expr(
+        p,
+        Expr.Call(
+            CallExpr {
+                callee = name,
+                targs_start = 0,
+                targs_len = 0,
+                args_start = args.start,
+                args_len = args.len,
+                span = name,
+            }
+        )
+    );
+}
+
+pub fun parallel[G: BodyGrammar](
+    p: &!Parser,
+    scratch_buf: &!ParseScratch,
+    first: usize,
+    start: Span,
+    out: &!VecBuffer[Stmt]
+) -> void ! Fail {
+    sc := scratch_buf;
+    tbase := sc.args.len;
+    parsecursor.push_item[usize](p, sc.args, first);
+    for parsecursor.peek_kind(p) == TokenKind.Comma {
+        _cm := parsecursor.advance_as(p, FormatRole.AssignComma);
+        item := BodyGrammar.unary[G](p, sc) or (err) {
+            vec.truncate[usize](sc.args, tbase);
+            return err;
+        };
+        parsecursor.push_item[usize](p, sc.args, item);
+    }
+    _eq := parsecursor.expect(p, TokenKind.Equal) or (err) {
+        vec.truncate[usize](sc.args, tbase);
+        return err;
+    };
+    targets := scratch.flush_args(p, sc, tbase);
+    vbase := sc.args.len;
+    v0 := BodyGrammar.expression[G](p, sc) or (err) {
+        vec.truncate[usize](sc.args, vbase);
+        return err;
+    };
+    parsecursor.push_item[usize](p, sc.args, v0);
+    for parsecursor.peek_kind(p) == TokenKind.Comma {
+        _cm := parsecursor.advance_as(p, FormatRole.AssignComma);
+        val := BodyGrammar.expression[G](p, sc) or (err) {
+            vec.truncate[usize](sc.args, vbase);
+            return err;
+        };
+        parsecursor.push_item[usize](p, sc.args, val);
+    }
+    _semi := parsecursor.expect_semi(p) or (err) {
+        vec.truncate[usize](sc.args, vbase);
+        return err;
+    };
+    values := scratch.flush_args(p, sc, vbase);
+    parsecursor.push_item[Stmt](
+        p,
+        out,
+        Stmt.MultiAssign(
+            MultiAssignStmt {
+                targets = ExprRange {
+                    start = targets.start,
+                    len = targets.len,
+                },
+                values = ExprRange {
+                    start = values.start,
+                    len = values.len,
+                },
+                span = start,
+            }
+        )
+    );
+}

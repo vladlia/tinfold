@@ -1,0 +1,486 @@
+// What a network thread knows about its clients: their unfinished requests and
+// replies, time limits and tickets (docs/HTTP.md).
+import mem "std/mem"
+import net "std/net/loop"
+import num "std/num"
+import process "std/process"
+import vec "std/vec"
+import chunks "std/http/chunks"
+import input "std/http/input"
+import reply "std/http/reply"
+import ht "std/http/types"
+
+// How long replies may still take once the server is stopping.
+const STOP_MS: usize = 5000;
+
+// How long a new client may take to send something when others wait for its slot.
+const NEW_MS: usize = 250;
+
+// Then a client may take this long for the head of a request, or between two parts of its body.
+const SLOW_MS: usize = 1000;
+
+// What a client is doing.
+pub type Phase enum[u8] {
+    // No client, or one of the program's own connections.
+    Free = 0;
+    Idle = 1;
+    Head = 2;
+    Body = 3;
+    Replying = 4;
+    // The program answers later.
+    Waiting = 5;
+    // Closes once the system has taken the last bytes.
+    Closing = 6;
+    // Its request waits for a place.
+    Queued = 7;
+}
+
+// What a network thread knows about one client.
+pub type Client struct {
+    gen: usize;
+    phase: Phase;
+    // The size of the first request in `input`, once it's known.
+    need: usize;
+    served: usize;
+    since_ms: usize;
+    // When it last sent something.
+    moved_ms: usize;
+    // Whether the first request in `input` may go on. A place alone doesn't mean that: it
+    // can be left from the request before.
+    started: bool;
+    // Its turn among those that wait for a place.
+    turn: usize;
+    // How long this request waited for a place.
+    waited_ms: usize;
+    due_ms: ?usize;
+    // How much of the reply's rest was sent.
+    sent: usize;
+    keep: bool;
+    ended: bool;
+    paused: bool;
+    // A request that is answered later: its size, body and reply's shape.
+    later_size: usize;
+    later_body: usize;
+    http10: bool;
+    head_only: bool;
+    // Who owns the request in progress, if `owning`, or the last one. A place that the client
+    // holds counts for this owner.
+    owner: u64;
+    owning: bool;
+    chunk: chunks.ServerState;
+}
+
+// Names one request that is answered later. An old one never reaches another request.
+pub type Ticket struct {
+    // The network thread's loop, as every thread counts its connections on its own.
+    loop_id: usize;
+    conn: net.Conn;
+    request: usize;
+}
+
+// A request that waits for its answer, with the tag that its handler chose.
+pub type LaterRequest struct {
+    ticket: Ticket;
+    tag: usize;
+}
+
+// What a network thread reports to the program.
+pub type HttpEvent enum {
+    // A handler called `res_later` with this tag.
+    Later: LaterRequest;
+    // The client doesn't wait for this answer anymore.
+    Gone: Ticket;
+    // About one of the program's own connections, timers, channels or processes.
+    Own: net.Event;
+    Stop;
+}
+
+// The state of a network thread: its loop, clients and buffers. Release it with `close`.
+pub type Http struct {
+    loop: net.Loop;
+    limits: ht.Limits;
+    // These two grow with the highest slot in use, so unused slots cost no memory.
+    clients: VecBuffer[Client];
+    // The rest of a reply that its client didn't take at once.
+    rests: VecBuffer[VecBuffer[u8]];
+    input: input.Input;
+    // How many clients wait for a place.
+    queued: usize;
+    // The next client that has to wait gets this turn.
+    next_turn: usize;
+    // Clients that may have another request ready, after a late answer.
+    again: VecBuffer[net.Conn];
+    out: ht.Reply;
+    news: VecBuffer[HttpEvent];
+    news_at: usize;
+    now_ms: usize;
+    // When the server began to stop.
+    stop_ms: usize;
+    open: usize;
+    // A client waits for a slot, so the next one that becomes idle is closed.
+    crowded: bool;
+    stopping: bool;
+}
+
+fun no_client() -> Client {
+    return Client {
+        gen = 0,
+        phase = Phase.Free,
+        need = 0,
+        served = 0,
+        since_ms = 0,
+        moved_ms = 0,
+        started = false,
+        turn = 0,
+        waited_ms = 0,
+        due_ms = none,
+        sent = 0,
+        keep = true,
+        ended = false,
+        paused = false,
+        later_size = 0,
+        later_body = 0,
+        http10 = false,
+        head_only = false,
+        owner = 0,
+        owning = false,
+        chunk = chunks.no_server_state(),
+    };
+}
+
+// Takes over `loop` and reserves what its clients need. If that fails, the loop is closed.
+pub fun open(loop: net.Loop, cfg: ht.Limits) -> Http ! AllocErr {
+    return open_with_mode(loop, cfg, false);
+}
+
+// Built-in `http.serve` answers any `Later` synchronously before requesting the next event.
+// `engine.next` drains `news` before each `net.next`, so one loop event emits at most 2 events
+// (`Later` followed by `Gone`, or `Stop`).
+pub fun open_builtin(loop: net.Loop, cfg: ht.Limits) -> Http ! AllocErr {
+    return open_with_mode(loop, cfg, true);
+}
+
+fun open_with_mode(loop: net.Loop, cfg: ht.Limits, builtin: bool) -> Http ! AllocErr {
+    slots := cfg.connections + cfg.own_connections;
+    again_cap: usize = if builtin {
+        1
+    } else {
+        slots
+    };
+    news_cap: usize = if builtin {
+        2
+    } else {
+        slots * 2 + 2
+    };
+    parts := open_parts(slots, again_cap, news_cap, &cfg) or (err) {
+        net.close(loop);
+        return err;
+    };
+    let Parts{clients, sent, rests, again, out, news} = parts;
+    now_ms := process.clock_ms();
+    return Http {
+        loop,
+        limits = cfg,
+        clients,
+        input = sent,
+        queued = 0,
+        next_turn = 0,
+        rests,
+        again,
+        out,
+        news,
+        news_at = 0,
+        now_ms,
+        stop_ms = 0,
+        open = 0,
+        crowded = false,
+        stopping = false,
+    };
+}
+
+type Parts struct {
+    clients: VecBuffer[Client];
+    sent: input.Input;
+    rests: VecBuffer[VecBuffer[u8]];
+    again: VecBuffer[net.Conn];
+    out: ht.Reply;
+    news: VecBuffer[HttpEvent];
+}
+
+fun open_parts(slots: usize, again_cap: usize, news_cap: usize, cfg: &ht.Limits) -> Parts ! AllocErr {
+    // Allocate built-in `news` (112 B) before mmap refills so it reuses the worker's 4 KiB chunk slack.
+    // Allocate mmap-backed tables before `input.open` and `again` so small buffers share one chunk.
+    small_news := news_cap <= 16;
+    news := if small_news {
+        vec.with_cap[HttpEvent](news_cap)?
+    } else {
+        vec.new[HttpEvent]()
+    };
+    clients := vec.with_cap[Client](slots)?;
+    rests := vec.with_cap[VecBuffer[u8]](slots)?;
+    if !small_news {
+        news = vec.with_cap[HttpEvent](news_cap)?;
+    }
+    sent := input.open(cfg, slots)?;
+    again := vec.with_cap[net.Conn](again_cap)<heap>?;
+    out := reply.open(cfg)?;
+    return Parts {
+        clients,
+        sent,
+        rests,
+        again,
+        out,
+        news,
+    };
+}
+
+// Frees the state and closes the loop.
+pub fun close(h: Http) {
+    let Http{loop, limits: _, clients: _c, input: _i, queued: _, next_turn: _, rests: _r, again: _a,
+        out: _o, news: _n, news_at: _, now_ms: _, stop_ms: _, open: _, crowded: _, stopping: _} = h;
+    net.close(loop);
+}
+
+// Queues an event for the program.
+pub fun report(h: &!Http, ev: HttpEvent) {
+    push_within_cap(&!h.news, ev);
+}
+
+// Whether `conn` is a client that is still connected.
+pub fun is_current(h: &Http, conn: net.Conn) -> bool {
+    if conn.slot >= vec.len[Client](&h.clients) {
+        return false;
+    }
+    c := h.clients[conn.slot];
+    return c.phase != Phase.Free && c.gen == conn.gen;
+}
+
+// The ticket for the current request of a client.
+pub fun ticket_of(h: &Http, conn: net.Conn) -> Ticket {
+    return Ticket {
+        loop_id = net.id(&h.loop),
+        conn,
+        request = h.clients[conn.slot].served,
+    };
+}
+
+// Whether the request of `t` still waits for its answer.
+pub fun is_waiting(h: &Http, t: Ticket) -> bool {
+    if t.loop_id != net.id(&h.loop) || !is_current(h, t.conn) {
+        return false;
+    }
+    c := h.clients[t.conn.slot];
+    return c.phase == Phase.Waiting && c.served == t.request;
+}
+
+// Stops reading while there is no room for another piece, or no use for one. A client
+// that sends so much while it waits for an answer is closed: once reading stops, nobody
+// would notice that it left. One that waits for a place just has to wait.
+pub fun sync_reading(h: &!Http, conn: net.Conn) {
+    c := h.clients[conn.slot];
+    full := !input.has_room(&h.input, conn.slot);
+    if full && c.phase == Phase.Waiting {
+        abort(h, conn);
+        return;
+    }
+    want := full || c.phase == Phase.Replying;
+    if want && !c.paused {
+        net.pause(&!h.loop, conn);
+    } else if !want && c.paused {
+        net.resume(&!h.loop, conn);
+    }
+    h.clients[conn.slot].paused = want;
+}
+
+// --- Phases and time limits ---
+// Changes the phase of a client and sets the time limit that goes with it.
+pub fun enter(h: &!Http, conn: net.Conn, phase: Phase) {
+    slot := conn.slot;
+    before := h.clients[slot].phase;
+    h.clients[slot].phase = phase;
+    count_queued(h, before, phase);
+    if phase == Phase.Closing {
+        // Nobody needs its request anymore, though the loop reports the connection closed later.
+        h.clients[slot].chunk.active = false;
+        input.clear(&!h.input, slot);
+        release_owner(h, slot);
+    }
+    // The last bytes of a reply belong to the same transfer.
+    if before != phase && !(before == Phase.Replying && phase == Phase.Closing) {
+        h.clients[slot].since_ms = h.now_ms;
+    }
+    h.clients[slot].due_ms = deadline(h, slot);
+    if at := h.clients[slot].due_ms {
+        net.set_deadline(&!h.loop, conn, at);
+    } else {
+        net.clear_deadline(&!h.loop, conn);
+    }
+}
+
+fun count_queued(h: &!Http, before: Phase, now: Phase) {
+    if before == Phase.Queued && now != Phase.Queued {
+        h.queued = h.queued - 1;
+    } else if before != Phase.Queued && now == Phase.Queued {
+        h.queued = h.queued + 1;
+    }
+}
+
+// Whether a time limit is really over. The loop may report an old one after an event
+// that already renewed it.
+pub fun is_overdue(h: &!Http, conn: net.Conn) -> bool {
+    phase := h.clients[conn.slot].phase;
+    if phase is Idle | Head | Body {
+        // Another client may have made room meanwhile.
+        enter(h, conn, phase);
+    }
+    due := h.clients[conn.slot].due_ms or {
+        return false;
+    };
+    return due <= h.now_ms;
+}
+
+// How long a client may take, which is less if it holds up another one.
+fun patience(others_wait: bool, usual: usize, short: usize) -> usize {
+    if others_wait {
+        return ht.least(usual, short);
+    }
+    return usual;
+}
+
+// Whether a client has just connected and may still send its first request.
+pub fun is_new(h: &Http, slot: usize) -> bool {
+    c := h.clients[slot];
+    return c.served == 0 && h.now_ms - c.since_ms < NEW_MS;
+}
+
+// When the time of a client in its phase is over, or `none` while it waits for the program.
+pub fun deadline(h: &Http, slot: usize) -> ?usize {
+    c := h.clients[slot];
+    if c.phase == Phase.Waiting {
+        return none;
+    }
+    if c.phase == Phase.Queued {
+        return c.since_ms + h.limits.wait_ms;
+    }
+    if c.phase == Phase.Idle && c.served > 0 {
+        return c.since_ms + h.limits.idle_ms;
+    }
+    if c.phase == Phase.Idle {
+        return c.since_ms + patience(h.crowded, h.limits.head_ms, NEW_MS);
+    }
+    if c.phase == Phase.Head {
+        return c.since_ms + patience(h.crowded, h.limits.head_ms, SLOW_MS);
+    }
+    if h.stopping {
+        // An answer that comes later than the stop has its own time.
+        return num.max[usize](h.stop_ms, c.since_ms) + STOP_MS;
+    }
+    stalls_at := h.now_ms + h.limits.stall_ms;
+    if c.phase == Phase.Body {
+        // It holds a slot and a place. The time before it got the place doesn't count.
+        others_wait := h.crowded || h.queued > 0;
+        moved_ms := num.max[usize](c.moved_ms, c.since_ms);
+        stalls_at = moved_ms + patience(others_wait, h.limits.stall_ms, SLOW_MS);
+    }
+    return ht.least(stalls_at, c.since_ms + h.limits.transfer_ms);
+}
+
+// Prepares the slot of a new client.
+pub fun opened(h: &!Http, conn: net.Conn) {
+    for vec.len[Client](&h.clients) <= conn.slot {
+        push_within_cap(&!h.clients, no_client());
+    }
+    input.ensure(&!h.input, conn.slot);
+    c := no_client();
+    c.gen = conn.gen;
+    clients := &!h.clients;
+    clients[conn.slot] = c;
+    h.open = h.open + 1;
+    enter(h, conn, Phase.Idle);
+}
+
+// Grows `rests` lazily up to `slot` so clients without deferred bodies leave pages cold.
+pub fun ensure_rest(h: &!Http, slot: usize) {
+    for vec.len[VecBuffer[u8]](&h.rests) <= slot {
+        push_within_cap(&!h.rests, vec.new[u8]()<heap>);
+    }
+}
+
+// Closes a client once everything that is queued was sent.
+pub fun finish(h: &!Http, conn: net.Conn) {
+    if net.unsent(&h.loop, conn) == 0 {
+        // `net.finish` closes immediately when unsent == 0; avoid a redundant deadline heap cycle.
+        slot := conn.slot;
+        before := h.clients[slot].phase;
+        h.clients[slot].phase = Phase.Closing;
+        h.clients[slot].due_ms = none;
+        count_queued(h, before, Phase.Closing);
+        input.clear(&!h.input, slot);
+        release_owner(h, slot);
+        net.finish(&!h.loop, conn);
+        return;
+    }
+    enter(h, conn, Phase.Closing);
+    net.finish(&!h.loop, conn);
+}
+
+// Closes a client at once. If it waits for an answer, the program gets `Gone`.
+pub fun abort(h: &!Http, conn: net.Conn) {
+    if h.clients[conn.slot].phase == Phase.Waiting {
+        report(h, HttpEvent.Gone(ticket_of(h, conn)));
+    }
+    h.crowded = false;
+    enter(h, conn, Phase.Closing);
+    net.abort(&!h.loop, conn);
+}
+
+// Frees the part of a reply that a client still had to take.
+pub fun drop_rest(h: &!Http, slot: usize) {
+    if slot >= vec.len[VecBuffer[u8]](&h.rests) {
+        return;
+    }
+    rests := &!h.rests;
+    _old := mem.replace[VecBuffer[u8]](&!rests[slot], vec.new[u8]()<heap>);
+}
+
+// Ends the count of the client's request for its owner, once it is answered or gone.
+// The owner stays, since the client may still hold a place while the rest of its reply goes out.
+pub fun release_owner(h: &!Http, slot: usize) {
+    h.clients[slot].owning = false;
+}
+
+// The loop has closed this connection.
+pub fun closed(h: &!Http, conn: net.Conn) {
+    slot := conn.slot;
+    release_owner(h, slot);
+    if h.clients[slot].phase == Phase.Waiting {
+        report(h, HttpEvent.Gone(ticket_of(h, conn)));
+    }
+    input.clear(&!h.input, slot);
+    drop_rest(h, slot);
+    count_queued(h, h.clients[slot].phase, Phase.Free);
+    h.clients[slot].phase = Phase.Free;
+    h.open = h.open - 1;
+    h.crowded = false;
+}
+
+// Closes clients without a request. The others get their replies first.
+pub fun stop(h: &!Http) {
+    h.stopping = true;
+    h.stop_ms = h.now_ms;
+    for i in 0..vec.len[Client](&h.clients) {
+        c := h.clients[i];
+        conn := net.Conn {
+            slot = i,
+            gen = c.gen,
+        };
+        if c.phase is Idle | Head | Body | Queued {
+            finish(h, conn);
+        } else if c.phase == Phase.Replying {
+            h.clients[i].keep = false;
+            enter(h, conn, Phase.Replying);
+        } else if c.phase == Phase.Closing {
+            enter(h, conn, Phase.Closing);
+        }
+    }
+}

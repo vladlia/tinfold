@@ -1,0 +1,201 @@
+// Checks a server's certificates, as in RFC 5280: each is signed by the next, up to a trusted
+// authority, all are valid at `now`, the first names the host and is for servers, and those
+// in between may sign certificates. Revocation isn't checked.
+import bytes "std/bytes"
+import der "std/crypto/der"
+import host "std/crypto/host"
+import roots "std/crypto/roots"
+import x509 "std/crypto/x509"
+
+// What is wrong with a chain.
+pub type CertErr error {
+    // No trusted authority signed it.
+    UnknownAuthority;
+    // The first certificate is for another host.
+    WrongName;
+    // `now` is outside a certificate's dates.
+    Expired;
+    // A certificate can't be read, or isn't allowed where it is.
+    BadCertificate;
+    // A signature doesn't match its issuer's key.
+    BadSignature;
+}
+
+// Owned prepared leaf public key returned by `check` for TLS `CertificateVerify`.
+pub type LeafKey = x509.PreparedKey;
+
+// What stays the same while searching for a path.
+type Search struct {
+    chain: &Slice[&Slice[u8]];
+    now: usize;
+    trusted: &roots.Roots;
+    checks: usize;
+}
+
+// The most certificates, bytes, and signature checks that a chain may use.
+const MOST_CERTIFICATES: usize = 6;
+
+const MOST_BYTES: usize = 65536;
+
+const MOST_CHECKS: usize = 16;
+
+// Checks `chain`, the server's certificate first, for `host` at `now` seconds since 1970.
+// The others may come in any order. Returns the leaf's prepared public key on success.
+pub fun check(chain: &Slice[&Slice[u8]], name: &Slice[u8], now: usize, trusted: &roots.Roots) -> LeafKey ! CertErr {
+    size: usize = 0;
+    for raw in chain {
+        size += raw.len;
+    }
+    if chain.len == 0 || chain.len > MOST_CERTIFICATES || size > MOST_BYTES {
+        return CertErr.BadCertificate;
+    }
+    leaf := x509.read(chain[0]) or {
+        return CertErr.BadCertificate;
+    };
+    if leaf.is_authority || !leaf.for_servers || !leaf.may_sign || leaf.has_name_constraints {
+        return CertErr.BadCertificate;
+    }
+    if now < leaf.not_before || now > leaf.not_after {
+        return CertErr.Expired;
+    }
+    if !names_host(&leaf, name) {
+        return CertErr.WrongName;
+    }
+    leaf_key := x509.prepare_key(&leaf.key) or {
+        return CertErr.BadCertificate;
+    };
+    search := Search {
+        chain,
+        now,
+        trusted,
+        checks = 0,
+    };
+    problem := walk(&!search, &leaf, 0, 1) or {
+        return leaf_key;
+    };
+    return problem;
+}
+
+// Searches for a path from `c` to a trusted authority through the certificates of `chain` not
+// yet in `used`, a bit for each, and returns none when one works, or the most specific error
+// met on every path. `below` counts the authorities under `c`'s issuer, apart from those that
+// signed their own new key. Each certificate is used once, and at most `MOST_CHECKS`
+// signatures are verified, so the search ends quickly.
+fun walk(search: &!Search, c: &x509.Certificate, below: usize, used: usize) -> ?CertErr {
+    chain := search.chain;
+    problem := anchor_problem(search, c) or {
+        return none;
+    };
+    for i in 1..chain.len {
+        if search.checks >= MOST_CHECKS {
+            return problem;
+        }
+        if used & 1 << @cast(usize, i) != 0 {
+            continue;
+        }
+        candidate := x509.read(chain[i]) or {
+            continue;
+        };
+        if !bytes.same[u8](candidate.subject, c.issuer) {
+            continue;
+        }
+        if !may_issue(&candidate, below) {
+            problem = worse(problem, CertErr.BadCertificate);
+        } else if search.now < candidate.not_before || search.now > candidate.not_after {
+            problem = worse(problem, CertErr.Expired);
+        } else {
+            search.checks += 1;
+            if !x509.is_signed_by(c, &candidate.key) {
+                problem = worse(problem, CertErr.BadSignature);
+            } else {
+                next := below;
+                if !bytes.same[u8](candidate.subject, candidate.issuer) {
+                    next += 1;
+                }
+                err := walk(search, &candidate, next, used | 1 << @cast(usize, i)) or {
+                    return none;
+                };
+                problem = worse(problem, err);
+            }
+        }
+    }
+    return problem;
+}
+
+// None if a trusted authority signed `c`. Otherwise `BadSignature` if one has its issuer's
+// name, or `UnknownAuthority`.
+fun anchor_problem(search: &!Search, c: &x509.Certificate) -> ?CertErr {
+    trusted := search.trusted;
+    problem := CertErr.UnknownAuthority;
+    at: usize = 0;
+    for at < roots.count(trusted) {
+        if search.checks >= MOST_CHECKS {
+            return problem;
+        }
+        i := roots.find_hash(trusted, c.issuer, at) or {
+            break;
+        };
+        at = i + 1;
+        if bytes.same[u8](roots.subject(trusted, i), c.issuer) {
+            search.checks += 1;
+            if x509.is_signed_by_prepared(c, roots.key(trusted, i)) {
+                return none;
+            }
+            problem = CertErr.BadSignature;
+        }
+    }
+    return problem;
+}
+
+// The more specific of two errors: a forged signature, then an expired authority, then one
+// in the wrong place, then none at all.
+fun worse(a: CertErr, b: CertErr) -> CertErr {
+    if rank(b) > rank(a) {
+        return b;
+    }
+    return a;
+}
+
+fun rank(e: CertErr) -> usize {
+    match e {
+        BadSignature -> {
+            return 3;
+        }
+        Expired -> {
+            return 2;
+        }
+        BadCertificate -> {
+            return 1;
+        }
+        _ -> {
+            return 0;
+        }
+    }
+}
+
+// Whether a DNS name of `c` matches `whole`, after `host.normalize_dns`: lowercase, without
+// a dot at the end. A `*` stands for the whole first label, with two labels after it. An IP
+// address never matches: certificates name them apart, and they aren't supported.
+pub fun names_host(c: &x509.Certificate, whole: &Slice[u8]) -> bool {
+    room := [u8; _] { 0; 253 };
+    len := host.normalize_dns(whole, &!room[..]) or {
+        return false;
+    };
+    r := der.read(c.names);
+    for !der.is_done(&r) {
+        tag := r.rest[0];
+        name := der.next(&!r, tag) or {
+            return false;
+        };
+        if tag == 0x82 && host.match_dns_san(room[..len], name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether `c` may sign certificates with `below` authorities under it. Name constraints are
+// refused rather than checked.
+fun may_issue(c: &x509.Certificate, below: usize) -> bool {
+    return c.is_authority && c.may_sign_certificates && c.for_servers && c.path_len >= below && !c.has_name_constraints;
+}

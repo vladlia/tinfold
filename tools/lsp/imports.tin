@@ -1,0 +1,535 @@
+// Import path discovery for `import alias "|"` autocompletion.
+// Caches toolchain `lib/std/` and workspace `.tin` directory scans with top `//` doc comments,
+// while merging live open VFS buffers.
+import _drop "std/drop"
+import bytes "std/bytes"
+import dir "std/dir"
+import fs "std/fs"
+import json "std/json"
+import time "std/time"
+import vec "std/vec"
+import importrules "driver/import_rules"
+import paths "driver/paths"
+import _module_model "driver/module_model"
+import pos "pos"
+import vfs "vfs"
+
+const LOCAL_CACHE_TTL_MS: usize = 2000;
+
+type CachedImport struct {
+    label_start: usize;
+    label_len: usize;
+    path_start: usize;
+    path_len: usize;
+    doc_start: usize;
+    doc_len: usize;
+    is_library: bool;
+}
+
+pub type ImportCache struct {
+    std_loaded: bool;
+    std_data: VecBuffer[u8];
+    std_entries: VecBuffer[CachedImport];
+    local_loaded: bool;
+    local_loaded_ms: usize;
+    local_root: VecBuffer[u8];
+    local_data: VecBuffer[u8];
+    local_entries: VecBuffer[CachedImport];
+}
+
+impl Drop for ImportCache {
+    fun drop(self: Self) {
+        let ImportCache{
+            std_loaded: _,
+            std_data,
+            std_entries,
+            local_loaded: _,
+            local_loaded_ms: _,
+            local_root,
+            local_data,
+            local_entries,
+        } = self;
+        Drop.drop(local_entries);
+        Drop.drop(local_data);
+        Drop.drop(local_root);
+        Drop.drop(std_entries);
+        Drop.drop(std_data);
+    }
+}
+
+pub fun new_cache() -> ImportCache {
+    return ImportCache {
+        std_loaded = false,
+        std_data = vec.new[u8](),
+        std_entries = vec.new[CachedImport](),
+        local_loaded = false,
+        local_loaded_ms = 0,
+        local_root = vec.new[u8](),
+        local_data = vec.new[u8](),
+        local_entries = vec.new[CachedImport](),
+    };
+}
+
+pub fun invalidate_local(cache: &!ImportCache) {
+    cache.local_loaded = false;
+}
+
+pub fun invalidate_std(cache: &!ImportCache) {
+    cache.std_loaded = false;
+}
+
+fun clear_u8(buf: &!VecBuffer[u8]) {
+    vec.clear[u8](buf);
+}
+
+fun clear_entries(buf: &!VecBuffer[CachedImport]) {
+    for vec.len[CachedImport](buf) > 0 {
+        _e := vec.pop[CachedImport](buf);
+    }
+}
+
+// Extracts the first leading `//` comment line from `source` into `out`.
+pub fun extract_top_doc(source: &Slice[u8], out: &!VecBuffer[u8]) {
+    pos: usize = 0;
+    for pos < source.len {
+        end := pos;
+        for end < source.len && source[end] != b'\n' {
+            end = end + 1;
+        }
+        line := source[pos..end];
+        if line.len > 0 && line[line.len - 1] == b'\r' {
+            line = line[0..line.len - 1];
+        }
+        s: usize = 0;
+        for s < line.len && line[s] is b' ' | b'\t' {
+            s = s + 1;
+        }
+        trimmed := line[s..line.len];
+        if trimmed.len == 0 {
+            if end < source.len {
+                pos = end + 1;
+                continue;
+            }
+            return;
+        }
+        if bytes.starts_with[u8](trimmed, b"//") {
+            rest := trimmed[2..trimmed.len];
+            if rest.len > 0 && rest[0] == b' ' {
+                rest = rest[1..rest.len];
+            }
+            if bytes.starts_with[u8](rest, b"lint-allow:") {
+                if end < source.len {
+                    pos = end + 1;
+                    continue;
+                }
+                return;
+            }
+            vec.extend[u8](out, rest) or (_err) {
+                return;
+            };
+            return;
+        }
+        return;
+    }
+}
+
+fun read_disk_top_doc(full_path: &Slice[u8], out: &!VecBuffer[u8]) {
+    with arena fbuf(4096) {
+        data := fs.read_file(full_path)<fbuf> or (_err) {
+            return;
+        };
+        extract_top_doc(&data, out);
+    }
+}
+
+fun strip_tin_ext(rel: &Slice[u8]) -> &Slice[u8] {
+    if rel.len >= 4 && bytes.same[u8](rel[rel.len - 4..rel.len], b".tin") {
+        return rel[0..rel.len - 4];
+    }
+    return rel;
+}
+
+fun push_cached_entry(
+    data: &!VecBuffer[u8],
+    entries: &!VecBuffer[CachedImport],
+    label: &Slice[u8],
+    full_path: &Slice[u8],
+    doc: &Slice[u8],
+    is_library: bool,
+) {
+    ls := vec.len[u8](data);
+    vec.extend[u8](data, label) or (_err) {
+        return;
+    };
+    ps := vec.len[u8](data);
+    vec.extend[u8](data, full_path) or (_err) {
+        return;
+    };
+    ds := vec.len[u8](data);
+    vec.extend[u8](data, doc) or (_err) {
+        return;
+    };
+    vec.push[CachedImport](
+        entries,
+        CachedImport {
+            label_start = ls,
+            label_len = label.len,
+            path_start = ps,
+            path_len = full_path.len,
+            doc_start = ds,
+            doc_len = doc.len,
+            is_library,
+        }
+    ) or (_err) {
+        return;
+    };
+}
+
+// Adds the modules under `root`, whose import paths start with `prefix`.
+fun add_modules(
+    data: &!VecBuffer[u8],
+    entries: &!VecBuffer[CachedImport],
+    root: &Slice[u8],
+    prefix: &Slice[u8],
+    is_library: bool,
+) {
+    with arena scratch(8192) {
+        files := dir.list_files_with_ext(root, b".tin")<scratch> or (_err) {
+            return;
+        };
+        module := vec.new[u8]()<scratch>;
+        full_path := vec.new[u8]()<scratch>;
+        doc := vec.new[u8]()<scratch>;
+        for i in 0..dir.path_len(&files) {
+            rel := dir.path_get(&files, i);
+            vfs.set_bytes(&!module, prefix);
+            vec.extend[u8](&!module, strip_tin_ext(rel)) or (_err) {
+                return;
+            };
+            clear_u8(&!full_path);
+            paths.join(root, rel, b"", &!full_path) or (_err) {
+                return;
+            };
+            clear_u8(&!doc);
+            read_disk_top_doc(&full_path, &!doc);
+            push_cached_entry(data, entries, &module, &full_path, &doc, is_library);
+        }
+    }
+}
+
+fun ensure_std_cache(cache: &!ImportCache, store: &vfs.Vfs) {
+    if cache.std_loaded || vec.len[u8](&store.toolchain_lib) == 0 {
+        return;
+    }
+    cache.std_loaded = true;
+    with arena scratch(4096) {
+        root := vec.new[u8]()<scratch>;
+        paths.join(&store.toolchain_lib, b"std", b"", &!root) or (_err) {
+            return;
+        };
+        add_modules(&!cache.std_data, &!cache.std_entries, &root, b"std/", true);
+    }
+}
+
+// Adds the modules of the libraries that the project of `path` can import.
+fun add_libraries(cache: &!ImportCache, store: &vfs.Vfs, path: &Slice[u8]) {
+    with arena scratch(8192) {
+        project := vfs.find_project(store, path);
+        libs: &Slice[ExternalLib] = &project.libs;
+        text: &Slice[u8] = &project.text;
+        prefix := vec.new[u8]()<scratch>;
+        for i in 0..libs.len {
+            lib := libs[i];
+            vfs.set_bytes(&!prefix, text[lib.name.start..lib.name.end]);
+            vec.push[u8](&!prefix, b'/') or (_err) {
+                return;
+            };
+            add_modules(&!cache.local_data, &!cache.local_entries, text[lib.root.start..lib.root.end], &prefix, true);
+        }
+    }
+}
+
+fun ensure_local_cache(cache: &!ImportCache, store: &vfs.Vfs, path: &Slice[u8], source_root: &Slice[u8]) {
+    now_ms := time.now().ms;
+    if cache.local_loaded && bytes.same[u8](&cache.local_root, source_root) && now_ms >= cache.local_loaded_ms && now_ms - cache.local_loaded_ms < LOCAL_CACHE_TTL_MS {
+        return;
+    }
+    cache.local_loaded = true;
+    cache.local_loaded_ms = now_ms;
+    vfs.set_bytes(&!cache.local_root, source_root);
+    clear_u8(&!cache.local_data);
+    clear_entries(&!cache.local_entries);
+    add_modules(&!cache.local_data, &!cache.local_entries, source_root, b"", false);
+    add_libraries(cache, store, path);
+}
+
+fun add_called(
+    data: &Slice[u8],
+    entries: &Slice[CachedImport],
+    site: ImportSite,
+    own_path: &Slice[u8],
+    names: &!VecBuffer[u8],
+    ends: &!VecBuffer[usize]
+) -> void ! AllocErr {
+    for i in 0..entries.len {
+        e := entries[i];
+        module := data[e.label_start..e.label_start + e.label_len];
+        last := module[paths.parent_end(module)..module.len];
+        if last.len > 0 && last[0] == b'/' {
+            last = last[1..last.len];
+        }
+        is_own := bytes.same[u8](data[e.path_start..e.path_start + e.path_len], own_path);
+        if !is_own && bytes.same[u8](last, site.prefix) && importrules.allows(site.rules, site.module, module) {
+            vec.extend[u8](names, module)?;
+            vec.push[usize](ends, names.len)?;
+        }
+    }
+}
+
+// The modules that `doc` can import whose file is called `name`: their paths one after the other
+// in `names`, and where each ends.
+pub fun modules_called(
+    cache: &!ImportCache,
+    store: &vfs.Vfs,
+    doc: &vfs.OpenDoc,
+    name: &Slice[u8],
+    names: &!VecBuffer[u8],
+    ends: &!VecBuffer[usize]
+) -> void ! AllocErr {
+    path: &Slice[u8] = &doc.canonical_path;
+    site := ImportSite {
+        rules = vfs.import_rules(store),
+        module = strip_tin_ext(path[paths.relative_start(&doc.source_root)..path.len]),
+        prefix = name,
+    };
+    ensure_std_cache(cache, store);
+    ensure_local_cache(cache, store, path, &doc.source_root);
+    add_called(&cache.local_data, &cache.local_entries, site, path, names, ends)?;
+    add_called(&cache.std_data, &cache.std_entries, site, path, names, ends)?;
+}
+
+// The import that is being completed: what its module can import, and what the
+// name has to start with.
+type ImportSite struct {
+    rules: ImportRules;
+    module: &Slice[u8];
+    prefix: &Slice[u8];
+}
+
+fun is_offered(site: ImportSite, name: &Slice[u8]) -> bool {
+    return bytes.starts_with[u8](name, site.prefix) && importrules.allows(site.rules, site.module, name);
+}
+
+type ImportEditRange struct {
+    start_line: usize;
+    start_char: usize;
+    end_line: usize;
+    end_char: usize;
+}
+
+fun write_text_edit(w: &!JsonWriter, label: &Slice[u8], edit_range: ImportEditRange,) -> void ! JsonErr {
+    json.field_key(w, b"textEdit")?;
+    json.begin_obj(w)?;
+    json.field_key(w, b"range")?;
+    json.begin_obj(w)?;
+    json.field_key(w, b"start")?;
+    json.begin_obj(w)?;
+    json.field_i64(w, b"line", @cast(i64, edit_range.start_line))?;
+    json.field_i64(w, b"character", @cast(i64, edit_range.start_char))?;
+    json.end_obj(w)?;
+    json.field_key(w, b"end")?;
+    json.begin_obj(w)?;
+    json.field_i64(w, b"line", @cast(i64, edit_range.end_line))?;
+    json.field_i64(w, b"character", @cast(i64, edit_range.end_char))?;
+    json.end_obj(w)?;
+    json.end_obj(w)?;
+    json.field_str(w, b"newText", label)?;
+    json.end_obj(w)?;
+}
+
+fun write_import_item(
+    w: &!JsonWriter,
+    label: &Slice[u8],
+    detail: &Slice[u8],
+    sort_prefix: &Slice[u8],
+    edit_range: ImportEditRange,
+    sort_buf: &!VecBuffer[u8],
+) -> void ! JsonErr {
+    json.begin_obj(w)?;
+    json.field_str(w, b"label", label)?;
+    // CompletionItemKind.Module = 9
+    json.field_i64(w, b"kind", 9)?;
+    if detail.len > 0 {
+        json.field_str(w, b"detail", detail)?;
+    }
+    write_text_edit(w, label, edit_range)?;
+    clear_u8(sort_buf);
+    vec.extend[u8](sort_buf, sort_prefix) or (_err) {
+        return JsonErr.AllocFailed;
+    };
+    vec.extend[u8](sort_buf, label) or (_err) {
+        return JsonErr.AllocFailed;
+    };
+    json.field_str(w, b"sortText", &sort_buf)?;
+    json.end_obj(w)?;
+}
+
+fun emit_std_imports(
+    cache: &!ImportCache,
+    store: &vfs.Vfs,
+    site: ImportSite,
+    edit_range: ImportEditRange,
+    sort_buf: &!VecBuffer[u8],
+    w: &!JsonWriter,
+) -> void ! JsonErr {
+    ensure_std_cache(cache, store);
+    data: &Slice[u8] = &cache.std_data;
+    entries: &Slice[CachedImport] = &cache.std_entries;
+    for i in 0..entries.len {
+        e := entries[i];
+        label := data[e.label_start..e.label_start + e.label_len];
+        if !is_offered(site, label) {
+            continue;
+        }
+        doc := data[e.doc_start..e.doc_start + e.doc_len];
+        write_import_item(w, label, doc, b"1_", edit_range, sort_buf)?;
+    }
+}
+
+fun seen_contains(seen_data: &Slice[u8], starts: &Slice[usize], lens: &Slice[usize], name: &Slice[u8]) -> bool {
+    for i in 0..starts.len {
+        s := starts[i];
+        n := lens[i];
+        if bytes.same[u8](seen_data[s..s + n], name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun record_seen(seen_data: &!VecBuffer[u8], starts: &!VecBuffer[usize], lens: &!VecBuffer[usize], name: &Slice[u8],) {
+    start := vec.len[u8](seen_data);
+    vec.extend[u8](seen_data, name) or (_err) {
+        return;
+    };
+    vec.push[usize](starts, start) or (_err) {
+        return;
+    };
+    vec.push[usize](lens, name.len) or (_err) {
+        return;
+    };
+}
+
+fun emit_local_imports(
+    cache: &!ImportCache,
+    store: &vfs.Vfs,
+    source_root: &Slice[u8],
+    current_path: &Slice[u8],
+    site: ImportSite,
+    edit_range: ImportEditRange,
+    sort_buf: &!VecBuffer[u8],
+    w: &!JsonWriter,
+) -> void ! JsonErr {
+    if source_root.len == 0 {
+        return;
+    }
+    ensure_local_cache(cache, store, current_path, source_root);
+    with arena scratch(4096) {
+        seen_data := vec.new[u8]()<scratch>;
+        seen_starts := vec.new[usize]()<scratch>;
+        seen_lens := vec.new[usize]()<scratch>;
+        doc_buf := vec.new[u8]()<scratch>;
+        data: &Slice[u8] = &cache.local_data;
+        entries: &Slice[CachedImport] = &cache.local_entries;
+        for i in 0..entries.len {
+            e := entries[i];
+            stem := data[e.label_start..e.label_start + e.label_len];
+            if !is_offered(site, stem) {
+                continue;
+            }
+            full_path := data[e.path_start..e.path_start + e.path_len];
+            if bytes.same[u8](full_path, current_path) {
+                continue;
+            }
+            record_seen(&!seen_data, &!seen_starts, &!seen_lens, stem);
+            order: &Slice[u8] = b"0_";
+            if e.is_library {
+                order = b"1_";
+            }
+            if open_idx := vfs.find_by_path(store, full_path) {
+                clear_u8(&!doc_buf);
+                od := vfs.doc_ref(store, open_idx);
+                extract_top_doc(&od.text, &!doc_buf);
+                write_import_item(w, stem, &doc_buf, order, edit_range, sort_buf)?;
+            } else {
+                doc := data[e.doc_start..e.doc_start + e.doc_len];
+                write_import_item(w, stem, doc, order, edit_range, sort_buf)?;
+            }
+        }
+        rel_start := paths.relative_start(source_root);
+        n := vec.len[vfs.OpenDoc](&store.docs);
+        for i in 0..n {
+            d := vfs.doc_ref(store, i);
+            if !d.open {
+                continue;
+            }
+            p: &Slice[u8] = &d.canonical_path;
+            if bytes.same[u8](p, current_path) {
+                continue;
+            }
+            if !paths.under(p, source_root) {
+                continue;
+            }
+            rel := p[rel_start..p.len];
+            if rel.len < 4 || !bytes.same[u8](rel[rel.len - 4..rel.len], b".tin") {
+                continue;
+            }
+            stem := strip_tin_ext(rel);
+            if !is_offered(site, stem) {
+                continue;
+            }
+            if seen_contains(&seen_data, &seen_starts, &seen_lens, stem) {
+                continue;
+            }
+            clear_u8(&!doc_buf);
+            extract_top_doc(&d.text, &!doc_buf);
+            record_seen(&!seen_data, &!seen_starts, &!seen_lens, stem);
+            write_import_item(w, stem, &doc_buf, b"0_", edit_range, sort_buf)?;
+        }
+    }
+}
+
+// Writes completion items for `import alias "<prefix>|"` into `w` (inside an open JSON array).
+pub fun write_import_completions(
+    cache: &!ImportCache,
+    store: &vfs.Vfs,
+    doc: &vfs.OpenDoc,
+    edit_start: usize,
+    edit_end: usize,
+    prefix: &Slice[u8],
+    w: &!JsonWriter,
+) -> void ! JsonErr {
+    sp := pos.offset_to_pos(&doc.text, &doc.line_starts, edit_start, store.encoding);
+    ep := pos.offset_to_pos(&doc.text, &doc.line_starts, edit_end, store.encoding);
+    edit_range := ImportEditRange {
+        start_line = sp.line,
+        start_char = sp.character,
+        end_line = ep.line,
+        end_char = ep.character,
+    };
+    path: &Slice[u8] = &doc.canonical_path;
+    site := ImportSite {
+        rules = vfs.import_rules(store),
+        module = strip_tin_ext(path[paths.relative_start(&doc.source_root)..path.len]),
+        prefix,
+    };
+    with arena sort_arena(512) {
+        sort_buf := vec.with_cap[u8](128)<sort_arena> or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        if !bytes.starts_with[u8](prefix, b"std/") {
+            emit_local_imports(cache, store, &doc.source_root, &doc.canonical_path, site, edit_range, &!sort_buf, w,)?;
+        }
+        emit_std_imports(cache, store, site, edit_range, &!sort_buf, w)?;
+    }
+}

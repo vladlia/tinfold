@@ -1,0 +1,776 @@
+// Project manifest (`tinfold.json`), global config (`$TINFOLD_HOME/config.json`),
+// and `--lib`/`TINFOLD_LIBS` resolution.
+import bytes "std/bytes"
+import env "std/env"
+import fmt "std/fmt"
+import fs "std/fs"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import rootpaths "driver/paths"
+import mlock "driver/manifest_lock"
+import mjson "driver/mini_json"
+import _module_model "driver/module_model"
+
+pub type LibOverride struct {
+    name: Span;
+    path: Span;
+}
+
+pub type ResolvedManifest struct {
+    has_manifest: bool;
+    manifest_dir: Span;
+    source_root: Span;
+    pkg_name: Span;
+    libs: VecBuffer[ExternalLib];
+    lib_deps: VecBuffer[usize];
+    text: VecBuffer[u8];
+}
+
+impl Drop for ResolvedManifest {
+    fun drop(self: Self) {
+        let ResolvedManifest{has_manifest, manifest_dir, source_root, pkg_name, libs, lib_deps, text} = self;
+        _hm := has_manifest;
+        _md := manifest_dir;
+        _sr := source_root;
+        _pn := pkg_name;
+        Drop.drop(text);
+        Drop.drop(lib_deps);
+        Drop.drop(libs);
+    }
+}
+
+pub fun empty_resolved() -> ResolvedManifest {
+    return ResolvedManifest {
+        has_manifest = false,
+        manifest_dir = diag.none_span(),
+        source_root = diag.none_span(),
+        pkg_name = diag.none_span(),
+        libs = vec.new[ExternalLib](),
+        lib_deps = vec.new[usize](),
+        text = vec.new[u8](),
+    };
+}
+
+// Valid logical library name: `[a-z][a-z0-9_-]*`, never `"std"`.
+pub fun is_valid_lib_name(name: &Slice[u8]) -> bool {
+    if name.len == 0 || bytes.same[u8](name, b"std") {
+        return false;
+    }
+    if name[0] < b'a' || name[0] > b'z' {
+        return false;
+    }
+    for i in 1..name.len {
+        c := name[i];
+        ok := (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-';
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fun is_safe_subpath(sub: &Slice[u8]) -> bool {
+    if sub.len == 0 || sub[0] == b'/' {
+        return false;
+    }
+    start: usize = 0;
+    for start < sub.len {
+        end := start;
+        for end < sub.len && sub[end] != b'/' {
+            end = end + 1;
+        }
+        part := sub[start..end];
+        if part.len == 0 || bytes.same[u8](part, b".") || bytes.same[u8](part, b"..") {
+            return false;
+        }
+        start = end + 1;
+    }
+    return true;
+}
+
+fun fail_with(code: DiagCode, msg: &Slice[u8], arena: &!VecBuffer[u8], pending: &!Pending) -> Fail {
+    d := diag.bare(code);
+    start := arena.len;
+    vec.extend[u8](arena, msg) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    d.t = diag.range(start, arena.len);
+    return diag.fail(pending, d);
+}
+
+fun push_text(buf: &!VecBuffer[u8], s: &Slice[u8]) -> Span ! AllocErr {
+    start := buf.len;
+    vec.extend[u8](buf, s)?;
+    return diag.range(start, buf.len);
+}
+
+pub fun add_lib_override(given: &Slice[u8], out: &!VecBuffer[LibOverride], text: &!VecBuffer[u8]) -> bool {
+    split: usize = 0;
+    for split < given.len && given[split] != b'=' {
+        split = split + 1;
+    }
+    if split == 0 || split + 1 >= given.len {
+        return false;
+    }
+    nspan := push_text(text, given[0..split]) or (_err) {
+        return false;
+    };
+    pspan := push_text(text, given[split + 1..given.len]) or (_err) {
+        return false;
+    };
+    vec.push[LibOverride](
+        out,
+        LibOverride {
+            name = nspan,
+            path = pspan,
+        }
+    ) or (_err) {
+        return false;
+    };
+    return true;
+}
+
+pub fun add_env_libs(out: &!VecBuffer[LibOverride], text: &!VecBuffer[u8], arena: &!VecBuffer[u8], pending: &!Pending) -> void ! Fail {
+    raw_opt := env.get(b"TINFOLD_LIBS") or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    raw := raw_opt or {
+        return;
+    };
+    if raw.len == 0 {
+        return;
+    }
+    item := vec.new[u8]();
+    i: usize = 0;
+    for i <= raw.len {
+        if i < raw.len && raw[i] == b'\\' && i + 1 < raw.len && raw[i + 1] == b',' {
+            vec.push[u8](&!item, b',') or (_err) {
+                return diag.fail(pending, diag.bare(DiagCode.Internal));
+            };
+            i = i + 2;
+            continue;
+        }
+        if i == raw.len || raw[i] == b',' {
+            if !add_lib_override(&item, out, text) {
+                return fail_with(DiagCode.InvalidLibOverride, &item, arena, pending);
+            }
+            vec.clear[u8](&!item);
+            i = i + 1;
+            continue;
+        }
+        vec.push[u8](&!item, raw[i]) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        i = i + 1;
+    }
+}
+
+pub fun find_manifest_upward(entry_dir: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    cur := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    vec.extend[u8](&!cur, entry_dir) or (_err) {
+        return false;
+    };
+    probe := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    for true {
+        vec.clear[u8](&!probe);
+        rootpaths.join(&cur, b"tinfold.json", b"", &!probe) or (_err) {
+            return false;
+        };
+        if fs.exists(&probe) {
+            vec.clear[u8](out);
+            vec.extend[u8](out, &probe) or (_err) {
+                return false;
+            };
+            return true;
+        }
+        cur_slice := &cur;
+        parent := rootpaths.parent_end(cur_slice);
+        if parent == 0 || parent == cur.len {
+            return false;
+        }
+        for cur.len > parent {
+            _popped := vec.pop[u8](&!cur);
+        }
+    }
+    return false;
+}
+
+pub fun find_lib_index(libs: &Slice[ExternalLib], text: &Slice[u8], name: &Slice[u8]) -> ?usize where result < libs.len {
+    for i in 0..libs.len {
+        n := libs[i].name;
+        if bytes.same[u8](text[n.start..n.end], name) {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun resolve_dir_relative(base_dir: &Slice[u8], rel_or_abs: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    candidate := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    if rel_or_abs.len > 0 && rel_or_abs[0] == b'/' {
+        vec.extend[u8](&!candidate, rel_or_abs) or (_err) {
+            return false;
+        };
+    } else {
+        rootpaths.join(base_dir, rel_or_abs, b"", &!candidate) or (_err) {
+            return false;
+        };
+    }
+    return fs.canonical_path(&candidate, out) && rootpaths.is_dir(&out);
+}
+
+fun resolve_lib_source_root(
+    lib_dir: &Slice[u8],
+    confine_within: &Slice[u8],
+    out: &!VecBuffer[u8],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    manifest_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    rootpaths.join(lib_dir, b"tinfold.json", b"", &!manifest_path) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if !fs.exists(&manifest_path) {
+        vec.clear[u8](out);
+        vec.extend[u8](out, lib_dir) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        return;
+    }
+    data := fs.read_file(&manifest_path) or (_err) {
+        return fail_with(DiagCode.InvalidManifest, &manifest_path, arena, pending);
+    };
+    entries := vec.new[JsonEntry]();
+    text := vec.new[u8]();
+    if !mjson.parse_object(&data, &!entries, &!text) {
+        return fail_with(DiagCode.InvalidManifest, &manifest_path, arena, pending);
+    }
+    if sr := mjson.find_str(&entries, &text, b"source_root") {
+        if !resolve_dir_relative(lib_dir, sr, out) {
+            return fail_with(DiagCode.InvalidManifest, &manifest_path, arena, pending);
+        }
+        if confine_within.len > 0 && !bytes.same[u8](&out, confine_within) && !rootpaths.under(&out, confine_within) {
+            return fail_with(DiagCode.RemotePathEscape, sr, arena, pending);
+        }
+        return;
+    }
+    vec.clear[u8](out);
+    vec.extend[u8](out, lib_dir) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+pub fun push_external_lib(
+    name: &Slice[u8],
+    src_root: &Slice[u8],
+    pkg_dir: &Slice[u8],
+    spec: &Slice[u8],
+    rev: &Slice[u8],
+    layer: u8,
+    is_local: bool,
+    res: &!ResolvedManifest,
+    pending: &!Pending
+) -> void ! Fail {
+    nspan := push_text(&!res.text, name) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    rspan := push_text(&!res.text, src_root) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    pspan := push_text(&!res.text, pkg_dir) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    sspan := push_text(&!res.text, spec) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    rev_span := diag.none_span();
+    if rev.len > 0 {
+        rev_span = push_text(&!res.text, rev) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    vec.push[ExternalLib](
+        &!res.libs,
+        ExternalLib {
+            name = nspan,
+            root = rspan,
+            pkg_dir = pspan,
+            spec = sspan,
+            rev = rev_span,
+            dep_start = 0,
+            dep_count = 0,
+            layer,
+            is_local,
+        }
+    ) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+fun check_existing_spec(
+    idx: usize,
+    name: &Slice[u8],
+    new_spec: &Slice[u8],
+    layer: u8,
+    res: &ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    libs_view: &Slice[ExternalLib] = &res.libs;
+    text_view: &Slice[u8] = &res.text;
+    existing := libs_view[idx];
+    // Layer 1 (CLI/env) and Layer 2 (tinfold.local.json / config.json overrides) beat lower layers.
+    if existing.layer <= 2 || layer <= 2 {
+        return;
+    }
+    old_spec := text_view[existing.spec.start..existing.spec.end];
+    if !bytes.same[u8](old_spec, new_spec) {
+        return fail_with(DiagCode.DepConflict, name, arena, pending);
+    }
+}
+
+fun register_local_lib(
+    name: &Slice[u8],
+    raw_dir: &Slice[u8],
+    base_dir: &Slice[u8],
+    layer: u8,
+    res: &!ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if bytes.same[u8](name, b"std") {
+        return fail_with(DiagCode.ReservedLibName, name, arena, pending);
+    }
+    if !is_valid_lib_name(name) {
+        return fail_with(DiagCode.InvalidLibOverride, name, arena, pending);
+    }
+    canon := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if !resolve_dir_relative(base_dir, raw_dir, &!canon) {
+        return fail_with(DiagCode.InvalidLibOverride, raw_dir, arena, pending);
+    }
+    spec_buf := vec.new[u8]();
+    fmt.push_slice[u8](&!spec_buf, b"local:");
+    fmt.push_slice[u8](&!spec_buf, &canon);
+    if existing := find_lib_index(&res.libs, &res.text, name) {
+        return check_existing_spec(existing, name, &spec_buf, layer, res, arena, pending);
+    }
+    src_root := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    resolve_lib_source_root(&canon, b"", &!src_root, arena, pending)?;
+    return push_external_lib(name, &src_root, &canon, &spec_buf, b"", layer, true, res, pending);
+}
+
+fun register_github_lib(
+    name: &Slice[u8],
+    github: &Slice[u8],
+    req_ref: &Slice[u8],
+    subdir: &Slice[u8],
+    lock_path: &Slice[u8],
+    home_dir: &Slice[u8],
+    verify_deps: bool,
+    layer: u8,
+    res: &!ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if bytes.same[u8](name, b"std") {
+        return fail_with(DiagCode.ReservedLibName, name, arena, pending);
+    }
+    if !is_valid_lib_name(name) {
+        return fail_with(DiagCode.InvalidManifest, name, arena, pending);
+    }
+    if subdir.len > 0 && !is_safe_subpath(subdir) {
+        return fail_with(DiagCode.RemotePathEscape, subdir, arena, pending);
+    }
+    spec_buf := vec.new[u8]();
+    fmt.push_slice[u8](&!spec_buf, b"github:");
+    fmt.push_slice[u8](&!spec_buf, github);
+    fmt.push_byte(&!spec_buf, b'@');
+    fmt.push_slice[u8](&!spec_buf, req_ref);
+    fmt.push_slice[u8](&!spec_buf, b"//");
+    fmt.push_slice[u8](&!spec_buf, subdir);
+    if existing := find_lib_index(&res.libs, &res.text, name) {
+        return check_existing_spec(existing, name, &spec_buf, layer, res, arena, pending);
+    }
+    snap := mlock.resolve_locked_github(
+        name,
+        github,
+        req_ref,
+        subdir,
+        lock_path,
+        home_dir,
+        verify_deps,
+        arena,
+        pending
+    )?;
+    src_root := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    resolve_lib_source_root(&snap.lib_dir, &snap.lib_dir, &!src_root, arena, pending)?;
+    return push_external_lib(name, &src_root, &snap.lib_dir, &spec_buf, &snap.rev, layer, false, res, pending);
+}
+
+fun parse_one_dep(
+    dep_name: &Slice[u8],
+    dep_raw: &Slice[u8],
+    lock_path: &Slice[u8],
+    base_dir: &Slice[u8],
+    home_dir: &Slice[u8],
+    local_ov: &LocalOverrides,
+    verify_deps: bool,
+    layer: u8,
+    res: &!ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if ov_path := mlock.find_local_override(local_ov, dep_name) {
+        return register_local_lib(dep_name, ov_path, base_dir, 2, res, arena, pending);
+    }
+    fields := vec.new[JsonEntry]();
+    ftext := vec.new[u8]();
+    if !mjson.parse_object(dep_raw, &!fields, &!ftext) {
+        return fail_with(DiagCode.InvalidManifest, dep_name, arena, pending);
+    }
+    if p := mjson.find_str(&fields, &ftext, b"path") {
+        return register_local_lib(dep_name, p, base_dir, layer, res, arena, pending);
+    }
+    gh := mjson.find_str(&fields, &ftext, b"github") or {
+        return fail_with(DiagCode.InvalidManifest, dep_name, arena, pending);
+    };
+    rf := mjson.find_str(&fields, &ftext, b"ref") or {
+        return fail_with(DiagCode.InvalidManifest, dep_name, arena, pending);
+    };
+    sub := mjson.find_str(&fields, &ftext, b"subdir") or b"";
+    return register_github_lib(dep_name, gh, rf, sub, lock_path, home_dir, verify_deps, layer, res, arena, pending);
+}
+
+fun parse_root_meta(
+    entries: &Slice[JsonEntry],
+    text: &Slice[u8],
+    json_path: &Slice[u8],
+    base_dir: &Slice[u8],
+    res: &!ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if nm := mjson.find_str(entries, text, b"name") {
+        if !is_valid_lib_name(nm) {
+            return fail_with(DiagCode.ReservedLibName, nm, arena, pending);
+        }
+        res.pkg_name = push_text(&!res.text, nm) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    if sr := mjson.find_str(entries, text, b"source_root") {
+        sr_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        if !resolve_dir_relative(base_dir, sr, &!sr_dir) {
+            return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+        }
+        res.source_root = push_text(&!res.text, &sr_dir) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+}
+
+fun load_deps_from_json(
+    json_path: &Slice[u8],
+    lock_path: &Slice[u8],
+    base_dir: &Slice[u8],
+    home_dir: &Slice[u8],
+    local_ov: &LocalOverrides,
+    verify_deps: bool,
+    layer: u8,
+    is_root: bool,
+    res: &!ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    data := fs.read_file(json_path) or (_err) {
+        return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+    };
+    re := vec.new[JsonEntry]();
+    rt := vec.new[u8]();
+    if !mjson.parse_object(&data, &!re, &!rt) {
+        return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+    }
+    if is_root {
+        parse_root_meta(&re, &rt, json_path, base_dir, res, arena, pending)?;
+    }
+    deps_raw := mjson.find_obj(&re, &rt, &data, b"deps") or {
+        return;
+    };
+    de := vec.new[JsonEntry]();
+    dt := vec.new[u8]();
+    if !mjson.parse_object(deps_raw, &!de, &!dt) {
+        return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+    }
+    de_view: &Slice[JsonEntry] = &de;
+    dt_view: &Slice[u8] = &dt;
+    for i in 0..de_view.len {
+        e := de_view[i];
+        dep_name := dt_view[e.key.start..e.key.end];
+        if !e.is_object {
+            return fail_with(DiagCode.InvalidManifest, dep_name, arena, pending);
+        }
+        parse_one_dep(
+            dep_name,
+            deps_raw[e.val.start..e.val.end],
+            lock_path,
+            base_dir,
+            home_dir,
+            local_ov,
+            verify_deps,
+            layer,
+            res,
+            arena,
+            pending
+        )?;
+    }
+}
+
+pub fun record_declared_deps(sub_manifest: &Slice[u8], res: &!ResolvedManifest, arena: &!VecBuffer[u8], pending: &!Pending) -> void ! Fail {
+    data := fs.read_file(sub_manifest) or (_err) {
+        return fail_with(DiagCode.InvalidManifest, sub_manifest, arena, pending);
+    };
+    re := vec.new[JsonEntry]();
+    rt := vec.new[u8]();
+    if !mjson.parse_object(&data, &!re, &!rt) {
+        return fail_with(DiagCode.InvalidManifest, sub_manifest, arena, pending);
+    }
+    deps_raw := mjson.find_obj(&re, &rt, &data, b"deps") or {
+        return;
+    };
+    de := vec.new[JsonEntry]();
+    dt := vec.new[u8]();
+    if !mjson.parse_object(deps_raw, &!de, &!dt) {
+        return;
+    }
+    de_view: &Slice[JsonEntry] = &de;
+    dt_view: &Slice[u8] = &dt;
+    for i in 0..de_view.len {
+        e := de_view[i];
+        dep_name := dt_view[e.key.start..e.key.end];
+        if idx := find_lib_index(&res.libs, &res.text, dep_name) {
+            vec.push[usize](&!res.lib_deps, idx) or (_err) {
+                return diag.fail(pending, diag.bare(DiagCode.Internal));
+            };
+        }
+    }
+}
+
+fun load_transitive_deps(
+    lock_path: &Slice[u8],
+    home_dir: &Slice[u8],
+    local_ov: &LocalOverrides,
+    verify_deps: bool,
+    res: &!ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    cursor: usize = 0;
+    for true {
+        libs_check: &Slice[ExternalLib] = &res.libs;
+        if cursor >= libs_check.len {
+            break;
+        }
+        lib_pkg := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        libs_view: &Slice[ExternalLib] = &res.libs;
+        text_view: &Slice[u8] = &res.text;
+        pspan := libs_view[cursor].pkg_dir;
+        vec.extend[u8](&!lib_pkg, text_view[pspan.start..pspan.end]) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        sub_manifest := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        rootpaths.join(&lib_pkg, b"tinfold.json", b"", &!sub_manifest) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        deps_before: &Slice[usize] = &res.lib_deps;
+        dep_start := deps_before.len;
+        if fs.exists(&sub_manifest) {
+            load_deps_from_json(
+                &sub_manifest,
+                lock_path,
+                &lib_pkg,
+                home_dir,
+                local_ov,
+                verify_deps,
+                3,
+                false,
+                res,
+                arena,
+                pending
+            )?;
+            record_declared_deps(&sub_manifest, res, arena, pending)?;
+        }
+        deps_after: &Slice[usize] = &res.lib_deps;
+        dep_end := deps_after.len;
+        libs_ref := &!res.libs;
+        lib_entry := libs_ref[cursor];
+        lib_entry.dep_start = dep_start;
+        lib_entry.dep_count = dep_end - dep_start;
+        libs_ref[cursor] = lib_entry;
+        cursor = cursor + 1;
+    }
+    mlock.check_dep_cycles(&res.libs, &res.lib_deps, &res.text, arena, pending)?;
+}
+
+fun apply_overrides(
+    cwd: &Slice[u8],
+    cli_libs: &Slice[LibOverride],
+    cli_text: &Slice[u8],
+    res: &!ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    for i in 0..cli_libs.len {
+        ov := cli_libs[i];
+        register_local_lib(
+            cli_text[ov.name.start..ov.name.end],
+            cli_text[ov.path.start..ov.path.end],
+            cwd,
+            1,
+            res,
+            arena,
+            pending
+        )?;
+    }
+    env_overrides := vec.new[LibOverride]();
+    env_text := vec.new[u8]();
+    add_env_libs(&!env_overrides, &!env_text, arena, pending)?;
+    ov_slice: &Slice[LibOverride] = &env_overrides;
+    env_text_view: &Slice[u8] = &env_text;
+    for i in 0..ov_slice.len {
+        ov := ov_slice[i];
+        register_local_lib(
+            env_text_view[ov.name.start..ov.name.end],
+            env_text_view[ov.path.start..ov.path.end],
+            cwd,
+            1,
+            res,
+            arena,
+            pending
+        )?;
+    }
+}
+
+fun load_global_config(
+    home_dir: &Slice[u8],
+    local_ov: &LocalOverrides,
+    verify_deps: bool,
+    res: &!ResolvedManifest,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if home_dir.len == 0 {
+        return;
+    }
+    cfg_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    rootpaths.join(home_dir, b"config.json", b"", &!cfg_path) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if !fs.exists(&cfg_path) {
+        return;
+    }
+    cfg_lock := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    rootpaths.join(home_dir, b"config.lock", b"", &!cfg_lock) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    load_deps_from_json(
+        &cfg_path,
+        &cfg_lock,
+        home_dir,
+        home_dir,
+        local_ov,
+        verify_deps,
+        4,
+        false,
+        res,
+        arena,
+        pending
+    )?;
+    load_transitive_deps(&cfg_lock, home_dir, local_ov, verify_deps, res, arena, pending)?;
+}
+
+pub fun load(
+    entry_dir: &Slice[u8],
+    home_dir: &Slice[u8],
+    explicit_manifest: &Slice[u8],
+    no_manifest: bool,
+    no_overrides: bool,
+    verify_deps: bool,
+    cli_libs: &Slice[LibOverride],
+    cli_text: &Slice[u8],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> ResolvedManifest ! Fail {
+    res := empty_resolved();
+    cwd := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if !fs.canonical_path(b".", &!cwd) {
+        vec.extend[u8](&!cwd, entry_dir) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    apply_overrides(&cwd, cli_libs, cli_text, &!res, arena, pending)?;
+    manifest_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    found := false;
+    if explicit_manifest.len > 0 {
+        vec.extend[u8](&!manifest_path, explicit_manifest) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        found = true;
+    } else if !no_manifest {
+        found = find_manifest_upward(entry_dir, &!manifest_path);
+    }
+    if !found {
+        local_ov := mlock.load_local_overrides(b"", home_dir, no_overrides, arena, pending)?;
+        load_global_config(home_dir, &local_ov, verify_deps, &!res, arena, pending)?;
+        return res;
+    }
+    canon_m := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if !fs.canonical_path(&manifest_path, &!canon_m) {
+        return fail_with(DiagCode.InvalidManifest, &manifest_path, arena, pending);
+    }
+    m_slice := &canon_m;
+    mdir := m_slice[0..rootpaths.parent_end(m_slice)];
+    res.has_manifest = true;
+    res.manifest_dir = push_text(&!res.text, mdir) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    local_ov := mlock.load_local_overrides(mdir, home_dir, no_overrides, arena, pending)?;
+    lock_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    rootpaths.join(mdir, b"tinfold.lock", b"", &!lock_path) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    load_deps_from_json(&canon_m, &lock_path, mdir, home_dir, &local_ov, verify_deps, 3, true, &!res, arena, pending)?;
+    load_transitive_deps(&lock_path, home_dir, &local_ov, verify_deps, &!res, arena, pending)?;
+    return res;
+}

@@ -1,0 +1,479 @@
+// Operations that need the machine, and single-instruction evaluation for proof trials.
+import _mir "mir"
+import _native "driver/native"
+import _memory "interp/memory"
+import _problem "interp/problem"
+import _ops "comptime/ops"
+import _tables "tables"
+import floats "interp/floats"
+import heap "interp/heap"
+import arenas_mem "interp/arena"
+import mem "interp/memory"
+import mir "mir"
+import mirbuf "mir/buffers"
+import problem "interp/problem"
+import system "interp/system"
+import vops "comptime/ops"
+
+// Makes the result an `AllocErr`, unless `allocated` follows. The first byte
+// says whether it is an error.
+fun out_of_memory(m: &!Mem, f: usize, i: MirInst) {
+    mem.zero(m, f + i.dst_off, i.dst_width);
+    mem.store(m, f + i.dst_off, 1, 1);
+    h := m.heap;
+    h.refused = h.refused + 1;
+}
+
+fun allocated(m: &!Mem, f: usize, i: MirInst) {
+    mem.store(m, f + i.dst_off, 1, 0);
+    h := m.heap;
+    h.refused = h.refused - 1;
+}
+
+fun arithmetic(m: &!Mem, f: usize, i: MirInst) -> ?Problem {
+    match i.op {
+        Cast -> {
+            r := vops.eval_int_cast(
+                i.callee,
+                i.rhs_off,
+                i.dst_width,
+                mem.load(m, f + i.lhs_off, i.rhs_off),
+                i.imm != 0
+            );
+            if !r.ok {
+                return problem.panics();
+            }
+            mem.store(m, f + i.dst_off, i.dst_width, r.val);
+        }
+        Cmp -> {
+            a := mem.load(m, f + i.lhs_off, i.dst_width);
+            b := mem.load(m, f + i.rhs_off, i.dst_width);
+            v: usize = 0;
+            if vops.eval_int_cmp(i.bin_op, i.dst_width, a, b, i.callee != 0) {
+                v = 1;
+            }
+            mem.store(m, f + i.dst_off, 1, v);
+        }
+        _ -> {
+            a := mem.load(m, f + i.lhs_off, i.dst_width);
+            b := mem.load(m, f + i.rhs_off, i.dst_width);
+            r := vops.eval_int_binary(i.bin_op, i.dst_width, a, b, i.callee != 0);
+            if i.op == MirOp.CheckedBinary {
+                v: usize = 0;
+                if r.ok {
+                    v = 1;
+                    mem.store(m, f + i.dst_off + i.imm, i.dst_width, r.val);
+                }
+                mem.store(m, f + i.dst_off, 1, v);
+                return none;
+            }
+            if !r.ok {
+                return problem.panics();
+            }
+            mem.store(m, f + i.dst_off, i.dst_width, r.val);
+        }
+    }
+    return none;
+}
+
+fun optionals(m: &!Mem, p: &Program, f: usize, i: MirInst) -> bool {
+    dst := f + i.dst_off;
+    match i.op {
+        IsSome -> {
+            l := p.opt_layouts[i.args_len - 1];
+            v: usize = 0;
+            if mem.load(m, f + i.lhs_off + l.tag_offset, l.tag_width) != l.none_value {
+                v = 1;
+            }
+            mem.store(m, dst, 1, v);
+        }
+        StoreNone -> {
+            if i.callee == mir.store_none_tag_only() && i.dst_width > 0 {
+                mem.store(m, dst, 1, i.imm);
+            } else {
+                mem.zero(m, dst, i.dst_width);
+                if i.args_len != 0 {
+                    l := p.opt_layouts[i.args_len - 1];
+                    mem.store(m, dst + l.tag_offset, l.tag_width, l.none_value);
+                }
+            }
+        }
+        WrapSome -> {
+            mem.zero(m, dst, i.imm);
+            if i.imm != 0 {
+                mem.store(m, dst, 1, 1);
+            }
+            mem.copy(m, dst + i.imm, f + i.lhs_off, i.dst_width);
+        }
+        UnwrapSome -> {
+            mem.copy(m, dst, f + i.lhs_off + i.imm, i.dst_width);
+        }
+        _ -> {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun values(m: &!Mem, f: usize, i: MirInst) -> bool {
+    dst := f + i.dst_off;
+    match i.op {
+        StoreConst -> {
+            mem.zero(m, dst, i.dst_width);
+            for k in 0..i.dst_width {
+                if k < 8 {
+                    mem.store(m, dst + k, 1, i.imm >> (k * 8));
+                }
+            }
+        }
+        Copy -> {
+            mem.copy(m, dst, f + i.lhs_off, i.dst_width);
+        }
+        StoreRodata -> {
+            mem.copy(m, dst, mem.make(mem.rodata(), i.lhs_off), i.dst_width);
+        }
+        StoreSlice -> {
+            mem.put_slice(m, dst, mem.make(mem.rodata(), i.lhs_off), i.imm);
+        }
+        StoreStaticSlice -> {
+            mem.put_slice(m, dst, mem.make(mem.statics() + i.lhs_off, i.rhs_off), i.imm);
+        }
+        StoreStaticPtr -> {
+            mem.store(m, dst, 8, mem.make(mem.statics() + i.lhs_off, i.imm));
+        }
+        Not -> {
+            mem.store(m, dst, 1, 1 - mem.load(m, f + i.lhs_off, 1));
+        }
+        LoadPtr -> {
+            mem.copy(m, dst, mem.load(m, f + i.lhs_off, 8) + i.imm, i.dst_width);
+        }
+        StorePtr -> {
+            mem.copy(m, mem.load(m, dst, 8) + i.imm, f + i.lhs_off, i.dst_width);
+        }
+        ProvenEq | ProvenOutlives -> {
+            mem.store(m, dst, 1, 0);
+        }
+        _ -> {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The address of the element that a slice operation names, or none.
+fun element(m: &Mem, f: usize, i: MirInst, size: usize) -> ?usize {
+    at := mem.load(m, f + i.rhs_off, 8);
+    if at >= mem.load(m, f + i.lhs_off + mir.slice_len_offset(), 8) {
+        return none;
+    }
+    return mem.load(m, f + i.lhs_off + mir.slice_addr_offset(), 8) + at * size;
+}
+
+fun slices(m: &!Mem, f: usize, i: MirInst) -> ?Problem {
+    dst := f + i.dst_off;
+    match i.op {
+        SliceIndex -> {
+            e := element(m, f, i, i.dst_width) or {
+                return problem.panics();
+            };
+            mem.copy(m, dst, e, i.dst_width);
+        }
+        SliceStore -> {
+            e := element(m, f, i, i.dst_width) or {
+                return problem.panics();
+            };
+            mem.copy(m, e, f + i.callee, i.dst_width);
+        }
+        SliceElemAddr -> {
+            e := element(m, f, i, i.imm) or {
+                return problem.panics();
+            };
+            mem.store(m, dst, 8, e);
+        }
+        SubSlice -> {
+            from := mem.load(m, f + i.rhs_off, 8);
+            to := mem.load(m, f + i.callee, 8);
+            if from > to || to > mem.load(m, f + i.lhs_off + mir.slice_len_offset(), 8) {
+                return problem.panics();
+            }
+            ptr := mem.load(m, f + i.lhs_off + mir.slice_addr_offset(), 8);
+            mem.put_slice(m, dst, ptr + from * i.dst_width, to - from);
+        }
+        _ -> {
+            ptr := mem.load(m, f + i.lhs_off, 8);
+            size: usize = 8;
+            if i.imm != 0 {
+                size = 16;
+            }
+            len := mem.load(m, f + i.lhs_off + size, 8);
+            mem.put_slice(m, dst, ptr, len);
+        }
+    }
+    return none;
+}
+
+fun buffer_arena(m: &Mem, f: usize, i: MirInst) -> usize {
+    if (i.callee & mir.reserve_like_flag()) != 0 {
+        return mem.load(m, mem.load(m, f + i.args_start, 8) + 24, 8);
+    }
+    if (i.callee & mir.buffer_heap_flag()) != 0 {
+        return 0;
+    }
+    return heap.arena_at(m, f, i.args_start, (i.callee & mir.buffer_arena_ptr_flag()) != 0);
+}
+
+fun reserve(m: &!Mem, f: usize, i: MirInst, arena: usize, filled: bool) {
+    count := mem.load(m, f + i.lhs_off, 8);
+    out_of_memory(m, f, i);
+    if i.rhs_off != 0 && count > m.heap.limit / i.rhs_off {
+        return;
+    }
+    reserve_only := !filled || (i.callee & mirbuf.buffer_raw_flag()) != 0;
+    ptr := arenas_mem.alloc(m, arena, count * i.rhs_off, i.args_len, reserve_only) or {
+        return;
+    };
+    allocated(m, f, i);
+    // A fresh dedicated buffer already has zeroed storage.
+    if filled && !heap.fresh_block(m, ptr) {
+        mem.zero(m, ptr, count * i.rhs_off);
+    }
+    d := f + i.dst_off + i.imm;
+    mem.store(m, d, 8, ptr);
+    if filled {
+        mem.store(m, d + 8, 8, count);
+    }
+    mem.store(m, d + 16, 8, count);
+    mem.store(m, d + 24, 8, arena);
+}
+
+fun grow(m: &!Mem, f: usize, i: MirInst) -> ?Problem {
+    b := mem.load(m, f + i.lhs_off, 8);
+    cap := mem.load(m, f + i.rhs_off, 8);
+    old := mem.load(m, b, 8);
+    len := mem.load(m, b + 8, 8);
+    if cap < len {
+        return problem.panics();
+    }
+    out_of_memory(m, f, i);
+    if i.imm != 0 && cap > m.heap.limit / i.imm {
+        return none;
+    }
+    arena := mem.load(m, b + 24, 8);
+    prior := mem.load(m, b + 16, 8);
+    ptr := arenas_mem.grow(m, arena, old, prior * i.imm, cap * i.imm, i.args_len) or {
+        return none;
+    };
+    allocated(m, f, i);
+    kept := len;
+    if i.callee != 0 {
+        kept = prior;
+    }
+    if old != 0 && ptr != old {
+        mem.work(m, kept * i.imm);
+        mem.copy(m, ptr, old, kept * i.imm);
+        arenas_mem.release(m, arena, old, prior * i.imm, true);
+    }
+    mem.store(m, b, 8, ptr);
+    mem.store(m, b + 16, 8, cap);
+    return none;
+}
+
+fun buffers(m: &!Mem, p: &Program, f: usize, i: MirInst) -> ?Problem {
+    dst := f + i.dst_off;
+    match i.op {
+        BufReserve -> {
+            arena := buffer_arena(m, f, i);
+            reserve(m, f, i, arena, (i.callee & (mir.buffer_alloc_flag() | mirbuf.buffer_raw_flag())) != 0);
+        }
+        HeapReserve -> {
+            reserve(m, f, i, 0, i.callee != 0);
+        }
+        BufEmpty -> {
+            arena := buffer_arena(m, f, i);
+            mem.zero(m, dst, i.dst_width);
+            mem.store(m, dst + 24, 8, arena);
+        }
+        HeapGrow -> {
+            return grow(m, f, i);
+        }
+        HeapPush -> {
+            b := mem.load(m, f + i.lhs_off, 8);
+            len := mem.load(m, b + 8, 8);
+            if len >= mem.load(m, b + 16, 8) {
+                return problem.panics();
+            }
+            mem.copy(m, mem.load(m, b, 8) + len * i.dst_width, f + i.rhs_off, i.dst_width);
+            mem.store(m, b + 8, 8, len + 1);
+        }
+        HeapExtend -> {
+            b := mem.load(m, f + i.lhs_off, 8);
+            len := mem.load(m, b + 8, 8);
+            more := mem.load(m, f + i.rhs_off + mir.slice_len_offset(), 8);
+            if len + more > mem.load(m, b + 16, 8) {
+                return problem.panics();
+            }
+            mem.work(m, more * i.dst_width);
+            src := mem.load(m, f + i.rhs_off + mir.slice_addr_offset(), 8);
+            mem.copy(m, mem.load(m, b, 8) + len * i.dst_width, src, more * i.dst_width);
+            mem.store(m, b + 8, 8, len + more);
+        }
+        HeapPop -> {
+            b := mem.load(m, f + i.lhs_off, 8);
+            len := mem.load(m, b + 8, 8);
+            l := p.opt_layouts[i.args_len - 1];
+            mem.zero(m, dst, i.imm + i.dst_width);
+            if len == 0 {
+                mem.store(m, dst + l.tag_offset, l.tag_width, l.none_value);
+                return none;
+            }
+            if i.imm != 0 {
+                mem.store(m, dst, 1, 1);
+            }
+            mem.copy(m, dst + i.imm, mem.load(m, b, 8) + (len - 1) * i.dst_width, i.dst_width);
+            mem.store(m, b + 8, 8, len - 1);
+        }
+        HeapFree -> {
+            ptr := mem.load(m, f + i.lhs_off, 8);
+            if ptr != 0 {
+                arena := mem.load(m, f + i.lhs_off + 24, 8);
+                reserved := mem.load(m, f + i.lhs_off + 16, 8) * i.imm;
+                arenas_mem.release(m, arena, ptr, reserved, false);
+            }
+        }
+        BufClear -> {
+            // @borrow_end is a lifetime marker. It must not clear a field of its owner.
+            if i.imm == 0 {
+                mem.store(m, mem.load(m, f + i.lhs_off, 8) + 8, 8, 0);
+            }
+        }
+        CheckEmpty -> {
+            if mem.load(m, f + i.lhs_off + 8, 8) != 0 {
+                return problem.panics();
+            }
+        }
+        _ -> {
+            return problem.missing(b"unsupported operation");
+        }
+    }
+    return none;
+}
+
+fun arenas(m: &!Mem, f: usize, i: MirInst, main_arena: usize) -> ?Problem {
+    dst := f + i.dst_off;
+    match i.op {
+        MainArena -> {
+            mem.store(m, dst, 8, main_arena);
+        }
+        ArenaOpen -> {
+            id := heap.open_arena(m) or {
+                return problem.missing(b"out of memory");
+            };
+            mem.store(m, f + i.lhs_off, 8, id);
+        }
+        ArenaClose -> {
+            heap.close_arena(m, mem.load(m, f + i.lhs_off, 8));
+        }
+        ArenaCopy -> {
+            arena := heap.arena_at(m, f, i.lhs_off, (i.callee & 1) != 0);
+            zero_alloc := (i.callee & mir.arena_alloc_zero_flag()) != 0;
+            source := heap.arena_copy_source(m, f + i.rhs_off, zero_alloc);
+            len := source.1;
+            out_of_memory(m, f, i);
+            if i.args_start != 0 && len > m.heap.limit / i.args_start {
+                return none;
+            }
+            bytes := len * i.args_start;
+            ptr := arenas_mem.alloc(m, arena, bytes, i.args_len, false) or {
+                return none;
+            };
+            allocated(m, f, i);
+            heap.fill_arena_copy(m, ptr, source.0, bytes, zero_alloc);
+            mem.put_slice(m, dst + i.imm, ptr, len);
+        }
+        _ -> {
+            arena := heap.arena_at(m, f, i.lhs_off, i.callee != 0);
+            out_of_memory(m, f, i);
+            ptr := arenas_mem.alloc(m, arena, i.args_start, i.args_len, false) or {
+                return none;
+            };
+            allocated(m, f, i);
+            mem.copy(m, ptr, f + i.rhs_off, i.args_start);
+            mem.store(m, dst + i.imm, 8, ptr);
+        }
+    }
+    return none;
+}
+
+// Function values and callable objects. An object starts with the address of
+// its code, whose lowest bits are tags.
+fun callables(m: &!Mem, f: usize, i: MirInst) {
+    if i.op == MirOp.FunAddr {
+        value := mem.code_of(i.callee) + i.imm;
+        if i.imm == mir.fun_static_object() {
+            value = mem.make(mem.functions(), i.callee * 8);
+        }
+        mem.store(m, f + i.dst_off, 8, value);
+        return;
+    }
+    object := mem.load(m, f + i.lhs_off, 8);
+    header := mem.load(m, object, 8);
+    if i.op == MirOp.ClosureFree {
+        if (header & mir.closure_static_tag()) == 0 {
+            heap.release(m, object);
+        }
+        return;
+    }
+    size: usize = 8;
+    if (header & mir.closure_sized_tag()) != 0 {
+        size = mem.load(m, object + 8, 8);
+    }
+    out_of_memory(m, f, i);
+    ptr := heap.alloc(m, size, 0) or {
+        return;
+    };
+    allocated(m, f, i);
+    mem.copy(m, ptr, object, size);
+    mem.store(m, ptr, 8, header & mir.closure_owned_mask());
+    mem.store(m, f + i.dst_off + i.imm, 8, ptr);
+}
+
+// Returns why the program can't simply go on, or none.
+pub fun step(m: &!Mem, p: &Program, t: &Tables, i: MirInst, f: usize, main_arena: usize) -> ?Problem {
+    // Interpreter runs have no native allocation hooks.
+    if i.op is MemSetHook | MemClearHook {
+        return none;
+    }
+    if values(m, f, i) || optionals(m, p, f, i) {
+        return none;
+    }
+    if floats.is_float(i) {
+        if !floats.step(m, f, i) {
+            return problem.panics();
+        }
+        return none;
+    }
+    if i.op is Binary | CheckedBinary | Cmp | Cast {
+        return arithmetic(m, f, i);
+    }
+    if i.op is SliceIndex | SliceStore | SliceElemAddr | SubSlice | BufferAsSlice {
+        return slices(m, f, i);
+    }
+    if i.op is MainArena | ArenaOpen | ArenaClose | ArenaCopy | ArenaBox {
+        return arenas(m, f, i, main_arena);
+    }
+    if i.op == MirOp.Sys {
+        return system.call(m, p, t, f, i);
+    }
+    if i.op == MirOp.PrintBytes {
+        _ok := system.write_out(m, 1, f + i.lhs_off, i.dst_width);
+        return none;
+    }
+    if i.op == MirOp.Panic {
+        return problem.panics();
+    }
+    if i.op is FunAddr | ClosureHeap | ClosureFree {
+        callables(m, f, i);
+        return none;
+    }
+    return buffers(m, p, f, i);
+}

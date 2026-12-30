@@ -1,0 +1,242 @@
+// Shared per-function borrow context and diagnostics.
+import diag "diagnostics/diagnostic"
+import bslots "borrow/slots"
+import mir "mir"
+import vec "std/vec"
+import tables "tables"
+import facts "borrow/facts"
+import names "borrow/names"
+import flow "borrow/flow"
+import borroworigin "borrow/origins"
+
+pub type BorrowFn struct {
+    program: &!BorrowProgram;
+    function: MirFun;
+    regions: &!FnRegions;
+    summaries: &!Summaries;
+    origins: &!OriginCache;
+}
+
+pub type Invalidated struct {
+    relation: usize;
+    root: usize;
+    param: ?usize;
+    field: usize;
+    depth: usize;
+    exact: bool;
+    skip: usize;
+    kind: InvalOp;
+    reason: usize;
+}
+
+pub type BorrowPoint struct {
+    pc: usize;
+    span: Span;
+    inst: MirInst;
+}
+
+pub fun slot_name(f: &!BorrowFn, slot: usize, fallback: Span) -> Span {
+    return names.slot_name(f.program, f.function, slot, fallback);
+}
+
+@inline
+pub fun point_slot(f: &!BorrowFn, offset: usize) -> usize {
+    found := f.summaries.loans;
+    offs := &found.slot_offsets;
+    mf := &f.function;
+    return bslots.at_fast(f.program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, offset);
+}
+
+pub fun origin_active(f: &!BorrowFn, root: usize, slot: usize, point: BorrowPoint) -> bool ! Fail {
+    return reaches_origin_pc(f, root, none, slot, point.pc);
+}
+
+pub fun reaches_origin_pc(f: &!BorrowFn, root: usize, param: ?usize, slot: usize, pc: usize) -> bool ! Fail {
+    return borroworigin.origin_reaches(
+        f.program.slots,
+        f.function,
+        f.program.insts,
+        f.regions.table,
+        root,
+        slot,
+        pc,
+        f.summaries,
+        f.program.call_args,
+        param,
+        f.origins,
+        f.program.pending
+    );
+}
+
+pub fun reaches_origin(f: &!BorrowFn, root: usize, param: ?usize, slot: usize, point: BorrowPoint) -> bool ! Fail {
+    return reaches_origin_pc(f, root, param, slot, point.pc);
+}
+
+fun push_text(text: &!VecBuffer[u8], s: &Slice[u8]) {
+    vec.extend[u8](text, s) or (err) {
+        return;
+    };
+}
+
+pub fun push_operation(f: &!BorrowFn, op: InvalOp, site: &BorrowPoint, text: &!VecBuffer[u8]) {
+    match op {
+        HeapFree -> {
+            push_text(text, tables.builtin_name(f.program.builtins, Builtin.HeapFree));
+        }
+        HeapGrow -> {
+            push_text(text, tables.builtin_name(f.program.builtins, Builtin.HeapGrow));
+        }
+        SlotMove -> {
+            push_text(text, tables.builtin_name(f.program.builtins, Builtin.SlotTake));
+        }
+        Pop -> {
+            push_text(text, tables.builtin_name(f.program.builtins, Builtin.Pop));
+        }
+        Clear -> {
+            push_text(text, tables.builtin_name(f.program.builtins, Builtin.BufClear));
+        }
+        ReplaceOptional -> {
+            push_text(text, b"optional replacement");
+        }
+        ReplaceEnum -> {
+            push_text(text, b"enum replacement");
+        }
+        IndirectOptional -> {
+            push_text(text, b"indirect call");
+        }
+        ClosureCall -> {
+            push_text(text, b"closure call");
+        }
+        Call -> {
+            if site.inst.op == MirOp.Call && site.inst.callee < f.program.fun_names.len {
+                name := f.program.fun_names[site.inst.callee];
+                push_text(text, b"call to ");
+                push_text(text, f.program.source[name.start..name.end]);
+            } else {
+                push_text(text, b"indirect call");
+            }
+        }
+        ArenaExit -> {
+            push_text(text, b"arena scope exit");
+        }
+        Move -> {
+            push_text(text, b"move");
+        }
+        ScopeEnd -> {
+            push_text(text, b"scope exit");
+        }
+    }
+}
+
+fun push_function_name(f: &!BorrowFn, index: usize, text: &!VecBuffer[u8]) {
+    if index >= f.program.fun_names.len {
+        return;
+    }
+    name := f.program.fun_names[index];
+    push_text(text, f.program.source[name.start..name.end]);
+}
+
+fun push_call_path(f: &!BorrowFn, site: &BorrowPoint, effect: &Invalidated, text: &!VecBuffer[u8]) {
+    origin := facts.effect_function(effect.reason) or {
+        push_text(text, b"the borrow must remain valid through this call");
+        return;
+    };
+    push_text(text, b"invalidation path: ");
+    if site.inst.callee != origin {
+        push_function_name(f, site.inst.callee, text);
+        push_text(text, b" -> ... -> ");
+    }
+    push_function_name(f, origin, text);
+    push_text(text, b" -> ");
+    op := facts.effect_operation(effect.reason);
+    if op == InvalOp.Call {
+        push_text(text, b"indirect call");
+    } else {
+        push_operation(f, op, site, text);
+    }
+}
+
+// A closure literal's object slot is named by the literal, which starts with
+// `|`; no local's name does.
+fun is_closure_object(f: &!BorrowFn, root: usize) -> bool {
+    name := slot_name(f, root, diag.none_span());
+    return name.end > name.start && f.program.source[name.start] == b'|';
+}
+
+// The literal ran again (its block ended) while a `&fun` to the previous
+// object is still used.
+fun closure_reused_diag(f: &!BorrowFn, site: &BorrowPoint, slot: usize) -> Diagnostic ! Fail {
+    used := flow.later_use(f.program, f.function, site.pc, slot)?;
+    if used.end == used.start {
+        used = site.span;
+    }
+    return diag.with_sec(diag.named(DiagCode.ClosureReused, used), site.span);
+}
+
+pub fun invalidation_diag(f: &!BorrowFn, at: &BorrowPoint, eff: &Invalidated, slot: usize, text: &!VecBuffer[u8]) -> Diagnostic ! Fail {
+    if eff.kind == InvalOp.ScopeEnd && is_closure_object(f, eff.root) {
+        return closure_reused_diag(f, at, slot);
+    }
+    d := diag.at(DiagCode.BorrowInvalidated, at.span);
+    d.a = names.origin_name(f.program, f.function, f.regions, eff.root, slot, at.span);
+    start := text.len;
+    push_operation(f, eff.kind, at, text);
+    d.t = diag.range(start, text.len);
+    d.b = flow.later_use(f.program, f.function, at.pc, slot)?;
+    if d.b.end == d.b.start && eff.kind == InvalOp.Call {
+        d.b = at.span;
+    }
+    if eff.kind == InvalOp.Call {
+        start_note := text.len;
+        push_call_path(f, at, eff, text);
+        d.u = diag.range(start_note, text.len);
+    }
+    borrow_span := f.regions.spans[slot];
+    if borrow_span.end > borrow_span.start {
+        return diag.with_sec(d, borrow_span);
+    }
+    return d;
+}
+
+pub fun escape_diag(f: &!BorrowFn, code: DiagCode, point: BorrowPoint, root: usize, slot: usize) -> Diagnostic {
+    if code == DiagCode.BorrowReturn && is_closure_object(f, root) {
+        return diag.with_sec(diag.named(DiagCode.ClosureReturn, point.span), slot_name(f, root, point.span));
+    }
+    d := diag.at(code, point.span);
+    d.a = slot_name(f, root, point.span);
+    span := f.regions.spans[slot];
+    if span.end > span.start {
+        return diag.with_sec(d, span);
+    }
+    return d;
+}
+
+@inline
+pub fun arg_slot(f: &!BorrowFn, inst: MirInst, i: usize) -> usize {
+    if i >= inst.args_len {
+        return facts.no_slot();
+    }
+    arg := f.program.call_args[inst.args_start + i];
+    if arg.width == 0 {
+        return facts.no_slot();
+    }
+    return point_slot(f, arg.offset);
+}
+
+// An arena region says where storage was allocated, not which storage it is.
+// The last parameter is always the caller's arena.
+pub fun is_allocator(f: &!BorrowFn, r: usize, root: usize) -> bool {
+    mf := &f.function;
+    return facts.is_out_region(*mf, r) || bslots.is_arena(f.program.slots[mf.slots_start + root]);
+}
+
+pub fun has_exclusive(f: &!BorrowFn, slot: usize) -> bool {
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        if facts.reg_excl(facts.row_val(f.regions.table, cur)) != 0 {
+            return true;
+        }
+        cur = facts.row_next(f.regions.table, cur);
+    }
+    return false;
+}

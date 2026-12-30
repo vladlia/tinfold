@@ -1,0 +1,330 @@
+// Frame layout and MIR instruction emission.
+import checkcache "check/cache"
+import num "std/num"
+import checkemit "check/emit"
+import ctype "check/properties"
+import mir "mir"
+import indirect_caps "check/indirect_caps"
+import text_types "check/text_types"
+
+pub fun grow_push[T](c: &!Checker, buf: &!VecBuffer[T], value: T) {
+    checkemit.grow_push[T](c, buf, value);
+}
+
+pub fun grow_set[T](c: &!Checker, buf: &!VecBuffer[T], idx: usize, value: T) -> bool {
+    return checkemit.grow_set[T](c, buf, idx, value);
+}
+
+pub fun type_has_borrow(c: &!Checker, ty: TypeId) -> bool {
+    return ctype.has_borrow(c, ty);
+}
+
+// Marks a store of a `ty` that holds no borrows. The value can be a field of a
+// struct that does.
+pub fun store_mark(c: &!Checker, ty: TypeId) -> usize {
+    if type_has_borrow(c, ty) {
+        return 0;
+    }
+    return mir.copy_without_borrows();
+}
+
+fun type_has_write_access(c: &!Checker, ty: TypeId) -> bool {
+    return ctype.has_write_access(c, ty);
+}
+
+fun type_has_scoped_handle(c: &!Checker, ty: TypeId) -> bool {
+    return ctype.has_scoped_handle(c, ty);
+}
+
+fun type_has_mut_borrow(c: &!Checker, ty: TypeId) -> bool {
+    return ctype.has_mut_borrow(c, ty);
+}
+
+pub fun is_ptr_type(ty: TypeId) -> bool {
+    return ctype.is_ptr(ty);
+}
+
+// The words of struct `ty` at which its fields start, as `MirSlot.fields`.
+fun field_starts(c: &!Checker, ty: TypeId) -> usize {
+    if ty.kind != TypeKind.Struct {
+        return 0;
+    }
+    id := ty.id;
+    cache := c.cache;
+    if id < checkcache.slen[u16](&cache.struct_props) && (cache.struct_props[id] & checkcache.PROP_FIELD_STARTS) != 0 {
+        return cache.struct_field_starts[id];
+    }
+    def := checkcache.at[StructDef](c.struct_defs, id);
+    starts: usize = 1;
+    for i in 0..def.fields_len {
+        word := c.struct_fdefs[def.fields_start + i].offset / 8;
+        if word < 64 {
+            starts = starts | (1 << word);
+        }
+    }
+    lidx := id * 2;
+    laid_out := def.is_tuple || (lidx < c.layout_state.len && c.layout_state[lidx] == 2);
+    if laid_out {
+        sp := &!cache.struct_props;
+        fs := &!cache.struct_field_starts;
+        if checkcache.ensure_u16(sp, id) && checkcache.ensure_usize(fs, id) {
+            fs[id] = starts;
+            sp[id] = sp[id] | checkcache.PROP_FIELD_STARTS;
+        }
+    }
+    return starts;
+}
+
+// Whether a borrow can be stored behind a `ty`. A reference to bytes or numbers,
+// or to a vector of them, has no place for one.
+fun takes_borrow(c: &!Checker, ty: TypeId) -> bool {
+    target := ctype.unwrapped(c, ty);
+    match target.kind {
+        MutRef -> {
+            target = c.mut_refs[target.id];
+        }
+        Ref -> {
+            target = c.refs[target.id];
+        }
+        SliceU8 | MutSlice -> {
+            target = c.slices[target.id];
+        }
+        _ -> {
+            return true;
+        }
+    }
+    for target.kind == TypeKind.Buffer {
+        target = c.buffers[target.id];
+    }
+    return type_has_borrow(c, target);
+}
+
+pub fun alloc_slot(c: &!Checker, ty: TypeId) -> MirPlace {
+    w := ctype.width(c, ty);
+    ptr := is_ptr_type(ty);
+    if ty.kind == TypeKind.Void || c.no_emit {
+        return MirPlace {
+            offset = 0,
+            width = w,
+            is_ptr = ptr,
+        };
+    }
+    align := ctype.align(c, ty);
+    off := num.align_up[usize](c.frame_size, align);
+    // Give a ZST an address without changing its ABI width. Offset zero
+    // may already belong to an unrelated borrowed parameter.
+    if w == 0 {
+        c.frame_size = off + 1;
+        record_slot(c, off, 1, align, false, false, false);
+        return MirPlace {
+            offset = off,
+            width = 0,
+            is_ptr = false,
+        };
+    }
+    c.frame_size = off + w;
+    policy := BackingPolicy.NoneRequired;
+    if parameterized(c, ty) {
+        policy = BackingPolicy.Owner;
+    }
+    checkemit.push_slot(
+        c,
+        MirSlot {
+            backing = policy,
+            offset = off,
+            width = w,
+            align,
+            name = c.cur_span,
+            has_borrow = type_has_borrow(c, ty),
+            is_arena = false,
+            writable = type_has_write_access(c, ty),
+            owns_storage = false,
+            is_buffer_owner = ty.kind == TypeKind.Buffer,
+            is_ptr = ptr,
+            is_scoped_handle = type_has_scoped_handle(c, ty),
+            is_mut_borrow = type_has_mut_borrow(c, ty),
+            is_scope = ty.kind == TypeKind.Scope || (
+                ty.kind == TypeKind.MutRef && c.mut_refs[ty.id].kind == TypeKind.Scope
+            ),
+            has_closure = indirect_caps.has_closure(c, ty),
+            text = text_types.hold(c, ty),
+            writes_text = ctype.is_mut_text(c, ctype.unwrapped(c, ty)),
+            takes_borrow = takes_borrow(c, ty),
+            borrows_in_place = ctype.borrows_in_place(c, ty),
+            fields = field_starts(c, ty),
+            is_variable = false,
+            ty,
+        }
+    );
+    return MirPlace {
+        offset = off,
+        width = w,
+        is_ptr = ptr,
+    };
+}
+
+pub fun alloc_array(c: &!Checker, ty: TypeId, count: usize) -> usize {
+    if c.no_emit {
+        return 0;
+    }
+    w := ctype.width(c, ty) * count;
+    align := ctype.align(c, ty);
+    off := num.align_up[usize](c.frame_size, align);
+    c.frame_size = off + w;
+    if w > 0 {
+        checkemit.push_slot(
+            c,
+            MirSlot {
+                backing = BackingPolicy.NoneRequired,
+                offset = off,
+                width = w,
+                align,
+                name = c.cur_span,
+                has_borrow = type_has_borrow(c, ty),
+                is_arena = false,
+                writable = type_has_write_access(c, ty),
+                owns_storage = false,
+                is_buffer_owner = false,
+                is_ptr = false,
+                is_scoped_handle = false,
+                is_mut_borrow = false,
+                is_scope = false,
+                has_closure = false,
+                text = text_types.hold(c, ty),
+                writes_text = false,
+                takes_borrow = true,
+                borrows_in_place = true,
+                fields = 0,
+                is_variable = false,
+                ty = mir.prim(TypeKind.Void),
+            }
+        );
+    }
+    return off;
+}
+
+pub fun record_slot(c: &!Checker, off: usize, w: usize, align: usize, has_borrow: bool, writable: bool, is_ptr: bool) {
+    checkemit.record_slot(c, off, w, align, has_borrow, writable, is_ptr);
+}
+
+pub fun push_inst(c: &!Checker, inst: MirInst) -> usize {
+    return checkemit.push_inst(c, inst);
+}
+
+pub fun bare_inst(op: MirOp, imm: usize, callee: usize) -> MirInst {
+    return checkemit.bare_inst(op, imm, callee);
+}
+
+pub fun dst_inst(op: MirOp, dst_off: usize, dst_width: usize, lhs_off: usize) -> MirInst {
+    return checkemit.dst_inst(op, dst_off, dst_width, lhs_off);
+}
+
+pub fun optional_inst(c: &!Checker, ty: TypeId, op: MirOp, dst: MirPlace, src: usize) -> MirInst {
+    inst := dst_inst(op, dst.offset, dst.width, src);
+    inst.args_len = ctype.optional(c, ty).index;
+    if op is WrapSome | UnwrapSome {
+        inst.imm = c.opt_layouts[inst.args_len - 1].payload_offset;
+    }
+    return inst;
+}
+
+pub fun emit_inst(c: &!Checker, inst: MirInst) -> usize {
+    return checkemit.emit_inst(c, inst);
+}
+
+pub fun emit_borrow_end(c: &!Checker, first: usize) {
+    saved_span := c.cur_span;
+    for i in first..c.local_count {
+        slot := c.locals[i];
+        if slot.place.width == 0 || slot.is_arena {
+            continue;
+        }
+        c.cur_span = slot.name;
+        fact := bare_inst(MirOp.BorrowEnd, 0, 0);
+        fact.lhs_off = slot.place.offset;
+        _end := emit_inst(c, fact);
+    }
+    c.cur_span = saved_span;
+}
+
+pub fun span_text(c: &Checker, span: Span) -> &Slice[u8] {
+    return c.source[span.start..span.end];
+}
+
+pub fun jump_inst(target: usize) -> MirInst {
+    return MirInst {
+        op = MirOp.Jump,
+        bin_op = BinOp.Add,
+        dst_off = 0,
+        dst_width = 0,
+        lhs_off = 0,
+        rhs_off = 0,
+        imm = target,
+        callee = 0,
+        args_start = 0,
+        args_len = 0,
+    };
+}
+
+pub fun parameterized(c: &!Checker, ty: TypeId) -> bool {
+    if ty.kind != TypeKind.Struct {
+        return false;
+    }
+    def := c.struct_defs[ty.id];
+    return !def.is_tuple && (c.struct_decls[def.decl].backing.len != 0 || ctype.owns_buffer(c, ty));
+}
+
+// Names the slot just allocated. A new slot takes the current span, which on
+// function entry still belongs to the function checked before this one.
+pub fun name_last(c: &!Checker, name: Span) {
+    if c.no_emit {
+        return;
+    }
+    checkemit.set_slot_name(c, c.fn_slot_count - 1, name);
+}
+
+// Tells a debugger which slot has the variable. Without a slot of its own, as
+// for a pattern that names a part of another value, it has none.
+pub fun mark_variable(c: &!Checker, entry: &LocalSlot) {
+    i := c.fn_slot_count;
+    off := @cast(u32, entry.place.offset);
+    w := @cast(u32, entry.place.width);
+    for i > 0 {
+        i = i - 1;
+        cell := c.fn_slots[i];
+        if cell.offset == off && cell.width == w {
+            if (cell.flags & 0x8000) == 0 {
+                checkemit.set_slot_variable(c, i, entry.name, entry.ty);
+            }
+            return;
+        }
+    }
+}
+
+pub fun backing_policy(c: &Checker, off: usize) -> BackingPolicy {
+    i := c.fn_slot_count;
+    target := @cast(u32, off);
+    for i > 0 {
+        i = i - 1;
+        cell := c.fn_slots[i];
+        if cell.offset == target {
+            return cell.backing;
+        }
+    }
+    return BackingPolicy.NoneRequired;
+}
+
+pub fun require_backing(c: &!Checker, off: usize, policy: BackingPolicy, span: Span) {
+    if c.no_emit {
+        return;
+    }
+    i := c.fn_slot_count;
+    target := @cast(u32, off);
+    for i > 0 {
+        i = i - 1;
+        if c.fn_slots[i].offset == target {
+            checkemit.set_slot_backing(c, i, policy, span);
+            return;
+        }
+    }
+}

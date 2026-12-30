@@ -1,0 +1,744 @@
+// `tinfold/typeFunctions`: finds all functions whose parameters or return value
+// have (or contain) the type under the cursor across local, imported, std, and workspace files.
+import _drop "std/drop"
+import bytes "std/bytes"
+import fmt "std/fmt"
+import json "std/json"
+import sort "std/sort"
+import vec "std/vec"
+import paths "driver/paths"
+import headers "ide/headers"
+import ide "ide/index"
+import lookup "ide/lookup"
+import resolve_shapes "ide/resolve_shapes"
+import _shape_model "ide/shape_model"
+import pools "ide/shape_pool"
+import syntax "ide/syntax"
+import traits "ide/trait_keys"
+import _mir "mir"
+import _span "span"
+import tables "tables"
+import names "names"
+import pos "pos"
+import rootindex "root_index"
+import vfs "vfs"
+
+const DEFAULT_LIMIT: usize = 200;
+
+const ROLE_ARG: u8 = 1;
+
+const ROLE_RETURN: u8 = 2;
+
+const ROLE_BOTH: u8 = 3;
+
+const SCOPE_ALL: u8 = 4;
+
+type TargetType struct {
+    is_prim: bool;
+    prim_tag: u8;
+    mod_path: &Slice[u8];
+    decl_name: &Slice[u8];
+    display_name: &Slice[u8];
+}
+
+// Lightweight reference to a matching function; payload strings are read directly when emitting top-K.
+type TypeFunRow struct {
+    is_local: bool;
+    file_index: usize;
+    fun_index: usize;
+    alias_span: Span;
+    bucket: u8;
+    rank: u8;
+    role: u8;
+    match_start: u32;
+    match_end: u32;
+}
+
+type DirectImportEntry struct {
+    root_file_id: usize;
+    alias_span: Span;
+}
+
+type TypeFunSortKey struct {
+    idx: usize;
+    bucket: u8;
+    rank: u8;
+    name: &Slice[u8];
+    mod_name: &Slice[u8];
+}
+
+fun cmp_bytes(a: &Slice[u8], b: &Slice[u8]) -> i32 {
+    n := if a.len < b.len { a.len } else { b.len };
+    for i in 0..n {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    if a.len < b.len { return -1; }
+    if a.len > b.len { return 1; }
+    return 0;
+}
+
+impl Ord for TypeFunSortKey {
+    fun less(a: Self, b: Self) -> bool {
+        if a.bucket != b.bucket { return a.bucket < b.bucket; }
+        if a.rank != b.rank { return a.rank < b.rank; }
+        nc := cmp_bytes(a.name, b.name);
+        if nc != 0 { return nc < 0; }
+        return cmp_bytes(a.mod_name, b.mod_name) < 0;
+    }
+}
+
+fun to_lower(b: u8) -> u8 {
+    return if b is b'A'..=b'Z' { b + 32 } else { b };
+}
+
+fun contains_ci(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len == 0 { return true; }
+    if hay.len < needle.len { return false; }
+    limit := hay.len - needle.len + 1;
+    for i in 0..limit {
+        ok := true;
+        for j in 0..needle.len {
+            if to_lower(hay[i + j]) != to_lower(needle[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+fun unwrap_index_shape(idx: &IdeIndex, shape_id: u32) -> u32 {
+    cur := shape_id;
+    shapes: &Slice[ShapeNode] = &idx.type_shapes;
+    for _step in 0..4 {
+        if cur == NO_SHAPE || @cast(usize, cur) >= shapes.len { return NO_SHAPE; }
+        n := shapes[@cast(usize, cur)];
+        if n.kind is Ref | MutRef | Optional { cur = n.a; } else { break; }
+    }
+    return cur;
+}
+
+fun target_from_shape(idx: &IdeIndex, shape_id: u32, t: Tables) -> ?TargetType {
+    cur := unwrap_index_shape(idx, shape_id);
+    shapes: &Slice[ShapeNode] = &idx.type_shapes;
+    if cur == NO_SHAPE || @cast(usize, cur) >= shapes.len { return none; }
+    n := shapes[@cast(usize, cur)];
+    if n.kind == IdeShapeKind.Nominal {
+        dn := ide.str_of(idx, n.decl_name);
+        if dn.len == 0 { return none; }
+        return TargetType {
+            is_prim = false,
+            prim_tag = 0,
+            mod_path = ide.str_of(idx, n.mod_path),
+            decl_name = dn,
+            display_name = dn,
+        };
+    }
+    if n.kind == IdeShapeKind.Prim {
+        for i in 0..t.prims.len {
+            row := t.prims[i];
+            if @cast(u8, row.kind) == n.tag {
+                if row.kind == TypeKind.Void || row.name.len == 0 { return none; }
+                return TargetType {
+                    is_prim = true,
+                    prim_tag = n.tag,
+                    mod_path = b"",
+                    decl_name = b"",
+                    display_name = row.name,
+                };
+            }
+        }
+    }
+    return none;
+}
+
+fun target_from_def(idx: &IdeIndex, def_id: usize) -> ?TargetType {
+    defs: &Slice[DefInfo] = &idx.defs;
+    files: &Slice[IdeFile] = &idx.files;
+    if def_id >= defs.len { return none; }
+    d := defs[def_id];
+    if d.file_id >= files.len { return none; }
+    dn := ide.str_of(idx, d.name);
+    if dn.len == 0 { return none; }
+    return TargetType {
+        is_prim = false,
+        prim_tag = 0,
+        mod_path = ide.str_of(idx, files[d.file_id].path),
+        decl_name = dn,
+        display_name = dn,
+    };
+}
+
+fun target_from_field(idx: &IdeIndex, text: &Slice[u8], def: DefInfo, t: Tables) -> ?TargetType {
+    sig_len := def.signature.end - def.signature.start;
+    if sig_len == 0 { return none; }
+    lo := def.name_span.end;
+    hi := def.name_span.start + sig_len;
+    refs: &Slice[RefEntry] = &idx.refs;
+    defs: &Slice[DefInfo] = &idx.defs;
+    best: ?usize = none;
+    best_start: usize = hi;
+    for i in 0..refs.len {
+        r := refs[i];
+        if r.file_id != def.file_id || r.use_span.start < lo || r.use_span.end > hi || r.def_id >= defs.len {
+            continue;
+        }
+        if defs[r.def_id].kind is Struct | Enum | Error | Trait && r.use_span.start < best_start {
+            best = r.def_id;
+            best_start = r.use_span.start;
+        }
+    }
+    if td := best {
+        return target_from_def(idx, td);
+    }
+    // Check for primitive type after `:` in the field's text.
+    end_hi := if hi <= text.len { hi } else { text.len };
+    p := lo;
+    for p < end_hi && text[p] != b':' { p = p + 1; }
+    if p >= end_hi { return none; }
+    p = p + 1;
+    for p < end_hi && (text[p] is b' ' | b'\t' | b'&' | b'!' | b'?') { p = p + 1; }
+    if p < end_hi {
+        if word := names.word_at(text, p) {
+            if pk := tables.find_prim(t.prims, text[word.start..word.end]) {
+                if pk != TypeKind.Void {
+                    return TargetType {
+                        is_prim = true,
+                        prim_tag = @cast(u8, pk),
+                        mod_path = b"",
+                        decl_name = b"",
+                        display_name = tables.prim_name(t.prims, pk),
+                    };
+                }
+            }
+        }
+    }
+    return none;
+}
+
+fun resolve_target(doc: &vfs.OpenDoc, idx: &IdeIndex, fid: usize, offset: usize, t: Tables) -> ?TargetType {
+    defs: &Slice[DefInfo] = &idx.defs;
+    if def_id := lookup.def_at(idx, fid, offset) {
+        if def_id < defs.len {
+            d := defs[def_id];
+            if d.kind is Struct | Enum | Error | Trait { return target_from_def(idx, def_id); }
+            if d.kind == DefKind.Field {
+                if tt := target_from_field(idx, &doc.text, d, t) { return tt; }
+            }
+            if tt := target_from_shape(idx, lookup.def_shape_of(idx, def_id), t) { return tt; }
+        }
+    }
+    ets: &Slice[ExprTypeEntry] = &idx.expr_types;
+    if et_idx := lookup.expr_type_at(idx, fid, offset) {
+        if et_idx < ets.len {
+            et := ets[et_idx];
+            if td := et.type_def {
+                if tt := target_from_def(idx, td) { return tt; }
+            }
+            if tt := target_from_shape(idx, et.type_shape, t) { return tt; }
+        }
+    }
+    if local := names.local_at(&doc.text, idx, fid, offset) {
+        if def_id := lookup.def_at(idx, fid, local.start) {
+            if tt := target_from_shape(idx, lookup.def_shape_of(idx, def_id), t) { return tt; }
+        }
+    }
+    if word := names.word_at(&doc.text, offset) {
+        if pk := tables.find_prim(t.prims, doc.text[word.start..word.end]) {
+            if pk != TypeKind.Void {
+                return TargetType {
+                    is_prim = true,
+                    prim_tag = @cast(u8, pk),
+                    mod_path = b"",
+                    decl_name = b"",
+                    display_name = tables.prim_name(t.prims, pk),
+                };
+            }
+        }
+    }
+    return none;
+}
+
+// Returns 0 (no match), 1 (direct: T, &T, &!T), or 2 (nested/wrapped: ?T, T ! E, Slice[T], etc.).
+fun match_shape(pool: &pools.ShapePool, shape_id: u32, target: TargetType, depth: usize) -> u8 {
+    if shape_id == NO_SHAPE || depth >= 16 { return 0; }
+    nodes: &Slice[ShapeNode] = &pool.nodes;
+    sid := @cast(usize, shape_id);
+    if sid >= nodes.len { return 0; }
+    n := nodes[sid];
+    match n.kind {
+        Prim -> {
+            if target.is_prim && n.tag == target.prim_tag {
+                return if depth == 0 { 1 } else { 2 };
+            }
+            return 0;
+        }
+        Nominal -> {
+            dn := pools.pool_str(pool, n.decl_name);
+            mp := pools.pool_str(pool, n.mod_path);
+            if !target.is_prim && bytes.same[u8](dn, target.decl_name) && (
+                target.mod_path.len == 0 || mp.len == 0 || bytes.same[u8](mp, target.mod_path)
+            ) {
+                return if depth == 0 { 1 } else { 2 };
+            }
+            args: &Slice[u32] = &pool.args;
+            base := @cast(usize, n.a);
+            cnt := @cast(usize, n.b);
+            for i in 0..cnt {
+                if base + i < args.len && match_shape(pool, args[base + i], target, depth + 1) > 0 { return 2; }
+            }
+            return 0;
+        }
+        Ref | MutRef -> {
+            inner := match_shape(pool, n.a, target, depth);
+            if inner == 1 && depth == 0 { return 1; }
+            return if inner > 0 { 2 } else { 0 };
+        }
+        Optional | Slice | MutSlice | Buffer | Array | Builtin1 -> {
+            return if match_shape(pool, n.a, target, depth + 1) > 0 { 2 } else { 0 };
+        }
+        Result -> {
+            if match_shape(pool, n.a, target, depth + 1) > 0 || match_shape(pool, n.b, target, depth + 1) > 0 {
+                return 2;
+            }
+            return 0;
+        }
+        Tuple | Callable -> {
+            args: &Slice[u32] = &pool.args;
+            base := @cast(usize, n.a);
+            cnt := @cast(usize, n.b);
+            for i in 0..cnt {
+                if base + i < args.len && match_shape(pool, args[base + i], target, depth + 1) > 0 { return 2; }
+            }
+            return 0;
+        }
+        _ -> { return 0; }
+    }
+}
+
+fun scope_of(name: &Slice[u8]) -> u8 {
+    if bytes.same[u8](name, b"local") { return 0; }
+    if bytes.same[u8](name, b"imported") { return 1; }
+    if bytes.same[u8](name, b"std") { return 2; }
+    if bytes.same[u8](name, b"workspace") { return 3; }
+    return SCOPE_ALL;
+}
+
+fun tier_of(bucket: u8) -> &Slice[u8] {
+    if bucket == 0 { return b"local"; }
+    if bucket == 1 { return b"imported"; }
+    if bucket == 2 { return b"std"; }
+    return b"workspace";
+}
+
+fun role_name(role: u8) -> &Slice[u8] {
+    if role == ROLE_BOTH { return b"both"; }
+    if role == ROLE_RETURN { return b"return"; }
+    return b"arg";
+}
+
+fun module_stem(path: &Slice[u8]) -> &Slice[u8] {
+    start: usize = 0;
+    for i in 0..path.len {
+        if path[i] == b'/' { start = i + 1; }
+    }
+    end := path.len;
+    if end >= start + 4 && bytes.same[u8](path[end - 4..end], b".tin") { end = end - 4; }
+    return path[start..end];
+}
+
+fun scan_file(
+    hdr: &headers.FileHeaderData,
+    pool: &pools.ShapePool,
+    param_shapes: &Slice[u32],
+    ret_shapes: &Slice[u32],
+    is_local: bool,
+    file_index: usize,
+    alias_span: Span,
+    bucket: u8,
+    qualifier: &Slice[u8],
+    mod_name: &Slice[u8],
+    target: TargetType,
+    query: &Slice[u8],
+    rows: &!VecBuffer[TypeFunRow]
+) {
+    funs: &Slice[headers.HeaderFun] = &hdr.funs;
+    params: &Slice[headers.HeaderParam] = &hdr.params;
+    p_cursor: usize = 0;
+    for fi in 0..funs.len {
+        f := funs[fi];
+        p_start := p_cursor;
+        plen := @cast(usize, f.params_len);
+        p_cursor = p_cursor + plen;
+        if !is_local && !f.is_pub { continue; }
+        arg_rank: u8 = 0;
+        arg_u16_s: u32 = 0;
+        arg_u16_e: u32 = 0;
+        pbase := @cast(usize, f.params_start);
+        for pi in 0..plen {
+            if p_start + pi >= param_shapes.len || pbase + pi >= params.len { break; }
+            r := match_shape(pool, param_shapes[p_start + pi], target, 0);
+            if r > 0 && (arg_rank == 0 || r < arg_rank) {
+                arg_rank = r;
+                arg_u16_s = params[pbase + pi].sig_utf16_start;
+                arg_u16_e = params[pbase + pi].sig_utf16_end;
+            }
+        }
+        ret_rank: u8 = if fi < ret_shapes.len { match_shape(pool, ret_shapes[fi], target, 0) } else { 0 };
+        if arg_rank == 0 && ret_rank == 0 { continue; }
+        nm := headers.text_of(hdr, f.name);
+        sig := headers.text_of(hdr, f.signature);
+        qual := if f.is_trait_op { headers.text_of(hdr, f.trait_name) } else { qualifier };
+        if query.len > 0 && !contains_ci(nm, query) && !contains_ci(qual, query) && !contains_ci(mod_name, query) && !contains_ci(
+            sig,
+            query
+        ) {
+            continue;
+        }
+        role := if arg_rank > 0 && ret_rank > 0 { ROLE_BOTH } else if arg_rank > 0 { ROLE_ARG } else { ROLE_RETURN };
+        use_arg := arg_rank > 0 && (ret_rank == 0 || arg_rank <= ret_rank);
+        vec.push[TypeFunRow](
+            rows,
+            TypeFunRow {
+                is_local,
+                file_index,
+                fun_index = fi,
+                alias_span,
+                bucket,
+                rank = if use_arg { arg_rank } else { ret_rank },
+                role,
+                match_start = if use_arg { arg_u16_s } else { f.ret_utf16_start },
+                match_end = if use_arg { arg_u16_e } else { f.ret_utf16_end },
+            }
+        ) or (_err) { continue; };
+    }
+}
+
+fun find_precomputed_alias(entries: &Slice[DirectImportEntry], root_file_id: usize) -> ?Span {
+    for i in 0..entries.len {
+        if entries[i].root_file_id == root_file_id { return entries[i].alias_span; }
+    }
+    return none;
+}
+
+fun write_empty(revision: u64, status: &Slice[u8], out: &!VecBuffer[u8]) {
+    w := json.writer(out);
+    json.begin_obj(&!w) or (_err) { return; };
+    json.field_str(&!w, b"status", status) or (_err) { return; };
+    json.field_str(&!w, b"type", b"") or (_err) { return; };
+    json.field_bool(&!w, b"canWrap", false) or (_err) { return; };
+    json.field_bool(&!w, b"truncated", false) or (_err) { return; };
+    json.field_i64(&!w, b"indexRevision", @cast(i64, revision)) or (_err) { return; };
+    json.field_i64(&!w, b"totalMatched", 0) or (_err) { return; };
+    json.field_key(&!w, b"items") or (_err) { return; };
+    json.begin_array(&!w) or (_err) { return; };
+    json.end_array(&!w) or (_err) { return; };
+    json.end_obj(&!w) or (_err) { return; };
+}
+
+fun emit_row_fields(
+    w: &!JsonWriter,
+    r: TypeFunRow,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    encoding: pos.PositionEncoding,
+    hdr: &headers.FileHeaderData,
+    path_s: &Slice[u8],
+    rsyms: &Slice[rootindex.RootSymbol]
+) -> void ! JsonErr {
+    f := hdr.funs[r.fun_index];
+    mod_s := if r.is_local { b"" } else { module_stem(path_s) };
+    qual_s := if f.is_trait_op {
+        headers.text_of(hdr, f.trait_name)
+    } else if r.is_local {
+        b""
+    } else if r.alias_span.end > r.alias_span.start {
+        ide.str_of(idx, r.alias_span)
+    } else {
+        mod_s
+    };
+    name_s := headers.text_of(hdr, f.name);
+    src_line: u32 = 0;
+    src_char: u32 = 0;
+    if r.is_local {
+        lp := pos.offset_to_pos(&doc.text, &doc.line_starts, @cast(usize, f.name_offset), encoding);
+        src_line = @cast(u32, lp.line);
+        src_char = @cast(u32, lp.character);
+    } else {
+        si := @cast(usize, f.symbol);
+        if si < rsyms.len {
+            src_line = rsyms[si].line;
+            src_char = rsyms[si].character;
+        }
+    }
+    with arena id_arena(256) {
+        id_buf := vec.new[u8]()<id_arena>;
+        vec.extend[u8](&!id_buf, path_s) or (_err) { return JsonErr.AllocFailed; };
+        vec.push[u8](&!id_buf, b':') or (_err) { return JsonErr.AllocFailed; };
+        fmt.push_u64(&!id_buf, @cast(u64, src_line)) or (_err) { return JsonErr.AllocFailed; };
+        vec.push[u8](&!id_buf, b':') or (_err) { return JsonErr.AllocFailed; };
+        vec.extend[u8](&!id_buf, name_s) or (_err) { return JsonErr.AllocFailed; };
+        json.begin_obj(w)?;
+        json.field_str(w, b"id", &id_buf)?;
+    }
+    json.field_str(w, b"tier", tier_of(r.bucket))?;
+    json.field_i64(w, b"bucket", @cast(i64, r.bucket))?;
+    json.field_str(w, b"name", name_s)?;
+    json.field_str(w, b"qualifier", qual_s)?;
+    json.field_str(w, b"module", mod_s)?;
+    json.field_str(w, b"signature", headers.text_of(hdr, f.signature))?;
+    json.field_str(w, b"doc", headers.text_of(hdr, f.doc))?;
+    json.field_str(w, b"matchRole", role_name(r.role))?;
+    json.field_key(w, b"matchParam")?;
+    json.begin_array(w)?;
+    json.write_i64(w, @cast(i64, r.match_start))?;
+    json.write_i64(w, @cast(i64, r.match_end))?;
+    json.end_array(w)?;
+    json.field_bool(w, b"consumes", false)?;
+    json.field_key(w, b"callPlan")?;
+    json.begin_obj(w)?;
+    json.field_key(w, b"parts")?;
+    json.begin_array(w)?;
+    json.end_array(w)?;
+    json.end_obj(w)?;
+    json.field_key(w, b"sourceLocator")?;
+    json.begin_obj(w)?;
+    json.field_str(w, b"path", path_s)?;
+    json.field_i64(w, b"line", @cast(i64, src_line))?;
+    json.field_i64(w, b"character", @cast(i64, src_char))?;
+    json.end_obj(w)?;
+    json.end_obj(w)?;
+}
+
+fun emit_results(
+    revision: u64,
+    type_name: &Slice[u8],
+    is_indexing: bool,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    encoding: pos.PositionEncoding,
+    local_hdrs: &headers.FileHeaderData,
+    files: &Slice[rootindex.RootFile],
+    rows: &Slice[TypeFunRow],
+    order: &Slice[usize],
+    total: usize,
+    cap: usize,
+    out: &!VecBuffer[u8]
+) -> void ! JsonErr {
+    w := json.writer(out);
+    json.begin_obj(&!w)?;
+    json.field_str(&!w, b"status", if is_indexing { b"indexing" } else { b"complete" })?;
+    json.field_str(&!w, b"type", type_name)?;
+    json.field_bool(&!w, b"canWrap", false)?;
+    json.field_bool(&!w, b"truncated", total > cap)?;
+    json.field_i64(&!w, b"indexRevision", @cast(i64, revision))?;
+    json.field_i64(&!w, b"totalMatched", @cast(i64, total))?;
+    json.field_key(&!w, b"items")?;
+    json.begin_array(&!w)?;
+    for oi in 0..order.len {
+        r := rows[order[oi]];
+        if r.is_local {
+            emit_row_fields(&!w, r, doc, idx, encoding, local_hdrs, &doc.canonical_path, [])?;
+        } else {
+            rf := &files[r.file_index];
+            emit_row_fields(&!w, r, doc, idx, encoding, &rf.headers, &rf.path, &rf.symbols)?;
+        }
+    }
+    json.end_array(&!w)?;
+    json.end_obj(&!w)?;
+}
+
+pub fun handle_type_functions(
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    reg: &rootindex.RootIndex,
+    offset: usize,
+    query: &Slice[u8],
+    scope_name: &Slice[u8],
+    limit: usize,
+    t: Tables,
+    out: &!VecBuffer[u8]
+) {
+    fid := ide.find_file_by_path(idx, &doc.canonical_path) or 0;
+    target := resolve_target(doc, idx, fid, offset, t) or {
+        write_empty(reg.index_revision, b"noType", out);
+        return;
+    };
+    scope := scope_of(scope_name);
+    cap := if limit == 0 { DEFAULT_LIMIT } else { limit };
+    empty_sp := Span { start = 0, end = 0 };
+    with arena scratch(16384) {
+        rows := vec.new[TypeFunRow]()<scratch>;
+        is_indexing := !vec.is_empty[usize](&reg.std_dir_starts) || !vec.is_empty[usize](&reg.lib_dir_starts) || !vec.is_empty[
+            usize
+        ](&reg.dir_starts);
+        files: &Slice[rootindex.RootFile] = &reg.files;
+        // Precompute direct imports once (O(defs) total instead of O(files * defs)).
+        direct_imports := vec.new[DirectImportEntry]()<scratch>;
+        targets := vec.new[traits.ImportTarget]()<scratch>;
+        ide_files: &Slice[IdeFile] = &idx.files;
+        defs: &Slice[DefInfo] = &idx.defs;
+        for i in 0..defs.len {
+            d := defs[i];
+            if d.file_id == fid && d.kind == DefKind.Import {
+                if tf := d.target_file {
+                    if tf < ide_files.len {
+                        tpath := ide.str_of(idx, ide_files[tf].path);
+                        if rfi := rootindex.find(reg, tpath) {
+                            if rfi < files.len {
+                                rf := &files[rfi];
+                                vec.push[DirectImportEntry](
+                                    &!direct_imports,
+                                    DirectImportEntry { root_file_id = rfi, alias_span = d.name }
+                                ) or (_err) { break; };
+                                if rf.alive && !rf.stale {
+                                    vec.push[traits.ImportTarget](
+                                        &!targets,
+                                        traits.ImportTarget {
+                                            owner = &doc.canonical_path,
+                                            alias = ide.str_of(idx, d.name),
+                                            target_path = &rf.path,
+                                            target_headers = &rf.headers,
+                                        }
+                                    ) or (_err) { break; };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 1. Local file (resolved from current buffer so unsaved edits are included).
+        with arena local_arena(8192) {
+            local_syms := vec.new[headers.HeaderSymbol]()<local_arena>;
+            local_hdrs := if scope == SCOPE_ALL || scope == 0 {
+                syntax.extract_headers(&doc.text, &!local_syms, t, true)<local_arena>
+            } else {
+                headers.empty_headers()<local_arena>
+            };
+            if scope == SCOPE_ALL || scope == 0 {
+                with arena resolve_arena(8192) {
+                    local_pool := pools.new_pool()<resolve_arena>;
+                    local_params := vec.new[u32]()<resolve_arena>;
+                    local_rets := vec.new[u32]()<resolve_arena>;
+                    env := traits.ResolveEnv {
+                        self_path = &doc.canonical_path,
+                        self_headers = &local_hdrs,
+                        imports = &targets,
+                        tables = t,
+                    };
+                    _p_ok := resolve_shapes.parameters(&env, &!local_pool, &!local_params, none);
+                    _r_ok := resolve_shapes.returns(&env, &!local_pool, &!local_rets);
+                    scan_file(
+                        &local_hdrs,
+                        &local_pool,
+                        &local_params,
+                        &local_rets,
+                        true,
+                        0,
+                        empty_sp,
+                        0,
+                        b"",
+                        b"",
+                        target,
+                        query,
+                        &!rows
+                    );
+                }
+            }
+            // 2. Other files in RootIndex (skip completely for local-only queries).
+            if scope != 0 {
+                for fi in 0..files.len {
+                    f := &files[fi];
+                    if !f.alive { continue; }
+                    if f.stale || f.stale_resolved || !f.deps_verified {
+                        is_indexing = true;
+                        continue;
+                    }
+                    if bytes.same[u8](&f.path, &doc.canonical_path) { continue; }
+                    is_std := f.domain == rootindex.Domain.Std || (
+                        vec.len[u8](&store.toolchain_lib) > 0 && paths.under(&f.path, &store.toolchain_lib)
+                    );
+                    alias_opt := find_precomputed_alias(&direct_imports, fi);
+                    bucket: u8 = if alias_opt is Some { 1 } else if is_std { 2 } else { 3 };
+                    if scope != SCOPE_ALL && scope != bucket { continue; }
+                    stem := module_stem(&f.path);
+                    alias_sp := alias_opt or empty_sp;
+                    qual := if alias_opt is Some { ide.str_of(idx, alias_sp) } else { stem };
+                    scan_file(
+                        &f.headers,
+                        &f.pool,
+                        &f.param_shapes,
+                        &f.ret_shapes,
+                        false,
+                        fi,
+                        alias_sp,
+                        bucket,
+                        qual,
+                        stem,
+                        target,
+                        query,
+                        &!rows
+                    );
+                }
+            }
+            // Sort lightweight keys and materialize only the top `cap` rows.
+            order := vec.new[usize]()<scratch>;
+            total: usize = 0;
+            with arena sort_arena(4096) {
+                keys := vec.new[TypeFunSortKey]()<sort_arena>;
+                for i in 0..rows.len {
+                    r := rows[i];
+                    if r.is_local {
+                        vec.push[TypeFunSortKey](
+                            &!keys,
+                            TypeFunSortKey {
+                                idx = i,
+                                bucket = r.bucket,
+                                rank = r.rank,
+                                name = headers.text_of(&local_hdrs, local_hdrs.funs[r.fun_index].name),
+                                mod_name = b"",
+                            }
+                        ) or (_err) { break; };
+                    } else {
+                        rf := &files[r.file_index];
+                        vec.push[TypeFunSortKey](
+                            &!keys,
+                            TypeFunSortKey {
+                                idx = i,
+                                bucket = r.bucket,
+                                rank = r.rank,
+                                name = headers.text_of(&rf.headers, rf.headers.funs[r.fun_index].name),
+                                mod_name = module_stem(&rf.path),
+                            }
+                        ) or (_err) { break; };
+                    }
+                }
+                sort.sort[TypeFunSortKey](&!keys);
+                total = keys.len;
+                emit_count := if total < cap { total } else { cap };
+                for i in 0..emit_count {
+                    vec.push[usize](&!order, keys[i].idx) or (_err) { break; };
+                }
+            }
+            emit_results(
+                reg.index_revision,
+                target.display_name,
+                is_indexing,
+                doc,
+                idx,
+                store.encoding,
+                &local_hdrs,
+                files,
+                &rows,
+                &order,
+                total,
+                cap,
+                out
+            ) or (_err) { return; };
+        }
+    }
+}

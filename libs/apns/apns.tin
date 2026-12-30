@@ -1,0 +1,228 @@
+// Pure-Tinfold Apple Push Notification service (APNs) HTTP/2 client library.
+// Reusable across apps: ES256 provider JWT minting, APNs request/response codecs,
+// dead-token vs retryable classification, and HTTP/2 transport via `std/http/h2/client`.
+import _drop "std/drop"
+import bytes "std/bytes"
+import ecdsa "std/crypto/ecdsa"
+import fmt "std/fmt"
+import h2c "std/http/h2/client"
+import json "std/json"
+import jwt "std/jwt"
+import tls "std/tls"
+import vec "std/vec"
+import wire "std/http/proto"
+
+pub type ApnsErr error {
+    BadKey;
+    SignFailed;
+    BadDeviceToken;
+    TransportFailed;
+    TimedOut;
+    OutOfMemory;
+}
+
+pub type Env enum[u8] {
+    Production = 0;
+    Sandbox = 1;
+}
+
+pub fun host(env: Env) -> &Slice[u8] {
+    if env == Env.Sandbox { return b"api.sandbox.push.apple.com"; }
+    return b"api.push.apple.com";
+}
+
+// Apple recommends refreshing provider JWTs no more than once every 20 min and at least once every 60 min.
+pub const TOKEN_REFRESH_SECS: usize = 50 * 60;
+
+// APNs provider credentials. Drops & wipes private key material cleanly.
+pub type Credentials struct {
+    team_id: VecBuffer[u8];
+    key_id: VecBuffer[u8];
+    bundle_id: VecBuffer[u8];
+    priv key: ecdsa.PrivateKey;
+}
+
+impl Drop for Credentials {
+    fun drop(self: Self) {
+        let Credentials{team_id, key_id, bundle_id, key} = self;
+        Drop.drop(team_id);
+        Drop.drop(key_id);
+        Drop.drop(bundle_id);
+        Drop.drop(key);
+    }
+}
+
+fun is_safe_id(s: &Slice[u8]) -> bool {
+    if s.len == 0 || s.len > 128 { return false; }
+    for b in s {
+        if b < 0x21 || b > 0x7e || b == b'"' || b == b'\\' { return false; }
+    }
+    return true;
+}
+
+// Parses an Apple `.p8` (PKCS#8 EC P-256 PEM) key into `Credentials`.
+pub fun from_pem(
+    team_id: &Slice[u8],
+    key_id: &Slice[u8],
+    bundle_id: &Slice[u8],
+    p8_pem: &Slice[u8]
+) -> Credentials<out> ! ApnsErr {
+    if !is_safe_id(team_id) || !is_safe_id(key_id) || !is_safe_id(bundle_id) {
+        return ApnsErr.BadKey;
+    }
+    key := ecdsa.private_key_from_pkcs8_pem(p8_pem) or (_e) { return ApnsErr.BadKey; };
+    tid := vec.from[u8](team_id)<out> or (_e) { Drop.drop(key); return ApnsErr.OutOfMemory; };
+    kid := vec.from[u8](key_id)<out> or (_e) { Drop.drop(key); Drop.drop(tid); return ApnsErr.OutOfMemory; };
+    bid := vec.from[u8](bundle_id)<out> or (_e) {
+        Drop.drop(key); Drop.drop(tid); Drop.drop(kid); return ApnsErr.OutOfMemory;
+    };
+    return Credentials { team_id = tid, key_id = kid, bundle_id = bid, key };
+}
+
+// Returns the uncompressed P-256 public key bytes (`0x04 || x || y`) for `creds`.
+pub fun public_key_bytes(creds: &Credentials) -> [
+    u8;
+    65
+] {
+    return ecdsa.public_key_bytes(&creds.key);
+}
+
+// Whether a provider JWT issued at `issued_at_sec` is still within the 50-minute freshness window.
+pub fun is_token_fresh(issued_at_sec: usize, now_unix_sec: usize) -> bool {
+    return now_unix_sec >= issued_at_sec && (now_unix_sec - issued_at_sec) < TOKEN_REFRESH_SECS;
+}
+
+// Mints an APNs ES256 provider JWT (`{"alg":"ES256","kid":"..."}.{"iss":"...","iat":...}`) into `out`.
+pub fun mint_token(creds: &Credentials, now_unix_sec: usize, out: &!VecBuffer[u8]) -> void ! ApnsErr {
+    with arena scratch {
+        claims := vec.new[u8]();
+        vec.extend[u8](&!claims, b"{\"iss\":\"") or (_e) { return ApnsErr.OutOfMemory; };
+        vec.extend[u8](&!claims, &creds.team_id) or (_e) { return ApnsErr.OutOfMemory; };
+        vec.extend[u8](&!claims, b"\",\"iat\":") or (_e) { return ApnsErr.OutOfMemory; };
+        fargs := [any; 1] { now_unix_sec };
+        fmt.format(&!claims, b"{}", fargs[..]) or (_e) { return ApnsErr.OutOfMemory; };
+        vec.extend[u8](&!claims, b"}") or (_e) { return ApnsErr.OutOfMemory; };
+        skey := jwt.SignKey.Es256(&creds.key);
+        jwt.sign(&skey, &creds.key_id, &claims, out) or (_e) {
+            return ApnsErr.SignFailed;
+        };
+    }
+}
+
+pub type Notification struct {
+    device_token: &Slice[u8];
+    topic: &Slice[u8];
+    push_type: &Slice[u8];
+    priority: usize;
+    expiration: usize;
+    collapse_id: &Slice[u8];
+    payload_json: &Slice[u8];
+}
+
+pub type ApnsResult struct {
+    status: usize;
+    apns_id: VecBuffer[u8];
+    reason: VecBuffer[u8];
+    is_dead_token: bool;
+    is_retryable: bool;
+}
+
+// Appends `/3/device/<hex_token>` into `out`, validating that `device_token` is non-empty hex.
+pub fun build_path(device_token: &Slice[u8], out: &!VecBuffer[u8]) -> void ! ApnsErr {
+    if device_token.len == 0 || device_token.len > 256 {
+        return ApnsErr.BadDeviceToken;
+    }
+    for b in device_token {
+        is_hex := (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F');
+        if !is_hex { return ApnsErr.BadDeviceToken; }
+    }
+    vec.extend[u8](out, b"/3/device/") or (_e) { return ApnsErr.OutOfMemory; };
+    vec.extend[u8](out, device_token) or (_e) { return ApnsErr.OutOfMemory; };
+}
+
+fun is_dead_reason(status: usize, reason: &Slice[u8]) -> bool {
+    if status == 410 { return true; }
+    return bytes.same[u8](reason, b"Unregistered")
+        || bytes.same[u8](reason, b"BadDeviceToken")
+        || bytes.same[u8](reason, b"DeviceTokenNotForTopic");
+}
+
+fun is_retryable_status(status: usize, reason: &Slice[u8]) -> bool {
+    if status == 429 || status >= 500 { return true; }
+    return bytes.same[u8](reason, b"TooManyRequests")
+        || bytes.same[u8](reason, b"InternalServerError")
+        || bytes.same[u8](reason, b"ServiceUnavailable")
+        || bytes.same[u8](reason, b"Shutdown");
+}
+
+fun extract_reason(body: &Slice[u8], out: &!VecBuffer[u8]) -> void ! ApnsErr {
+    with arena scratch {
+        doc := json.parse(body) or (_e) { return; };
+        rv := json.object_get(&doc, json.root(&doc), b"reason") or { return; };
+        r := json.as_str(&doc, rv) or { return; };
+        vec.extend[u8](out, r) or (_e) { return ApnsErr.OutOfMemory; };
+    }
+}
+
+// Sans-I/O parser for an APNs HTTP/2 response (status, raw `name: value\r\n` headers, JSON body).
+pub fun parse_response(status: usize, raw_headers: &Slice[u8], body: &Slice[u8]) -> ApnsResult<out> ! ApnsErr {
+    apns_id := vec.new[u8]()<out>;
+    reason := vec.new[u8]()<out>;
+    if id := h2c.header_in(raw_headers, b"apns-id") {
+        vec.extend[u8](&!apns_id, id) or (_e) { return ApnsErr.OutOfMemory; };
+    }
+    if status != 200 && body.len > 0 {
+        extract_reason(body, &!reason)?;
+    }
+    dead := is_dead_reason(status, &reason);
+    retry := !dead && is_retryable_status(status, &reason);
+    return ApnsResult { status, apns_id, reason, is_dead_token = dead, is_retryable = retry };
+}
+
+// Resolves the effective APNs priority (defaults to 5 for `background` push type, 10 otherwise).
+pub fun effective_priority(push_type: &Slice[u8], priority: usize) -> usize {
+    if priority != 0 { return priority; }
+    if bytes.same[u8](push_type, b"background") { return 5; }
+    return 10;
+}
+
+// Sends one APNs push notification over an open `std/http/h2/client.Client`.
+pub fun send(
+    client: &!h2c.Client,
+    roots: &tls.Roots,
+    apns_host: &Slice[u8],
+    bearer_jwt: &Slice[u8],
+    notif: &Notification,
+    timeout_ms: usize
+) -> ApnsResult<out> ! ApnsErr {
+    with arena scratch {
+        path := vec.new[u8]();
+        build_path(notif.device_token, &!path)?;
+        auth := vec.new[u8]();
+        vec.extend[u8](&!auth, b"bearer ") or (_e) { return ApnsErr.OutOfMemory; };
+        vec.extend[u8](&!auth, bearer_jwt) or (_e) { return ApnsErr.OutOfMemory; };
+        pt := if notif.push_type.len > 0 { notif.push_type } else { b"alert" };
+        prio_buf := vec.new[u8]();
+        pargs := [any; 1] { effective_priority(pt, notif.priority) };
+        fmt.format(&!prio_buf, b"{}", pargs[..]) or (_e) { return ApnsErr.OutOfMemory; };
+        exp_buf := vec.new[u8]();
+        eargs := [any; 1] { notif.expiration };
+        fmt.format(&!exp_buf, b"{}", eargs[..]) or (_e) { return ApnsErr.OutOfMemory; };
+
+        hdrs := [wire.Header; 6] {
+            wire.Header { name = b"authorization", value = &auth },
+            wire.Header { name = b"apns-topic", value = notif.topic },
+            wire.Header { name = b"apns-push-type", value = pt },
+            wire.Header { name = b"apns-priority", value = &prio_buf },
+            wire.Header { name = b"apns-expiration", value = &exp_buf },
+            wire.Header { name = b"apns-collapse-id", value = notif.collapse_id },
+        };
+        nhdrs: usize = if notif.collapse_id.len > 0 { 6 } else { 5 };
+        res := h2c.request(client, roots, wire.Method.Post, apns_host, &path,
+            hdrs[..nhdrs], notif.payload_json, timeout_ms) or (e) {
+            if e == h2c.ClientErr.TimedOut { return ApnsErr.TimedOut; }
+            return ApnsErr.TransportFailed;
+        };
+        return parse_response(res.status, &res.headers, &res.body)<out>;
+    }
+}

@@ -1,0 +1,146 @@
+// The protocol is nominal. A user trait with the same spelling cannot
+// change the behavior of bindings or patterns.
+import callvalues "check/callvalues"
+import trait_ast "syntax/traits"
+import _lowering "check/lowering"
+import bytes "std/bytes"
+import checkdiag "check/diagnostics"
+import checklookup "check/lookup"
+import checkslots "check/slots"
+import diag "diagnostics/diagnostic"
+import typeintern "check/intern"
+
+fun protocol(c: &!Checker, td: TraitDecl) -> OptionalProtocol {
+    if !checklookup.module_has_path(c, td.module_id, c.t.names.optional.module_path) {
+        return OptionalProtocol.Ordinary;
+    }
+    name := checkslots.span_text(c, td.name);
+    if bytes.same[u8](name, c.t.names.optional.owned) {
+        return OptionalProtocol.Owned;
+    }
+    if bytes.same[u8](name, c.t.names.optional.shared) {
+        return OptionalProtocol.Shared;
+    }
+    return OptionalProtocol.Ordinary;
+}
+
+// Resolve aliases before checking bodies, including calls to later impls.
+// The argument in Nullable[T] supplies the core trait's Item definition.
+pub fun resolve_items(c: &!Checker) -> void ! Fail {
+    for i in 0..c.traits.impl_decls.len {
+        imp := c.traits.impl_decls[i];
+        if imp.assocs_len == 0 {
+            continue;
+        }
+        id := checklookup.find_trait_at(c, imp.module_id, checkslots.span_text(c, imp.trait_name)) or {
+            continue;
+        };
+        td := c.traits.trait_decls[id];
+        imp.optional_protocol = protocol(c, td);
+        decls := c.traits.impl_decls;
+        decls[i] = imp;
+        if !imp.has_item_arg {
+            continue;
+        }
+        if imp.optional_protocol == OptionalProtocol.Ordinary {
+            return diag.fail(c.pending, diag.named(DiagCode.TraitItemArgument, imp.trait_name));
+        }
+        if imp.assocs_len != 1 {
+            extra := c.traits.impl_assocs[imp.assocs_start + 1];
+            return diag.fail(c.pending, diag.at(DiagCode.ExtraItemBinding, extra.name));
+        }
+        item := c.traits.impl_assocs[imp.assocs_start];
+        item.name = c.traits.trait_assocs[td.assocs_start].name;
+        items := c.traits.impl_assocs;
+        items[imp.assocs_start] = item;
+    }
+}
+
+// A sentinel enum still needs to match its own variants, including
+// inside its into_opt implementation. Only bare optional patterns opt in.
+pub fun optional_patterns(c: &!Checker, ty: TypeId, start: usize, count: usize) -> bool {
+    target := ty;
+    if typeintern.is_ref(ty) {
+        target = typeintern.ref_inner(c, ty);
+    }
+    if !(target.kind is Enum | PayloadEnum | Error) {
+        return true;
+    }
+    for i in 0..count {
+        arm := c.match_arms[start + i];
+        if arm.type_name.start != arm.type_name.end {
+            continue;
+        }
+        name := checkslots.span_text(c, arm.variant_name);
+        if bytes.same[u8](name, c.t.names.optional.present) || bytes.same[u8](name, c.t.names.optional.absent) {
+            // Prefer declared variants so into_opt can match self without recursion.
+            if checklookup.find_variant(c, target, name) is None {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fun nullable_impl[L: Lowering](c: &!Checker, ty: TypeId, kind: OptionalProtocol) -> ?ImplMatch {
+    if !(ty.kind is Struct | Enum | PayloadEnum | Error) {
+        return none;
+    }
+    for i in 0..c.traits.impl_decls.len {
+        imp := c.traits.impl_decls[i];
+        if imp.optional_protocol != kind {
+            continue;
+        }
+        previous := c.current_mod;
+        c.current_mod = imp.module_id;
+        matched := Lowering.match_impl[L](c, i, ty);
+        c.current_mod = previous;
+        if im := matched {
+            return im;
+        }
+    }
+    return none;
+}
+
+fun method_sig[L: Lowering](c: &!Checker, im: ImplMatch, ty: TypeId, method: &Slice[u8]) -> usize ! Fail {
+    imp := c.traits.impl_decls[im.impl_idx];
+    f := trait_ast.find_impl_fun(c.source, c.traits, imp, method) or {
+        return diag.fail(c.pending, checkdiag.pair(DiagCode.MissingTraitFun, imp.span, imp.trait_name, imp.trait_name));
+    };
+    return Lowering.impl_method[L](c, im, f, ty);
+}
+
+pub fun convert_optional[L: Lowering](c: &!Checker, value: TypedPlace, span: Span) -> TypedPlace ! Fail {
+    if value.ty.kind == TypeKind.Ref {
+        target := typeintern.ref_inner(c, value.ty);
+        if im := nullable_impl[L](c, target, OptionalProtocol.Shared) {
+            sig := method_sig[L](c, im, target, c.t.names.optional.as_opt)?;
+            return callvalues.emit_protocol_call(c, sig, value.place, span);
+        }
+    } else {
+        if im := nullable_impl[L](c, value.ty, OptionalProtocol.Owned) {
+            sig := method_sig[L](c, im, value.ty, c.t.names.optional.into_opt)?;
+            return callvalues.emit_protocol_call(c, sig, value.place, span);
+        }
+    }
+    return value;
+}
+
+pub fun make_none[L: Lowering](c: &!Checker, ty: TypeId, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    if ty.kind == TypeKind.Optional {
+        dst := checkslots.alloc_slot(c, ty);
+        _sn := checkslots.emit_inst(c, checkslots.optional_inst(c, ty, MirOp.StoreNone, dst, 0));
+        return TypedPlace {
+            place = dst,
+            ty,
+        };
+    }
+    im := nullable_impl[L](c, ty, OptionalProtocol.Owned) or {
+        if exp := expected {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.NoneNotOptional, span, exp));
+        }
+        return diag.fail(c.pending, diag.at(DiagCode.QuestionOutsideFallible, span));
+    };
+    sig := method_sig[L](c, im, ty, c.t.names.optional.from_none)?;
+    return callvalues.emit_protocol_call(c, sig, none, span);
+}

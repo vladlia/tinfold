@@ -1,0 +1,243 @@
+// Aspect-preserving bounded image downscaler (`fit_inside` & `scale_down` matching `sharp`).
+// Uses a separable Mitchell-Netravali filter with bounded arena scratch memory.
+import _drop "std/drop"
+import it "image/types"
+import jpeg "image/jpeg"
+import num "std/num"
+import png "image/png"
+import probe "image/probe"
+import ro "image/resize_ops"
+import vec "std/vec"
+import webp "image/webp"
+
+pub type ImageErr = it.ImageErr;
+
+pub type Format = it.Format;
+
+pub type Image = it.Image;
+
+pub type Limits = it.Limits;
+
+// Computes aspect-preserving target dimensions fitting inside `max_dim x max_dim` (`without_enlargement: true`).
+pub type TargetDims struct {
+    width: usize;
+    height: usize;
+}
+
+pub fun fit_dims(w: usize, h: usize, max_dim: usize) -> TargetDims {
+    if max_dim == 0 || (w <= max_dim && h <= max_dim) {
+        return TargetDims { width = w, height = h };
+    }
+    if w >= h {
+        nh := (h * max_dim + w / 2) / w;
+        return TargetDims { width = max_dim, height = if nh == 0 { 1 } else { nh } };
+    }
+    nw := (w * max_dim + h / 2) / h;
+    return TargetDims { width = if nw == 0 { 1 } else { nw }, height = max_dim };
+}
+
+// Mitchell-Netravali cubic filter (B=1/3, C=1/3): crisp downscaling with minimal ringing.
+fun mitchell(x_in: f64) -> f64 {
+    x := if x_in < 0.0 { -x_in } else { x_in };
+    if x < 1.0 {
+        return ((7.0 * x - 12.0) * x * x + 16.0 / 3.0) / 6.0;
+    }
+    if x < 2.0 {
+        return (((-7.0 / 3.0 * x + 12.0) * x - 20.0) * x + 32.0 / 3.0) / 6.0;
+    }
+    return 0.0;
+}
+
+fun clamp_idx(v: i64, max_v: usize) -> usize {
+    if v <= 0 { return 0; }
+    u := @cast(usize, v);
+    if u >= max_v { return max_v - 1; }
+    return u;
+}
+
+fun is_all_opaque(pix: &Slice[u8]) -> bool {
+    n := pix.len;
+    i: usize = 3;
+    acc: u8 = 255;
+    for i + 16 <= n {
+        tail := pix[i..][..13];
+        acc = acc & tail[0] & tail[4] & tail[8] & tail[12];
+        i = num.wrapping_add[usize](i, 16);
+    }
+    for i < n {
+        acc = acc & pix[i];
+        i = num.wrapping_add[usize](i, 4);
+    }
+    return acc == 255;
+}
+
+fun normalize_taps(fw: &Slice[f64], wsum: f64, wts: &!VecBuffer[i32]) -> i64 ! ImageErr {
+    inv := if wsum != 0.0 { 16384.0 / wsum } else { 16384.0 };
+    start := wts.len;
+    isum: i32 = 0;
+    best_i: usize = 0;
+    best_w: i32 = -1;
+    for i in 0..fw.len {
+        v := fw[i] * inv;
+        iv: i32 = if v >= 0.0 { @cast(i32, v + 0.5) } else { -@cast(i32, -v + 0.5) };
+        if iv > best_w { best_w = iv; best_i = i; }
+        isum = isum + iv;
+        vec.push[i32](wts, iv) or (_e) { return ImageErr.OutOfMemory; };
+    }
+    if fw.len > 0 && isum != 16384 {
+        wts[start + best_i] = wts[start + best_i] + (16384 - isum);
+    }
+    row_abs: i64 = 0;
+    for i in 0..fw.len {
+        wv := @cast(i64, wts[start + i]);
+        row_abs = row_abs + if wv < 0 { -wv } else { wv };
+    }
+    return row_abs;
+}
+
+// Precomputes normalized 14-bit fixed-point Mitchell-Netravali filter taps once per axis.
+fun build_plan(src_len: usize, dst_len: usize) -> ro.FilterPlan<out> ! ImageErr {
+    offs := vec.with_cap[usize](dst_len)<out> or (_e) { return ImageErr.OutOfMemory; };
+    lens := vec.with_cap[usize](dst_len)<out> or (_e) { return ImageErr.OutOfMemory; };
+    idxs := vec.new[usize]()<out>;
+    wts := vec.new[i32]()<out>;
+    max_abs_sum: i64 = 0;
+    max_span: usize = 0;
+    scale := @cast(f64, src_len) / @cast(f64, dst_len);
+    support := if scale > 1.0 { 2.0 * scale } else { 2.0 };
+    inv_scale := if scale > 1.0 { 1.0 / scale } else { 1.0 };
+    with arena scratch {
+        fw := vec.new[f64]();
+        for d in 0..dst_len {
+            vec.clear[f64](&!fw);
+            start := idxs.len;
+            center := (@cast(f64, d) + 0.5) * scale - 0.5;
+            left := @cast(i64, center - support);
+            right := @cast(i64, center + support) + 1;
+            wsum: f64 = 0.0;
+            s := left;
+            for s <= right {
+                w := mitchell((@cast(f64, s) - center) * inv_scale);
+                if w != 0.0 {
+                    vec.push[usize](&!idxs, clamp_idx(s, src_len)) or (_e) { return ImageErr.OutOfMemory; };
+                    vec.push[f64](&!fw, w) or (_e) { return ImageErr.OutOfMemory; };
+                    wsum = wsum + w;
+                }
+                s = s + 1;
+            }
+            row_abs := normalize_taps(&fw, wsum, &!wts)?;
+            if row_abs > max_abs_sum { max_abs_sum = row_abs; }
+            if fw.len > 0 {
+                span := idxs[start + fw.len - 1] - idxs[start] + 1;
+                if span > max_span { max_span = span; }
+            }
+            vec.push[usize](&!offs, start) or (_e) { return ImageErr.OutOfMemory; };
+            vec.push[usize](&!lens, fw.len) or (_e) { return ImageErr.OutOfMemory; };
+        }
+    }
+    return ro.FilterPlan { offs, lens, idxs, wts, max_abs_sum, max_span };
+}
+
+fun run_vert(
+    src: &Slice[u8],
+    w: usize,
+    dst_h: usize,
+    plan_v: &ro.FilterPlan,
+    all_opaque: bool,
+    out: &!Slice[u8]
+) -> void ! ImageErr {
+    row_bytes := w * 4;
+    if plan_v.max_abs_sum <= 8000000 {
+        acc := vec.new[i32]();
+        vec.fill[i32](&!acc, 0, row_bytes) or (_e) { return ImageErr.OutOfMemory; };
+        ro.resize_vert_i32(src, w, dst_h, plan_v, &!acc[..], all_opaque, out);
+        return;
+    }
+    acc := vec.new[i64]();
+    vec.fill[i64](&!acc, 0, row_bytes) or (_e) { return ImageErr.OutOfMemory; };
+    ro.resize_vert_i64(src, w, dst_h, plan_v, &!acc[..], all_opaque, out);
+}
+
+fun run_resize(
+    img: &Image,
+    td: TargetDims,
+    out_pix: &!Slice[u8]
+) -> void ! ImageErr {
+    plan_h := build_plan(img.width, td.width)?;
+    plan_v := build_plan(img.height, td.height)?;
+    if is_all_opaque(&img.pixels) {
+        tmp := vec.raw_bytes(img.width * td.height * 4) or (_e) { return ImageErr.OutOfMemory; };
+        run_vert(&img.pixels, img.width, td.height, &plan_v, true, &!tmp[..])?;
+        ro.resize_horiz_opaque(&tmp, img.width, td.height, td.width, &plan_h, out_pix);
+        return;
+    }
+    if plan_v.max_span > 0 && plan_v.max_span <= 64
+        && plan_v.max_abs_sum <= 32000 && plan_h.max_abs_sum <= 32000
+    {
+        rb_v := img.width * 4;
+        ring_cap := if plan_v.max_span < img.height { plan_v.max_span } else { img.height };
+        tmp := vec.alloc[u16](rb_v * td.height) or (_e) { return ImageErr.OutOfMemory; };
+        ring := vec.alloc[u16](ring_cap * rb_v) or (_e) { return ImageErr.OutOfMemory; };
+        acc := vec.alloc[i32](rb_v) or (_e) { return ImageErr.OutOfMemory; };
+        ro.resize_vert_premult_u16(
+            &img.pixels, img.width, td.height, &plan_v, &!ring[..], ring_cap, &!acc[..], &!tmp[..]
+        );
+        ro.resize_horiz_premult(&tmp, img.width, td.height, td.width, &plan_h, out_pix);
+        return;
+    }
+    tmp := vec.raw_bytes(td.width * img.height * 4) or (_e) { return ImageErr.OutOfMemory; };
+    ro.resize_horiz(&img.pixels, img.width, img.height, td.width, &plan_h, &!tmp[..]);
+    run_vert(&tmp, td.width, td.height, &plan_v, false, out_pix)?;
+}
+
+// Downscales `img` to fit inside `max_dim x max_dim` (`without_enlargement: true`).
+pub fun fit_inside(img: &Image, max_dim: usize) -> Image<out> ! ImageErr {
+    if img.width == 0 || img.height == 0 || img.pixels.len != img.width * img.height * 4 {
+        return ImageErr.InvalidHeader;
+    }
+    td := fit_dims(img.width, img.height, max_dim);
+    if td.width == img.width && td.height == img.height {
+        cp := vec.from[u8](&img.pixels)<out> or (_e) { return ImageErr.OutOfMemory; };
+        return Image { width = img.width, height = img.height, pixels = cp };
+    }
+    pixels := vec.raw_bytes(td.width * td.height * 4)<out> or (_e) { return ImageErr.OutOfMemory; };
+    with arena scratch {
+        run_resize(img, td, &!pixels[..]) or (err) {
+            Drop.drop(pixels);
+            return err;
+        };
+    }
+    return Image { width = td.width, height = td.height, pixels };
+}
+
+// `sharp`-style helper: probes headers first (skips decode if `<= max_dim`), enforces `lim`,
+// downscales if needed, keeping PNG as PNG and encoding JPEG as JPEG q=90.
+pub fun scale_down(
+    data: &Slice[u8],
+    max_dim: usize,
+    lim: &Limits,
+    out: &!VecBuffer[u8]
+) -> Format ! ImageErr {
+    info := probe.probe(data)?;
+    _npix := it.check_dims(info.width, info.height, lim)?;
+    if max_dim == 0 || (info.width <= max_dim && info.height <= max_dim) {
+        vec.extend[u8](out, data) or (_e) { return ImageErr.OutOfMemory; };
+        return info.format;
+    }
+    with arena scratch {
+        img := if info.format == Format.Png {
+            png.decode(data, lim)?
+        } else if info.format == Format.Webp {
+            webp.decode(data, lim)?
+        } else {
+            jpeg.decode(data, lim)?
+        };
+        resized := fit_inside(&img, max_dim)?;
+        if info.format == Format.Png {
+            png.encode(&resized, out)?;
+            return Format.Png;
+        }
+        jpeg.encode(&resized, jpeg.DEFAULT_QUALITY, out)?;
+        return Format.Jpeg;
+    }
+}

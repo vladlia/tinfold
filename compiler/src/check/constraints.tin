@@ -1,0 +1,297 @@
+import quantified "check/quantified"
+import aggregate "check/aggregate"
+import checkdiag "check/diagnostics"
+import ct_query "check/comptime_query"
+import record "ide/record"
+// Evidence for a two-field record. Neither projection can run user code.
+import fields "check/fields"
+import placeemit "check/place_emit"
+import bytes "std/bytes"
+import chunked "std/chunked"
+import avail "check/availability"
+import diag "diagnostics/diagnostic"
+import literals "check/literals"
+import lookup "check/lookup"
+import slots "check/slots"
+import mir "mir"
+
+fun same(c: &!Checker, a: Span, b: Span) -> bool {
+    return bytes.same[u8](slots.span_text(c, a), slots.span_text(c, b));
+}
+
+// An inline pair's field names are already in the shape. Only order needs a direction.
+pub fun pair_key(c: &!Checker, sd: StructDecl) -> &Slice[u8] {
+    if rel := sd.constraint {
+        if rel.equal {
+            return b"==";
+        }
+        return slots.span_text(c, rel.lhs);
+    }
+    return b"";
+}
+
+fun operand(ty: TypeId, lengths: bool, packed: bool) -> bool {
+    if lengths {
+        return ty.kind == TypeKind.SliceU8;
+    }
+    if packed {
+        return mir.is_int(ty) && !mir.is_signed(ty);
+    }
+    return ty.kind == TypeKind.Usize;
+}
+
+pub fun validate(c: &!Checker, sd: StructDecl, types: &Slice[TypeId]) -> void ! Fail {
+    if rel := sd.constraint {
+        validate_pair(c, sd, rel, types[0], types[1])?;
+    }
+}
+
+fun matches(c: &!Checker, rel: FieldBound, left: Span, right: Span) -> bool {
+    if !same(c, rel.lhs, left) || !same(c, rel.rhs, right) {
+        return false;
+    }
+    if c.ide is Some {
+        record.record_ref_to_span(c, rel.lhs, left);
+        record.record_ref_to_span(c, rel.rhs, right);
+    }
+    return true;
+}
+
+pub fun validate_pair(c: &!Checker, sd: StructDecl, rel: FieldBound, a: TypeId, b: TypeId) -> void ! Fail {
+    first := c.struct_fields[sd.fields_start].name;
+    last := c.struct_fields[sd.fields_start + 1].name;
+    valid := matches(c, rel, first, last) || matches(c, rel, last, first);
+    if !valid || a.kind != b.kind || !operand(a, rel.lengths, sd.bit_word is Some) {
+        return diag.fail(c.pending, diag.at(DiagCode.FieldConstraint, rel.lhs));
+    }
+}
+
+pub fun relation(c: &!Checker, id: usize) -> ?FieldBound {
+    def := c.struct_defs[id];
+    if def.is_tuple {
+        return none;
+    }
+    return c.struct_decls[def.decl].constraint;
+}
+
+pub fun constrained(c: &!Checker, id: usize) -> bool {
+    def := c.struct_defs[id];
+    if def.is_tuple {
+        return false;
+    }
+    sd := c.struct_decls[def.decl];
+    return sd.constraint is Some || sd.quantified.len != 0;
+}
+
+pub fun check_literal(c: &!Checker, id: usize, si: StructInitExpr) -> void ! Fail {
+    def := c.struct_defs[id];
+    if !def.is_tuple {
+        sd := c.struct_decls[def.decl];
+        // Cleanup registration already checked the emitted body. Return replay
+        // only checks moves and has no instruction positions to validate a guard.
+        if sd.constraint is Some(rel) && !(c.no_emit && c.deferred is Some) {
+            construct(c, si, rel, sd.fields_start)?;
+        }
+        if sd.quantified.len != 0 {
+            quantified.construct(c, si, sd.quantified, sd.fields_start)?;
+        }
+    }
+}
+
+pub fun writable(c: &!Checker, id: usize, at: Span) -> void ! Fail {
+    if constrained(c, id) {
+        return diag.fail(c.pending, diag.at(DiagCode.ConstraintWrite, at));
+    }
+}
+
+pub fun check_target(c: &!Checker, expr: usize) -> void ! Fail {
+    if chunked.at[Expr](c.exprs, expr) is Field(f) {
+        if chain := fields.field_chain(c, f.target) {
+            ty := chain.ty;
+            if ty.kind == TypeKind.MutRef {
+                ty = c.mut_refs[ty.id];
+            }
+            if ty.kind == TypeKind.Struct {
+                writable(c, ty.id, f.field)?;
+            }
+        }
+    }
+}
+
+// Match expression lowering: a comptime binding can hide a guarded local.
+fun runtime_local(c: &!Checker, name: Span) -> ?usize {
+    if ct_query.find_comptime_local(c, name) is Some || lookup.find_const_param(c, slots.span_text(c, name)) is Some {
+        return none;
+    }
+    return lookup.find_local(c, name);
+}
+
+fun local(c: &!Checker, expr: usize, length: bool) -> ?usize {
+    if length {
+        if chunked.at[Expr](c.exprs, expr) is Field(f) {
+            if !bytes.same[u8](slots.span_text(c, f.field), c.t.names.len_field) {
+                return none;
+            }
+            expr = f.target;
+        } else {
+            return none;
+        }
+    }
+    if chunked.at[Expr](c.exprs, expr) is Var(name) {
+        return runtime_local(c, name);
+    }
+    return none;
+}
+
+fun guarded(c: &!Checker, rel: FieldBound, a: usize, b: usize) -> bool {
+    guard := c.value_guard or {
+        return false;
+    };
+    if c.no_emit || guard.pc != c.fn_inst_count || guard.locals != c.local_count {
+        return false;
+    }
+    if chunked.at[Expr](c.exprs, guard.expr) is Binary(test) {
+        if test.op != BinOp.Eq && (rel.equal || test.op != BinOp.Le) {
+            return false;
+        }
+        lhs := local(c, test.left, rel.lengths) or {
+            return false;
+        };
+        rhs := local(c, test.right, rel.lengths) or {
+            return false;
+        };
+        return (lhs == a && rhs == b) || (test.op == BinOp.Eq && lhs == b && rhs == a);
+    }
+    return false;
+}
+
+// No calls, writes or computed targets between the two reads of the bound.
+fun prefix(c: &!Checker, expr: usize) -> ?usize {
+    if chunked.at[Expr](c.exprs, expr) is Slice(sl) {
+        if sl.is_mut || sl.start is Some || !(chunked.at[Expr](c.exprs, sl.target) is Var | Borrow) {
+            return none;
+        }
+        end := sl.end?;
+        return local(c, end, false);
+    }
+    return none;
+}
+
+fun holds(c: &!Checker, rel: FieldBound, left: usize, right: usize) -> bool ! Fail {
+    if !rel.lengths && chunked.at[Expr](c.exprs, left) is Int(x) {
+        if chunked.at[Expr](c.exprs, right) is Int(y) {
+            a := literals.parse_int_for_type(c, x, mir.prim(TypeKind.Usize))?;
+            b := literals.parse_int_for_type(c, y, mir.prim(TypeKind.Usize))?;
+            return a == b || (!rel.equal && a < b);
+        }
+    }
+    if rel.lengths {
+        if n := prefix(c, left) {
+            if m := prefix(c, right) {
+                return n == m;
+            }
+        }
+    }
+    a := local(c, left, false) or {
+        return false;
+    };
+    b := local(c, right, false) or {
+        return false;
+    };
+    return a == b || guarded(c, rel, a, b);
+}
+
+fun construct(c: &!Checker, si: StructInitExpr, rel: FieldBound, fields_start: usize) -> void ! Fail {
+    first := c.field_inits[si.fields_start];
+    last := c.field_inits[si.fields_start + 1];
+    left := first.value;
+    right := last.value;
+    name := first.name;
+    if si.positional {
+        name = c.struct_fields[fields_start].name;
+    }
+    if !same(c, name, rel.lhs) {
+        left = last.value;
+        right = first.value;
+    }
+    if !holds(c, rel, left, right)? {
+        return diag.fail(c.pending, diag.at(DiagCode.UnprovedConstraint, si.span));
+    }
+}
+
+// Use one length word for both fields of a local pair. The ordinary proof
+// pass still has to establish that the index fits that length.
+pub fun indexed(c: &!Checker, expr: usize, view: TypedPlace) -> TypedPlace {
+    if chunked.at[Expr](c.exprs, expr) is Field(f) {
+        idx := local(c, f.target, false) or {
+            return view;
+        };
+        slot := c.locals[idx];
+        if slot.ty.kind != TypeKind.Struct {
+            return view;
+        }
+        rel := relation(c, slot.ty.id) or {
+            return view;
+        };
+        if !rel.lengths || !rel.equal {
+            return view;
+        }
+        def := c.struct_defs[slot.ty.id];
+        base := slot.place.offset + c.struct_fdefs[def.fields_start].offset;
+        if view.place.offset != slot.place.offset + c.struct_fdefs[def.fields_start + 1].offset {
+            return view;
+        }
+        dst := slots.alloc_slot(c, view.ty);
+        placeemit.emit_copy(c, dst.offset, view.place);
+        placeemit.emit_copy(
+            c,
+            dst.offset + mir.slice_len_offset(),
+            MirPlace {
+                offset = base + mir.slice_len_offset(),
+                width = 8,
+                is_ptr = false,
+            }
+        );
+        return TypedPlace {
+            place = dst,
+            ty = view.ty,
+        };
+    }
+    return view;
+}
+
+fun query_field(c: &!Checker, ty: TypeId, name: Span, lengths: bool) -> TypeKind ! Fail {
+    field := lookup.field_def(c, ty.id, slots.span_text(c, name)) or {
+        return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.UnknownField, name, ty));
+    };
+    aggregate.use_field(c, ty, field, name)?;
+    if !operand(field.ty, lengths, c.struct_defs[ty.id].bit_word is Some) {
+        return diag.fail(c.pending, diag.at(DiagCode.FieldConstraint, name));
+    }
+    return field.ty.kind;
+}
+
+// Only the declared relation of this record is queried. No run-time read.
+pub fun query(c: &!Checker, name: Span, q: FieldBound) -> bool ! Fail {
+    idx := runtime_local(c, name) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, name));
+    };
+    slot := c.locals[idx];
+    avail.check_whole_value(c, &slot, name)?;
+    ty := slot.ty;
+    if ty.kind != TypeKind.Struct {
+        return diag.fail(c.pending, diag.at(DiagCode.FieldConstraint, name));
+    }
+    lhs := query_field(c, ty, q.lhs, q.lengths)?;
+    rhs := query_field(c, ty, q.rhs, q.lengths)?;
+    if lhs != rhs {
+        return diag.fail(c.pending, diag.at(DiagCode.FieldConstraint, q.rhs));
+    }
+    if same(c, q.lhs, q.rhs) {
+        return true;
+    }
+    rel := relation(c, ty.id) or {
+        return false;
+    };
+    return rel.equal || (!q.equal && same(c, rel.lhs, q.lhs));
+}

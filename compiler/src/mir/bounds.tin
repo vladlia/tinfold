@@ -1,0 +1,691 @@
+// Range and subrange bounds proofs for MIR slice accesses.
+// Used by `mir/buffers.tin` after borrow checking and check elision.
+import facts "borrow/facts"
+import jumps "mir/jumps"
+import mir "mir"
+
+pub type GuardKind enum[u8] {
+    None = 0;
+    IdxLtSlice = 1;
+    IdxLtConst = 2;
+    IdxLeConst = 3;
+    BoundLeSlice = 4;
+    IdxLtSlot = 5;
+    WindowGe = 6;
+}
+
+pub type RangeGuard struct {
+    kind: GuardKind;
+    a_off: usize;
+    b_off: usize;
+    k: usize;
+    start_pc: usize;
+    end_pc: usize;
+}
+
+pub type GuardSet struct {
+    items: &!Slice[RangeGuard];
+    len: usize;
+    dup_valid: bool;
+    dup_idx: usize;
+    dup_sl: usize;
+}
+
+pub type BoundsCtx struct {
+    function: MirFun;
+    slots: &Slice[SlotCell];
+    insts: &!Slice[MirCell];
+    defs: &!Slice[usize];
+    addr_taken: &Slice[u8];
+    jumps: JumpIndex;
+    params: &Slice[MirPlace];
+    args: &Slice[MirPlace];
+}
+
+pub fun empty_guards(buf: &!Slice[RangeGuard]) -> GuardSet {
+    return GuardSet {
+        items = buf,
+        len = 0,
+        dup_valid = false,
+        dup_idx = 0,
+        dup_sl = 0,
+    };
+}
+
+pub fun slot_of(b: &BoundsCtx, off: usize) -> usize {
+    return facts.slot_at(b.slots, b.function.slots_start, b.function.slots_len, off);
+}
+
+pub fun definition(b: &BoundsCtx, slot: usize) -> ?MirInst {
+    if slot >= b.function.slots_len {
+        return none;
+    }
+    index := b.defs[slot];
+    if index == 0 || index > b.function.insts_len {
+        return none;
+    }
+    return mir.unpack(b.insts[b.function.insts_start + index - 1]);
+}
+
+fun def_pc_of(b: &BoundsCtx, off: usize) -> ?usize {
+    s := slot_of(b, off);
+    if s >= b.function.slots_len {
+        return none;
+    }
+    index := b.defs[s];
+    if index == 0 || index > b.function.insts_len {
+        return none;
+    }
+    return index - 1;
+}
+
+pub fun constant_at(b: &BoundsCtx, off: usize) -> ?usize {
+    return constant_depth(b, off, 0);
+}
+
+fun constant_depth(b: &BoundsCtx, off: usize, depth: usize) -> ?usize {
+    if depth >= 12 {
+        return none;
+    }
+    inst := definition(b, slot_of(b, off))?;
+    if inst.dst_off != off || inst.dst_width != 8 {
+        return none;
+    }
+    if inst.op == MirOp.StoreConst {
+        return inst.imm;
+    }
+    if inst.op == MirOp.Copy {
+        return constant_depth(b, inst.lhs_off, depth + 1);
+    }
+    if inst.op == MirOp.Binary && inst.callee == 0 {
+        lv := constant_depth(b, inst.lhs_off, depth + 1)?;
+        rv := constant_depth(b, inst.rhs_off, depth + 1)?;
+        if inst.bin_op == BinOp.Add && rv <= 0xffffffffffffffff - lv {
+            return lv + rv;
+        }
+        if inst.bin_op == BinOp.Sub && lv >= rv {
+            return lv - rv;
+        }
+        if inst.bin_op == BinOp.Mul && (lv == 0 || rv <= 0xffffffffffffffff / lv) {
+            return lv * rv;
+        }
+    }
+    return none;
+}
+
+pub fun index_upper_bound(b: &BoundsCtx, off: usize) -> ?usize {
+    for _i in 0..8 {
+        inst := definition(b, slot_of(b, off))?;
+        if inst.dst_off != off || inst.dst_width != 8 {
+            return none;
+        }
+        if inst.op == MirOp.StoreConst {
+            return inst.imm;
+        }
+        if inst.op == MirOp.Copy {
+            off = inst.lhs_off;
+            continue;
+        }
+        if inst.op == MirOp.Cast && inst.callee == 0 {
+            if inst.rhs_off == 1 {
+                return 255;
+            }
+            if inst.rhs_off == 2 {
+                return 65535;
+            }
+            if inst.rhs_off == 4 {
+                return 4294967295;
+            }
+            return none;
+        }
+        if inst.op == MirOp.Binary && inst.callee == 0 {
+            return binary_upper_bound(b, inst);
+        }
+        return none;
+    }
+    return none;
+}
+
+fun binary_upper_bound(b: &BoundsCtx, inst: MirInst) -> ?usize {
+    if inst.bin_op == BinOp.BitAnd {
+        if rv := constant_at(b, inst.rhs_off) {
+            return rv;
+        }
+        if lv := constant_at(b, inst.lhs_off) {
+            return lv;
+        }
+        return none;
+    }
+    rv := constant_at(b, inst.rhs_off)?;
+    if inst.bin_op == BinOp.Rem && rv > 0 {
+        return rv - 1;
+    }
+    if inst.bin_op == BinOp.Div && rv > 0 {
+        return 0xffffffffffffffff / rv;
+    }
+    if inst.bin_op == BinOp.Shr {
+        s := rv & 63;
+        if s > 0 {
+            return 0xffffffffffffffff >> s;
+        }
+    }
+    if inst.bin_op is Add | Sub | Mul {
+        return constant_at(b, inst.dst_off);
+    }
+    return none;
+}
+
+fun unmutated_between(b: &BoundsCtx, from_pc: usize, to_pc: usize, s1: usize, s2: usize) -> bool {
+    if from_pc >= to_pc || to_pc >= b.function.insts_len {
+        return false;
+    }
+    for pc in (from_pc + 1)..to_pc {
+        cell := b.insts[b.function.insts_start + pc];
+        if (s1 < b.function.slots_len && is_mutating_cell(b, cell, s1)) || (
+            s2 < b.function.slots_len && is_mutating_cell(b, cell, s2)
+        ) {
+            return false;
+        }
+    }
+    return !jumps.has_entry_between(b.jumps, from_pc, to_pc);
+}
+
+fun slice_len_of(b: &BoundsCtx, off: usize, br_pc: usize) -> ?usize {
+    for _i in 0..8 {
+        s := slot_of(b, off);
+        inst := definition(b, s)?;
+        if inst.dst_off != off {
+            return none;
+        }
+        if inst.op == MirOp.SliceLen {
+            def_pc := b.defs[s] - 1;
+            sl_s := slot_of(b, inst.lhs_off);
+            if !unmutated_between(b, def_pc, br_pc, sl_s, b.function.slots_len) {
+                return none;
+            }
+            return inst.lhs_off;
+        }
+        if inst.op != MirOp.Copy {
+            return none;
+        }
+        off = inst.lhs_off;
+    }
+    return none;
+}
+
+pub fun is_mutating_cell(b: &BoundsCtx, cell: MirCell, s: usize) -> bool {
+    if cell.op == MirOp.AddrOf {
+        return slot_of(b, @cast(usize, cell.lhs_off)) == s;
+    }
+    if cell.dst_width == 0 || cell.op is Return | SliceStore | StorePtr | BorrowReturn {
+        return false;
+    }
+    return slot_of(b, @cast(usize, cell.dst_off)) == s;
+}
+
+pub fun is_mutating_slot(b: &BoundsCtx, inst: MirInst, s: usize) -> bool {
+    if inst.op == MirOp.AddrOf {
+        return slot_of(b, inst.lhs_off) == s;
+    }
+    if inst.dst_width == 0 || inst.op is Return | SliceStore | StorePtr | BorrowReturn {
+        return false;
+    }
+    return slot_of(b, inst.dst_off) == s;
+}
+
+@inline
+pub fun has_addr_taken(b: &BoundsCtx, s: usize) -> bool {
+    return s < b.function.slots_len && b.addr_taken[s] != 0;
+}
+
+fun is_non_increasing_write(b: &BoundsCtx, inst: MirInst, s: usize, start: usize) -> bool {
+    if inst.op == MirOp.Binary && inst.bin_op == BinOp.Sub && inst.callee == 0 && inst.imm != 2 {
+        return slot_of(b, inst.dst_off) == s && inst.dst_off == inst.lhs_off;
+    }
+    if inst.op == MirOp.Copy && slot_of(b, inst.dst_off) == s {
+        lhs_s := slot_of(b, inst.lhs_off);
+        if lhs_s >= b.function.slots_len {
+            return false;
+        }
+        d := b.defs[lhs_s];
+        if d == 0 || d - 1 < start {
+            return false;
+        }
+        sub := definition(b, lhs_s) or {
+            return false;
+        };
+        return sub.op == MirOp.Binary && sub.bin_op == BinOp.Sub && sub.callee == 0 && sub.imm != 2 && sub.dst_off == inst.lhs_off && slot_of(
+            b,
+            sub.lhs_off
+        ) == s;
+    }
+    return false;
+}
+
+fun region_limit(b: &BoundsCtx, start: usize, end: usize, s1: usize, s2: usize, allow_dec1: bool, entry_pc: usize) -> usize {
+    lim := end;
+    for pc in start..end {
+        cell := b.insts[b.function.insts_start + pc];
+        mut1 := s1 < b.function.slots_len && is_mutating_cell(b, cell, s1) && !(
+            allow_dec1 && is_non_increasing_write(b, mir.unpack(cell), s1, start)
+        );
+        mut2 := s2 < b.function.slots_len && is_mutating_cell(b, cell, s2);
+        if mut1 || mut2 {
+            lim = pc;
+            break;
+        }
+    }
+    if lim <= start || jumps.has_external_entry(b.jumps, start, lim, entry_pc) {
+        return 0;
+    }
+    return lim;
+}
+
+fun sole_branch_target(b: &BoundsCtx, br_pc: usize, target: usize) -> bool {
+    code := b.insts[0..b.insts.len];
+    return jumps.sole_branch_target(code, b.function.insts_start, b.function.insts_len, b.jumps, br_pc, target);
+}
+
+fun push_guard(gs: &!GuardSet, rg: RangeGuard) {
+    if gs.len < 16 {
+        gs.items[gs.len] = rg;
+        gs.len = gs.len + 1;
+        return;
+    }
+    for i in 0..15 {
+        gs.items[i] = gs.items[i + 1];
+    }
+    gs.items[15] = rg;
+}
+
+pub fun expire_guards(gs: &!GuardSet, pc: usize) {
+    out: usize = 0;
+    for i in 0..gs.len {
+        if pc < gs.items[i].end_pc {
+            if out != i {
+                gs.items[out] = gs.items[i];
+            }
+            out = out + 1;
+        }
+    }
+    gs.len = out;
+}
+
+fun invert_cmp(op: BinOp) -> ?BinOp {
+    match op {
+        Lt -> {
+            return BinOp.Ge;
+        }
+        Le -> {
+            return BinOp.Gt;
+        }
+        Gt -> {
+            return BinOp.Le;
+        }
+        Ge -> {
+            return BinOp.Lt;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun add_cmp_guard(
+    b: &BoundsCtx,
+    br_pc: usize,
+    cmp: MirInst,
+    start: usize,
+    end: usize,
+    negated: bool,
+    entry_pc: usize,
+    gs: &!GuardSet
+) {
+    if cmp.op != MirOp.Cmp || cmp.callee != 0 {
+        return;
+    }
+    op := cmp.bin_op;
+    if negated {
+        op = invert_cmp(op) or {
+            return;
+        };
+    }
+    lhs := cmp.lhs_off;
+    rhs := cmp.rhs_off;
+    if op is Gt | Ge {
+        if op == BinOp.Gt {
+            op = BinOp.Lt;
+        } else {
+            op = BinOp.Le;
+        }
+        tmp := lhs;
+        lhs = rhs;
+        rhs = tmp;
+    }
+    if op == BinOp.Lt {
+        add_lt_guard(b, br_pc, lhs, rhs, start, end, entry_pc, gs);
+        return;
+    }
+    if op == BinOp.Le {
+        add_le_guard(b, br_pc, lhs, rhs, start, end, entry_pc, gs);
+    }
+}
+
+pub fun emit_guard(gs: &!GuardSet, kind: GuardKind, a: usize, b_off: usize, k: usize, start: usize, lim: usize) {
+    if lim <= start {
+        return;
+    }
+    push_guard(
+        gs,
+        RangeGuard {
+            kind,
+            a_off = a,
+            b_off,
+            k,
+            start_pc = start,
+            end_pc = lim,
+        }
+    );
+}
+
+fun add_lt_guard(
+    b: &BoundsCtx,
+    br_pc: usize,
+    lhs: usize,
+    rhs: usize,
+    start: usize,
+    end: usize,
+    entry_pc: usize,
+    gs: &!GuardSet
+) {
+    ls := slot_of(b, lhs);
+    if has_addr_taken(b, ls) {
+        return;
+    }
+    if sl_off := slice_len_of(b, rhs, br_pc) {
+        ss := slot_of(b, sl_off);
+        if !has_addr_taken(b, ss) {
+            lim := region_limit(b, start, end, ls, ss, false, entry_pc);
+            emit_guard(gs, GuardKind.IdxLtSlice, lhs, sl_off, 0, start, lim);
+        }
+        return;
+    }
+    if c := constant_at(b, rhs) {
+        lim := region_limit(b, start, end, ls, b.function.slots_len, false, entry_pc);
+        emit_guard(gs, GuardKind.IdxLtConst, lhs, 0, c, start, lim);
+        return;
+    }
+    rs := slot_of(b, rhs);
+    if !has_addr_taken(b, rs) {
+        lim := region_limit(b, start, end, ls, rs, false, entry_pc);
+        emit_guard(gs, GuardKind.IdxLtSlot, lhs, rhs, 0, start, lim);
+    }
+}
+
+fun add_le_guard(
+    b: &BoundsCtx,
+    br_pc: usize,
+    lhs: usize,
+    rhs: usize,
+    start: usize,
+    end: usize,
+    entry_pc: usize,
+    gs: &!GuardSet
+) {
+    if k := constant_at(b, lhs) {
+        if sub_pc := def_pc_of(b, rhs) {
+            if sub := definition(b, slot_of(b, rhs)) {
+                if sub.op == MirOp.Binary && sub.bin_op == BinOp.Sub && sub.callee == 0 && sub.imm != 2 && sub.dst_off == rhs {
+                    l_s := slot_of(b, sub.lhs_off);
+                    r_s := slot_of(b, sub.rhs_off);
+                    if !has_addr_taken(b, l_s) && !has_addr_taken(b, r_s) && unmutated_between(
+                        b,
+                        sub_pc,
+                        br_pc,
+                        l_s,
+                        r_s
+                    ) {
+                        lim := region_limit(b, start, end, l_s, r_s, false, entry_pc);
+                        emit_guard(gs, GuardKind.WindowGe, sub.rhs_off, sub.lhs_off, k, start, lim);
+                    }
+                }
+            }
+        }
+    }
+    ls := slot_of(b, lhs);
+    if has_addr_taken(b, ls) {
+        return;
+    }
+    if sl_off := slice_len_of(b, rhs, br_pc) {
+        ss := slot_of(b, sl_off);
+        if !has_addr_taken(b, ss) {
+            lim := region_limit(b, start, end, ls, ss, true, entry_pc);
+            emit_guard(gs, GuardKind.BoundLeSlice, lhs, sl_off, 0, start, lim);
+        }
+        return;
+    }
+    if c := constant_at(b, rhs) {
+        lim := region_limit(b, start, end, ls, b.function.slots_len, false, entry_pc);
+        emit_guard(gs, GuardKind.IdxLeConst, lhs, 0, c, start, lim);
+    }
+}
+
+pub fun on_branch_false(b: &BoundsCtx, pc: usize, inst: MirInst, gs: &!GuardSet) {
+    gs.dup_valid = false;
+    if pc == 0 || inst.imm <= pc + 1 || inst.imm > b.function.insts_len {
+        return;
+    }
+    prev := mir.unpack(b.insts[b.function.insts_start + pc - 1]);
+    if prev.op == MirOp.Cmp && prev.dst_off == inst.lhs_off {
+        add_cmp_guard(b, pc, prev, pc + 1, inst.imm, false, b.function.insts_len, gs);
+        if sole_branch_target(b, pc, inst.imm) {
+            add_cmp_guard(b, pc, prev, inst.imm, b.function.insts_len, true, pc, gs);
+        }
+        return;
+    }
+    if prev.op == MirOp.Copy && prev.dst_off == inst.lhs_off && pc >= 2 {
+        cinst := mir.unpack(b.insts[b.function.insts_start + pc - 2]);
+        if cinst.op == MirOp.Cmp && cinst.dst_off == prev.lhs_off {
+            add_cmp_guard(b, pc, cinst, pc + 1, inst.imm, false, b.function.insts_len, gs);
+        }
+    }
+    if sole_branch_target(b, pc, inst.imm) {
+        try_or_early_exit(b, pc, inst, gs);
+    }
+}
+
+fun try_or_early_exit(b: &BoundsCtx, pc: usize, inst: MirInst, gs: &!GuardSet) {
+    if pc < 4 {
+        return;
+    }
+    scan_start: usize = 0;
+    if pc > 32 {
+        scan_start = pc - 32;
+    }
+    for j in scan_start..pc {
+        br := mir.unpack(b.insts[b.function.insts_start + j]);
+        if br.op != MirOp.BranchFalse || br.imm != pc || j < 3 {
+            continue;
+        }
+        not_i := mir.unpack(b.insts[b.function.insts_start + j - 1]);
+        cp_i := mir.unpack(b.insts[b.function.insts_start + j - 2]);
+        cmp_i := mir.unpack(b.insts[b.function.insts_start + j - 3]);
+        if not_i.op == MirOp.Not && not_i.dst_off == br.lhs_off && not_i.lhs_off == inst.lhs_off && cp_i.op == MirOp.Copy && cp_i.dst_off == inst.lhs_off && cmp_i.op == MirOp.Cmp && cmp_i.dst_off == cp_i.lhs_off {
+            add_cmp_guard(b, j, cmp_i, inst.imm, b.function.insts_len, true, pc, gs);
+            return;
+        }
+    }
+}
+
+pub fun on_copy(b: &BoundsCtx, pc: usize, inst: MirInst, gs: &!GuardSet) {
+    if inst.dst_width != 8 {
+        return;
+    }
+    ds := slot_of(b, inst.dst_off);
+    if has_addr_taken(b, ds) {
+        return;
+    }
+    for i in 0..gs.len {
+        rg := gs.items[i];
+        if rg.kind == GuardKind.BoundLeSlice && pc >= rg.start_pc && pc < rg.end_pc && rg.a_off == inst.lhs_off {
+            ss := slot_of(b, rg.b_off);
+            lim := region_limit(b, pc + 1, rg.end_pc, ds, ss, true, b.function.insts_len);
+            emit_guard(gs, GuardKind.BoundLeSlice, inst.dst_off, rg.b_off, 0, pc + 1, lim);
+            return;
+        }
+    }
+}
+
+fun has_bound_le_slice(gs: &GuardSet, pc: usize, bound_off: usize, sl_off: usize) -> bool {
+    for i in 0..gs.len {
+        rg := gs.items[i];
+        if rg.kind == GuardKind.BoundLeSlice && pc >= rg.start_pc && pc < rg.end_pc && rg.a_off == bound_off && rg.b_off == sl_off {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun idx_lt_const_bound(gs: &GuardSet, pc: usize, def_pc: usize, idx_off: usize) -> ?usize {
+    for i in 0..gs.len {
+        rg := gs.items[i];
+        if pc >= rg.start_pc && pc < rg.end_pc && def_pc >= rg.start_pc && rg.a_off == idx_off {
+            if rg.kind == GuardKind.IdxLtConst {
+                return rg.k;
+            }
+            if rg.kind == GuardKind.IdxLeConst && rg.k < 0xffffffffffffffff {
+                return rg.k + 1;
+            }
+        }
+    }
+    return none;
+}
+
+fun resolve_val(b: &BoundsCtx, off: usize) -> usize {
+    for _i in 0..4 {
+        inst := definition(b, slot_of(b, off)) or {
+            return off;
+        };
+        if inst.op == MirOp.Copy && inst.dst_off == off && inst.dst_width == 8 {
+            if _src := definition(b, slot_of(b, inst.lhs_off)) {
+                off = inst.lhs_off;
+                continue;
+            }
+            return off;
+        }
+        return off;
+    }
+    return off;
+}
+
+fun guard_matches(rg: RangeGuard, pc: usize, idx_off: usize, sl_off: usize, sl_const_len: ?usize, gs: &GuardSet) -> bool {
+    if rg.a_off != idx_off {
+        return false;
+    }
+    if rg.kind == GuardKind.IdxLtSlice && rg.b_off == sl_off {
+        return true;
+    }
+    if rg.kind == GuardKind.IdxLtConst {
+        if n := sl_const_len {
+            return rg.k <= n;
+        }
+        return false;
+    }
+    if rg.kind == GuardKind.IdxLeConst {
+        if n := sl_const_len {
+            return rg.k < n;
+        }
+        return false;
+    }
+    if rg.kind == GuardKind.IdxLtSlot {
+        return has_bound_le_slice(gs, pc, rg.b_off, sl_off);
+    }
+    return false;
+}
+
+pub fun is_guarded(b: &BoundsCtx, pc: usize, idx_off: usize, sl_off: usize, sl_const_len: ?usize, gs: &GuardSet) -> bool {
+    if gs.dup_valid && idx_off == gs.dup_idx && sl_off == gs.dup_sl {
+        return true;
+    }
+    for i in 0..gs.len {
+        rg := gs.items[i];
+        if pc >= rg.start_pc && pc < rg.end_pc && guard_matches(rg, pc, idx_off, sl_off, sl_const_len, gs) {
+            return true;
+        }
+    }
+    return is_derived_guarded(b, pc, idx_off, sl_off, gs);
+}
+
+fun is_window_add_guarded(pc: usize, def_pc: usize, base: usize, m: usize, sl_off: usize, gs: &GuardSet) -> bool {
+    for i in 0..gs.len {
+        rg := gs.items[i];
+        if rg.kind == GuardKind.WindowGe && pc >= rg.start_pc && pc < rg.end_pc && def_pc >= rg.start_pc && rg.a_off == base && m <= rg.k && has_bound_le_slice(
+            gs,
+            pc,
+            rg.b_off,
+            sl_off
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun is_sub_add_guarded(b: &BoundsCtx, base: usize, m: usize, sl_off: usize, gs: &GuardSet) -> bool {
+    sub_pc := def_pc_of(b, base) or {
+        return false;
+    };
+    sub := definition(b, slot_of(b, base)) or {
+        return false;
+    };
+    if sub.op != MirOp.Binary || sub.bin_op != BinOp.Sub || sub.callee != 0 || sub.imm == 2 || sub.dst_off != base {
+        return false;
+    }
+    c := constant_at(b, sub.rhs_off) or {
+        return false;
+    };
+    return m <= c && has_bound_le_slice(gs, sub_pc, sub.lhs_off, sl_off);
+}
+
+fun is_derived_guarded(b: &BoundsCtx, pc: usize, idx_off: usize, sl_off: usize, gs: &GuardSet) -> bool {
+    val_off := resolve_val(b, idx_off);
+    def_pc := def_pc_of(b, val_off) or {
+        return false;
+    };
+    inst := definition(b, slot_of(b, val_off)) or {
+        return false;
+    };
+    if inst.op != MirOp.Binary || inst.callee != 0 || inst.dst_off != val_off {
+        return false;
+    }
+    if inst.bin_op == BinOp.Sub {
+        return is_sub1_guarded(b, pc, def_pc, inst, sl_off, gs);
+    }
+    if inst.bin_op != BinOp.Add {
+        return false;
+    }
+    m := idx_lt_const_bound(gs, pc, def_pc, inst.rhs_off) or {
+        return false;
+    };
+    base := resolve_val(b, inst.lhs_off);
+    if is_window_add_guarded(pc, def_pc, base, m, sl_off, gs) {
+        return true;
+    }
+    return is_sub_add_guarded(b, base, m, sl_off, gs);
+}
+
+fun is_sub1_guarded(b: &BoundsCtx, pc: usize, def_pc: usize, inst: MirInst, sl_off: usize, gs: &GuardSet) -> bool {
+    c := constant_at(b, inst.rhs_off) or {
+        return false;
+    };
+    if c != 1 || !has_bound_le_slice(gs, pc, inst.lhs_off, sl_off) {
+        return false;
+    }
+    for i in 0..gs.len {
+        rg := gs.items[i];
+        if rg.kind == GuardKind.IdxLtSlot && pc >= rg.start_pc && pc < rg.end_pc && def_pc >= rg.start_pc && rg.b_off == inst.lhs_off {
+            return true;
+        }
+    }
+    return false;
+}

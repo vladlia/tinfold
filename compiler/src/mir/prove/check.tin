@@ -1,0 +1,495 @@
+// Decides whether a proof is right. A check is removed only if its proof passes
+// here, so a mistake in the search can only cost speed. This has no search: it
+// follows the chains of `mir/prove/proof.tin` from one instruction to the next.
+//
+// Why a claim may rely on itself: a chain for a claim starts by going back over
+// an instruction. So each claim that it ends in is about an earlier moment of the
+// run, and the first of them holds without another claim.
+import bound "mir/prove/bound"
+import arithmetic "mir/prove/check_arithmetic"
+import meaning "mir/prove/meaning"
+import mir "mir"
+import _ops "mir/ops"
+import _proof "mir/prove/proof"
+import tables "mir/prove/tables"
+
+pub type ProofChecker struct {
+    // Claims that something relies on, and which are in that list.
+    needed: &!Slice[u16];
+    needed_len: usize;
+    is_needed: &!Slice[bool];
+}
+
+// What a check needs, as at most two goals. This is the only definition: the
+// search looks for proofs of the same goals.
+pub fun goal_in(t: &ProofTables, fb: &FnBounds, inst: MirInst, number: usize) -> ?Bound {
+    if inst.op == MirOp.SubSlice {
+        if number == 0 {
+            return bound.le(bound.word(inst.rhs_off), bound.bias(), bound.word(inst.callee));
+        }
+        return bound.le(bound.word(inst.callee), bound.bias(), bound.word(inst.lhs_off + mir.slice_len_offset()));
+    }
+    if meaning.is_word_arithmetic(inst) {
+        return arithmetic.goal(t, fb, inst, number);
+    }
+    if number != 0 {
+        return none;
+    }
+    if mir.is_slice_access(inst.op) {
+        return bound.le(bound.word(inst.rhs_off), bound.bias() + 1, bound.word(inst.lhs_off + mir.slice_len_offset()));
+    }
+    if inst.op == MirOp.Cast && inst.callee == 0 && inst.rhs_off == 8 && inst.dst_width is 1 | 2 | 4 {
+        one: usize = 1;
+        most := (one << (8 * inst.dst_width)) - 1;
+        return bound.le(bound.word(inst.lhs_off), bound.bias() - most, bound.zero());
+    }
+    return none;
+}
+
+pub fun goal(t: &ProofTables, fi: usize, inst: MirInst, number: usize) -> ?Bound {
+    fb := tables.fn_bounds(t, fi);
+    return goal_in(t, &fb, inst, number);
+}
+
+// Whether adding or taking away an offset still can't leave the range of `usize`.
+@inline
+fun in_range(c: usize) -> bool {
+    room := bound.bias() >> 1;
+    return c > bound.bias() - room && c < bound.bias() + room;
+}
+
+// Rewrites a bound after `inst` to one before it that implies it.
+fun bound_before(t: &ProofTables, fb: &FnBounds, inst: MirInst, g: &!Bound, is_goal: bool) -> bool {
+    if !bound.live(g) {
+        return false;
+    }
+    a := meaning.before(t, fb, inst, g.a);
+    b := meaning.before(t, fb, inst, g.b);
+    if (!a.known || a.term.kind == BoundTermKind.Shr) && is_goal && g.a.kind == BoundTermKind.Word {
+        // Enough for a goal, but a fact about something larger says less.
+        a = meaning.at_most(t, fb, inst, g.a.off);
+        if !a.known {
+            if sg := meaning.shifted_goal(t, fb, inst, g) {
+                *g = sg;
+                return true;
+            }
+        }
+    }
+    if !b.known && is_goal {
+        if sg := meaning.subslice_len_goal(t, fb, inst, g) {
+            *g = sg;
+            return true;
+        }
+    }
+    if !a.known || !b.known || !in_range(g.c) {
+        *g = bound.no_fact();
+        return false;
+    }
+    *g = bound.le(a.term, g.c + a.add - b.add, b.term);
+    return true;
+}
+
+fun add_order(s: &!GoalState, lower: usize, gap: usize, upper: usize) {
+    bound.add_fact(s, bound.le(bound.word(lower), bound.bias() + gap, bound.word(upper)));
+}
+
+// The comparison that is true when `op` is false.
+fun opposite(op: BinOp) -> BinOp {
+    match op {
+        Lt -> {
+            return BinOp.Ge;
+        }
+        Le -> {
+            return BinOp.Gt;
+        }
+        Gt -> {
+            return BinOp.Le;
+        }
+        Ge -> {
+            return BinOp.Lt;
+        }
+        Eq -> {
+            return BinOp.Ne;
+        }
+        Ne -> {
+            return BinOp.Eq;
+        }
+        _ -> {
+            return op;
+        }
+    }
+}
+
+// Adds what a comparison of two words says, given its result.
+fun add_comparison(t: &ProofTables, fb: &FnBounds, s: &!GoalState, inst: MirInst, holds: bool) {
+    l := inst.lhs_off;
+    r := inst.rhs_off;
+    op := inst.bin_op;
+    if !holds {
+        op = opposite(op);
+    }
+    match op {
+        Lt -> {
+            add_order(s, l, 1, r);
+        }
+        Le -> {
+            add_order(s, l, 0, r);
+        }
+        Gt -> {
+            add_order(s, r, 1, l);
+        }
+        Ge -> {
+            add_order(s, r, 0, l);
+        }
+        Eq -> {
+            add_order(s, l, 0, r);
+            add_order(s, r, 0, l);
+        }
+        Ne -> {
+            // A word that is not zero is at least one.
+            if k := meaning.constant(t, fb, r) {
+                if k == 0 {
+                    bound.add_fact(s, bound.le(bound.zero(), bound.bias() + 1, bound.word(l)));
+                }
+            }
+        }
+        _ -> {}
+    }
+}
+
+// Adds what `inst` tested before it completed.
+fun add_passed_check(s: &!GoalState, inst: MirInst) {
+    if mir.is_slice_access(inst.op) {
+        add_order(s, inst.rhs_off, 1, inst.lhs_off + mir.slice_len_offset());
+        return;
+    }
+    if inst.op == MirOp.SubSlice {
+        add_order(s, inst.rhs_off, 0, inst.callee);
+        add_order(s, inst.callee, 0, inst.lhs_off + mir.slice_len_offset());
+        return;
+    }
+    if inst.op == MirOp.Binary && inst.bin_op == BinOp.Sub && inst.callee == 0 && inst.dst_width == 8 && inst.imm != 2 {
+        add_order(s, inst.rhs_off, 0, inst.lhs_off);
+    }
+}
+
+pub type CrossRes enum[u8] {
+    Continue = 0;
+    Never = 1;
+    Unknown = 2;
+}
+
+pub type Crossing enum {
+    Before: GoalState;
+    Never;
+    Unknown;
+}
+
+fun rewrite_facts(t: &ProofTables, fb: &FnBounds, inst: MirInst, s: &!GoalState) {
+    mask := s.facts_mask;
+    if mask == 0 {
+        return;
+    }
+    out: u8 = 0;
+    if (mask & 1) != 0 && bound_before(t, fb, inst, &!s.f0, false) {
+        out = out | 1;
+    }
+    if (mask & 2) != 0 && bound_before(t, fb, inst, &!s.f1, false) {
+        out = out | 2;
+    }
+    if (mask & 4) != 0 && bound_before(t, fb, inst, &!s.f2, false) {
+        out = out | 4;
+    }
+    s.facts_mask = out;
+}
+
+// What must hold before `inst`, given that it completed.
+pub fun over_instruction_in(t: &ProofTables, fb: &FnBounds, inst: MirInst, s: &!GoalState) -> CrossRes {
+    goal_ok := bound_before(t, fb, inst, &!s.goal, true);
+    rewrite_facts(t, fb, inst, s);
+    if s.flagged {
+        match meaning.condition_before(t, fb, inst, s.flag_off, s.flag_slot) {
+            At(place) -> {
+                s.flag_off = place.off;
+                s.flag_slot = place.slot;
+                s.flag_true = s.flag_true != place.negated;
+            }
+            Stored(value) -> {
+                if value != s.flag_true {
+                    return CrossRes.Never;
+                }
+                s.flagged = false;
+            }
+            Compared -> {
+                holds := s.flag_true;
+                s.flagged = false;
+                add_comparison(t, fb, s, inst, holds);
+            }
+            Unknown -> {
+                s.flagged = false;
+            }
+        }
+    }
+    if !goal_ok {
+        return CrossRes.Unknown;
+    }
+    add_passed_check(s, inst);
+    return CrossRes.Continue;
+}
+
+pub fun over_instruction(t: &ProofTables, fi: usize, inst: MirInst, s: GoalState) -> Crossing {
+    fb := tables.fn_bounds(t, fi);
+    match over_instruction_in(t, &fb, inst, &!s) {
+        Continue -> {
+            return Crossing.Before(s);
+        }
+        Never -> {
+            return Crossing.Never;
+        }
+        Unknown -> {
+            return Crossing.Unknown;
+        }
+    }
+}
+
+// Goes back over instruction `pc`, which control left by its jump or to the
+// instruction below. `keep` says which condition to follow.
+fun cross(t: &ProofTables, fb: &FnBounds, pc: usize, jumped: bool, keep: bool, s: &!GoalState) -> CrossRes {
+    cell := t.insts[@cast(usize, fb.insts_start) + pc];
+    match cell.op {
+        Jump -> {
+            if jumped {
+                return CrossRes.Continue;
+            }
+            return CrossRes.Never;
+        }
+        Return | UnwindLeave -> {
+            return CrossRes.Never;
+        }
+        BranchFalse -> {
+            lhs := @cast(usize, cell.lhs_off);
+            if s.flagged && s.flag_off == lhs && s.flag_true == jumped {
+                return CrossRes.Never;
+            }
+            if !keep {
+                bound.set_condition(s, lhs, !jumped);
+            }
+            return CrossRes.Continue;
+        }
+        PanicEnter | PanicLeave -> {
+            // A panic in between continues at `PanicLeave`, without a jump.
+            return CrossRes.Unknown;
+        }
+        _ -> {
+            // Another jump leaves an instruction that did not complete.
+            if jumped {
+                return CrossRes.Unknown;
+            }
+            return over_instruction_in(t, fb, mir.unpack(cell), s);
+        }
+    }
+}
+
+// Whether claim `id` implies `s` at `pc`. If so, the proof needs the claim.
+fun rely_on(c: &!ProofChecker, p: &Proof, id: usize, pc: usize, s: &GoalState) -> bool {
+    if id >= p.claims_len {
+        return false;
+    }
+    claim := &p.claims[id];
+    known := &claim.state;
+    if claim.pc != pc || !bound.same(known.goal.a, s.goal.a) || !bound.same(known.goal.b, s.goal.b) {
+        return false;
+    }
+    if s.goal.c > known.goal.c {
+        return false;
+    }
+    if known.flagged && !(s.flagged && s.flag_off == known.flag_off && s.flag_true == known.flag_true) {
+        return false;
+    }
+    if !c.is_needed[id] {
+        c.is_needed[id] = true;
+        c.needed[c.needed_len] = @cast(u16, id);
+        c.needed_len = c.needed_len + 1;
+    }
+    return true;
+}
+
+// Replaces a side of the goal by a fact, which is then used up.
+fun use_fact(s: &!GoalState, arg: usize) -> bool {
+    number := arg / 2;
+    if number >= bound.fact_count() {
+        return false;
+    }
+    f := bound.fact(s, number);
+    if !bound.live(&f) || !in_range(f.c) || !in_range(s.goal.c) {
+        return false;
+    }
+    bound.clear_fact(s, number);
+    c := s.goal.c + bound.bias() - f.c;
+    if arg % 2 == 0 && bound.same(s.goal.a, f.a) {
+        s.goal = bound.le(f.b, c, s.goal.b);
+        return true;
+    }
+    if arg % 2 == 1 && bound.same(s.goal.b, f.b) {
+        s.goal = bound.le(s.goal.a, c, f.a);
+        return true;
+    }
+    return false;
+}
+
+// Whether the chain shows that `s` holds before instruction `pc`.
+fun follow(c: &!ProofChecker, t: &ProofTables, p: &Proof, fb: &FnBounds, pc: usize, s: &!GoalState, ch: usize) -> bool {
+    base := @cast(usize, fb.insts_start);
+    for ch != 0 && ch <= p.steps_len {
+        step := p.steps[ch - 1];
+        if step.pc == pc && step.kind == StepKind.Done {
+            return bound.holds(&s.goal);
+        }
+        if step.pc == pc && step.kind == StepKind.Claim {
+            return rely_on(c, p, @cast(usize, step.arg), pc, s);
+        }
+        if step.pc == pc && step.kind == StepKind.Use {
+            if !use_fact(s, @cast(usize, step.arg)) {
+                return false;
+            }
+            ch = @cast(usize, step.next);
+            continue;
+        }
+        // There may be other ways to a point that a jump leads to.
+        if pc == 0 || t.jump_head[base + pc] != 0 {
+            return false;
+        }
+        pc = pc - 1;
+        if step.pc == pc && step.kind == StepKind.Split {
+            return split_holds(c, p, pc, mir.unpack(t.insts[base + pc]), step, &s.goal);
+        }
+        keep := step.pc == pc && step.kind == StepKind.Keep;
+        if keep {
+            ch = @cast(usize, step.next);
+        }
+        match cross(t, fb, pc, false, keep, s) {
+            Continue -> {}
+            Never -> {
+                return true;
+            }
+            Unknown -> {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether `s` holds after control passes from instruction `from`.
+fun way_holds(
+    c: &!ProofChecker,
+    t: &ProofTables,
+    p: &Proof,
+    fb: &FnBounds,
+    way: usize,
+    from: usize,
+    jumped: bool,
+    s: GoalState
+) -> bool {
+    if way == 0 || way > p.ways_len {
+        return false;
+    }
+    chain := @cast(usize, p.ways[way - 1].chain);
+    if chain == 0 || chain > p.steps_len {
+        return false;
+    }
+    step := p.steps[chain - 1];
+    if !jumped && step.pc == from && step.kind == StepKind.Split {
+        return split_holds(c, p, from, mir.unpack(t.insts[@cast(usize, fb.insts_start) + from]), step, &s.goal);
+    }
+    keep := step.pc == from && step.kind == StepKind.Keep;
+    if keep {
+        chain = @cast(usize, step.next);
+    }
+    match cross(t, fb, from, jumped, keep, &!s) {
+        Continue -> {
+            return follow(c, t, p, fb, from, &!s, chain);
+        }
+        Never -> {
+            return true;
+        }
+        Unknown -> {
+            return false;
+        }
+    }
+}
+
+fun claim_holds(c: &!ProofChecker, t: &ProofTables, p: &Proof, fb: &FnBounds, claim: &ProofClaim) -> bool {
+    base := @cast(usize, fb.insts_start);
+    // The callers can pass anything, so nothing holds at the start.
+    if claim.pc == 0 {
+        return false;
+    }
+    s := bound.without_facts(claim.state);
+    way := @cast(usize, claim.ways);
+    if !way_holds(c, t, p, fb, way, claim.pc - 1, false, s) {
+        return false;
+    }
+    jump := @cast(usize, t.jump_head[base + claim.pc]);
+    for jump != 0 {
+        way = @cast(usize, p.ways[way - 1].next);
+        if !way_holds(c, t, p, fb, way, jump - 1 - base, true, s) {
+            return false;
+        }
+        jump = @cast(usize, t.jump_next[jump - 1]);
+    }
+    return true;
+}
+
+// Whether the chain `ch` proves that `g` holds each time control is
+// about to run instruction `pc`.
+pub fun verify(c: &!ProofChecker, t: &ProofTables, p: &Proof, fb: &FnBounds, pc: usize, g: Bound, ch: usize) -> bool {
+    for id in 0..p.claims_len {
+        c.is_needed[id] = false;
+    }
+    c.needed_len = 0;
+    s := bound.start(g);
+    if !follow(c, t, p, fb, pc, &!s, ch) {
+        return false;
+    }
+    done: usize = 0;
+    for done < c.needed_len {
+        if !claim_holds(c, t, p, fb, &p.claims[@cast(usize, c.needed[done])]) {
+            return false;
+        }
+        done = done + 1;
+    }
+    return true;
+}
+
+pub fun accepts(c: &!ProofChecker, t: &ProofTables, p: &Proof, fi: usize, pc: usize, g: Bound, ch: usize) -> bool {
+    fb := tables.fn_bounds(t, fi);
+    return verify(c, t, p, &fb, pc, g, ch);
+}
+
+// Only unconditional claims about the actual operands can justify a split.
+fun operand_max(c: &!ProofChecker, p: &Proof, id: usize, pc: usize, off: usize) -> ?usize {
+    if id >= p.claims_len {
+        return none;
+    }
+    bias := p.claims[id].state.goal.c;
+    if bias > bound.bias() {
+        return none;
+    }
+    goal := bound.le(bound.word(off), bias, bound.zero());
+    s := bound.start(goal);
+    if !rely_on(c, p, id, pc, &s) {
+        return none;
+    }
+    return bound.bias() - bias;
+}
+
+fun split_holds(c: &!ProofChecker, p: &Proof, pc: usize, inst: MirInst, step: ProofStep, g: &Bound) -> bool {
+    left := operand_max(c, p, @cast(usize, step.arg), pc, inst.lhs_off) or {
+        return false;
+    };
+    right := operand_max(c, p, @cast(usize, step.next), pc, inst.rhs_off) or {
+        return false;
+    };
+    return arithmetic.bounded_result(inst, *g, left, right);
+}

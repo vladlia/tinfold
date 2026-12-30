@@ -1,0 +1,488 @@
+import traits "ide/trait_keys"
+import _shape_model "ide/shape_model"
+import pools "ide/shape_pool"
+// Resolves Layer 1 `RawShapeNode` trees from `ide/headers.tin` into canonical `ShapeNode`s
+// in `ide/match.tin` (`ShapePool`) using a file's import environment and type aliases.
+import bytes "std/bytes"
+import vec "std/vec"
+import _asttype "syntax/asttype"
+import headers "ide/headers"
+import _mir "mir"
+import _span "span"
+import tables "tables"
+
+fun builtin_kind_from_container(tag: u8) -> TypeKind {
+    if tag == @cast(u8, ContainerKind.Atomic) {
+        return TypeKind.Atomic;
+    }
+    if tag == @cast(u8, ContainerKind.Thread) {
+        return TypeKind.Thread;
+    }
+    if tag == @cast(u8, ContainerKind.Scoped) {
+        return TypeKind.Scoped;
+    }
+    if tag == @cast(u8, ContainerKind.Channel) {
+        return TypeKind.Channel;
+    }
+    if tag == @cast(u8, ContainerKind.Sender) {
+        return TypeKind.Sender;
+    }
+    if tag == @cast(u8, ContainerKind.Receiver) {
+        return TypeKind.Receiver;
+    }
+    if tag == @cast(u8, ContainerKind.Mutex) {
+        return TypeKind.Mutex;
+    }
+    if tag == @cast(u8, ContainerKind.Guard) {
+        return TypeKind.Guard;
+    }
+    return TypeKind.Void;
+}
+
+fun callable_kind_from_flavor(tag: u8) -> TypeKind {
+    if tag == @cast(u8, FunFlavor.Ref) {
+        return TypeKind.FunRef;
+    }
+    if tag == @cast(u8, FunFlavor.Heap) {
+        return TypeKind.FunHeap;
+    }
+    return TypeKind.Fun;
+}
+
+fun find_tparam(h: &headers.FileHeaderData, tp_start: u32, tp_len: u32, name: &Slice[u8]) -> ?u32 {
+    tparams: &Slice[headers.HeaderTParam] = &h.tparams;
+    base := @cast(usize, tp_start);
+    cnt := @cast(usize, tp_len);
+    for i in 0..cnt {
+        if base + i < tparams.len {
+            if bytes.same[u8](headers.text_of(h, tparams[base + i].name), name) {
+                return @cast(u32, i);
+            }
+        }
+    }
+    return none;
+}
+
+fun has_type_decl(h: &headers.FileHeaderData, name: &Slice[u8], require_pub: bool) -> bool {
+    types: &Slice[headers.HeaderType] = &h.types;
+    for i in 0..types.len {
+        if (!require_pub || types[i].is_pub) && bytes.same[u8](headers.text_of(h, types[i].name), name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun find_alias(h: &headers.FileHeaderData, name: &Slice[u8], require_pub: bool) -> ?u32 {
+    aliases: &Slice[headers.HeaderAlias] = &h.aliases;
+    for i in 0..aliases.len {
+        if (!require_pub || aliases[i].is_pub) && bytes.same[u8](headers.text_of(h, aliases[i].name), name) {
+            return aliases[i].target_shape;
+        }
+    }
+    return none;
+}
+
+// Resolves a single `RawShapeNode` inside `env.self_headers` into canonical `ShapeNode`s in `pool`.
+fun is_str(pool: &pools.ShapePool, id: u32) -> bool {
+    if id == NO_SHAPE {
+        return false;
+    }
+    n := pool.nodes[@cast(usize, id)];
+    return n.kind == IdeShapeKind.Prim && n.tag == @cast(u8, TypeKind.Str);
+}
+
+fun primitive<s>(pool: &!pools.ShapePool<s>, kind: TypeKind) -> u32 {
+    empty := Span {
+        start = 0,
+        end = 0,
+    };
+    return pools.pool_add_node(
+        pool,
+        ShapeNode {
+            kind = IdeShapeKind.Prim,
+            tag = @cast(u8, kind),
+            copyable = false,
+            a = 0,
+            b = 0,
+            mod_path = empty,
+            decl_name = empty,
+        }
+    );
+}
+
+pub fun resolve_raw_shape<s>(
+    pool: &!pools.ShapePool<s>,
+    env: &ResolveEnv,
+    raw_id: u32,
+    tp_start: u32,
+    tp_len: u32,
+    trait_self_bound: &Slice[u8],
+    depth: usize
+) -> u32 {
+    if depth >= 16 || raw_id == NO_SHAPE {
+        return NO_SHAPE;
+    }
+    h := env.self_headers;
+    nodes: &Slice[headers.RawShapeNode] = &h.raw_shapes;
+    if @cast(usize, raw_id) >= nodes.len {
+        return NO_SHAPE;
+    }
+    r := nodes[@cast(usize, raw_id)];
+    if r.kind == RawShapeKind.Void {
+        return primitive(pool, TypeKind.Void);
+    }
+    if r.kind is Unknown | Assoc {
+        return NO_SHAPE;
+    }
+    if r.kind == RawShapeKind.Named {
+        return resolve_named(pool, env, r, tp_start, tp_len, trait_self_bound, depth);
+    }
+    if r.kind is Tuple | Callable {
+        return resolve_group(pool, env, r, tp_start, tp_len, trait_self_bound, depth);
+    }
+    a := r.a;
+    b: u32 = 0;
+    tag: u8 = 0;
+    if r.kind != RawShapeKind.ConstUsize {
+        a = resolve_raw_shape(pool, env, r.a, tp_start, tp_len, trait_self_bound, depth + 1);
+    }
+    if r.kind == RawShapeKind.Array {
+        b = r.b;
+    }
+    if r.kind == RawShapeKind.Result {
+        b = resolve_raw_shape(pool, env, r.b, tp_start, tp_len, trait_self_bound, depth + 1);
+    }
+    if r.kind == RawShapeKind.Builtin1 {
+        tag = @cast(u8, builtin_kind_from_container(r.tag));
+    }
+    empty := Span {
+        start = 0,
+        end = 0,
+    };
+    kind := resolved_kind(r.kind, r.kind != RawShapeKind.ConstUsize && is_str(pool, a));
+    return pools.pool_add_node(
+        pool,
+        ShapeNode {
+            copyable = false,
+            kind,
+            tag,
+            a,
+            b,
+            mod_path = empty,
+            decl_name = empty,
+        }
+    );
+}
+
+fun resolved_kind(kind: RawShapeKind, string: bool) -> IdeShapeKind {
+    match kind {
+        Ref -> {
+            return if string {
+                IdeShapeKind.Slice
+            } else {
+                IdeShapeKind.Ref
+            };
+        }
+        MutRef -> {
+            return if string {
+                IdeShapeKind.MutSlice
+            } else {
+                IdeShapeKind.MutRef
+            };
+        }
+        Slice -> {
+            return IdeShapeKind.Slice;
+        }
+        MutSlice -> {
+            return IdeShapeKind.MutSlice;
+        }
+        Array -> {
+            return IdeShapeKind.Array;
+        }
+        Buffer -> {
+            return IdeShapeKind.Buffer;
+        }
+        Optional -> {
+            return IdeShapeKind.Optional;
+        }
+        Result -> {
+            return IdeShapeKind.Result;
+        }
+        Builtin1 -> {
+            return IdeShapeKind.Builtin1;
+        }
+        ConstUsize -> {
+            return IdeShapeKind.ConstUsize;
+        }
+        _ -> {
+            return IdeShapeKind.Unknown;
+        }
+    }
+}
+
+fun resolve_group<s>(
+    pool: &!pools.ShapePool<s>,
+    env: &ResolveEnv,
+    r: headers.RawShapeNode,
+    tp_start: u32,
+    tp_len: u32,
+    trait_self_bound: &Slice[u8],
+    depth: usize
+) -> u32 {
+    h := env.self_headers;
+    empty := Span {
+        start = 0,
+        end = 0,
+    };
+    rargs: &Slice[u32] = &h.raw_shape_args;
+    with arena tmp(256) {
+        resolved := vec.new[u32]()<tmp>;
+        for i in 0..@cast(usize, r.b) {
+            if @cast(usize, r.a) + i < rargs.len {
+                cid := resolve_raw_shape(
+                    pool,
+                    env,
+                    rargs[@cast(usize, r.a) + i],
+                    tp_start,
+                    tp_len,
+                    trait_self_bound,
+                    depth + 1
+                );
+                vec.push[u32](&!resolved, cid) or (_err) {
+                    return NO_SHAPE;
+                };
+            }
+        }
+        start := @cast(u32, vec.len[u32](&pool.args));
+        for i in 0..resolved.len {
+            _p := pools.pool_push_arg(pool, resolved[i]);
+        }
+        sk := if r.kind == headers.RawShapeKind.Tuple {
+            IdeShapeKind.Tuple
+        } else {
+            IdeShapeKind.Callable
+        };
+        tag: u8 = if r.kind == headers.RawShapeKind.Callable {
+            @cast(u8, callable_kind_from_flavor(r.tag))
+        } else {
+            0
+        };
+        return pools.pool_add_node(
+            pool,
+            ShapeNode {
+                copyable = false,
+                kind = sk,
+                tag,
+                a = start,
+                b = @cast(u32, resolved.len),
+                mod_path = empty,
+                decl_name = empty,
+            }
+        );
+    }
+}
+
+fun resolve_named<s>(
+    pool: &!pools.ShapePool<s>,
+    env: &ResolveEnv,
+    r: headers.RawShapeNode,
+    tp_start: u32,
+    tp_len: u32,
+    trait_self_bound: &Slice[u8],
+    depth: usize
+) -> u32 {
+    h := env.self_headers;
+    qual := headers.text_of(h, r.qual);
+    nm := headers.text_of(h, r.name);
+    empty := Span {
+        start = 0,
+        end = 0,
+    };
+    if nm.len == 0 {
+        return NO_SHAPE;
+    }
+    // 1. Trait `Self` parameter inside a trait declaration -> bounded TypeParam(0) with trait bound!
+    if qual.len == 0 && bytes.same[u8](nm, env.tables.names.self_type) && trait_self_bound.len > 0 {
+        bnd := traits.key(pool, env, trait_self_bound);
+        return pools.pool_add_node(
+            pool,
+            ShapeNode {
+                copyable = false,
+                kind = IdeShapeKind.TypeParam,
+                tag = 0,
+                a = 0,
+                b = 0,
+                mod_path = bnd,
+                decl_name = empty,
+            }
+        );
+    }
+    // 2. Function generic type parameter
+    if qual.len == 0 {
+        if tidx := find_tparam(h, tp_start, tp_len, nm) {
+            bnds := traits.pack_tparam_bounds(pool, env, tp_start, tidx);
+            return pools.pool_add_node(
+                pool,
+                ShapeNode {
+                    copyable = false,
+                    kind = IdeShapeKind.TypeParam,
+                    tag = 0,
+                    a = tidx,
+                    b = 0,
+                    mod_path = bnds,
+                    decl_name = empty,
+                }
+            );
+        }
+        // 3. Built-in primitive / `str` / `char` / `any` / `Scope`
+        if pk := tables.find_prim(env.tables.prims, nm) {
+            return primitive(pool, pk);
+        }
+        // 4. Local type alias in same file
+        if alias_target := find_alias(h, nm, false) {
+            return resolve_raw_shape(pool, env, alias_target, tp_start, tp_len, trait_self_bound, depth + 1);
+        }
+        // 5. Local nominal type in same file
+        if has_type_decl(h, nm, false) {
+            return build_nominal(pool, env, r, env.self_path, nm, tp_start, tp_len, trait_self_bound, depth);
+        }
+    }
+    return resolve_imported(pool, env, r, tp_start, tp_len, trait_self_bound, depth);
+}
+
+fun resolve_imported<s>(
+    pool: &!pools.ShapePool<s>,
+    env: &ResolveEnv,
+    r: headers.RawShapeNode,
+    tp_start: u32,
+    tp_len: u32,
+    trait_self_bound: &Slice[u8],
+    depth: usize
+) -> u32 {
+    qual := headers.text_of(env.self_headers, r.qual);
+    nm := headers.text_of(env.self_headers, r.name);
+    // 6. Imported module lookup (qualified `alias.Type` or flat unqualified `Type`)
+    for i in 0..env.imports.len {
+        imp := env.imports[i];
+        if !bytes.same[u8](imp.owner, env.self_path) {
+            continue;
+        }
+        if qual.len > 0 && !bytes.same[u8](imp.alias, qual) {
+            continue;
+        }
+        if alias_target := find_alias(imp.target_headers, nm, true) {
+            sub_env := ResolveEnv {
+                self_path = imp.target_path,
+                self_headers = imp.target_headers,
+                imports = env.imports,
+                tables = env.tables,
+            };
+            return resolve_raw_shape(pool, &sub_env, alias_target, 0, 0, b"", depth + 1);
+        }
+        if has_type_decl(imp.target_headers, nm, true) {
+            return build_nominal(pool, env, r, imp.target_path, nm, tp_start, tp_len, trait_self_bound, depth);
+        }
+    }
+    // Unresolved nominal identity -> conservative Unknown (never false-matches).
+    return NO_SHAPE;
+}
+
+fun build_nominal<s>(
+    pool: &!pools.ShapePool<s>,
+    env: &ResolveEnv,
+    r: headers.RawShapeNode,
+    mod_path: &Slice[u8],
+    decl_name: &Slice[u8],
+    tp_start: u32,
+    tp_len: u32,
+    trait_self_bound: &Slice[u8],
+    depth: usize
+) -> u32 {
+    h := env.self_headers;
+    rargs: &Slice[u32] = &h.raw_shape_args;
+    a_start: u32 = 0;
+    a_len: u32 = 0;
+    if r.b > 0 {
+        with arena tmp(256) {
+            resolved := vec.new[u32]()<tmp>;
+            for i in 0..@cast(usize, r.b) {
+                if @cast(usize, r.a) + i < rargs.len {
+                    cid := resolve_raw_shape(
+                        pool,
+                        env,
+                        rargs[@cast(usize, r.a) + i],
+                        tp_start,
+                        tp_len,
+                        trait_self_bound,
+                        depth + 1
+                    );
+                    vec.push[u32](&!resolved, cid) or (_err) {
+                        return NO_SHAPE;
+                    };
+                }
+            }
+            a_start = @cast(u32, vec.len[u32](&pool.args));
+            a_len = @cast(u32, resolved.len);
+            for i in 0..resolved.len {
+                _p := pools.pool_push_arg(pool, resolved[i]);
+            }
+        }
+    }
+    mp := pools.pool_push_str(pool, mod_path);
+    dn := pools.pool_push_str(pool, decl_name);
+    return pools.pool_add_node(
+        pool,
+        ShapeNode {
+            copyable = false,
+            kind = IdeShapeKind.Nominal,
+            tag = 0,
+            a = a_start,
+            b = a_len,
+            mod_path = mp,
+            decl_name = dn,
+        }
+    );
+}
+
+// Both open buffers and registered modules use the same parameter ordering.
+pub fun parameters<s>(
+    env: &traits.ResolveEnv,
+    pool: &!pools.ShapePool<s>,
+    params_out: &!VecBuffer[u32],
+    summary: ?&!pools.FileSummary
+) -> void ! AllocErr {
+    hdr := env.self_headers;
+    funs: &Slice[headers.HeaderFun] = &hdr.funs;
+    params: &Slice[headers.HeaderParam] = &hdr.params;
+    for fi in 0..funs.len {
+        f := funs[fi];
+        tbound := if f.is_trait_op { headers.text_of(hdr, f.trait_name) } else { b"" };
+        pbase := @cast(usize, f.params_start);
+        plen := @cast(usize, f.params_len);
+        for pi in 0..plen {
+            if pbase + pi >= params.len { break; }
+            pshape := resolve_raw_shape(
+                pool, env, params[pbase + pi].raw_shape, f.tparams_start, f.tparams_len, tbound, 0
+            );
+            vec.push[u32](params_out, pshape)?;
+            if f.is_pub && summary is Some {
+                sum := summary or { continue; };
+                if !(f.integer_bound is None) { sum.flags = sum.flags | pools.SUMMARY_HAS_GENERIC_FALLBACK; }
+                pools.add_param_to_summary(sum, pool, pshape, env.tables.names.copy_bound);
+            }
+        }
+    }
+}
+
+pub fun returns<s>(env: &traits.ResolveEnv, pool: &!pools.ShapePool<s>, rets_out: &!VecBuffer[u32]) -> void ! AllocErr {
+    hdr := env.self_headers;
+    for fi in 0..hdr.funs.len {
+        f := hdr.funs[fi];
+        tb := if f.is_trait_op { headers.text_of(hdr, f.trait_name) } else { b"" };
+        rs := if f.ret_raw_shape == NO_SHAPE { NO_SHAPE } else {
+            resolve_raw_shape(pool, env, f.ret_raw_shape, f.tparams_start, f.tparams_len, tb, 0)
+        };
+        vec.push[u32](rets_out, rs)?;
+    }
+}

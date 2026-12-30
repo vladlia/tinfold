@@ -1,0 +1,870 @@
+// Code example verification: batched fmt, content-addressed cache, eval-runner, and diagnostic checks.
+import _drop "std/drop"
+import bytes "std/bytes"
+import dir "std/dir"
+import fs "std/fs"
+import process "std/process"
+import sha256 "std/sha256"
+import strbuf "std/strbuf"
+import vec "std/vec"
+import model "model"
+import util "util"
+
+fun hex_nibble(b: u8) -> ?u8 {
+    if b >= b'0' && b <= b'9' {
+        return b - b'0';
+    }
+    if b >= b'a' && b <= b'f' {
+        return b - b'a' + 10;
+    }
+    if b >= b'A' && b <= b'F' {
+        return b - b'A' + 10;
+    }
+    return none;
+}
+
+fun decode_hex(hex: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    if hex.len % 2 != 0 {
+        return false;
+    }
+    i: usize = 0;
+    for i < hex.len {
+        hi := hex_nibble(hex[i]) or {
+            return false;
+        };
+        lo := hex_nibble(hex[i + 1]) or {
+            return false;
+        };
+        vec.push[u8](out, (hi << 4) | lo) or (_err) {
+            return false;
+        };
+        i = i + 2;
+    }
+    return true;
+}
+
+// Runs ONE batched `tinfold fmt --check f1 f2 ...` across all staged files.
+fun check_fmt_batch(compiler: &Slice[u8], files: &Slice[VecBuffer[u8]]) -> bool {
+    if files.len == 0 {
+        return true;
+    }
+    argv := vec.new[u8]();
+    util.push_nul_arg(&!argv, compiler) or (_err) {
+        return false;
+    };
+    util.push_nul_arg(&!argv, b"fmt") or (_err) {
+        return false;
+    };
+    util.push_nul_arg(&!argv, b"--check") or (_err) {
+        return false;
+    };
+    for i in 0..files.len {
+        f := &files[i];
+        util.push_nul_arg(&!argv, f) or (_err) {
+            return false;
+        };
+    }
+    code := process.spawn(&argv) or {
+        return false;
+    };
+    return code == 0;
+}
+
+fun extract_diag_codes(stderr: &Slice[u8], out: &!VecBuffer[u8]) -> bool ! AllocErr {
+    has_warning := false;
+    pos: usize = 0;
+    for pos < stderr.len {
+        end := pos;
+        for end < stderr.len && stderr[end] != b'\n' {
+            end = end + 1;
+        }
+        line := stderr[pos..end];
+        pos = end + 1;
+        if bytes.starts_with[u8](line, b"warning[") {
+            has_warning = true;
+        }
+        if bytes.starts_with[u8](line, b"error[") || bytes.starts_with[u8](line, b"panic[") {
+            bracket: usize = 6;
+            close := bracket;
+            for close < line.len && line[close] != b']' {
+                close = close + 1;
+            }
+            if close < line.len && close > bracket {
+                if vec.len(out) > 0 {
+                    vec.push[u8](out, b',')?;
+                }
+                vec.extend[u8](out, line[bracket..close])?;
+            }
+        }
+    }
+    return has_warning;
+}
+
+// Matches exact message text between `]: ` and ` at ` on the primary diagnostic header.
+fun matches_header_message(stderr: &Slice[u8], expected_msg: &Slice[u8]) -> bool {
+    pos: usize = 0;
+    for pos < stderr.len {
+        end := pos;
+        for end < stderr.len && stderr[end] != b'\n' {
+            end = end + 1;
+        }
+        line := stderr[pos..end];
+        pos = end + 1;
+        if bytes.starts_with[u8](line, b"error[") || bytes.starts_with[u8](line, b"panic[") {
+            mstart: ?usize = none;
+            for i in 0..line.len {
+                if i + 3 <= line.len && bytes.same[u8](line[i..(i + 3)], b"]: ") {
+                    mstart = i + 3;
+                    break;
+                }
+            }
+            ms := mstart or {
+                continue;
+            };
+            mend := line.len;
+            for j in ms..line.len {
+                if j + 4 <= line.len && bytes.same[u8](line[j..(j + 4)], b" at ") {
+                    mend = j;
+                }
+            }
+            if bytes.same[u8](line[ms..mend], expected_msg) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Parses `:LINE:COL` from the primary diagnostic header (`... at <file>:LINE:COL`).
+fun primary_diag_line(stderr: &Slice[u8]) -> ?usize {
+    pos: usize = 0;
+    for pos < stderr.len {
+        end := pos;
+        for end < stderr.len && stderr[end] != b'\n' {
+            end = end + 1;
+        }
+        line := stderr[pos..end];
+        pos = end + 1;
+        if bytes.starts_with[u8](line, b"error[") || bytes.starts_with[u8](line, b"panic[") {
+            // Find last `:LINE:COL`
+            last_colon: ?usize = none;
+            prev_colon: ?usize = none;
+            for i in 0..line.len {
+                if line[i] == b':' {
+                    prev_colon = last_colon;
+                    last_colon = i;
+                }
+            }
+            pc := prev_colon?;
+            lc := last_colon?;
+            if lc > pc + 1 {
+                return util.parse_usize(line[(pc + 1)..lc]);
+            }
+        }
+    }
+    return none;
+}
+
+fun normalize_diagnostic(
+    stderr: &Slice[u8],
+    case_path: &Slice[u8],
+    display_name: &Slice[u8],
+    strip_stack: bool,
+    out: &!VecBuffer[u8]
+) -> void ! AllocErr {
+    pos: usize = 0;
+    for pos < stderr.len {
+        end := pos;
+        for end < stderr.len && stderr[end] != b'\n' {
+            end = end + 1;
+        }
+        line := stderr[pos..end];
+        pos = end + 1;
+        if strip_stack && (
+            bytes.starts_with[u8](line, b"stack trace:") || bytes.starts_with[u8](line, b"  #") || bytes.starts_with[u8](
+                line,
+                b"  in `"
+            )
+        ) {
+            break;
+        }
+        i: usize = 0;
+        for i < line.len {
+            if bytes.starts_with[u8](line[i..line.len], b" at /") {
+                vec.extend[u8](out, b" at ")?;
+                j := i + 4;
+                last_slash := j;
+                for j < line.len && line[j] != b':' && line[j] != b' ' {
+                    if line[j] == b'/' {
+                        last_slash = j;
+                    }
+                    j = j + 1;
+                }
+                i = last_slash + 1;
+                continue;
+            }
+            if case_path.len > 0 && i + case_path.len <= line.len && bytes.same[u8](
+                line[i..(i + case_path.len)],
+                case_path
+            ) {
+                vec.extend[u8](out, display_name)?;
+                vec.extend[u8](out, b".tin")?;
+                i = i + case_path.len;
+            } else {
+                vec.push[u8](out, line[i])?;
+                i = i + 1;
+            }
+        }
+        vec.push[u8](out, b'\n')?;
+    }
+}
+
+fun is_allowed_flag(flag: &Slice[u8]) -> bool {
+    return bytes.same[u8](flag, b"--prove-checks") || bytes.same[u8](flag, b"--release") || bytes.same[u8](
+        flag,
+        b"--no-overflow-checks"
+    );
+}
+
+fun json_extract_string<owner>(line: &<owner>Slice[u8], key: &Slice[u8]) -> &<owner>Slice[u8] {
+    if line.len < key.len {
+        return line[0..0];
+    }
+    for i in 0..(line.len - key.len + 1) {
+        if bytes.same[u8](line[i..(i + key.len)], key) {
+            start := i + key.len;
+            j := start;
+            for j < line.len {
+                if line[j] == b'\\' && j + 1 < line.len {
+                    j = j + 2;
+                    continue;
+                }
+                if line[j] == b'"' {
+                    return line[start..j];
+                }
+                j = j + 1;
+            }
+        }
+    }
+    return line[0..0];
+}
+
+// Hashes compiler binary plus lib/std and lib/runtime sources for cache invalidation.
+fun compute_toolchain_hash(cfg: &model.Config) -> [
+    u8;
+    64
+] ! model.GenErr {
+    h := sha256.new();
+    comp_bytes := fs.read_file(&cfg.compiler) or (_err) {
+        model.log_err("langref: failed to read compiler binary for cache key");
+        return model.GenErr.Io;
+    };
+    sha256.update(&!h, &comp_bytes);
+    with arena scratch {
+        lib_dir := fs.join(&cfg.repo_root, b"lib")<scratch>;
+        files := dir.walk_dir(strbuf.as_slice(&lib_dir))<heap> or (_err) {
+            digest := sha256.finish(h);
+            return sha256.to_hex(&digest);
+        };
+        for i in 0..dir.path_len(&files) {
+            p := dir.path_get(&files, i);
+            sha256.update(&!h, p);
+            sha256.update(&!h, b"\n");
+            if fs.exists(p) {
+                if raw := read_file_opt(p) {
+                    sha256.update(&!h, &raw);
+                }
+            }
+        }
+    }
+    digest := sha256.finish(h);
+    return sha256.to_hex(&digest);
+}
+
+fun read_file_opt(path: &Slice[u8]) -> ?VecBuffer[u8] {
+    raw := fs.read_file(path) or (_err) {
+        return none;
+    };
+    return raw;
+}
+
+// Content-addressed cache key covering toolchain/lib identity, mode, fmt policy, case path, entry file, source, flags, and group files.
+fun compute_cache_key(
+    toolchain_hash: &Slice[u8],
+    rel_case: &Slice[u8],
+    b: &model.CodeBlock,
+    blocks: &Slice[model.CodeBlock]
+) -> [
+    u8;
+    64
+] {
+    h := sha256.new();
+    sha256.update(&!h, b"langref-obs-v2\n");
+    sha256.update(&!h, toolchain_hash);
+    match b.mode {
+        Run -> {
+            sha256.update(&!h, b"|run|");
+        }
+        Check -> {
+            sha256.update(&!h, b"|check|");
+        }
+        CompileError -> {
+            sha256.update(&!h, b"|compile_error|");
+        }
+        Panic -> {
+            sha256.update(&!h, b"|panic|");
+        }
+        _ -> {
+            sha256.update(&!h, b"|other|");
+        }
+    }
+    if b.no_fmt {
+        sha256.update(&!h, b"no_fmt|");
+    } else {
+        sha256.update(&!h, b"fmt|");
+    }
+    sha256.update(&!h, rel_case);
+    sha256.update(&!h, b"|");
+    sha256.update(&!h, &b.rel_file);
+    sha256.update(&!h, b"\n");
+    sha256.update(&!h, &b.source);
+    sha256.update(&!h, b"\n");
+    sha256.update(&!h, &b.flags);
+    sha256.update(&!h, &b.requires_token);
+    if vec.len(&b.example_group) > 0 {
+        for j in 0..blocks.len {
+            sb := &blocks[j];
+            if sb.mode is File && bytes.same[u8](&sb.example_group, &b.example_group) {
+                sha256.update(&!h, &sb.rel_file);
+                sha256.update(&!h, b"\n");
+                sha256.update(&!h, &sb.source);
+            }
+        }
+    }
+    digest := sha256.finish(h);
+    return sha256.to_hex(&digest);
+}
+
+fun validate_block_observation(
+    b: &!model.CodeBlock,
+    case_name: &Slice[u8],
+    outcome_str: &Slice[u8],
+    stdout_hex: &Slice[u8],
+    stderr_hex: &Slice[u8],
+    reason_str: &Slice[u8]
+) -> bool ! model.GenErr {
+    if bytes.same[u8](outcome_str, b"skipped") {
+        b.outcome = model.ObsOutcome.Skipped;
+        vec.clear[u8](&!b.skip_reason);
+        vec.extend[u8](&!b.skip_reason, reason_str) or (_err) {
+            return model.GenErr.Alloc;
+        };
+        return true;
+    }
+    if !bytes.same[u8](outcome_str, b"pass") {
+        b.outcome = model.ObsOutcome.Fail;
+        return false;
+    }
+    vec.clear[u8](&!b.observed_stdout);
+    vec.clear[u8](&!b.observed_stderr);
+    if !decode_hex(stdout_hex, &!b.observed_stdout) || !decode_hex(stderr_hex, &!b.observed_stderr) {
+        model.log_err("langref: malformed hex in observation");
+        b.outcome = model.ObsOutcome.Fail;
+        return false;
+    }
+    if b.mode is CompileError | Panic {
+        got_codes := vec.new[u8]();
+        has_warn := extract_diag_codes(&b.observed_stderr, &!got_codes) or (_err) {
+            return model.GenErr.Alloc;
+        };
+        if has_warn {
+            model.log_err("langref: unexpected warning in negative example");
+            b.outcome = model.ObsOutcome.Fail;
+            return false;
+        }
+        if !bytes.same[u8](&got_codes, &b.expected_codes) {
+            model.log_err("langref: diagnostic code mismatch on example");
+            b.outcome = model.ObsOutcome.Fail;
+            return false;
+        }
+        if b.expected_line > 0 {
+            got_line := primary_diag_line(&b.observed_stderr) or {
+                model.log_err("langref: missing diagnostic line number");
+                b.outcome = model.ObsOutcome.Fail;
+                return false;
+            };
+            if got_line != b.expected_line {
+                model.log_err("langref: diagnostic line mismatch on example");
+                b.outcome = model.ObsOutcome.Fail;
+                return false;
+            }
+        }
+        if vec.len(&b.expected_message) > 0 && !matches_header_message(&b.observed_stderr, &b.expected_message) {
+            model.log_err("langref: diagnostic message mismatch on example");
+            b.outcome = model.ObsOutcome.Fail;
+            return false;
+        }
+        norm := vec.new[u8]()<heap>;
+        normalize_diagnostic(&b.observed_stderr, case_name, &b.name, b.mode is Panic, &!norm) or (_err) {
+            return model.GenErr.Alloc;
+        };
+        b.rendered_output = norm;
+    } else if b.mode is Run {
+        if vec.len(&b.observed_stderr) > 0 {
+            model.log_err("langref: unexpected stderr/warnings on run example");
+            b.outcome = model.ObsOutcome.Fail;
+            return false;
+        }
+        if b.has_expected_output {
+            if !bytes.same[u8](&b.observed_stdout, &b.expected_output) {
+                model.log_err("langref: stdout mismatch on cached run example");
+                b.outcome = model.ObsOutcome.Fail;
+                return false;
+            }
+        } else if vec.len(&b.observed_stdout) > 0 {
+            model.log_err("langref: unexpected non-empty stdout on run example without output block");
+            b.outcome = model.ObsOutcome.Fail;
+            return false;
+        }
+        copy := model.clone_bytes(&b.observed_stdout)<heap> or (_err) {
+            return model.GenErr.Alloc;
+        };
+        b.rendered_output = copy;
+    } else if b.mode is Check {
+        if vec.len(&b.observed_stderr) > 0 {
+            model.log_err("langref: unexpected stderr/warnings on check example");
+            b.outcome = model.ObsOutcome.Fail;
+            return false;
+        }
+    }
+    b.outcome = model.ObsOutcome.Pass;
+    b.verified = true;
+    return true;
+}
+
+pub fun verify_blocks(cfg: &model.Config, blocks: &!VecBuffer[model.CodeBlock]) -> void ! model.GenErr {
+    if cfg.bless {
+        model.log_err("langref: --bless is not yet implemented; update ```output blocks explicitly");
+        return model.GenErr.Args;
+    }
+    if cfg.no_exec {
+        for i in 0..vec.len(blocks) {
+            b := &!blocks[i];
+            if b.mode is Run && b.has_expected_output {
+                copy := model.clone_bytes(&b.expected_output)<heap> or (_err) {
+                    return model.GenErr.Alloc;
+                };
+                b.rendered_output = copy;
+            }
+        }
+        return;
+    }
+    // Reject orphan `tin file` blocks that lack a matching executable example entry
+    for i in 0..vec.len(blocks) {
+        fb := &blocks[i];
+        if !(fb.mode is File) {
+            continue;
+        }
+        if vec.len(&fb.example_group) == 0 {
+            model.log_err("langref: tin file block requires example=<group>");
+            return model.GenErr.Parse;
+        }
+        has_entry := false;
+        for j in 0..vec.len(blocks) {
+            eb := &blocks[j];
+            if !(eb.mode is Syntax | File) && bytes.same[u8](&eb.example_group, &fb.example_group) {
+                has_entry = true;
+                break;
+            }
+        }
+        if !has_entry {
+            model.log_err("langref: tin file block has no matching executable example entry");
+            return model.GenErr.Parse;
+        }
+    }
+    // Hash compiler binary + lib/ sources once for cache invalidation
+    comp_hex := compute_toolchain_hash(cfg)?;
+    suite_dir := fs.join(&cfg.tmp_dir, b"suite");
+    if !util.mkdir_p(strbuf.as_slice(&suite_dir)) {
+        return model.GenErr.Io;
+    }
+    if vec.len(&cfg.cache_dir) > 0 {
+        _ok := util.mkdir_p(&cfg.cache_dir);
+    }
+    seen_cases := vec.new[VecBuffer[u8]]();
+    fmt_files := vec.new[VecBuffer[u8]]();
+    uncached_paths := vec.new[VecBuffer[u8]]();
+    uncached_ids := vec.new[usize]();
+    uncached_keys := vec.new[VecBuffer[u8]]();
+    all_ok := true;
+    for i in 0..vec.len(blocks) {
+        b := &blocks[i];
+        if b.mode is Syntax | File {
+            continue;
+        }
+        rel_case := vec.new[u8]();
+        support_entry := vec.new[u8]();
+        if vec.len(&b.example_group) > 0 {
+            vec.extend[u8](&!rel_case, &b.example_group) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.extend[u8](&!rel_case, b".tin") or (_err) {
+                return model.GenErr.Alloc;
+            };
+        } else {
+            vec.extend[u8](&!rel_case, &b.name) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.extend[u8](&!rel_case, b".tin") or (_err) {
+                return model.GenErr.Alloc;
+            };
+        }
+        // Reject duplicate case names / duplicate group entry points
+        for s in 0..vec.len(&seen_cases) {
+            sc := &seen_cases[s];
+            if bytes.same[u8](sc, &rel_case) {
+                model.log_err("langref: duplicate example name or multi-file group entry");
+                return model.GenErr.Parse;
+            }
+        }
+        vec.push[VecBuffer[u8]](
+            &!seen_cases,
+            model.clone_bytes(&rel_case)<heap> or (_err) {
+                return model.GenErr.Alloc;
+            }
+        ) or (_err) {
+            return model.GenErr.Alloc;
+        };
+        // Check content-addressed observation cache first
+        cache_hex := compute_cache_key(comp_hex[..], &rel_case, b, blocks[..]);
+        if vec.len(&cfg.cache_dir) > 0 {
+            cpath := fs.join(&cfg.cache_dir, cache_hex[..]);
+            if fs.exists(strbuf.as_slice(&cpath)) {
+                cached := fs.read_file(strbuf.as_slice(&cpath)) or (_err) {
+                    return model.GenErr.Io;
+                };
+                outcome_str := json_extract_string(&cached, b"\"outcome\":\"");
+                stdout_hex := json_extract_string(&cached, b"\"stdout_hex\":\"");
+                stderr_hex := json_extract_string(&cached, b"\"stderr_hex\":\"");
+                reason_str := json_extract_string(&cached, b"\"reason\":\"");
+                bm := &!blocks[i];
+                if !validate_block_observation(bm, &rel_case, outcome_str, stdout_hex, stderr_hex, reason_str)? {
+                    all_ok = false;
+                }
+                continue;
+            }
+        }
+        // Stage uncached case for batched fmt + eval-runner
+        if vec.len(&b.example_group) > 0 {
+            support_root := fs.join(strbuf.as_slice(&suite_dir), b"support");
+            group_dir := fs.join(strbuf.as_slice(&support_root), &b.example_group);
+            if !util.mkdir_p(strbuf.as_slice(&group_dir)) {
+                return model.GenErr.Io;
+            }
+            fname := b"main.tin";
+            if vec.len(&b.rel_file) > 0 {
+                fname = &b.rel_file;
+            }
+            if util.has_parent_segment(fname) {
+                model.log_err("langref: invalid multi-file entry filename");
+                return model.GenErr.Parse;
+            }
+            vec.extend[u8](&!support_entry, b"support/") or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.extend[u8](&!support_entry, &b.example_group) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.push[u8](&!support_entry, b'/') or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.extend[u8](&!support_entry, fname) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            entry_path := fs.join(strbuf.as_slice(&group_dir), fname);
+            fs.write_file(strbuf.as_slice(&entry_path), &b.source) or (_err) {
+                return model.GenErr.Io;
+            };
+            if !b.no_fmt {
+                vec.push[VecBuffer[u8]](
+                    &!fmt_files,
+                    model.clone_bytes(strbuf.as_slice(&entry_path))<heap> or (_err) {
+                        return model.GenErr.Alloc;
+                    }
+                ) or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            }
+            seen_group_files := vec.new[VecBuffer[u8]]();
+            vec.push[VecBuffer[u8]](
+                &!seen_group_files,
+                model.clone_bytes(fname)<heap> or (_err) {
+                    return model.GenErr.Alloc;
+                }
+            ) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            for j in 0..vec.len(blocks) {
+                sb := &blocks[j];
+                if sb.mode is File && bytes.same[u8](&sb.example_group, &b.example_group) {
+                    if util.has_parent_segment(&sb.rel_file) {
+                        model.log_err("langref: invalid multi-file relative filename");
+                        return model.GenErr.Parse;
+                    }
+                    for g in 0..vec.len(&seen_group_files) {
+                        gf := &seen_group_files[g];
+                        if bytes.same[u8](gf, &sb.rel_file) {
+                            model.log_err("langref: duplicate filename in multi-file example");
+                            return model.GenErr.Parse;
+                        }
+                    }
+                    vec.push[VecBuffer[u8]](
+                        &!seen_group_files,
+                        model.clone_bytes(&sb.rel_file)<heap> or (_err) {
+                            return model.GenErr.Alloc;
+                        }
+                    ) or (_err) {
+                        return model.GenErr.Alloc;
+                    };
+                    sp := fs.join(strbuf.as_slice(&group_dir), &sb.rel_file);
+                    fs.write_file(strbuf.as_slice(&sp), &sb.source) or (_err) {
+                        return model.GenErr.Io;
+                    };
+                    if !sb.no_fmt {
+                        vec.push[VecBuffer[u8]](
+                            &!fmt_files,
+                            model.clone_bytes(strbuf.as_slice(&sp))<heap> or (_err) {
+                                return model.GenErr.Alloc;
+                            }
+                        ) or (_err) {
+                            return model.GenErr.Alloc;
+                        };
+                    }
+                }
+            }
+        } else {
+            tin_path := fs.join(strbuf.as_slice(&suite_dir), &rel_case);
+            tin_slice := strbuf.as_slice(&tin_path);
+            fs.write_file(tin_slice, &b.source) or (_err) {
+                return model.GenErr.Io;
+            };
+            if !b.no_fmt {
+                vec.push[VecBuffer[u8]](
+                    &!fmt_files,
+                    model.clone_bytes(tin_slice)<heap> or (_err) {
+                        return model.GenErr.Alloc;
+                    }
+                ) or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            }
+        }
+        // Write .expect file
+        exp := vec.new[u8]();
+        match b.mode {
+            Run -> {
+                vec.extend[u8](&!exp, b"exit=0\n") or (_err) {
+                    return model.GenErr.Alloc;
+                };
+                if b.has_expected_output && vec.len(&b.expected_output) > 0 {
+                    vec.extend[u8](&!exp, b"stdout <<EOF\n") or (_err) {
+                        return model.GenErr.Alloc;
+                    };
+                    vec.extend[u8](&!exp, &b.expected_output) or (_err) {
+                        return model.GenErr.Alloc;
+                    };
+                    vec.extend[u8](&!exp, b"EOF\n") or (_err) {
+                        return model.GenErr.Alloc;
+                    };
+                }
+            }
+            Check -> {
+                vec.extend[u8](&!exp, b"command=check\nexit=0\nisolate=true\n") or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            }
+            CompileError -> {
+                vec.extend[u8](&!exp, b"command=check\nexit=1\nstderr_any=true\nisolate=true\n") or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            }
+            Panic -> {
+                vec.extend[u8](&!exp, b"exit=3\nstderr_any=true\nisolate=true\n") or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            }
+            _ -> {}
+        }
+        if vec.len(&b.example_group) > 0 {
+            vec.extend[u8](&!exp, b"file=") or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.extend[u8](&!exp, &support_entry) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.extend[u8](&!exp, b"\nsource_root=entry\n") or (_err) {
+                return model.GenErr.Alloc;
+            };
+            if b.mode is Run {
+                vec.extend[u8](&!exp, b"isolate=true\n") or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            }
+        }
+        if vec.len(&b.flags) > 0 {
+            if !is_allowed_flag(&b.flags) {
+                model.log_err("langref: disallowed compiler flag in fence");
+                return model.GenErr.Parse;
+            }
+            vec.extend[u8](&!exp, b"args=") or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.extend[u8](&!exp, &b.flags) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.push[u8](&!exp, b'\n') or (_err) {
+                return model.GenErr.Alloc;
+            };
+        }
+        if vec.len(&b.requires_token) > 0 {
+            vec.extend[u8](&!exp, b"requires=") or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.extend[u8](&!exp, &b.requires_token) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            vec.push[u8](&!exp, b'\n') or (_err) {
+                return model.GenErr.Alloc;
+            };
+        }
+        tin_path := fs.join(strbuf.as_slice(&suite_dir), &rel_case);
+        tin_slice := strbuf.as_slice(&tin_path);
+        exp_path := vec.new[u8]();
+        vec.extend[u8](&!exp_path, tin_slice[0..(tin_slice.len - 4)]) or (_err) {
+            return model.GenErr.Alloc;
+        };
+        vec.extend[u8](&!exp_path, b".expect") or (_err) {
+            return model.GenErr.Alloc;
+        };
+        fs.write_file(&exp_path, &exp) or (_err) {
+            return model.GenErr.Io;
+        };
+        vec.push[VecBuffer[u8]](&!uncached_paths, rel_case) or (_err) {
+            return model.GenErr.Alloc;
+        };
+        vec.push[usize](&!uncached_ids, i) or (_err) {
+            return model.GenErr.Alloc;
+        };
+        vec.push[VecBuffer[u8]](
+            &!uncached_keys,
+            model.clone_bytes(cache_hex[..])<heap> or (_err) {
+                return model.GenErr.Alloc;
+            }
+        ) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    }
+    if !check_fmt_batch(&cfg.compiler, &fmt_files) {
+        model.log_err("langref: tinfold fmt --check failed on one or more examples");
+        return model.GenErr.Verify;
+    }
+    if vec.len(&uncached_paths) == 0 {
+        if !all_ok {
+            return model.GenErr.Verify;
+        }
+        return;
+    }
+    obs_path := fs.join(&cfg.tmp_dir, b"observations.jsonl");
+    argv := vec.new[u8]();
+    util.push_nul_arg(&!argv, &cfg.eval_runner) or (_err) {
+        return model.GenErr.Alloc;
+    };
+    util.push_nul_arg(&!argv, b"--compiler") or (_err) {
+        return model.GenErr.Alloc;
+    };
+    util.push_nul_arg(&!argv, &cfg.compiler) or (_err) {
+        return model.GenErr.Alloc;
+    };
+    util.push_nul_arg(&!argv, b"--suite") or (_err) {
+        return model.GenErr.Alloc;
+    };
+    util.push_nul_arg(&!argv, strbuf.as_slice(&suite_dir)) or (_err) {
+        return model.GenErr.Alloc;
+    };
+    util.push_nul_arg(&!argv, b"--observations") or (_err) {
+        return model.GenErr.Alloc;
+    };
+    util.push_nul_arg(&!argv, strbuf.as_slice(&obs_path)) or (_err) {
+        return model.GenErr.Alloc;
+    };
+    if cfg.isolate {
+        util.push_nul_arg(&!argv, b"--isolate") or (_err) {
+            return model.GenErr.Alloc;
+        };
+    }
+    runner_exit := process.spawn(&argv) or {
+        model.log_err("langref: failed to launch eval-runner");
+        return model.GenErr.Verify;
+    };
+    if runner_exit != 0 {
+        all_ok = false;
+    }
+    raw_obs := fs.read_file(strbuf.as_slice(&obs_path)) or (_err) {
+        model.log_err("langref: eval-runner did not produce observations.jsonl");
+        return model.GenErr.Verify;
+    };
+    seen_obs := vec.new[bool]();
+    for _k in 0..vec.len(&uncached_paths) {
+        vec.push[bool](&!seen_obs, false) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    }
+    pos: usize = 0;
+    for pos < raw_obs.len {
+        end := pos;
+        for end < raw_obs.len && raw_obs[end] != b'\n' {
+            end = end + 1;
+        }
+        line := raw_obs[pos..end];
+        pos = end + 1;
+        if line.len == 0 {
+            continue;
+        }
+        case_name := json_extract_string(line, b"\"case\":\"");
+        outcome_str := json_extract_string(line, b"\"outcome\":\"");
+        stdout_hex := json_extract_string(line, b"\"stdout_hex\":\"");
+        stderr_hex := json_extract_string(line, b"\"stderr_hex\":\"");
+        reason_str := json_extract_string(line, b"\"reason\":\"");
+        slot: ?usize = none;
+        for k in 0..vec.len(&uncached_paths) {
+            cp := &uncached_paths[k];
+            if bytes.same[u8](cp, case_name) {
+                slot = k;
+                break;
+            }
+        }
+        si := slot or {
+            continue;
+        };
+        seen_obs[si] = true;
+        bm := &!blocks[uncached_ids[si]];
+        passed := validate_block_observation(bm, case_name, outcome_str, stdout_hex, stderr_hex, reason_str)?;
+        if !passed {
+            all_ok = false;
+        } else if vec.len(&cfg.cache_dir) > 0 && bytes.same[u8](outcome_str, b"pass") {
+            ck := &uncached_keys[si];
+            cpath := fs.join(&cfg.cache_dir, ck);
+            _w := fs.write_file(strbuf.as_slice(&cpath), line);
+        }
+    }
+    // Require every uncached executable block to receive an observation
+    for k in 0..vec.len(&seen_obs) {
+        if !seen_obs[k] {
+            model.log_err("langref: missing eval-runner observation for example");
+            all_ok = false;
+        }
+    }
+    if !all_ok {
+        return model.GenErr.Verify;
+    }
+}

@@ -1,0 +1,235 @@
+// Compacts checked MIR after drop-flag folding and other specialization.
+import cells "mir/cells"
+import flow "borrow/flow"
+import map "std/map"
+import mir "mir"
+import vec "std/vec"
+import arenas "arena_sizes"
+import panics "mir/panics"
+
+fun enqueue(pc: usize, end: usize, numbers: &!Slice[usize], queue: &!Slice[usize], tail: usize) -> usize {
+    if pc >= end || numbers[pc] != 0 {
+        return tail;
+    }
+    numbers[pc] = 1;
+    queue[tail] = pc;
+    return tail + 1;
+}
+
+// Number reachable instructions from one so zero still marks dead code.
+fun number_reachable(insts: &Slice[MirCell], mf: MirFun, numbers: &!Slice[usize], queue: &!Slice[usize]) -> usize {
+    for i in 0..mf.insts_len {
+        numbers[i] = 0;
+    }
+    keeps_depth_guard := false;
+    head: usize = 0;
+    tail := enqueue(0, mf.insts_len, numbers, queue, 0);
+    for head < tail {
+        pc := queue[head];
+        head = head + 1;
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if panics.always_needs_depth(inst.op) || mir.bounds_proven(inst) {
+            keeps_depth_guard = true;
+        }
+        edges := flow.successors(inst, pc, mf.insts_len);
+        tail = enqueue(edges.first, mf.insts_len, numbers, queue, tail);
+        tail = enqueue(edges.second, mf.insts_len, numbers, queue, tail);
+    }
+    // Even detached cleanup previously counted toward leaf classification.
+    // Keep the body when removing it could change the stack-depth check.
+    if !keeps_depth_guard {
+        for pc in 0..mf.insts_len + 1 {
+            numbers[pc] = pc + 1;
+        }
+        return mf.insts_len;
+    }
+    next: usize = 1;
+    for pc in 0..mf.insts_len {
+        if numbers[pc] == 0 {
+            continue;
+        }
+        numbers[pc] = next;
+        next = next + 1;
+    }
+    numbers[mf.insts_len] = next;
+    return next - 1;
+}
+
+fun remap_target(cell: MirCell, numbers: &Slice[usize]) -> MirCell {
+    updated := cell;
+    if target := cells.cell_explicit_target(cell) {
+        updated.imm = numbers[target] - 1;
+    }
+    return updated;
+}
+
+fun compact_function(
+    insts: &!VecBuffer[MirCell],
+    spans: &!VecBuffer[Span],
+    mf: MirFun,
+    start: usize,
+    numbers: &Slice[usize],
+    count: usize
+) {
+    if start == mf.insts_start && count == mf.insts_len {
+        return;
+    }
+    for pc in 0..mf.insts_len {
+        number := numbers[pc];
+        if number == 0 {
+            continue;
+        }
+        old := mf.insts_start + pc;
+        new := start + number - 1;
+        insts[new] = remap_target(insts[old], numbers);
+        spans[new] = spans[old];
+    }
+}
+
+pub fun prune(funs: &!Slice[MirFun], insts: &!VecBuffer[MirCell], spans: &!VecBuffer[Span]) -> ?usize {
+    with arena scratch(arenas.scaled(funs.len, 88, 252 * 1024)) {
+        // Function IDs need not follow body order because lowering can
+        // complete a nested generic instance before its caller.
+        by_start := map.with_cap[usize, usize](funs.len) or {
+            return none;
+        };
+        largest: usize = 0;
+        for fi in 0..funs.len {
+            mf := funs[fi];
+            if mf.insts_len == 0 {
+                continue;
+            }
+            _old := map.insert[usize, usize](&!by_start, mf.insts_start, fi) or {
+                return none;
+            };
+            if mf.insts_len > largest {
+                largest = mf.insts_len;
+            }
+        }
+        numbers := vec.alloc[usize](largest + 1) or {
+            return none;
+        };
+        queue := vec.alloc[usize](largest) or {
+            return none;
+        };
+        read: usize = 0;
+        write: usize = 0;
+        for read < insts.len {
+            fi := map.get[usize, usize](&!by_start, read)?;
+            mf := funs[fi];
+            end := read + mf.insts_len;
+            count := number_reachable(&insts, mf, &!numbers, &!queue);
+            compact_function(insts, spans, mf, write, &numbers, count);
+            mf.insts_start = write;
+            mf.insts_len = count;
+            funs[fi] = mf;
+            write = write + count;
+            read = end;
+        }
+        removed := insts.len - write;
+        for _i in 0..removed {
+            _inst := vec.pop[MirCell](insts);
+            _span := vec.pop[Span](spans);
+        }
+        return removed;
+    }
+}
+
+// The only ways to reference executable code are direct calls and taking a
+// function address (including closure bodies, callbacks and thread entries).
+// Keep the incoming instruction so a comptime-only wrapper is diagnosed at
+// the call site. `live` is empty before the call, and gets one entry for each
+// function: that index plus one, or zero if nothing reaches the function.
+pub fun runtime(fs: &Slice[MirFun], code: &Slice[MirCell], root: usize, live: &!VecBuffer[usize]) -> ?usize ! AllocErr {
+    if root >= fs.len {
+        return none;
+    }
+    vec.fill[usize](live, 0, fs.len)?;
+    with arena scratch {
+        queue := vec.alloc[usize](fs.len)?;
+        queue[0] = root;
+        live[root] = 1;
+        head: usize = 0;
+        tail: usize = 1;
+        for head < tail {
+            fi := queue[head];
+            head = head + 1;
+            f := fs[fi];
+            for pc in 0..f.insts_len {
+                at := f.insts_start + pc;
+                cell := code[at];
+                if cell.op is MetaPublish | MetaError | MetaAst {
+                    if fi == root {
+                        return at;
+                    }
+                    incoming := live[fi] - 1;
+                    return incoming;
+                }
+                if cell.op is Call | FunAddr {
+                    callee := @cast(usize, cell.callee);
+                    if callee >= fs.len || live[callee] != 0 {
+                        continue;
+                    }
+                    live[callee] = at + 1;
+                    queue[tail] = callee;
+                    tail = tail + 1;
+                }
+            }
+        }
+    }
+    return none;
+}
+
+fun enqueue_blob(id: usize, end: usize, marked: &!Slice[u8], queue: &!Slice[usize], tail: usize) -> usize {
+    if id >= end || marked[id] != 0 {
+        return tail;
+    }
+    marked[id] = 1;
+    queue[tail] = id;
+    return tail + 1;
+}
+
+// Walk blob relocations without recursion. A blob can be referenced by many
+// slices and pointers, but enters the queue at most once.
+pub fun static_data(
+    funs: &Slice[MirFun],
+    insts: &Slice[MirCell],
+    live: &Slice[usize],
+    blobs: &Slice[StaticBlob],
+    relocs: &Slice[StaticReloc],
+    marked: &!Slice[u8]
+) -> void ! AllocErr {
+    if blobs.len == 0 {
+        return;
+    }
+    with arena scratch {
+        queue := vec.alloc[usize](blobs.len)?;
+        for i in 0..blobs.len {
+            marked[i] = 0;
+        }
+        tail: usize = 0;
+        for fi in 0..funs.len {
+            if live[fi] == 0 {
+                continue;
+            }
+            f := funs[fi];
+            for pc in 0..f.insts_len {
+                cell := insts[f.insts_start + pc];
+                if cell.op is StoreStaticSlice | StoreStaticPtr {
+                    tail = enqueue_blob(@cast(usize, cell.lhs_off), blobs.len, marked, &!queue, tail);
+                }
+            }
+        }
+        head: usize = 0;
+        for head < tail {
+            b := blobs[queue[head]];
+            head = head + 1;
+            for k in 0..b.relocs_len {
+                rel := relocs[b.relocs_start + k];
+                if rel.target_kind != 0 {
+                    tail = enqueue_blob(rel.target_id, blobs.len, marked, &!queue, tail);
+                }
+            }
+        }
+    }
+}

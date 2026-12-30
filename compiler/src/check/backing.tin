@@ -1,0 +1,429 @@
+// Backing names have a separate namespace from type arguments and loans.
+import identity "check/identity"
+import lookup "check/lookup"
+import ctype "check/properties"
+import bytes "std/bytes"
+import diag "diagnostics/diagnostic"
+import slots "check/slots"
+import tables "tables"
+import typeintern "check/intern"
+import ide_rec "ide/record"
+
+pub fun is_wildcard(c: &!Checker, span: Span) -> bool {
+    return bytes.same[u8](slots.span_text(c, span), b"_");
+}
+
+pub fun is_heap_pin(c: &!Checker, span: Span) -> bool {
+    return bytes.same[u8](slots.span_text(c, span), c.t.names.heap_word);
+}
+
+pub fun is_concrete_or_wild(c: &!Checker, span: Span) -> bool {
+    if is_wildcard(c, span) || is_heap_pin(c, span) {
+        return true;
+    }
+    return tables.find_return_storage(slots.span_text(c, span)) is Some;
+}
+
+pub fun field_pinned_heap(c: &!Checker, ft: TypeRef) -> bool {
+    if ft is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.storage.end != 0 {
+        return is_heap_pin(c, t.storage);
+    }
+    return false;
+}
+
+pub fun apply_buffer_pin(c: &!Checker, ty: TypeId, kind: ContainerKind, storage: Span) -> TypeId {
+    if kind == ContainerKind.Buffer && storage.end != 0 && is_heap_pin(c, storage) {
+        return typeintern.scoped_buffer(c, c.buffers[ty.id], Backing.Heap);
+    }
+    return ty;
+}
+
+pub fun target_span(c: &!Checker, idx: usize) -> Span {
+    return c.decl_param_targets[idx];
+}
+
+pub fun index(c: &!Checker, names: StorageArgs, name: Span) -> ?usize where result < names.len {
+    for i in 0..names.len {
+        if bytes.same[u8](slots.span_text(c, c.decl_param_names[names.start + i]), slots.span_text(c, name)) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun arguments(c: &!Checker, ty: TypeRef) -> StorageArgs {
+    if ty is TypeRef.Path(p) {
+        return p.backing;
+    }
+    if ty is TypeRef.Container(t) && (t.kind is Ref | MutRef) && t.inner is Some(inner) {
+        return arguments(c, c.type_refs[inner]);
+    }
+    if ty is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.inner is Some(inner) {
+        if c.type_refs[inner] is TypeRef.Path(p) {
+            return p.backing;
+        }
+    }
+    return StorageArgs {
+        start = 0,
+        len = 0,
+    };
+}
+
+pub fun binds(c: &!Checker, ty: TypeRef, name: &Slice[u8]) -> bool {
+    args := arguments(c, ty);
+    for i in 0..args.len {
+        tag := c.decl_param_names[args.start + i];
+        if !is_concrete_or_wild(c, tag) && bytes.same[u8](slots.span_text(c, tag), name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun reference(c: &!Checker, names: StorageArgs, use_site: Span) -> void ! Fail {
+    if is_concrete_or_wild(c, use_site) {
+        return;
+    }
+    i := index(c, names, use_site) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, use_site));
+    };
+    if _ide := c.ide {
+        ide_rec.record_ref_to_span(c, use_site, c.decl_param_names[names.start + i]);
+    }
+}
+
+fun references(c: &!Checker, names: StorageArgs, ty: TypeRef) -> void ! Fail {
+    args := arguments(c, ty);
+    for i in 0..args.len {
+        reference(c, names, c.decl_param_names[args.start + i])?;
+    }
+}
+
+pub fun input(c: &!Checker, f: &FunDecl, ty: TypeRef) -> void ! Fail {
+    references(
+        c,
+        StorageArgs {
+            start = f.storage_names_start,
+            len = f.storage_names_len,
+        },
+        ty
+    )?;
+}
+
+pub fun field_tag(c: &!Checker, ty: TypeRef) -> ?Span {
+    if ty is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.storage.end != 0 {
+        return t.storage;
+    }
+    args := arguments(c, ty);
+    if args.len == 1 {
+        return c.decl_param_names[args.start];
+    }
+    return none;
+}
+
+pub fun declaration(c: &!Checker, sd: StructDecl) -> void ! Fail {
+    for i in 0..sd.backing.len {
+        name := c.decl_param_names[sd.backing.start + i];
+        first := index(c, sd.backing, name) or {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+        if first != i || tables.find_return_storage(slots.span_text(c, name)) is Some {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageArity, name));
+        }
+        // Reject backing parameter colliding with any field name on the struct.
+        ntext := slots.span_text(c, name);
+        for fi in 0..sd.fields_len {
+            fname := c.struct_fields[sd.fields_start + fi].name;
+            if bytes.same[u8](ntext, slots.span_text(c, fname)) {
+                return diag.fail(c.pending, diag.at(DiagCode.StorageArity, name));
+            }
+        }
+    }
+    for i in 0..sd.fields_len {
+        ty := c.struct_fields[sd.fields_start + i].ty;
+        if ty is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.storage.end != 0 {
+            if is_heap_pin(c, t.storage) {
+                continue;
+            }
+            if is_wildcard(c, t.storage) || tables.find_return_storage(slots.span_text(c, t.storage)) is Some {
+                return diag.fail(c.pending, diag.at(DiagCode.StorageArity, t.storage));
+            }
+            reference(c, sd.backing, t.storage)?;
+        }
+        args := arguments(c, ty);
+        for j in 0..args.len {
+            arg := c.decl_param_names[args.start + j];
+            if is_heap_pin(c, arg) {
+                continue;
+            }
+            if is_wildcard(c, arg) || tables.find_return_storage(slots.span_text(c, arg)) is Some {
+                return diag.fail(c.pending, diag.at(DiagCode.StorageArity, arg));
+            }
+            reference(c, sd.backing, arg)?;
+        }
+    }
+}
+
+fun validate_named_arg(
+    c: &!Checker,
+    ty: TypeId,
+    sd: StructDecl,
+    args: StorageArgs,
+    pos_count: usize,
+    idx: usize
+) -> void ! Fail {
+    target := c.decl_param_targets[args.start + idx];
+    ttext := slots.span_text(c, target);
+    for prev in pos_count..idx {
+        pt := c.decl_param_targets[args.start + prev];
+        if pt.end != 0 && bytes.same[u8](ttext, slots.span_text(c, pt)) {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageArity, target));
+        }
+    }
+    if p_idx := index(c, sd.backing, target) {
+        if p_idx < pos_count {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageArity, target));
+        }
+        return;
+    }
+    fi := lookup.find_field(c, ty.id, ttext) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, target));
+    };
+    fdecl := c.struct_fields[sd.fields_start + fi];
+    if fdecl.is_priv && sd.module_id != c.current_mod {
+        return diag.fail(c.pending, diag.named(DiagCode.PrivateField, target));
+    }
+    if field_pinned_heap(c, fdecl.ty) {
+        return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, target));
+    }
+    if tag := field_tag(c, fdecl.ty) {
+        if _tied := index(c, sd.backing, tag) {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, target));
+        }
+    }
+}
+
+pub fun application(c: &!Checker, ty: TypeId, args: StorageArgs) -> TypeId ! Fail {
+    if args.len == 0 {
+        return ty;
+    }
+    if ty.kind != TypeKind.Struct {
+        return diag.fail(c.pending, diag.at(DiagCode.StorageArity, c.decl_param_names[args.start]));
+    }
+    def := c.struct_defs[ty.id];
+    if def.is_tuple {
+        return diag.fail(c.pending, diag.at(DiagCode.StorageArity, c.decl_param_names[args.start]));
+    }
+    sd := c.struct_decls[def.decl];
+    pos_count: usize = 0;
+    seen_named := false;
+    for i in 0..args.len {
+        target := c.decl_param_targets[args.start + i];
+        if target.end == 0 {
+            if seen_named {
+                return diag.fail(c.pending, diag.at(DiagCode.StorageArity, c.decl_param_names[args.start + i]));
+            }
+            pos_count = pos_count + 1;
+        } else {
+            seen_named = true;
+        }
+    }
+    // Single positional `<_>` is a dedicated whole-contract existential valid for any arity.
+    whole_wild := pos_count == 1 && args.len == 1 && is_wildcard(c, c.decl_param_names[args.start]);
+    if !whole_wild {
+        if sd.backing.len <= 1 {
+            if pos_count > 1 {
+                return diag.fail(c.pending, diag.at(DiagCode.StorageArity, c.decl_param_names[args.start]));
+            }
+        } else {
+            if pos_count != 0 && pos_count != sd.backing.len {
+                return diag.fail(c.pending, diag.at(DiagCode.StorageArity, c.decl_param_names[args.start]));
+            }
+        }
+    }
+    for i in pos_count..args.len {
+        validate_named_arg(c, ty, sd, args, pos_count, i)?;
+    }
+    return ty;
+}
+
+fun nested_struct_identity(c: &!Checker, ty: TypeId, off: usize) -> usize {
+    if ty.kind == TypeKind.Buffer {
+        return identity.get(c, off, 0);
+    }
+    if ty.kind != TypeKind.Struct {
+        return 0;
+    }
+    def := c.struct_defs[ty.id];
+    if def.is_tuple {
+        return 0;
+    }
+    sd := c.struct_decls[def.decl];
+    shared: usize = 0;
+    for p in 0..sd.backing.len {
+        id := identity.get(c, off, p);
+        if id == 0 || (shared != 0 && shared != id) {
+            return 0;
+        }
+        shared = id;
+    }
+    for fi in 0..def.fields_len {
+        fdecl := c.struct_fields[sd.fields_start + fi];
+        fdef := c.struct_fdefs[def.fields_start + fi];
+        if !ctype.owns_buffer(c, fdef.ty) || field_pinned_heap(c, fdecl.ty) {
+            continue;
+        }
+        if tag := field_tag(c, fdecl.ty) {
+            if _tied := index(c, sd.backing, tag) {
+                continue;
+            }
+        }
+        id := identity.get(c, off, identity.field_key(fi));
+        if id == 0 || (shared != 0 && shared != id) {
+            return 0;
+        }
+        shared = id;
+    }
+    return shared;
+}
+
+pub fun bind_initializer(
+    c: &!Checker,
+    ty: TypeId,
+    field_index: usize,
+    field_span: Span,
+    value: MirPlace,
+    facts: &!VecBuffer[BackingFact]
+) -> void ! Fail {
+    def := c.struct_defs[ty.id];
+    if def.is_tuple || c.no_emit {
+        return;
+    }
+    sd := c.struct_decls[def.decl];
+    ft := c.struct_fields[sd.fields_start + field_index].ty;
+    if field_pinned_heap(c, ft) {
+        if identity.get(c, value.offset, 0) != 1 {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, field_span));
+        }
+        slots.grow_push[BackingFact](
+            c,
+            facts,
+            BackingFact {
+                parameter = identity.field_key(field_index),
+                offset = value.offset,
+                identity = 1,
+                origin = field_span,
+            }
+        );
+        return;
+    }
+    // Always record per-field backing identity for owning buffer or nested struct fields.
+    // Recording 0 for mixed/unknown nested structs clears any offset-0 child fact copied by emit_copy.
+    fdef := c.struct_fdefs[def.fields_start + field_index];
+    if ctype.owns_buffer(c, fdef.ty) {
+        vid := nested_struct_identity(c, fdef.ty, value.offset);
+        slots.grow_push[BackingFact](
+            c,
+            facts,
+            BackingFact {
+                parameter = identity.field_key(field_index),
+                offset = value.offset,
+                identity = vid,
+                origin = field_span,
+            }
+        );
+    }
+    if sd.backing.len == 0 {
+        return;
+    }
+    if ft is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.storage.end != 0 {
+        bind_field(c, sd, t.storage, field_span, value, 0, facts)?;
+    }
+    args := arguments(c, ft);
+    for i in 0..args.len {
+        bind_field(c, sd, c.decl_param_names[args.start + i], field_span, value, component(ft, i), facts)?;
+    }
+}
+
+fun component(ft: TypeRef, i: usize) -> usize {
+    if ft is TypeRef.Container(t) && t.kind == ContainerKind.Buffer {
+        return identity.element_key() + i;
+    }
+    return i;
+}
+
+fun bind_field(
+    c: &!Checker,
+    sd: StructDecl,
+    tag: Span,
+    field: Span,
+    value: MirPlace,
+    key: usize,
+    facts: &!VecBuffer[BackingFact]
+) -> void ! Fail {
+    param := index(c, sd.backing, tag) or {
+        return;
+    };
+    id := identity.get(c, value.offset, key);
+    for i in 0..facts.len {
+        first := facts[i];
+        if first.parameter == param {
+            if id == 0 || id != first.identity {
+                if first.origin.start == field.start {
+                    return diag.fail(c.pending, diag.with_sec(diag.at(DiagCode.StorageConflict, field), tag));
+                }
+                return diag.fail(c.pending, diag.with_sec(diag.at(DiagCode.StorageConflict, field), first.origin));
+            }
+            return;
+        }
+    }
+    slots.grow_push[BackingFact](
+        c,
+        facts,
+        BackingFact {
+            parameter = param,
+            offset = value.offset,
+            identity = id,
+            origin = field,
+        }
+    );
+}
+
+pub fun assignment(c: &!Checker, def: StructDef, fi: usize, dest: MirPlace, val: MirPlace, span: Span) -> void ! Fail {
+    if def.is_tuple || c.no_emit {
+        return;
+    }
+    sd := c.struct_decls[def.decl];
+    ft := c.struct_fields[sd.fields_start + fi].ty;
+    if field_pinned_heap(c, ft) {
+        if identity.get(c, val.offset, 0) != 1 {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+        }
+        return;
+    }
+    if ft is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.storage.end != 0 {
+        require_field_backing(c, sd, t.storage, dest, val, 0, span)?;
+    }
+    args := arguments(c, ft);
+    for i in 0..args.len {
+        require_field_backing(c, sd, c.decl_param_names[args.start + i], dest, val, component(ft, i), span)?;
+    }
+}
+
+fun require_field_backing(
+    c: &!Checker,
+    sd: StructDecl,
+    tag: Span,
+    dest: MirPlace,
+    val: MirPlace,
+    key: usize,
+    span: Span
+) -> void ! Fail {
+    param := index(c, sd.backing, tag) or {
+        return;
+    };
+    id := identity.get(c, dest.offset, param);
+    if id == 0 || id != identity.get(c, val.offset, key) {
+        return diag.fail(c.pending, diag.with_sec(diag.at(DiagCode.StorageConflict, span), tag));
+    }
+}

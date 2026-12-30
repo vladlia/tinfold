@@ -1,0 +1,333 @@
+import t "ml/tensor"
+import cfg "ml/tensor/config"
+import h "ml/tensor/hybrid"
+import r "ml/tensor/resident"
+import p "ml/tensor/packed"
+import d "ml/tensor/decoder"
+import vec "std/vec"
+
+const R: usize = 64;
+const W: usize = 16;
+
+fun shape() -> h.Shape {
+    return h.Shape { heads = 2, kv = 1, hk = 1, hv = 2, pairs = 16 };
+}
+
+fun fill(rows: usize, cols: usize, value: f32) -> r.Matrix {
+    data := vec.alloc[f32](rows*cols)!;
+    for i in 0..data.len { data[i] = value; }
+    return r.upload(&data,rows,cols)!;
+}
+
+// All channels are identical. Replicate the first input to each output.
+fun project(k: usize, n: usize, active: bool) -> r.BFloat {
+    data := vec.alloc[u16](k*n)!;
+    if active {
+        for j in 0..n { data[j*k] = 0x3f80; }
+    }
+    packed := p.projection_bf16(&data,n,k)!;
+    return r.upload_bf16(&packed)!;
+}
+
+fun delta() -> h.Mixer {
+    conv := vec.alloc[f32](512*4)!;
+    for i in 0..512 { conv[i*4+3] = 1.0; }
+    return h.Mixer.Delta(h.Delta {
+        qkv = project(W,512,true), z = project(W,256,true),
+        a = project(W,2,false), b = project(W,2,false), out_proj = project(256,W,true),
+        conv = r.upload(&conv,512,4)!, gain = fill(1,128,1.0),
+        decay = r.zeros(1,2)!, bias = r.zeros(1,2)!,
+    });
+}
+
+fun attention() -> h.Mixer {
+    return h.Mixer.Attention(h.Full {
+        q = project(W,512,false), k = project(W,128,true),
+        v = project(W,128,true), o = project(256,W,true),
+        qgain = fill(1,128,1.0), kgain = fill(1,128,1.0),
+    });
+}
+
+fun layer(mixer: h.Mixer) -> h.Layer {
+    return h.Layer {
+        mixer, input_gain = fill(1,W,1.0), post_gain = fill(1,W,1.0),
+        gate = project(W,32,true), up = project(W,32,true), down = project(32,W,true),
+    };
+}
+
+fun norm(x: f32) -> f32 {
+    return x / t.root(x*x + 0.000001);
+}
+
+fun feed(x: f32) -> f32 {
+    z := norm(x);
+    return x + z*z*d.sigmoid(z);
+}
+
+fun close(x: f32, y: f32) {
+    diff := x-y;
+    if !(diff >= -0.0002 && diff <= 0.0002) { @panic("hybrid mismatch"); }
+}
+
+fun check(m: &r.Matrix, expected: f32) {
+    data := vec.alloc[f32](r.rows(m)*r.cols(m))!;
+    r.download(m,&!data)!;
+    for v in &data { close(v,expected); }
+}
+
+fun keys(m: &r.Matrix) {
+    data := vec.alloc[f32](2*R*128)!;
+    r.download(m,&!data)!;
+    for i in 0..R*2 {
+        for j in 0..128 {
+            sign: f32 = 1.0;
+            if i >= R { sign = -sign; }
+            // A quarter turn of the first 16 channel pairs negates
+            // only the first half of the 32-channel rotary prefix.
+            if j < 16 { sign = -sign; }
+            close(data[i*128+j],sign);
+        }
+    }
+}
+
+// Equal lanes reduce the full recurrence to one scalar. A and B are zero,
+// so decay and beta are both 1/2. Zero queries give uniform causal weights
+// and a sigmoid gate of 1/2. Include the prior chunk in the second mean.
+fun reference(first: &r.Matrix, second: &r.Matrix, states: &Slice[h.State]) {
+    sum: f32 = 0.0;
+    state: f32 = 0.0;
+    out := vec.alloc[f32](R*W)!;
+    values := vec.alloc[f32](2*R*128)!;
+    linear := &states[0];
+    full := &states[1];
+    keys(&full.first);
+    r.download(&full.second,&!values)!;
+    for chunk in 0..2 {
+        x: f32 = 1.0;
+        if chunk == 0 { r.download(first,&!out)!; }
+        else { x = -1.0; r.download(second,&!out)!; }
+        z := norm(x);
+        v := z*d.sigmoid(z);
+        k := v/t.root(128.0*v*v + 0.000001);
+        for i in 0..R {
+            state = state*0.5;
+            state = state + k*(v-128.0*state*k)*0.5;
+            y := feed(x + norm(state*k*t.root(128.0))*v);
+            at := chunk*R+i;
+            sum = sum + norm(y);
+            avg := sum/@cast(f32,at+1);
+            expected := feed(y + 0.5*avg);
+            for j in 0..W { close(out[i*W+j],expected); }
+            for j in 0..128 { close(values[at*128+j],norm(y)); }
+        }
+    }
+    check(&linear.first,state);
+    check(&linear.second,norm(-1.0));
+}
+
+fun reject(layers: &Slice[h.Layer], states: &!Slice[h.State], x: &!r.Matrix,
+           co: &r.Matrix, si: &r.Matrix, start: usize, expected: t.TensorErr) {
+    h.run(shape(),layers,states,x,co,si,start) or (err) {
+        if err != expected { @panic("wrong hybrid error"); }
+        return;
+    };
+    @panic("hybrid request accepted");
+}
+
+// A denied continuation must preserve both the committed prefix and input.
+fun rollback(layers: &Slice[h.Layer], states: &!Slice[h.State], y: &!r.Matrix, co: &r.Matrix, si: &r.Matrix) {
+    old := cfg.budget();
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = 0, resident = old.resident })!;
+    reject(layers,states,y,co,si,R,t.TensorErr.BackendUnavailable);
+    cfg.set_budget(old)!;
+    check(y,-1.0);
+    linear := &states[0];
+    check(&linear.second,norm(1.0));
+}
+
+// The untied head ties columns 7 and 8 for positive rows. Negative
+// rows select 3. Feeding these back alternates the sign of the input.
+fun vocabulary() -> h.Vocabulary {
+    embed := vec.alloc[u16](256*W)!;
+    head := vec.alloc[u16](256*W)!;
+    for j in 0..W {
+        embed[3*W+j] = 0x4080;
+        embed[5*W+j] = 0x4080;
+        embed[7*W+j] = 0xc080;
+        head[3*W+j] = 0xbf80;
+        head[7*W+j] = 0x3f80;
+        head[8*W+j] = 0x3f80;
+    }
+    e := p.projection_bf16(&embed,256,W)!;
+    v := p.projection_bf16(&head,256,W)!;
+    return h.Vocabulary { embed = r.upload_bf16(&e)!, head = r.upload_bf16(&v)!, gain = fill(1,W,1.0) };
+}
+
+fun start(layers: &Slice[h.Layer]) -> VecBuffer[h.State]<out> {
+    states := vec.with_cap[h.State](2)<out>!;
+    vec.push(&!states,h.state(shape(),2*R,true)<out>!)!;
+    vec.push(&!states,h.state(shape(),2*R,false)<out>!)!;
+    co := r.zeros(R,16)!;
+    si := fill(R,16,1.0);
+    x := fill(R,W,1.0);
+    h.run(shape(),layers,&!states,&!x,&co,&si,0)!;
+    return states;
+}
+
+fun compare_matrix(a: &r.Matrix, b: &r.Matrix) {
+    x := vec.alloc[f32](r.rows(a)*r.cols(a))!;
+    y := vec.alloc[f32](x.len)!;
+    r.download(a,&!x)!;
+    r.download(b,&!y)!;
+    for i in 0..x.len { close(x[i],y[i]); }
+}
+
+fun compare_states(a: &Slice[h.State], b: &Slice[h.State]) {
+    for i in 0..a.len {
+        x := &a[i];
+        y := &b[i];
+        compare_matrix(&x.first,&y.first);
+        compare_matrix(&x.second,&y.second);
+    }
+}
+
+fun denied(layers: &Slice[h.Layer], states: &!Slice[h.State], vocab: &h.Vocabulary,
+           seed: usize, expected: t.TensorErr) {
+    co: [f32;64] = [1.0;64];
+    si: [f32;64] = [0.0;64];
+    ids := vec.alloc[f32](4)!;
+    for i in 0..4 { ids[i] = 42.0; }
+    _n := h.continuation(shape(),layers,states,vocab,co[..],si[..],R,seed,0,1,&!ids) or (err) {
+        if err != expected { @panic("wrong continuation error"); }
+        for id in &ids { if id != 42.0 { @panic("published rejected IDs"); } }
+        return;
+    };
+    @panic("hybrid continuation accepted");
+}
+
+fun guard(layers: &Slice[h.Layer], states: &!Slice[h.State], vocab: &h.Vocabulary) {
+    denied(layers,states,vocab,256,t.TensorErr.ShapeMismatch);
+    cfg.configure([t.Backend.Auto],[t.Backend.Gpu],t.Backend.Auto,cfg.Trace.Off)!;
+    if h.continuation_rows(shape(),4,W,256,R,1,1,32,true) != 0 { @panic("ignored continuation mask"); }
+    denied(layers,states,vocab,3,t.TensorErr.BackendUnavailable);
+    cfg.configure([t.Backend.Auto],[],t.Backend.Gpu,cfg.Trace.Off)!;
+    old := cfg.budget();
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = 0, resident = old.resident })!;
+    denied(layers,states,vocab,3,t.TensorErr.BackendUnavailable);
+    cfg.set_budget(old)!;
+}
+
+// Compare every KV row (including untouched capacity), history and
+// recurrent matrix with the same prefix extended by a teacher-forced run.
+fun window(layers: &Slice[h.Layer], states: &!Slice[h.State], reference_states: &!Slice[h.State],
+           vocab: &h.Vocabulary, pos: usize, stop: usize, other: usize, count: usize) {
+    ids := vec.alloc[f32](4)!;
+    co: [f32;64] = [1.0;64];
+    si: [f32;64] = [0.0;64];
+    // Distinct angles expose reusing the first row in a window.
+    for j in 0..16 {
+        co[16+j] = 0.0;
+        si[16+j] = 1.0;
+        co[48+j] = -1.0;
+    }
+    n := h.continuation(shape(),layers,states,vocab,co[..],si[..],pos,5,stop,other,&!ids)!;
+    if n != count || ids[0] != 7.0 || (count > 1 && ids[1] != 3.0) { @panic("wrong hybrid IDs"); }
+    if count == 4 && (ids[2] != 7.0 || ids[3] != 3.0) { @panic("wrong continuation tail"); }
+    data := vec.alloc[f32](count*W)!;
+    for i in 0..count {
+        v: f32 = 4.0;
+        if i%2 == 1 { v = -4.0; }
+        for j in 0..W { data[i*W+j] = v; }
+    }
+    x := r.upload(&data,count,W)!;
+    cosine := r.upload(co[..count*16],count,16)!;
+    sine := r.upload(si[..count*16],count,16)!;
+    h.run(shape(),layers,reference_states,&!x,&cosine,&sine,pos)!;
+    compare_states(states[..],reference_states[..]);
+}
+
+fun idle() {
+    _request := cfg.request();
+}
+
+fun continuation(layers: &Slice[h.Layer]) {
+    states := start(layers);
+    teacher := start(layers);
+    vocab := vocabulary();
+    guard(layers,&!states,&vocab);
+    compare_states(&states,&teacher);
+    window(layers,&!states,&!teacher,&vocab,R,0,1,4);
+    // One idle state and history, plus scratch, must be charged exactly
+    // once even when the teacher and continuation alternate ownership.
+    retained := cfg.usage().staging;
+    if retained <= (256*128 + 512*3)*4 { @panic("missing staging charge"); }
+    window(layers,&!states,&!teacher,&vocab,R+4,0,3,2);
+    if cfg.usage().staging != retained { @panic("candidate accumulation"); }
+    cfg.trim();
+    if cfg.usage().staging != 0 { @panic("trim retained state"); }
+    window(layers,&!states,&!teacher,&vocab,R+6,3,0,2);
+    old := cfg.budget();
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = 0, resident = old.resident })!;
+    if cfg.usage().staging != 0 { @panic("budget retained state"); }
+    denied(layers,&!states,&vocab,3,t.TensorErr.BackendUnavailable);
+    cfg.set_budget(old)!;
+    window(layers,&!states,&!teacher,&vocab,R+8,7,0,1);
+    saved := cfg.usage().staging;
+    idle();
+    if saved == 0 || cfg.usage().staging != saved { @panic("early spare eviction"); }
+    idle();
+    if cfg.usage().staging != 0 { @panic("idle spare retained"); }
+    compare_states(&states,&teacher);
+}
+
+fun run() {
+    layers := vec.with_cap[h.Layer](2)!;
+    vec.push(&!layers,layer(delta()))!;
+    vec.push(&!layers,layer(attention()))!;
+    states := vec.with_cap[h.State](2)!;
+    vec.push(&!states,h.state(shape(),2*R,true)!)!;
+    vec.push(&!states,h.state(shape(),2*R,false)!)!;
+    co := r.zeros(R,16)!;
+    si := fill(R,16,1.0);
+    x := fill(R,W,1.0);
+    y := fill(R,W,-1.0);
+    before := cfg.usage().resident;
+    shared := h.share(&layers)!;
+    reject(&shared,&!states,&!x,&co,&si,R+1,t.TensorErr.ShapeMismatch);
+    h.run(shape(),&shared,&!states,&!x,&co,&si,0)!;
+    rollback(&shared,&!states,&!y,&co,&si);
+    h.run(shape(),&layers,&!states,&!y,&co,&si,R)!;
+    if before != cfg.usage().resident { @panic("resident weights duplicated"); }
+    reference(&x,&y,&states);
+    continuation(&layers);
+}
+
+fun plan() -> usize {
+    return h.prefill_rows(shape(),R,W,2*R,1,1,32,false);
+}
+
+fun main() {
+    cfg.configure([t.Backend.Auto],[t.Backend.Gpu],t.Backend.Auto,cfg.Trace.Off)!;
+    if plan() != 0 { @panic("ignored GPU mask"); }
+    cfg.reset();
+    cfg.batching(false);
+    if plan() != 0 { @panic("ignored batching policy"); }
+    cfg.batching(true);
+    cfg.configure([t.Backend.Auto],[],t.Backend.Gpu,cfg.Trace.Off) or (err) { return; };
+    old := cfg.budget();
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = 0, resident = old.resident })!;
+    if plan() != 0 { @panic("ignored staging limit"); }
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = old.staging, resident = 0 })!;
+    if plan() != 0 { @panic("ignored resident limit"); }
+    // Only activation, rotation and state storage fits. Shared weights
+    // must be charged once, while cold planning still pays their cost.
+    room: usize = 4*(R*W + R*32 + 256*128 + 512*3 + 2*R*128*2);
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = old.staging, resident = room })!;
+    if plan() != 0 { @panic("missing cold weights"); }
+    if h.prefill_rows(shape(),R,W,2*R,1,1,32,true) != R { @panic("shared weights counted twice"); }
+    cfg.set_budget(old)!;
+    if plan() != R { @panic("hybrid plan unavailable"); }
+    before := cfg.usage().resident;
+    run();
+    if cfg.usage().resident != before { @panic("hybrid memory leak"); }
+}

@@ -1,0 +1,388 @@
+// Finds what the closures that an instruction reaches keep: calls lend them
+// their arguments, and a literal answers for what its body does with captures.
+import facts "borrow/facts"
+import capregions "borrow/capture_regions"
+import loans "borrow/loans"
+import _view "borrow/loan_view"
+import reached "borrow/reached"
+import mir "mir"
+import rows "borrow/lend_rows"
+import specialize "mir/specialize"
+import loan_types "borrow/loan_types"
+
+// Applies what `target` lends to the closures among its arguments. `shift` is
+// 1 for an indirect call of a function that takes no environment.
+fun apply_lends(v: &!LoanView, inst: MirInst, target: usize, shift: usize) {
+    if target >= facts.row_count(v.sums.lends) {
+        return;
+    }
+    cur := facts.row_head(v.sums.lends, target);
+    for cur != 0 {
+        node := facts.row_node(v.sums.lends, cur);
+        row := node.val;
+        cur = node.next;
+        if rows.lend_capture(row) is Some {
+            continue;
+        }
+        to := loans.arg_slot(v, inst, rows.lend_param(row) + shift);
+        loan := Loan {
+            arg = rows.lend_arg(row),
+            inside = rows.lend_inside(row),
+            source = LoanSource.Own(rows.lend_source(row)),
+            elem = rows.lend_elem(row),
+        };
+        if !rows.lend_own(row) {
+            from := loans.arg_slot(v, inst, rows.lend_source(row) + shift);
+            if from >= v.mf.slots_len {
+                continue;
+            }
+            if rows.lend_source(row) == 0 && v.program.funs[target].has_env {
+                lend_captures(v, from, target, row, loan, to);
+                continue;
+            }
+            loan.source = LoanSource.Slot(from);
+        }
+        loans.hand_to(v, to, loan);
+    }
+}
+
+fun collect_indirect(v: &!LoanView, inst: MirInst) {
+    callable := loans.arg_slot(v, inst, 0);
+    passes := false;
+    for i in 1..(inst.args_len - 1) {
+        from := loans.arg_slot(v, inst, i);
+        if from >= v.mf.slots_len {
+            continue;
+        }
+        // Any borrow may lead to a closure: an `any` hides its closure's type.
+        if loans.slot_at(v, from).has_borrow || loans.holds_closure(v, from) {
+            passes = true;
+            loan := Loan {
+                arg = i,
+                inside = false,
+                source = LoanSource.Slot(from),
+                elem = false,
+            };
+            loans.hand_to(v, callable, loan);
+            if takes_capture(v, inst, i, from) {
+                take_captures(v, callable, i, from);
+            }
+        }
+    }
+    if !passes || v.sums.lends.used == 0 {
+        return;
+    }
+    found := v.sums.loans;
+    lb := &found.lend_bodies;
+    nb := lb.len;
+    for bi in 0..nb {
+        found2 := v.sums.loans;
+        bodies := &found2.lend_bodies;
+        target := @cast(usize, bodies[bi]);
+        mf := v.program.funs[target];
+        if !may_run(v, callable, target) {
+            continue;
+        }
+        if specialize.sig_matches(mf, v.program.params, v.program.slots, v.mf, inst, v.program.call_args) {
+            shift: usize = 1;
+            if mf.has_env {
+                shift = 0;
+            }
+            apply_lends(v, inst, target, shift);
+        }
+    }
+}
+
+// Where a closure body puts a borrow that it captured.
+type CaptureUse enum {
+    // Through the captured pointer that the store names.
+    Store;
+    // To the captured closure that the lend names.
+    Lend;
+    // Into an argument, in this slot of the caller.
+    Argument: usize;
+    // To the closure that is an argument, in this slot of the caller.
+    Callback: usize;
+}
+
+fun use_capture(v: &!LoanView, object: usize, literal: usize, row: usize, loan: Loan, use: CaptureUse) {
+    match use {
+        Store -> {
+            loans.keep_in_capture(v, object, literal, facts.store_field(row), loan);
+        }
+        Lend -> {
+            loans.hand_to_capture(v, object, literal, rows.lend_param(row), loan);
+        }
+        Argument(slot) -> {
+            loans.keep(v, KeepTarget.Slot(slot), loan, object, none);
+        }
+        Callback(slot) -> {
+            loans.hand_to(v, slot, loan);
+        }
+    }
+}
+
+// Follows the captures that `row`, of the literal's body, has as its source.
+fun use_captures(v: &!LoanView, object: usize, literal: usize, row: usize, loan: Loan, use: CaptureUse) {
+    taken := loan;
+    at := literal;
+    for true {
+        at = loans.next_capture(v, object, capregions.source_field(row), at) or {
+            return;
+        };
+        source := loans.captured_slot(v, at);
+        // The object keeps the value that a changed local had.
+        if !(use is Store | Lend) && loan_types.is_rewritten(v.sums.loans, source) {
+            source = object;
+        }
+        taken.source = LoanSource.Slot(source);
+        taken.elem = true;
+        use_capture(v, object, literal, row, taken, use);
+        if !capregions.source_behind(row) {
+            taken.elem = false;
+            use_capture(v, object, literal, row, taken, use);
+        }
+    }
+}
+
+// Whether some body that the call can run stores a capture into argument `i`.
+fun takes_capture(v: &!LoanView, inst: MirInst, i: usize, slot: usize) -> bool {
+    if !v.sums.loans.gives || !facts.indirect_arg_can_store(
+        v.program.slots,
+        v.mf.slots_start,
+        v.mf.slots_len,
+        inst,
+        0,
+        i,
+        slot
+    ) {
+        return false;
+    }
+    found := v.sums.loans;
+    eb := &found.env_store_bodies;
+    nb := eb.len;
+    for bi in 0..nb {
+        found2 := v.sums.loans;
+        bodies := &found2.env_store_bodies;
+        body := @cast(usize, bodies[bi]);
+        mf := v.program.funs[body];
+        if gives_capture(v, body, i) && specialize.sig_matches(
+            mf,
+            v.program.params,
+            v.program.slots,
+            v.mf,
+            inst,
+            v.program.call_args
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun stores_capture(row: usize, arg: usize) -> bool {
+    return facts.store_target(row) == arg && facts.store_source(row) == 0;
+}
+
+pub fun gives_capture(v: &!LoanView, body: usize, arg: usize) -> bool {
+    cur := facts.row_head(v.sums.stores, body);
+    for cur != 0 {
+        node := facts.row_node(v.sums.stores, cur);
+        cur = node.next;
+        if stores_capture(node.val, arg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Stores what the closures in `callable` captured into argument `arg`, which is
+// in slot `to`.
+fun take_captures(v: &!LoanView, callable: usize, arg: usize, to: usize) {
+    if is_owned(v, callable) {
+        loan := Loan {
+            arg,
+            inside = false,
+            source = LoanSource.Slot(callable),
+            elem = false,
+        };
+        loans.keep(v, KeepTarget.Slot(to), loan, callable, none);
+        loan.elem = true;
+        loans.keep(v, KeepTarget.Slot(to), loan, callable, none);
+        return;
+    }
+    cur := facts.row_head(v.regs, callable);
+    for cur != 0 {
+        node := facts.row_node(v.regs, cur);
+        cur = node.next;
+        if reached.is_reached(v, callable, node.val) {
+            continue;
+        }
+        if object := loans.literal_behind(v, node.val) {
+            use_stores(v, object, arg, CaptureUse.Argument(to));
+            continue;
+        }
+        loan := Loan {
+            arg,
+            inside = false,
+            source = LoanSource.Captures(callable),
+            elem = true,
+        };
+        loans.keep(v, KeepTarget.Slot(to), loan, callable, none);
+        if holder := owner_behind(v, node.val) {
+            loan.source = LoanSource.Slot(holder);
+            loan.elem = false;
+            loans.keep(v, KeepTarget.Slot(to), loan, callable, none);
+        }
+    }
+}
+
+// The local that holds the owned closure which region `r` of a reference names,
+// if any. That local lists what the closure captured.
+fun owner_behind(v: &!LoanView, r: usize) -> ?usize {
+    id := facts.reg_id(r);
+    if !facts.is_local(r) || id >= v.mf.slots_len {
+        return none;
+    }
+    return id;
+}
+
+fun is_owned(v: &!LoanView, slot: usize) -> bool {
+    return loans.slot_at(v, slot).ty.kind == TypeKind.FunHeap;
+}
+
+// Whether a call of what `callable` holds can run `body`.
+fun may_run(v: &!LoanView, callable: usize, body: usize) -> bool {
+    // What an owned closure lists are its captures, which don't name its body.
+    if is_owned(v, callable) {
+        return true;
+    }
+    known := false;
+    cur := facts.row_head(v.regs, callable);
+    for cur != 0 {
+        node := facts.row_node(v.regs, cur);
+        cur = node.next;
+        if reached.is_reached(v, callable, node.val) {
+            continue;
+        }
+        known_body := loans.body_behind(v, node.val) or {
+            return true;
+        };
+        if known_body == body {
+            return true;
+        }
+        known = true;
+    }
+    return !known;
+}
+
+// Gives the closure in slot `to` what `body`, when `callable` holds it, passes
+// on from its captures, as `row` says.
+fun lend_captures(v: &!LoanView, callable: usize, body: usize, row: usize, loan: Loan, to: usize) {
+    if is_owned(v, callable) {
+        taken := loan;
+        taken.source = LoanSource.Slot(callable);
+        taken.elem = false;
+        loans.hand_to(v, to, taken);
+        taken.elem = true;
+        loans.hand_to(v, to, taken);
+        return;
+    }
+    cur := facts.row_head(v.regs, callable);
+    for cur != 0 {
+        node := facts.row_node(v.regs, cur);
+        cur = node.next;
+        if reached.is_reached(v, callable, node.val) {
+            continue;
+        }
+        if object := loans.literal_behind(v, node.val) {
+            literal := loans.literal_at(v, object) or {
+                continue;
+            };
+            if mir.unpack(v.program.insts[literal]).callee == body {
+                use_captures(v, object, literal, row, loan, CaptureUse.Callback(to));
+            }
+            continue;
+        }
+        taken := loan;
+        taken.source = LoanSource.Captures(callable);
+        taken.elem = true;
+        loans.hand_to(v, to, taken);
+        if holder := owner_behind(v, node.val) {
+            taken.source = LoanSource.Slot(holder);
+            taken.elem = false;
+            loans.hand_to(v, to, taken);
+        }
+    }
+}
+
+// Follows the captures that the literal's body stores into parameter `target`,
+// where 0 is its environment.
+fun use_stores(v: &!LoanView, object: usize, target: usize, use: CaptureUse) {
+    literal := loans.literal_at(v, object) or {
+        return;
+    };
+    loan := Loan {
+        arg = 0,
+        inside = false,
+        source = LoanSource.Slot(object),
+        elem = false,
+    };
+    cur := facts.row_head(v.sums.stores, mir.unpack(v.program.insts[literal]).callee);
+    for cur != 0 {
+        node := facts.row_node(v.sums.stores, cur);
+        cur = node.next;
+        if stores_capture(node.val, target) {
+            use_captures(v, object, literal, node.val, loan, use);
+        }
+    }
+}
+
+// What a body does with its own storage and its captures, it does whenever it
+// runs, so the literal answers for it.
+fun collect_literal(v: &!LoanView, inst: MirInst) {
+    if !loans.makes_object(v.program, inst) || inst.callee >= facts.row_count(v.sums.lends) {
+        return;
+    }
+    object := facts.slot_of(v.program.slots, v.mf, inst.dst_off);
+    literal := loans.literal_at(v, object) or {
+        return;
+    };
+    use_stores(v, object, 0, CaptureUse.Store);
+    cur := facts.row_head(v.sums.lends, inst.callee);
+    for cur != 0 {
+        node := facts.row_node(v.sums.lends, cur);
+        row := node.val;
+        cur = node.next;
+        if !(rows.lend_capture(row) is Some) {
+            continue;
+        }
+        loan := Loan {
+            arg = rows.lend_arg(row),
+            inside = rows.lend_inside(row),
+            source = LoanSource.Own(rows.lend_source(row)),
+            elem = false,
+        };
+        if rows.lend_own(row) {
+            loans.hand_to_capture(v, object, literal, rows.lend_param(row), loan);
+        } else if rows.lend_source(row) == 0 {
+            use_captures(v, object, literal, row, loan, CaptureUse.Lend);
+        }
+    }
+}
+
+// Appends what the closures reached by the instruction at `v.pc` keep.
+pub fun collect(v: &!LoanView, inst: MirInst) {
+    match inst.op {
+        Call -> {
+            apply_lends(v, inst, inst.callee, 0);
+        }
+        CallIndirect -> {
+            collect_indirect(v, inst);
+        }
+        FunAddr -> {
+            collect_literal(v, inst);
+        }
+        _ -> {}
+    }
+}

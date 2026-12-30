@@ -1,0 +1,483 @@
+// Socket, pipe, readiness-queue, send-buffer, and page-discard operations for std/net/loop.
+enable @internals
+
+import api "std/net/loop/api"
+import mem "std/mem"
+import num "std/num"
+import queues "std/net/loop/queues"
+import reg "std/net/loop/reg"
+import timers "std/net/loop/timers"
+import ty "std/net/loop/types"
+import vec "std/vec"
+
+// Finds and claims the lowest free slot via num.ctz without touching high slots.
+pub fun alloc_slot(l: &!LoopState) -> ?usize {
+    flen := vec.len[u64](&l.free_bits);
+    fb := &!l.free_bits;
+    for w in 0..flen {
+        bits := fb[w];
+        if bits == 0 {
+            continue;
+        }
+        b := num.ctz(@cast(usize, bits));
+        idx := w * 64 + b;
+        if idx >= l.max_conns {
+            return none;
+        }
+        one: usize = 1;
+        all: usize = 18446744073709551615;
+        fb[w] = bits & @cast(u64, all - (one << b));
+        return idx;
+    }
+    return none;
+}
+
+// Whether another connection fits.
+pub fun has_free_slot(l: &LoopState) -> bool {
+    flen := vec.len[u64](&l.free_bits);
+    fb := &l.free_bits;
+    for w in 0..flen {
+        bits := fb[w];
+        if bits == 0 {
+            continue;
+        }
+        b := num.ctz(@cast(usize, bits));
+        if w * 64 + b < l.max_conns {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun free_slot(l: &!LoopState, idx: usize) {
+    w := idx / 64;
+    b := idx % 64;
+    one: usize = 1;
+    fb := &!l.free_bits;
+    fb[w] = fb[w] | @cast(u64, one << b);
+}
+
+// Whether `conn` names a connection that is still open.
+pub fun valid_slot(l: &LoopState, conn: Conn) -> bool {
+    if conn.slot >= vec.len[ConnSlot](&l.slots) {
+        return false;
+    }
+    s := l.slots[conn.slot];
+    return s.kind != ty.kind_free() && @cast(usize, s.gen) == conn.gen;
+}
+
+// Whether `serve` handed over this connection.
+pub fun is_client(l: &LoopState, conn: Conn) -> bool {
+    return valid_slot(l, conn) && (l.slots[conn.slot].extra & ty.extra_handover()) != 0;
+}
+
+// Whether the other side sends nothing more, or the connection is closed.
+pub fun is_ended(l: &LoopState, conn: Conn) -> bool {
+    return !valid_slot(l, conn) || (l.slots[conn.slot].flags & (ty.flag_read_eof() | ty.flag_eof_pending())) != 0;
+}
+
+fun is_live_stream(l: &LoopState, conn: Conn) -> bool {
+    if !valid_slot(l, conn) {
+        return false;
+    }
+    k := l.slots[conn.slot].kind;
+    return k == ty.kind_stream() || k == ty.kind_connecting() || k == ty.kind_adopted();
+}
+
+fun empty_conn_slot() -> ConnSlot {
+    return ConnSlot {
+        fd = 0,
+        gen = 1,
+        kind = 0,
+        flags = 0,
+        extra = 0,
+        reg = 0,
+        send_head = 0,
+        send_len = 0,
+        send_high = 0,
+        timer_idx = ty.none_idx(),
+        deadline_ms = 0,
+        rest_until_ms = 0,
+    };
+}
+
+// Fills a claimed slot and returns its handle.
+@internal
+pub fun init_slot(l: &!LoopState, idx: usize, fd: usize, kind: u8, flags: u8, extra: u8) -> Conn {
+    for vec.len[ConnSlot](&l.slots) <= idx {
+        @buf_push_unchecked(&!l.slots, empty_conn_slot());
+    }
+    gen := l.slots[idx].gen;
+    l.slots[idx].fd = @cast(u32, fd);
+    l.slots[idx].kind = kind;
+    l.slots[idx].flags = flags;
+    l.slots[idx].extra = extra;
+    l.slots[idx].reg = 0;
+    l.slots[idx].send_head = 0;
+    l.slots[idx].send_len = 0;
+    l.slots[idx].send_high = 0;
+    l.slots[idx].timer_idx = ty.none_idx();
+    l.slots[idx].deadline_ms = 0;
+    l.slots[idx].rest_until_ms = 0;
+    return Conn {
+        slot = idx,
+        gen = @cast(usize, gen),
+    };
+}
+
+// Puts a connection at the end of the queue for reading, unless it is there.
+pub fun push_rr(l: &!LoopState, idx: usize) {
+    queues.push_rr(l, idx);
+}
+
+// Puts a connection at the front of the queue for reading, unless it is there.
+pub fun push_rr_front(l: &!LoopState, idx: usize) {
+    queues.push_rr_front(l, idx);
+}
+
+// Takes the next connection from the queue for reading.
+pub fun pop_rr(l: &!LoopState) -> ?usize {
+    return queues.pop_rr(l);
+}
+
+// Adds a connection to those that can write, unless it is there.
+pub fun push_rw(l: &!LoopState, idx: usize) {
+    queues.push_rw(l, idx);
+}
+
+// Gives the pages of a large send buffer back to the system.
+@internal
+pub fun discard_conn_pages(l: &!LoopState, idx: usize, closing: bool) {
+    high := @cast(usize, l.slots[idx].send_high);
+    if l.send_cap < ty.discard_threshold() || high == 0 {
+        l.slots[idx].send_high = 0;
+        return;
+    }
+    if !closing && high < ty.discard_threshold() {
+        return;
+    }
+    base := idx * l.send_stride;
+    span := num.align_up[usize](ty.min_u(high, l.send_cap), l.page_size);
+    if span > l.send_stride {
+        span = l.send_stride;
+    }
+    slab: &!Slice[u8] = &!l.send_slab;
+    @sys_pages_discard(&!slab[base..(base + span)]);
+    l.slots[idx].send_high = 0;
+}
+
+fun wake_resting_listeners(l: &!LoopState) {
+    if !l.has_resting {
+        return;
+    }
+    l.has_resting = false;
+    mask := ty.extra_resting() | ty.extra_waiting_slot();
+    slen := vec.len[ConnSlot](&l.slots);
+    for i in 0..slen {
+        k := l.slots[i].kind;
+        if (k == ty.kind_listener() || k == ty.kind_accept_for()) && (l.slots[i].extra & mask) != 0 {
+            l.slots[i].extra = l.slots[i].extra & (255 - mask);
+            l.slots[i].rest_until_ms = 0;
+            if (l.slots[i].flags & ty.flag_paused()) == 0 {
+                l.slots[i].flags = l.slots[i].flags | ty.flag_readable();
+                push_rr(l, i);
+            }
+        }
+    }
+}
+
+// Closes a connection and frees its slot. With `emit_event`, the program gets `Closed`.
+@internal
+pub fun close_slot(l: &!LoopState, idx: usize, reason: CloseReason, emit_event: bool) {
+    if l.slots[idx].kind == ty.kind_free() {
+        return;
+    }
+    fd := @cast(usize, l.slots[idx].fd);
+    gen := @cast(usize, l.slots[idx].gen);
+    reg_bits := l.slots[idx].reg;
+    was_handover := (l.slots[idx].extra & ty.extra_handover()) != 0;
+    was_pending_open := (l.slots[idx].extra & ty.extra_pending_open()) != 0;
+    if (reg_bits & reg.REG_LAZY) != 0 && l.lazy_len > 0 {
+        l.lazy_len = l.lazy_len - 1;
+    }
+    timers.clear_conn_deadline(l, idx);
+    queues.remove_rr(l, idx);
+    queues.remove_rw(l, idx);
+    // Owned sockets are CLOEXEC and never dup'd; closing removes them from epoll/kqueue.
+    if l.slots[idx].kind == ty.kind_adopted() && (reg_bits & reg.REG_LT) == 0 {
+        _rm := @sys_loop_ctl(l.loop_fd, (fd << 4) | 5, 0);
+    }
+    @sys_close(fd);
+    discard_conn_pages(l, idx, true);
+    l.slots[idx].kind = ty.kind_free();
+    l.slots[idx].flags = 0;
+    l.slots[idx].extra = 0;
+    l.slots[idx].reg = 0;
+    l.slots[idx].send_head = 0;
+    l.slots[idx].send_len = 0;
+    l.slots[idx].gen = ty.next_gen(l.slots[idx].gen);
+    free_slot(l, idx);
+    if was_handover {
+        if l.handover.is_worker {
+            l.handover.pending_releases = l.handover.pending_releases + 1;
+            l.handover.closed_total = l.handover.closed_total + 1;
+        } else if l.direct.enabled && l.direct.active_clients > 0 {
+            l.direct.active_clients = l.direct.active_clients - 1;
+        }
+    }
+    wake_resting_listeners(l);
+    if emit_event {
+        conn := Conn {
+            slot = idx,
+            gen,
+        };
+        ty.enqueue_closed(
+            l,
+            ClosedEvent {
+                conn,
+                reason,
+            },
+            was_pending_open
+        );
+    }
+}
+
+@internal
+fun register_listener(l: &!LoopState, host: &Slice[u8], port: usize, kind: u8) -> Conn ! LoopErr {
+    if !ty.has_event_room(l, 1) {
+        return LoopErr.Full;
+    }
+    idx := alloc_slot(l) or {
+        return LoopErr.Full;
+    };
+    fd := @sys_loop_listen(host, port) or {
+        free_slot(l, idx);
+        return LoopErr.BindFailed;
+    };
+    flags := ty.flag_can_read();
+    conn := init_slot(l, idx, fd, kind, flags, 0);
+    tok := ty.pack_token(idx, conn.gen, false);
+    if !@sys_loop_ctl(l.loop_fd, (fd << 4) | 1, tok) {
+        close_slot(l, idx, CloseReason.IoError, false);
+        return LoopErr.OpenFailed;
+    }
+    return conn;
+}
+
+// Opens a listener whose clients join this loop.
+//
+// - **Errors:** `Full`, `BindFailed` or `OpenFailed`.
+@internal
+pub fun listen(l: &!LoopState, host: &Slice[u8], port: usize) -> Conn ! LoopErr {
+    return register_listener(l, host, port, ty.kind_listener());
+}
+
+// Opens a listener whose clients go to other loops.
+//
+// - **Errors:** as `listen`.
+@internal
+pub fun accept_for(l: &!LoopState, host: &Slice[u8], port: usize) -> Conn ! LoopErr {
+    return register_listener(l, host, port, ty.kind_accept_for());
+}
+
+// Takes over a socket that is already listening. The caller keeps it on failure.
+@internal
+pub fun adopt_listener(l: &!LoopState, fd: usize) -> Conn ! LoopErr {
+    if !@sys_loop_adopt(fd) {
+        return LoopErr.AdoptFailed;
+    }
+    idx := alloc_slot(l) or {
+        return LoopErr.Full;
+    };
+    conn := init_slot(l, idx, fd, ty.kind_accept_for(), ty.flag_can_read(), 0);
+    if !@sys_loop_ctl(l.loop_fd, (fd << 4) | 1, ty.pack_token(idx, conn.gen, false)) {
+        l.slots[idx].kind = ty.kind_free();
+        l.slots[idx].flags = 0;
+        free_slot(l, idx);
+        return LoopErr.AdoptFailed;
+    }
+    return conn;
+}
+
+@internal
+fun register_connected(l: &!LoopState, fd: usize, in_progress: bool) -> Conn ! LoopErr {
+    idx := alloc_slot(l) or {
+        @sys_close(fd);
+        return LoopErr.Full;
+    };
+    kind := ty.kind_stream();
+    flags := ty.flag_can_read() | ty.flag_can_write() | ty.flag_writable();
+    if in_progress {
+        kind = ty.kind_connecting();
+        flags = ty.flag_can_read() | ty.flag_can_write();
+    }
+    conn := init_slot(l, idx, fd, kind, flags, 0);
+    tok := ty.pack_token(idx, conn.gen, false);
+    if !@sys_loop_ctl(l.loop_fd, (fd << 4) | 0, tok) {
+        close_slot(l, idx, CloseReason.IoError, false);
+        return LoopErr.ConnectFailed;
+    }
+    if !in_progress {
+        _ok := ty.enqueue_event(l, api.Event.Opened(conn));
+    }
+    return conn;
+}
+
+// Starts to connect to an IPv4 address.
+//
+// - **Errors:** `Full` or `ConnectFailed`.
+@internal
+pub fun connect(l: &!LoopState, host: &Slice[u8], port: usize) -> Conn ! LoopErr {
+    if !ty.has_event_room(l, 2) {
+        return LoopErr.Full;
+    }
+    raw_ev: &!Slice[u8] = &!l.raw_events;
+    raw := @sys_loop_connect(host, port, &!raw_ev[0..1]);
+    if raw < 0 {
+        return LoopErr.ConnectFailed;
+    }
+    in_progress := l.raw_events[0] != 0;
+    return register_connected(l, @cast(usize, raw), in_progress);
+}
+
+// Starts to connect to the Unix socket at `path`.
+//
+// - **Errors:** `Full` or `ConnectFailed`.
+@internal
+pub fun connect_unix(l: &!LoopState, path: &Slice[u8]) -> Conn ! LoopErr {
+    if !ty.has_event_room(l, 2) {
+        return LoopErr.Full;
+    }
+    raw_ev: &!Slice[u8] = &!l.raw_events;
+    raw := @sys_loop_connect_unix(path, &!raw_ev[0..1]);
+    if raw < 0 {
+        return LoopErr.ConnectFailed;
+    }
+    in_progress := l.raw_events[0] != 0;
+    return register_connected(l, @cast(usize, raw), in_progress);
+}
+
+// Starts an asynchronous IPv4 DNS lookup for `host`. The returned read-only connection
+// delivers `[status, count, addr0..addrN]` and then `Ended`.
+//
+// - **Errors:** `Full`, `InvalidConfig`, or `OpenFailed`.
+@internal
+pub fun resolve(l: &!LoopState, host: &Slice[u8]) -> Conn ! LoopErr {
+    if !ty.has_event_room(l, 2) {
+        return LoopErr.Full;
+    }
+    idx := alloc_slot(l) or {
+        return LoopErr.Full;
+    };
+    raw := @sys_resolve_start(host);
+    if raw < 0 {
+        free_slot(l, idx);
+        if raw == -1 {
+            return LoopErr.Full;
+        }
+        if raw == -3 {
+            return LoopErr.InvalidConfig;
+        }
+        return LoopErr.OpenFailed;
+    }
+    fd := @cast(usize, raw);
+    conn := init_slot(l, idx, fd, ty.kind_adopted(), ty.flag_can_read(), 0);
+    tok := ty.pack_token(idx, conn.gen, false);
+    if !@sys_loop_ctl(l.loop_fd, (fd << 4) | 2, tok) {
+        l.slots[idx].kind = ty.kind_free();
+        l.slots[idx].flags = 0;
+        l.slots[idx].extra = 0;
+        free_slot(l, idx);
+        @sys_close(fd);
+        return LoopErr.OpenFailed;
+    }
+    _ok := ty.enqueue_event(l, api.Event.Opened(conn));
+    return conn;
+}
+
+// Adds a descriptor that is open already. The caller keeps it on failure.
+//
+// - **Errors:** `Full` or `AdoptFailed`.
+@internal
+pub fun adopt(l: &!LoopState, fd: usize, mode: AdoptMode) -> Conn ! LoopErr {
+    if !ty.has_event_room(l, 2) {
+        return LoopErr.Full;
+    }
+    idx := alloc_slot(l) or {
+        return LoopErr.Full;
+    };
+    if !@sys_loop_adopt(fd) {
+        free_slot(l, idx);
+        return LoopErr.AdoptFailed;
+    }
+    op: usize = 4;
+    flags := ty.flag_can_read() | ty.flag_can_write() | ty.flag_writable();
+    if mode == AdoptMode.Read {
+        op = 2;
+        flags = ty.flag_can_read();
+    } else if mode == AdoptMode.Write {
+        op = 3;
+        flags = ty.flag_can_write() | ty.flag_writable();
+    }
+    conn := init_slot(l, idx, fd, ty.kind_adopted(), flags, 0);
+    l.slots[idx].reg = reg.REG_IN_K;
+    tok := ty.pack_token(idx, conn.gen, false);
+    if !@sys_loop_ctl(l.loop_fd, (fd << 4) | op, tok) {
+        // Adopted fd ownership stays with caller on failure.
+        l.slots[idx].kind = ty.kind_free();
+        l.slots[idx].flags = 0;
+        l.slots[idx].extra = 0;
+        free_slot(l, idx);
+        return LoopErr.AdoptFailed;
+    }
+    _ok := ty.enqueue_event(l, api.Event.Opened(conn));
+    return conn;
+}
+
+// Adds a client that `serve` accepted. Defers kernel registration until first EAGAIN/wait
+// so short-lived request+response+close completes with zero epoll_ctl/kevent calls.
+@internal
+pub fun insert_handed_fd(l: &!LoopState, fd: usize) -> ?Conn {
+    return insert_handed_fd_mode(l, fd, true);
+}
+
+@internal
+pub fun insert_handed_fd_mode(l: &!LoopState, fd: usize, enqueue_rr: bool) -> ?Conn {
+    idx := alloc_slot(l) or {
+        return none;
+    };
+    flags := ty.flag_can_read() | ty.flag_readable() | ty.flag_can_write() | ty.flag_writable();
+    conn := init_slot(l, idx, fd, ty.kind_stream(), flags, ty.extra_handover());
+    l.slots[idx].reg = reg.REG_LT | reg.REG_LAZY;
+    l.lazy_len = l.lazy_len + 1;
+    if enqueue_rr {
+        push_rr(l, idx);
+    }
+    return conn;
+}
+
+// Whether the program can still send to `conn`.
+pub fun can_send(l: &LoopState, conn: Conn) -> bool {
+    if !is_live_stream(l, conn) {
+        return false;
+    }
+    flags := l.slots[conn.slot].flags;
+    return (flags & ty.flag_can_write()) != 0 && (flags & ty.flag_finishing()) == 0;
+}
+
+// The reason for closing after a read or write that failed with `result`.
+pub fun write_failure(result: i64) -> CloseReason {
+    if result == -2 {
+        return CloseReason.Reset;
+    }
+    return CloseReason.IoError;
+}
+
+// Overwrites the bytes of a `Received` event once the program has taken what it needs, since they
+// may hold a password. Does nothing if a new turn began since then.
+pub fun wipe_received(l: &!LoopState, r: api.Received) {
+    if r.turn == l.turn {
+        rb: &!Slice[u8] = &!l.recv_buf;
+        mem.wipe(&!rb[r.offset..(r.offset + r.len)]);
+    }
+}

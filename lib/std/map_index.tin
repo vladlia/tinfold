@@ -1,0 +1,288 @@
+enable @internals
+
+// SwissTable 8-slot SWAR control-word primitives and table sizing.
+// Each `usize` control word packs 8 control bytes (lane 0 in bits 0..7, ..., lane 7 in bits 56..63):
+//   0x00..0x7f = occupied slot with 7-bit h2 tag (hash >> 57)
+//   0x80       = empty slot (never occupied since last rehash)
+//   0xfe       = deleted slot (tombstone)
+//   0xff       = temporary marker during in-place rehash (needs relocation)
+import num "std/num"
+
+// Smallest power-of-two group count (each group holds 8 slots, max load 7/8 = 7 per group)
+// that can hold `entries` items without growing.
+pub fun groups_for(entries: usize) -> usize ! AllocErr {
+    groups: usize = 1;
+    for true {
+        cap := num.checked_mul[usize](groups, 7) or {
+            return AllocErr.OutOfMemory;
+        };
+        if cap >= entries {
+            _slots := num.checked_mul[usize](groups, 8) or {
+                return AllocErr.OutOfMemory;
+            };
+            return groups;
+        }
+        groups = num.checked_mul[usize](groups, 2) or {
+            return AllocErr.OutOfMemory;
+        };
+    }
+    return groups;
+}
+
+// How many entries `num_groups` groups hold before the table grows.
+@inline
+pub fun max_load(num_groups: usize) -> usize {
+    return num_groups * 7;
+}
+
+// The seven bits of a hash that a control byte keeps.
+@inline
+pub fun h2(hash: usize) -> usize {
+    return hash >> 57;
+}
+
+// Returns a mask with bit 7 set in each lane whose control byte equals `tag` (0x00..0x7f).
+// Uses overflow-free SWAR addition: (x & 0x7f..) + 0x7f.. <= 0xfe.. (no carry across bytes).
+@inline
+pub fun match_h2(group: usize, tag: usize) -> usize {
+    x := group ^ num.wrapping_mul[usize](tag, 0x0101010101010101);
+    non_zero := ((x & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f) | x;
+    return (non_zero ^ 0x8080808080808080) & 0x8080808080808080;
+}
+
+// Returns a mask with bit 7 set in each lane equal to CTRL_EMPTY (0x80).
+// Valid when all bytes are in {0x00..0x7f, 0x80, 0xfe, 0xff}.
+@inline
+pub fun match_empty(group: usize) -> usize {
+    return ((group ^ (group << 1)) & group) & 0x8080808080808080;
+}
+
+// Returns a mask with bit 7 set in each empty (0x80) or deleted (0xfe) lane (excludes 0xff CTRL_RELOC).
+@inline
+pub fun match_empty_or_deleted(group: usize) -> usize {
+    return group & ((group << 7) ^ 0x8080808080808080) & 0x8080808080808080;
+}
+
+// Returns a mask with bit 7 set in each occupied lane (0x00..0x7f).
+@inline
+pub fun match_occupied(group: usize) -> usize {
+    return (group ^ 0x8080808080808080) & 0x8080808080808080;
+}
+
+// Returns a mask with bit 7 set in each CTRL_RELOC (0xff) lane during rehash (no 0xfe present).
+@inline
+pub fun match_relocate(group: usize) -> usize {
+    return group & (group << 1) & 0x8080808080808080;
+}
+
+// Converts a non-zero lane mask (bits only at 7, 15, 23, 31, 39, 47, 55, 63) to lane index 0..7.
+@inline
+pub fun lowest_lane(mask: usize) -> usize {
+    return num.ctz(mask) >> 3;
+}
+
+// Control byte `lane` of a group.
+@inline
+pub fun get_lane(group: usize, lane: usize) -> usize {
+    return (group >> (lane << 3)) & 0xff;
+}
+
+// The group with control byte `lane` replaced by `ctrl`.
+@inline
+pub fun set_lane(group: usize, lane: usize, ctrl: usize) -> usize {
+    shift := lane << 3;
+    all_ones: usize = 0xffffffffffffffff;
+    byte_mask: usize = 0xff;
+    clear := all_ones ^ (byte_mask << shift);
+    return (group & clear) | (ctrl << shift);
+}
+
+// Whether a control byte marks a slot with an entry.
+@inline
+pub fun is_occupied(ctrl: usize) -> bool {
+    return (ctrl & 0x80) == 0;
+}
+
+// True for any slot holding an initialized entry, including CTRL_RELOC (0xff)
+// if a user `K.hash` panics mid-rehash.
+@inline
+pub fun is_initialized(ctrl: usize) -> bool {
+    return (ctrl & 0x80) == 0 || ctrl == 0xff;
+}
+
+// Converts occupied lanes (< 0x80) to CTRL_RELOC (0xff) and empty/deleted lanes (>= 0x80) to CTRL_EMPTY (0x80).
+@inline
+pub fun mark_relocate(group: usize) -> usize {
+    high_bits := group & 0x8080808080808080;
+    occ := high_bits ^ 0x8080808080808080;
+    reloc := occ | (occ - (occ >> 7));
+    return high_bits | reloc;
+}
+
+// Fills `slots` with `num_groups` empty control words (0x8080808080808080).
+// Caller must have reserved `slots.cap >= num_groups`.
+@internal
+pub fun fill_empty(slots: &!VecBuffer[usize], num_groups: usize) {
+    empty: usize = 0x8080808080808080;
+    if num_groups > slots.cap {
+        for slots.len < num_groups {
+            push_within_cap(slots, empty);
+        }
+    }
+    @buf_truncate_slots(slots, num_groups);
+    for i in 0..num_groups {
+        slots[i] = empty;
+    }
+}
+
+// Returns the first occupied slot index at or after `start`, skipping empty/deleted lanes via SWAR.
+@inline
+pub fun next_occupied(slots: &Slice[usize], start: usize) -> ?usize {
+    g := start >> 3;
+    if g >= slots.len {
+        return none;
+    }
+    lane := start & 7;
+    occ := match_occupied(slots[g]) & (0xffffffffffffffff << (lane << 3));
+    if occ != 0 {
+        return (g << 3) | lowest_lane(occ);
+    }
+    g = g + 1;
+    for g < slots.len {
+        occ = match_occupied(slots[g]);
+        if occ != 0 {
+            return (g << 3) | lowest_lane(occ);
+        }
+        g = g + 1;
+    }
+    return none;
+}
+
+// Next group index along the triangular probe sequence.
+@inline
+pub fun next_group(g: usize, step: usize, mask: usize) -> usize {
+    return num.wrapping_add[usize](g, step) & mask;
+}
+
+// Marks existing occupied lanes as CTRL_RELOC (0xff), clears tombstones to CTRL_EMPTY (0x80),
+// and extends `slots` to `new_groups` with empty groups. Caller must have `slots.cap >= new_groups`.
+@internal
+pub fun prepare_relocate(slots: &!VecBuffer[usize], new_groups: usize) {
+    empty: usize = 0x8080808080808080;
+    if new_groups > slots.cap {
+        for slots.len < new_groups {
+            push_within_cap(slots, empty);
+        }
+    }
+    old_groups := slots.len;
+    @buf_truncate_slots(slots, new_groups);
+    for i in 0..old_groups {
+        slots[i] = mark_relocate(slots[i]);
+    }
+    for i in old_groups..new_groups {
+        slots[i] = empty;
+    }
+}
+
+// Finds the first non-occupied slot (0x80, 0xfe, or 0xff) along the triangular probe sequence for `h`.
+@inline
+pub fun find_insert_slot(slots: &!VecBuffer[usize], h: usize) -> usize {
+    mask := slots.len - 1;
+    g := h & mask;
+    step: usize = 0;
+    for true {
+        avail := slots[g] & 0x8080808080808080;
+        if avail != 0 {
+            return (g << 3) | lowest_lane(avail);
+        }
+        step = num.wrapping_add[usize](step, 1);
+        g = next_group(g, step, mask);
+    }
+    return 0;
+}
+
+// Finds the first empty (`0x80`) slot starting at `start_g` + 1 along the triangular probe sequence
+// when the home group `start_g` is already known to be full, writes `tag` into it, and returns its slot index.
+@inline
+pub fun place_insert_slot_after(slots: &!Slice[usize], start_g: usize, tag: usize) -> usize {
+    slots_len := slots.len;
+    if slots_len == 0 {
+        return 0;
+    }
+    m := slots_len - 1;
+    step: usize = 1;
+    g := next_group(start_g, 1, m);
+    for true {
+        g_idx := m & g;
+        word := slots[g_idx];
+        avail := word & 0x8080808080808080;
+        if avail != 0 {
+            lane := lowest_lane(avail) & 7;
+            slots[g_idx] = set_empty_lane(word, lane, tag);
+            return (g_idx << 3) | lane;
+        }
+        step = num.wrapping_add[usize](step, 1);
+        g = next_group(g, step, m);
+    }
+    return 0;
+}
+
+// Replaces an empty (`0x80`) control byte at `lane` with an h2 tag (`0x00..0x7f`).
+// Faster than `set_lane` when the lane is known to be `0x80`.
+@inline
+pub fun set_empty_lane(group: usize, lane: usize, tag: usize) -> usize {
+    return group ^ ((tag ^ 0x80) << (lane << 3));
+}
+
+@inline
+fun match_h2_bytes_swar(word: usize, splat: usize) -> usize {
+    x := word ^ splat;
+    non_zero := ((x & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f) | x;
+    high := (non_zero ^ 0x8080808080808080) & 0x8080808080808080;
+    return high | (high - (high >> 7));
+}
+
+// Guard `asm` from the Rust bootstrap seed, which does not parse `asm` blocks.
+comptime if @has_feature("nested_field_assignment") {
+    // Returns `0xff` in each lane of `word` whose byte equals the corresponding byte of `splat`,
+    // and `0x00` elsewhere. Uses NEON `cmeq` on `macos-arm64` and SSE2 `pcmpeqb` + `movq` on `linux-x64`
+    // (`movq` reads only the low 8 bytes, preventing tag-`0x00` phantom matches from zero-extended upper bytes).
+    @internal
+    @inline
+    fun match_h2_bytes(word: usize, splat: usize) -> usize {
+        asm macos-arm64 -> out {
+            fmov d0, word;
+            fmov d1, splat;
+            cmeq v0.16b, v0.16b, v1.16b;
+            fmov out, d0;
+        }
+        asm linux-x64 -> out {
+            movq xmm0, word;
+            movq xmm1, splat;
+            pcmpeqb xmm0, xmm1;
+            movq out, xmm0;
+        }
+        return match_h2_bytes_swar(word, splat);
+    }
+} else {
+    @internal
+    @inline
+    fun match_h2_bytes(word: usize, splat: usize) -> usize {
+        return match_h2_bytes_swar(word, splat);
+    }
+}
+
+// Returns a mask with bit 7 set in each lane of `word` whose control byte equals `splat`'s byte.
+// Keeping `& 0x8080...` outside `asm` lets LLVM fuse `ands`+`b.eq` on arm64 and reuse the constant on x86-64.
+@internal
+@inline
+pub fun match_h2_simd(word: usize, splat: usize) -> usize {
+    return match_h2_bytes(word, splat) & 0x8080808080808080;
+}
+
+// Broadcasts a 7-bit h2 tag across all 8 lanes of a `usize`.
+@internal
+@inline
+pub fun splat_tag(tag: usize) -> usize {
+    return num.wrapping_mul[usize](tag, 0x0101010101010101);
+}

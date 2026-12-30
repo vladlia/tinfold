@@ -1,0 +1,135 @@
+import r "ml/tensor/resident"
+import kv "ml/tensor/kv_transfer"
+import p "ml/tensor/packed"
+import t "ml/tensor"
+import cfg "ml/tensor/config"
+import vec "std/vec"
+
+fun dummy_weight(rows: usize, cols: usize) -> r.BFloat {
+    w := vec.alloc[u16](rows * cols)!;
+    packed := p.projection_bf16(&w, cols, rows)!;
+    return r.upload_bf16(&packed)!;
+}
+
+fun make_block(capacity: usize, cols: usize, fill_base: f32) -> r.DecoderBlock {
+    k_data := vec.alloc[f32](capacity * cols)!;
+    v_data := vec.alloc[f32](capacity * cols)!;
+    for row in 0..capacity {
+        for c in 0..cols {
+            k_data[row * cols + c] = fill_base + @cast(f32, row * 10 + c);
+            v_data[row * cols + c] = -fill_base - @cast(f32, row * 10 + c);
+        }
+    }
+    return r.DecoderBlock {
+        q = dummy_weight(64, 64),
+        k = dummy_weight(64, cols),
+        v = dummy_weight(64, cols),
+        o = dummy_weight(64, 64),
+        gate = dummy_weight(64, 64),
+        up = dummy_weight(64, 64),
+        down = dummy_weight(64, 64),
+        input_gain = r.zeros(1, 64)!,
+        post_gain = r.zeros(1, 64)!,
+        keys = r.upload(&k_data, capacity, cols)!,
+        values = r.upload(&v_data, capacity, cols)!,
+    };
+}
+
+fun make_empty_block(capacity: usize, cols: usize) -> r.DecoderBlock {
+    return r.DecoderBlock {
+        q = dummy_weight(64, 64),
+        k = dummy_weight(64, cols),
+        v = dummy_weight(64, cols),
+        o = dummy_weight(64, 64),
+        gate = dummy_weight(64, 64),
+        up = dummy_weight(64, 64),
+        down = dummy_weight(64, 64),
+        input_gain = r.zeros(1, 64)!,
+        post_gain = r.zeros(1, 64)!,
+        keys = r.zeros(capacity, cols)!,
+        values = r.zeros(capacity, cols)!,
+    };
+}
+
+fun reject_oob(layers: &Slice[r.DecoderBlock], nodes: &!Slice[r.Matrix]) {
+    bad_seg := [kv.KvSegment { layer_row = 60, node_row = 0, count = 10, block_rows = 32 }];
+    kv.save_dense_plan(layers, nodes, bad_seg[..], false) or (err) {
+        if err != t.TensorErr.ShapeMismatch { @panic("expected ShapeMismatch on OOB"); }
+        return;
+    };
+    @panic("accepted OOB kv transfer");
+}
+
+fun reject_immutable(layers: &Slice[r.DecoderBlock], node: &!r.Matrix) {
+    _shared := r.share(node)!;
+    seg := [kv.KvSegment { layer_row = 0, node_row = 0, count = 4, block_rows = 4 }];
+    nodes := vec.with_cap[r.Matrix](1)!;
+    vec.push(&!nodes, r.share(node)!)!;
+    kv.save_dense_plan(layers, &!nodes, seg[..], false) or (err) {
+        if err != t.TensorErr.AliasingConflict { @panic("expected AliasingConflict on immutable dst"); }
+        return;
+    };
+    @panic("accepted write to immutable node");
+}
+
+fun check_roundtrip() {
+    before := cfg.usage().resident;
+    {
+        src := vec.with_cap[r.DecoderBlock](2)!;
+        vec.push(&!src, make_block(64, 32, 1.0))!;
+        vec.push(&!src, make_block(64, 32, 1000.0))!;
+        dst := vec.with_cap[r.DecoderBlock](2)!;
+        vec.push(&!dst, make_empty_block(64, 32))!;
+        vec.push(&!dst, make_empty_block(64, 32))!;
+
+        // Save two segments (32 rows + 15 rows) in one batched submission.
+        nodes := vec.with_cap[r.Matrix](2)!;
+        vec.push(&!nodes, kv.alloc_node(2, 32, 32, false)!)!;
+        vec.push(&!nodes, kv.alloc_node(2, 15, 32, false)!)!;
+        segs := [
+            kv.KvSegment { layer_row = 0, node_row = 0, count = 32, block_rows = 32 },
+            kv.KvSegment { layer_row = 32, node_row = 0, count = 15, block_rows = 15 },
+        ];
+        kv.save_dense_plan(&src, &!nodes, segs[..], false)!;
+
+        // Restore full 32 rows + partial 10 rows from the 15-row node in one submission.
+        handles := [r.id(&nodes[0]), r.id(&nodes[1])];
+        rsegs := [
+            kv.KvSegment { layer_row = 0, node_row = 0, count = 32, block_rows = 32 },
+            kv.KvSegment { layer_row = 32, node_row = 0, count = 10, block_rows = 15 },
+        ];
+        kv.restore_dense(&!dst, handles[..], rsegs[..], false)!;
+
+        // Verify exact bitwise equality on rows 0..42 and untouched zeros on row 42.
+        for li in 0..2 {
+            s_l := &src[li];
+            d_l := &dst[li];
+            sk := vec.alloc[f32](42 * 32)!;
+            dk := vec.alloc[f32](42 * 32)!;
+            sv := vec.alloc[f32](42 * 32)!;
+            dv := vec.alloc[f32](42 * 32)!;
+            r.read_rows_into(&s_l.keys, 0, 42, &!sk, 0)!;
+            r.read_rows_into(&d_l.keys, 0, 42, &!dk, 0)!;
+            r.read_rows_into(&s_l.values, 0, 42, &!sv, 0)!;
+            r.read_rows_into(&d_l.values, 0, 42, &!dv, 0)!;
+            for i in 0..sk.len {
+                if sk[i] != dk[i] || sv[i] != dv[i] { @panic("kv roundtrip mismatch"); }
+            }
+            tail := vec.alloc[f32](32)!;
+            r.read_rows_into(&d_l.keys, 42, 1, &!tail, 0)!;
+            if tail[0] != 0.0 { @panic("kv restore overwrote beyond count"); }
+        }
+
+        // Negative contracts.
+        one := vec.with_cap[r.Matrix](1)!;
+        vec.push(&!one, kv.alloc_node(2, 32, 32, false)!)!;
+        reject_oob(&src, &!one);
+        imm := kv.alloc_node(2, 4, 32, false)!;
+        reject_immutable(&src, &!imm);
+    }
+    if cfg.usage().resident != before { @panic("resident leak after kv transfer"); }
+}
+
+fun main() {
+    check_roundtrip();
+}

@@ -1,0 +1,388 @@
+// One effect per MIR slot. Zero means no replacement. A field ID limits the
+// effect to that projection. Multiple fields or an unknown path widen to all.
+import facts "borrow/facts"
+import bslots "borrow/slots"
+import held "borrow/summary/held_closure"
+import mir "mir"
+import specialize "mir/specialize"
+
+fun all_fields() -> usize {
+    return facts.element_field();
+}
+
+// The slot holds a closure that is called, so what is replaced depends on the
+// closure. Lies outside the field IDs.
+fun called_closure() -> usize {
+    return all_fields() + 1;
+}
+
+fun mark(paths: &!Slice[usize], mf: &MirFun, slot: usize, field: usize) -> bool {
+    if slot >= mf.slots_len || field == 0 {
+        return false;
+    }
+    index := mf.slots_start + slot;
+    old := paths[index];
+    if old == field || old == all_fields() {
+        return false;
+    }
+    if old != 0 {
+        field = all_fields();
+    }
+    paths[index] = field;
+    return true;
+}
+
+fun parameter(program: &!BorrowProgram, offsets: &Slice[u32], mf: &MirFun, index: usize) -> usize {
+    if index >= mf.params_len {
+        return facts.no_slot();
+    }
+    place := program.params[mf.params_start + index];
+    if place.width == 0 {
+        return facts.no_slot();
+    }
+    return bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, place.offset);
+}
+
+// Map nonempty MIR arguments to nonempty parameters. Plain functions
+// ignore the hidden environment argument. Capturing closures consume it.
+fun apply_target(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    mf: &MirFun,
+    effects: ReplacementFacts,
+    inst: MirInst,
+    callee_idx: usize
+) -> bool {
+    pmask := effects.replaced_params[callee_idx];
+    if pmask == 0 {
+        return false;
+    }
+    paths := effects.slots;
+    target := &program.funs[callee_idx];
+    changed := false;
+    arg := inst.args_start;
+    if inst.op == MirOp.CallIndirect && !target.has_env {
+        arg = arg + 1;
+    }
+    end := inst.args_start + inst.args_len;
+    one: usize = 1;
+    for i in 0..target.params_len {
+        if program.params[target.params_start + i].width == 0 {
+            continue;
+        }
+        for arg < end && program.call_args[arg].width == 0 {
+            arg = arg + 1;
+        }
+        if arg >= end {
+            break;
+        }
+        if i < 63 && ((pmask >> i) & one) == 0 {
+            arg = arg + 1;
+            continue;
+        }
+        param := parameter(program, offsets, target, i);
+        if param < target.slots_len {
+            effect := paths[target.slots_start + param];
+            if effect != 0 {
+                if inst.op == MirOp.CallIndirect && arg == inst.args_start {
+                    effect = called_closure();
+                }
+                slot := bslots.at_fast(
+                    program.slots,
+                    offsets,
+                    mf.slots_start,
+                    mf.slots_len,
+                    program.call_args[arg].offset
+                );
+                if mark(paths, mf, slot, effect) {
+                    changed = true;
+                }
+            }
+        }
+        arg = arg + 1;
+    }
+    return changed;
+}
+
+fun indirect(p: &!BorrowProgram, offs: &Slice[u32], mf: &MirFun, effects: ReplacementFacts, inst: MirInst) -> bool {
+    found := false;
+    changed := false;
+    for i in 0..p.funs.len {
+        target := p.funs[i];
+        if specialize.sig_matches(target, p.params, p.slots, *mf, inst, p.call_args) {
+            found = true;
+            if apply_target(p, offs, mf, effects, inst, i) {
+                changed = true;
+            }
+        }
+    }
+    if found {
+        return changed;
+    }
+    paths := effects.slots;
+    // No known target. Include the closure environment and writable inputs.
+    for i in 0..inst.args_len {
+        arg := p.call_args[inst.args_start + i];
+        if arg.width == 0 || i + 1 == inst.args_len {
+            continue;
+        }
+        slot := bslots.at_fast(p.slots, offs, mf.slots_start, mf.slots_len, arg.offset);
+        if i == 0 || facts.indirect_arg_writes(p.slots, *mf, inst, i, slot) {
+            if mark(paths, mf, slot, all_fields()) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+fun seed(p: &!BorrowProgram, offs: &Slice[u32], mf: &MirFun, effects: ReplacementFacts, cell: MirCell) -> bool {
+    match cell.op {
+        Call -> {
+            callee := @cast(usize, cell.callee);
+            if effects.replaced_params[callee] == 0 {
+                return false;
+            }
+            return apply_target(p, offs, mf, effects, mir.unpack(cell), callee);
+        }
+        CallIndirect -> {
+            return indirect(p, offs, mf, effects, mir.unpack(cell));
+        }
+        StorePtr -> {
+            if @cast(usize, cell.args_len) != mir.reserve_like_flag() {
+                inst := mir.unpack(cell);
+                // A scalar write (including growth's length update) cannot install
+                // a new owner. A whole aggregate write covers its descriptor fields.
+                src := bslots.at_fast(p.slots, offs, mf.slots_start, mf.slots_len, inst.lhs_off);
+                if mir.stores_borrows(inst) && src < mf.slots_len && bslots.has_borrow(p.slots[mf.slots_start + src]) {
+                    dst := bslots.at_fast(p.slots, offs, mf.slots_start, mf.slots_len, inst.dst_off);
+                    return mark(effects.slots, mf, dst, all_fields());
+                }
+            }
+        }
+        ThreadSpawnIn -> {
+            if cell.args_start != 0 {
+                dst := bslots.at_fast(p.slots, offs, mf.slots_start, mf.slots_len, @cast(usize, cell.lhs_off));
+                return mark(effects.slots, mf, dst, all_fields());
+            }
+        }
+        _ -> {}
+    }
+    return false;
+}
+
+// A parameter field names the route to the target, while a local field
+// identifies where the reference is held. Unknown projections must overlap.
+fun through(effect: usize, r: usize, pointer: bool) -> usize {
+    field := facts.reg_field(r);
+    if field == 0 {
+        return effect;
+    }
+    // A pointer to a subobject names the field in the enclosing object,
+    // not a field of the subobject. Rebase before comparing holder tags.
+    if facts.is_param(r) || (pointer && facts.reg_held(r) == 0) {
+        return field;
+    }
+    if effect != all_fields() && effect != field {
+        return 0;
+    }
+    return all_fields();
+}
+
+// Resolves the effect of a slot whose closure is called: none when it is a
+// closure made here that replaces nothing, or when a parameter's caller has to
+// resolve it.
+fun resolve(program: &!BorrowProgram, offsets: &Slice[u32], mf: &MirFun, paths: &!Slice[usize], slot: usize) -> usize {
+    effect := paths[mf.slots_start + slot];
+    if effect != called_closure() {
+        return effect;
+    }
+    holder := program.slots[mf.slots_start + slot];
+    // An aggregate can hold several closures, or name one through a field.
+    if !bslots.is_ptr(holder) {
+        return all_fields();
+    }
+    match held.origin(program, *mf, @cast(usize, holder.offset)) {
+        Parameter -> {
+            return effect;
+        }
+        Unknown -> {
+            return all_fields();
+        }
+        Local(at) -> {
+            return closure_effect(program, offsets, mf, paths, at);
+        }
+    }
+}
+
+// What the closure made at `off` replaces through its captures.
+fun closure_effect(p: &!BorrowProgram, offs: &Slice[u32], mf: &MirFun, paths: &!Slice[usize], off: usize) -> usize {
+    index := held.function(p, *mf, off) or {
+        return all_fields();
+    };
+    target := &p.funs[index];
+    if !target.has_env {
+        return 0;
+    }
+    env := parameter(p, offs, target, 0);
+    if env < target.slots_len && paths[target.slots_start + env] == 0 {
+        return 0;
+    }
+    return all_fields();
+}
+
+// The region table already includes copies, aliases in aggregates and
+// returned borrows. Follow local holder chains to a fixed point. A write
+// through an element pointer cannot replace the containing vector itself.
+fun propagate(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    mf: &MirFun,
+    paths: &!Slice[usize],
+    regs: &!RowTable,
+    slot: usize
+) -> bool {
+    changed := false;
+    effect := resolve(program, offsets, mf, paths, slot);
+    // `aliases` passes the effect on to the parameter itself.
+    if effect == 0 || effect == called_closure() {
+        return false;
+    }
+    pointer := bslots.is_ptr(program.slots[mf.slots_start + slot]);
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        r := facts.row_val(regs, cur);
+        cur = facts.row_next(regs, cur);
+        target := facts.reg_id(r);
+        if facts.is_param(r) {
+            target = parameter(program, offsets, mf, target);
+        } else if !facts.is_local(r) {
+            continue;
+        }
+        if target >= mf.slots_len {
+            continue;
+        }
+        owner := program.slots[mf.slots_start + target];
+        if facts.reg_depth(r) > 0 && (bslots.is_buffer_owner(owner) || owner.backing != BackingPolicy.NoneRequired) {
+            continue;
+        }
+        if mark(paths, mf, target, through(effect, r, pointer)) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Region propagation can skip the temporary pointer used to borrow a
+// field. Follow whole pointer copies back to that obligation as well.
+fun aliases(program: &!BorrowProgram, offsets: &Slice[u32], mf: &MirFun, effects: ReplacementFacts) -> bool {
+    changed := false;
+    pc := mf.insts_len;
+    for pc > 0 {
+        pc = pc - 1;
+        at := mf.insts_start + pc;
+        cell := program.insts[at];
+        if !effects.live[at] || cell.op != MirOp.Copy || cell.dst_width != 8 {
+            continue;
+        }
+        dst := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, @cast(usize, cell.dst_off));
+        if dst >= mf.slots_len || effects.slots[mf.slots_start + dst] == 0 {
+            continue;
+        }
+        src := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, @cast(usize, cell.lhs_off));
+        if src >= mf.slots_len {
+            continue;
+        }
+        source := program.slots[mf.slots_start + src];
+        if bslots.is_ptr(source) || source.backing == BackingPolicy.Preserve {
+            if mark(effects.slots, mf, src, effects.slots[mf.slots_start + dst]) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+fun refresh_param_mask(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    fi: usize,
+    mf: &MirFun,
+    effects: ReplacementFacts
+) {
+    mask: usize = 0;
+    one: usize = 1;
+    paths := effects.slots;
+    for i in 0..mf.params_len {
+        slot := parameter(program, offsets, mf, i);
+        if slot < mf.slots_len && paths[mf.slots_start + slot] != 0 {
+            if i < 63 {
+                mask = mask | (one << i);
+            } else {
+                mask = mask | (one << 63);
+            }
+        }
+    }
+    effects.replaced_params[fi] = mask;
+}
+
+pub fun collect(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    fi: usize,
+    mf: &MirFun,
+    effects: ReplacementFacts,
+    regs: &!RowTable
+) -> bool {
+    paths := effects.slots;
+    changed := false;
+    any_marked := false;
+    // A public bare mutable receiver grants the implementation permission
+    // to replace the value, even when this particular body does not do so.
+    for i in 0..mf.params_len {
+        slot := parameter(program, offsets, mf, i);
+        if slot >= mf.slots_len {
+            continue;
+        }
+        if program.slots[mf.slots_start + slot].backing == BackingPolicy.MayReplace {
+            any_marked = true;
+            if mark(paths, mf, slot, all_fields()) {
+                changed = true;
+            }
+        }
+    }
+    for pc in 0..mf.insts_len {
+        at := mf.insts_start + pc;
+        if effects.live[at] && seed(program, offsets, mf, effects, program.insts[at]) {
+            changed = true;
+            any_marked = true;
+        }
+    }
+    if !any_marked {
+        for i in 0..mf.slots_len {
+            if paths[mf.slots_start + i] != 0 {
+                any_marked = true;
+                break;
+            }
+        }
+    }
+    if !any_marked {
+        return false;
+    }
+    for true {
+        more := aliases(program, offsets, mf, effects);
+        for i in 0..mf.slots_len {
+            if paths[mf.slots_start + i] != 0 && propagate(program, offsets, mf, paths, regs, i) {
+                more = true;
+            }
+        }
+        if !more {
+            if changed {
+                refresh_param_mask(program, offsets, fi, mf, effects);
+            }
+            return changed;
+        }
+        changed = true;
+    }
+    return changed;
+}

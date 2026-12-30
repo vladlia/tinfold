@@ -1,0 +1,491 @@
+// lint-allow: max-file-lines
+// Pure-Tinfold FIPS 180-4 SHA-256 hash with zero heap allocations.
+enable @internals
+
+import bytes "std/bytes"
+import env "std/env"
+import mem "std/mem"
+import num "std/num"
+import scalar "std/sha256/scalar"
+import x64_avx2 "std/sha256/x64_avx2"
+import x64_shani "std/sha256/x64_shani"
+
+// Feature bits matching lib/runtime/tinfold-os.h.
+const CPU_AVX2: usize = 2;
+
+const CPU_BMI2: usize = 32;
+
+const CPU_SHA: usize = 128;
+
+// `K[0..64]` plus the 16-byte big-endian dword byte-swap mask for x86-64 `pshufb`/`vpshufb`.
+fun build_k_x64() -> [
+    u32;
+    68
+] {
+    out := [u32; _] { 0; 68 };
+    for i in 0..64 {
+        out[i] = K[i];
+    }
+    out[64] = 0x00010203;
+    out[65] = 0x04050607;
+    out[66] = 0x08090a0b;
+    out[67] = 0x0c0d0e0f;
+    return out;
+}
+
+const K_X64: [
+    u32;
+    68
+] = build_k_x64();
+
+const K: [
+    u32;
+    64
+] = [
+    0x428a2f98,
+    0x71374491,
+    0xb5c0fbcf,
+    0xe9b5dba5,
+    0x3956c25b,
+    0x59f111f1,
+    0x923f82a4,
+    0xab1c5ed5,
+    0xd807aa98,
+    0x12835b01,
+    0x243185be,
+    0x550c7dc3,
+    0x72be5d74,
+    0x80deb1fe,
+    0x9bdc06a7,
+    0xc19bf174,
+    0xe49b69c1,
+    0xefbe4786,
+    0x0fc19dc6,
+    0x240ca1cc,
+    0x2de92c6f,
+    0x4a7484aa,
+    0x5cb0a9dc,
+    0x76f988da,
+    0x983e5152,
+    0xa831c66d,
+    0xb00327c8,
+    0xbf597fc7,
+    0xc6e00bf3,
+    0xd5a79147,
+    0x06ca6351,
+    0x14292967,
+    0x27b70a85,
+    0x2e1b2138,
+    0x4d2c6dfc,
+    0x53380d13,
+    0x650a7354,
+    0x766a0abb,
+    0x81c2c92e,
+    0x92722c85,
+    0xa2bfe8a1,
+    0xa81a664b,
+    0xc24b8b70,
+    0xc76c51a3,
+    0xd192e819,
+    0xd6990624,
+    0xf40e3585,
+    0x106aa070,
+    0x19a4c116,
+    0x1e376c08,
+    0x2748774c,
+    0x34b0bcb5,
+    0x391c0cb3,
+    0x4ed8aa4a,
+    0x5b9cca4f,
+    0x682e6ff3,
+    0x748f82ee,
+    0x78a5636f,
+    0x84c87814,
+    0x8cc70208,
+    0x90befffa,
+    0xa4506ceb,
+    0xbef9a3f7,
+    0xc67178f2,
+];
+
+// Hashes data that comes in pieces. Copy it to keep a state in between.
+pub type Hasher struct {
+    priv state: [
+        u32;
+        8
+    ];
+    priv block: [
+        u8;
+        64
+    ];
+    priv block_len: usize;
+    priv total_bytes: u64;
+}
+
+@inline
+fun add32(a: u32, b: u32) -> u32 {
+    return num.wrapping_add[u32](a, b);
+}
+
+// Compresses `blocks` 64-byte chunks of `data`, then `tail_blocks` 64-byte chunks of `tail`,
+// into `state`, keeping K vectors live across both. When `out.len >= 32`, encodes final `state`
+// as 32 big-endian bytes into `out`.
+// Callers ensure `state.len >= 8`, `k.len >= 64`, `blocks * 64 <= data.len`, and `tail_blocks * 64 <= tail.len`.
+// Uses only caller-saved vector registers (`v0`..`v7`, `v16`..`v31`) to avoid callee-save spills.
+@internal
+fun compress_pair( // lint-allow: max-lines
+    state: &!Slice[u32],
+    data: &Slice[u8],
+    blocks: usize,
+    tail: &Slice[u8],
+    tail_blocks: usize,
+    k: &Slice[u32],
+    out: &!Slice[u8]
+) {
+    asm macos-arm64 {
+        ldp q0, q1, [state];
+        ldp q16, q17, [k];
+        ldp q18, q19, [k, 32];
+        ldp q20, q21, [k, 64];
+        ldp q22, q23, [k, 96];
+        ldp q24, q25, [k, 128];
+        ldp q26, q27, [k, 160];
+        ldp q28, q29, [k, 192];
+        ldp q30, q31, [k, 224];
+        cbz blocks, try_tail;
+        loop:
+        ldp q4, q5, [data];
+        ldp q6, q7, [data, 32];
+        add data, data, 64;
+        rev32 v4.16b, v4.16b;
+        rev32 v5.16b, v5.16b;
+        rev32 v6.16b, v6.16b;
+        rev32 v7.16b, v7.16b;
+        // Rounds 0..3
+        add v3.4s, v4.4s, v16.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su0 v4.4s, v5.4s;
+        // Rounds 4..7
+        add v3.4s, v5.4s, v17.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v4.4s, v6.4s, v7.4s;
+        sha256su0 v5.4s, v6.4s;
+        // Rounds 8..11
+        add v3.4s, v6.4s, v18.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v5.4s, v7.4s, v4.4s;
+        sha256su0 v6.4s, v7.4s;
+        // Rounds 12..15
+        add v3.4s, v7.4s, v19.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v6.4s, v4.4s, v5.4s;
+        sha256su0 v7.4s, v4.4s;
+        // Rounds 16..19
+        add v3.4s, v4.4s, v20.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v7.4s, v5.4s, v6.4s;
+        sha256su0 v4.4s, v5.4s;
+        // Rounds 20..23
+        add v3.4s, v5.4s, v21.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v4.4s, v6.4s, v7.4s;
+        sha256su0 v5.4s, v6.4s;
+        // Rounds 24..27
+        add v3.4s, v6.4s, v22.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v5.4s, v7.4s, v4.4s;
+        sha256su0 v6.4s, v7.4s;
+        // Rounds 28..31
+        add v3.4s, v7.4s, v23.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v6.4s, v4.4s, v5.4s;
+        sha256su0 v7.4s, v4.4s;
+        // Rounds 32..35
+        add v3.4s, v4.4s, v24.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v7.4s, v5.4s, v6.4s;
+        sha256su0 v4.4s, v5.4s;
+        // Rounds 36..39
+        add v3.4s, v5.4s, v25.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v4.4s, v6.4s, v7.4s;
+        sha256su0 v5.4s, v6.4s;
+        // Rounds 40..43
+        add v3.4s, v6.4s, v26.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v5.4s, v7.4s, v4.4s;
+        sha256su0 v6.4s, v7.4s;
+        // Rounds 44..47
+        add v3.4s, v7.4s, v27.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v6.4s, v4.4s, v5.4s;
+        sha256su0 v7.4s, v4.4s;
+        // Rounds 48..51
+        add v3.4s, v4.4s, v28.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        sha256su1 v7.4s, v5.4s, v6.4s;
+        // Rounds 52..55
+        add v3.4s, v5.4s, v29.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        // Rounds 56..59
+        add v3.4s, v6.4s, v30.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        // Rounds 60..63
+        add v3.4s, v7.4s, v31.4s;
+        mov v2.16b, v0.16b;
+        sha256h q0, q1, v3.4s;
+        sha256h2 q1, q2, v3.4s;
+        ldp q4, q5, [state];
+        add v0.4s, v0.4s, v4.4s;
+        add v1.4s, v1.4s, v5.4s;
+        stp q0, q1, [state];
+        subs blocks, blocks, 1;
+        b.ne loop;
+        try_tail:
+        cbz tail_blocks, done;
+        mov data, tail;
+        mov blocks, tail_blocks;
+        mov tail_blocks, 0;
+        b loop;
+        done:
+        cbz out.len, finish;
+        rev32 v0.16b, v0.16b;
+        rev32 v1.16b, v1.16b;
+        stp q0, q1, [out];
+        finish:
+    }
+    features := env.cpu_features();
+    if (features & CPU_SHA) != 0 {
+        if blocks > 0 {
+            x64_shani.compress_blocks(state, data, blocks, K_X64[..]);
+        }
+        if tail_blocks > 0 {
+            x64_shani.compress_blocks(state, tail, tail_blocks, K_X64[..]);
+        }
+    } else if (features & (CPU_AVX2 | CPU_BMI2)) == (CPU_AVX2 | CPU_BMI2) {
+        wbuf := [u32; _] { 0; 128 };
+        if blocks > 0 {
+            x64_avx2.compress_blocks(state, data, blocks, K_X64[..], &!wbuf[..]);
+        }
+        if tail_blocks > 0 {
+            x64_avx2.compress_blocks(state, tail, tail_blocks, K_X64[..], &!wbuf[..]);
+        }
+    } else {
+        for i in 0..blocks {
+            scalar.compress_one(state, data[i * 64..(i + 1) * 64], k);
+        }
+        for i in 0..tail_blocks {
+            scalar.compress_one(state, tail[i * 64..(i + 1) * 64], k);
+        }
+    }
+    if out.len >= 32 {
+        encode_state(state, out);
+    }
+}
+
+@inline
+fun compress_blocks(state: &!Slice[u32], data: &Slice[u8], blocks: usize, k: &Slice[u32]) {
+    empty := [u8; 1] { 0 };
+    compress_pair(state, data, blocks, empty[..0], 0, k, &!empty[..0]);
+}
+
+const START: [
+    u32;
+    8
+] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+
+// Creates a new incremental SHA-256 hasher.
+pub fun new() -> Hasher {
+    return Hasher {
+        state = START,
+        block = [
+            0;
+            64
+        ],
+        block_len = 0,
+        total_bytes = 0,
+    };
+}
+
+// Feeds `data` into the hasher.
+pub fun update(h: &!Hasher, data: &Slice[u8]) {
+    h.total_bytes = num.wrapping_add[u64](h.total_bytes, @cast(u64, data.len));
+    pos: usize = 0;
+    if h.block_len > 0 {
+        need: usize = 64 - h.block_len;
+        take := data.len;
+        if take > need {
+            take = need;
+        }
+        bytes.copy[u8](&!h.block[h.block_len..h.block_len + take], data[0..take]);
+        h.block_len = h.block_len + take;
+        pos = take;
+        if h.block_len == 64 {
+            compress_blocks(&!h.state[..], h.block[..], 1, K[..]);
+            h.block_len = 0;
+        }
+    }
+    if pos + 64 <= data.len {
+        blocks := (data.len - pos) / 64;
+        end_pos := pos + blocks * 64;
+        compress_blocks(&!h.state[..], data[pos..end_pos], blocks, K[..]);
+        pos = end_pos;
+    }
+    if pos < data.len {
+        rem := data.len - pos;
+        bytes.copy[u8](&!h.block[0..rem], data[pos..data.len]);
+        h.block_len = rem;
+    }
+}
+
+// Finalizes a copy of the hasher state and returns the 32-byte digest.
+// Taking `Hasher` by value leaves the caller's hasher intact for snapshots.
+pub fun finish(h: Hasher) -> [
+    u8;
+    32
+] {
+    state := h.state;
+    return finalize_state(&!state, h.block[..h.block_len], h.total_bytes);
+}
+
+// Pads `tail` (`tail.len < 64`), appends the bit length of `total_bytes`, compresses, and encodes.
+@inline
+fun finalize_state(
+    state: &![
+        u32;
+        8
+    ],
+    tail: &Slice[u8],
+    total_bytes: u64
+) -> [
+    u8;
+    32
+] {
+    last := [u8; _] { 0; 64 };
+    for i in 0..tail.len {
+        last[i] = tail[i];
+    }
+    last[tail.len] = 0x80;
+    if tail.len >= 56 {
+        compress_blocks(&!state[..], last[..], 1, K[..]);
+        last = [
+            0;
+            64
+        ];
+    }
+    bytes.write_u64_be(&!last[..], 56, total_bytes << 3);
+    compress_blocks(&!state[..], last[..], 1, K[..]);
+    out := [u8; _] { 0; 32 };
+    encode_state(state[..], &!out[..]);
+    return out;
+}
+
+// Encodes the 8-word SHA-256 state as 32 big-endian bytes in `out`.
+// Callers ensure `state.len >= 8` and `out.len >= 32`.
+@internal
+fun encode_state(state: &Slice[u32], out: &!Slice[u8]) {
+    asm macos-arm64 {
+        ldp q0, q1, [state];
+        rev32 v0.16b, v0.16b;
+        rev32 v1.16b, v1.16b;
+        stp q0, q1, [out];
+    }
+    for i in 0..8 {
+        bytes.write_u32_be(out, i * 4, state[i]);
+    }
+}
+
+// Overwrites secret state held by a keyed `Hasher` (such as HMAC pads).
+pub fun wipe(h: &!Hasher) {
+    mem.wipe(&!h.block[..]);
+    for i in 0..8 {
+        h.state[i] = 0;
+    }
+    h.block_len = 0;
+    h.total_bytes = 0;
+}
+
+// Computes the 32-byte SHA-256 digest of `data` in one call.
+pub fun hash(data: &Slice[u8]) -> [
+    u8;
+    32
+] {
+    state := START;
+    whole := data.len - data.len % 64;
+    tail := data[whole..];
+    out := [u8; _] { 0; 32 };
+    if tail.len < 56 {
+        last := [u8; _] { 0; 64 };
+        for i in 0..tail.len {
+            last[i] = tail[i];
+        }
+        last[tail.len] = 0x80;
+        bytes.write_u64_be(&!last[..], 56, @cast(u64, data.len) << 3);
+        compress_pair(&!state[..], data[..whole], whole / 64, last[..], 1, K[..], &!out[..]);
+        return out;
+    }
+    last2 := [u8; _] { 0; 128 };
+    for i in 0..tail.len {
+        last2[i] = tail[i];
+    }
+    last2[tail.len] = 0x80;
+    bytes.write_u64_be(&!last2[..], 120, @cast(u64, data.len) << 3);
+    compress_pair(&!state[..], data[..whole], whole / 64, last2[..], 2, K[..], &!out[..]);
+    return out;
+}
+
+fun hex_nibble(n: u8) -> u8 {
+    if n < 10 {
+        return b'0' + n;
+    }
+    return b'a' + (n - 10);
+}
+
+// Encodes a 32-byte digest as 64 lowercase ASCII hex bytes.
+pub fun to_hex(
+    digest: &[
+        u8;
+        32
+    ]
+) -> [
+    u8;
+    64
+] {
+    out := [u8; _] { 0; 64 };
+    for i in 0..32 {
+        b := digest[i];
+        out[i * 2] = hex_nibble((b >> 4) & 0x0f);
+        out[i * 2 + 1] = hex_nibble(b & 0x0f);
+    }
+    return out;
+}

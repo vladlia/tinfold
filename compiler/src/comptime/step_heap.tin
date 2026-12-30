@@ -1,0 +1,413 @@
+// Slice, buffer, and scratch-arena instruction execution for the comptime VM.
+import _mir "mir"
+import vmem "comptime/mem"
+import vops "comptime/ops"
+import mir "mir"
+import mirbuf "mir/buffers"
+
+pub type HeapStepResult struct {
+    kind: u8; // 0 = ok, 1 = trap, 2 = mem_exceeded, 3 = internal, 4 = unhandled
+    msg: &Slice[u8];
+}
+
+fun ok_step() -> HeapStepResult {
+    return HeapStepResult {
+        kind = 0,
+        msg = b"",
+    };
+}
+
+fun trap_step(msg: &Slice[u8]) -> HeapStepResult {
+    return HeapStepResult {
+        kind = 1,
+        msg,
+    };
+}
+
+fun mem_step() -> HeapStepResult {
+    return HeapStepResult {
+        kind = 2,
+        msg = b"",
+    };
+}
+
+fun int_step() -> HeapStepResult {
+    return HeapStepResult {
+        kind = 3,
+        msg = b"",
+    };
+}
+
+fun unhandled_step() -> HeapStepResult {
+    return HeapStepResult {
+        kind = 4,
+        msg = b"",
+    };
+}
+
+fun read_f(m: &VmMem, base: usize, off: usize, width: usize) -> usize {
+    return vmem.read_frame_u64(m, base + off, width);
+}
+
+fun write_f(m: &!VmMem, base: usize, off: usize, width: usize, val: usize) {
+    vmem.write_u64(m.frames_bytes, base + off, width, val);
+}
+
+fun read_arena_id(m: &VmMem, base: usize, off: usize, indirect: bool) -> usize {
+    if !indirect {
+        return read_f(m, base, off, 8);
+    }
+    return vmem.read_ptr_u64(m, read_f(m, base, off, 8), 8) or 0;
+}
+
+fun step_slice_index(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    ptr := read_f(m, base, inst.lhs_off + mir.slice_addr_offset(), 8);
+    len := read_f(m, base, inst.lhs_off + mir.slice_len_offset(), 8);
+    idx := read_f(m, base, inst.rhs_off, 8);
+    if idx >= len {
+        return trap_step(b"index out of bounds");
+    }
+    elem_p := vmem.ptr_add(ptr, idx * inst.dst_width);
+    if !vmem.copy_ptr_to_frame(m, base + inst.dst_off, elem_p, inst.dst_width) {
+        return trap_step(b"index out of bounds");
+    }
+    return ok_step();
+}
+
+fun step_slice_store(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    ptr := read_f(m, base, inst.lhs_off + mir.slice_addr_offset(), 8);
+    len := read_f(m, base, inst.lhs_off + mir.slice_len_offset(), 8);
+    idx := read_f(m, base, inst.rhs_off, 8);
+    if idx >= len {
+        return trap_step(b"index out of bounds");
+    }
+    elem_p := vmem.ptr_add(ptr, idx * inst.dst_width);
+    if !vmem.copy_frame_to_ptr(m, elem_p, base + inst.callee, inst.dst_width) {
+        return trap_step(b"index out of bounds");
+    }
+    return ok_step();
+}
+
+pub fun step_slice_op(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    match inst.op {
+        SliceLen -> {
+            write_f(m, base, inst.dst_off, 8, read_f(m, base, inst.lhs_off + mir.slice_len_offset(), 8));
+            return ok_step();
+        }
+        SubSlice -> {
+            ptr := read_f(m, base, inst.lhs_off + mir.slice_addr_offset(), 8);
+            len := read_f(m, base, inst.lhs_off + mir.slice_len_offset(), 8);
+            s_idx := read_f(m, base, inst.rhs_off, 8);
+            e_idx := read_f(m, base, inst.callee, 8);
+            if s_idx > e_idx || e_idx > len {
+                return trap_step(b"slice range out of bounds");
+            }
+            write_f(m, base, inst.dst_off + mir.slice_addr_offset(), 8, vmem.ptr_add(ptr, s_idx * inst.dst_width));
+            write_f(m, base, inst.dst_off + mir.slice_len_offset(), 8, e_idx - s_idx);
+            return ok_step();
+        }
+        SliceIndex -> {
+            return step_slice_index(m, base, inst);
+        }
+        SliceStore -> {
+            return step_slice_store(m, base, inst);
+        }
+        SliceElemAddr -> {
+            ptr := read_f(m, base, inst.lhs_off + mir.slice_addr_offset(), 8);
+            len := read_f(m, base, inst.lhs_off + mir.slice_len_offset(), 8);
+            idx := read_f(m, base, inst.rhs_off, 8);
+            if idx >= len {
+                return trap_step(b"index out of bounds");
+            }
+            if inst.imm == 0 && ptr == 0 {
+                ptr = vmem.make_ptr(vmem.tag_rodata(), 0, 0);
+            }
+            write_f(m, base, inst.dst_off, 8, vmem.ptr_add(ptr, idx * inst.imm));
+            return ok_step();
+        }
+        BufferAsSlice -> {
+            ptr := read_f(m, base, inst.lhs_off, 8);
+            // A raw view covers the capacity instead of the length.
+            size_off: usize = 8;
+            if inst.imm != 0 {
+                size_off = 16;
+            }
+            len := read_f(m, base, inst.lhs_off + size_off, 8);
+            write_f(m, base, inst.dst_off + mir.slice_addr_offset(), 8, ptr);
+            write_f(m, base, inst.dst_off + mir.slice_len_offset(), 8, len);
+            return ok_step();
+        }
+        _ -> {
+            return unhandled_step();
+        }
+    }
+}
+
+fun step_arena_copy(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    aid := read_arena_id(m, base, inst.lhs_off, (inst.callee & 1) != 0);
+    zero_alloc := (inst.callee & mir.arena_alloc_zero_flag()) != 0;
+    src_ptr: usize = 0;
+    len: usize = 0;
+    if zero_alloc {
+        len = read_f(m, base, inst.rhs_off, 8);
+    } else {
+        src_ptr = read_f(m, base, inst.rhs_off + mir.slice_addr_offset(), 8);
+        len = read_f(m, base, inst.rhs_off + mir.slice_len_offset(), 8);
+    }
+    ew := inst.args_start;
+    for i in 0..inst.dst_width {
+        m.frames_bytes[base + inst.dst_off + i] = 0;
+    }
+    if ew != 0 && len > m.mem_limit / ew {
+        return mem_step();
+    }
+    bytes := len * ew;
+    blk := vmem.alloc_block(m, bytes, aid) or {
+        return mem_step();
+    };
+    dst_ptr := vmem.make_ptr(vmem.tag_alloc(), blk, 0);
+    if !zero_alloc && !vmem.copy_ptr_to_ptr(m, dst_ptr, src_ptr, bytes) {
+        return trap_step(b"arena copy out of bounds");
+    }
+    p := inst.dst_off + inst.imm;
+    write_f(m, base, p + mir.slice_addr_offset(), 8, dst_ptr);
+    write_f(m, base, p + mir.slice_len_offset(), 8, len);
+    return ok_step();
+}
+
+fun step_arena_box(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    aid := read_arena_id(m, base, inst.lhs_off, inst.callee != 0);
+    sz := inst.args_start;
+    for i in 0..inst.dst_width {
+        m.frames_bytes[base + inst.dst_off + i] = 0;
+    }
+    blk := vmem.alloc_block(m, sz, aid) or {
+        return mem_step();
+    };
+    dst_ptr := vmem.make_ptr(vmem.tag_alloc(), blk, 0);
+    _ok := vmem.copy_frame_to_ptr(m, dst_ptr, base + inst.rhs_off, sz);
+    write_f(m, base, inst.dst_off + inst.imm, 8, dst_ptr);
+    return ok_step();
+}
+
+fun step_heap_grow(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    buf_p := read_f(m, base, inst.lhs_off, 8);
+    new_cap := read_f(m, base, inst.rhs_off, 8);
+    hdr := vops.read_buf_header(m, buf_p) or {
+        return trap_step(b"invalid buffer");
+    };
+    req_len := hdr.len;
+    if inst.callee != 0 {
+        req_len = hdr.cap;
+    }
+    if new_cap < req_len {
+        return trap_step(b"grow capacity below length");
+    }
+    for i in 0..inst.dst_width {
+        m.frames_bytes[base + inst.dst_off + i] = 0;
+    }
+    if inst.imm != 0 && new_cap > m.mem_limit / inst.imm {
+        return mem_step();
+    }
+    new_bytes := new_cap * inst.imm;
+    ptr := hdr.ptr;
+    if ptr == 0 {
+        blk := vmem.alloc_block(m, new_bytes, hdr.arena) or {
+            return mem_step();
+        };
+        ptr = vmem.make_ptr(vmem.tag_alloc(), blk, 0);
+        _w := vops.write_buf_word(m, buf_p, 0, ptr);
+    } else if !vmem.grow_block(m, vmem.ptr_id(ptr), new_bytes) {
+        if m.mem_exceeded {
+            return mem_step();
+        }
+        return trap_step(b"invalid buffer grow");
+    }
+    _w2 := vops.write_buf_word(m, buf_p, 16, new_cap);
+    return ok_step();
+}
+
+fun step_heap_push(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    buf_p := read_f(m, base, inst.lhs_off, 8);
+    hdr := vops.read_buf_header(m, buf_p) or {
+        return trap_step(b"invalid buffer");
+    };
+    if hdr.len >= hdr.cap {
+        return trap_step(b"push exceeds capacity");
+    }
+    elem_p := vmem.ptr_add(hdr.ptr, hdr.len * inst.dst_width);
+    _w := vmem.copy_frame_to_ptr(m, elem_p, base + inst.rhs_off, inst.dst_width);
+    _w2 := vops.write_buf_word(m, buf_p, 8, hdr.len + 1);
+    return ok_step();
+}
+
+pub fun step_heap_pop(m: &!VmMem, base: usize, inst: MirInst, layout: MirOptLayout) -> HeapStepResult {
+    buf_p := read_f(m, base, inst.lhs_off, 8);
+    hdr := vops.read_buf_header(m, buf_p) or {
+        return trap_step(b"invalid buffer");
+    };
+    for i in 0..(inst.imm + inst.dst_width) {
+        m.frames_bytes[base + inst.dst_off + i] = 0;
+    }
+    if hdr.len == 0 {
+        write_f(m, base, inst.dst_off + layout.tag_offset, layout.tag_width, layout.none_value);
+        return ok_step();
+    }
+    new_len := hdr.len - 1;
+    elem_p := vmem.ptr_add(hdr.ptr, new_len * inst.dst_width);
+    if inst.imm != 0 {
+        write_f(m, base, inst.dst_off, 1, 1);
+    }
+    _r := vmem.copy_ptr_to_frame(m, base + inst.dst_off + inst.imm, elem_p, inst.dst_width);
+    _w := vops.write_buf_word(m, buf_p, 8, new_len);
+    return ok_step();
+}
+
+pub fun step_arena_op(m: &!VmMem, base: usize, main_arena_ptr: usize, inst: MirInst) -> HeapStepResult {
+    match inst.op {
+        MainArena -> {
+            write_f(m, base, inst.dst_off, 8, main_arena_ptr);
+            return ok_step();
+        }
+        ArenaOpen -> {
+            if read_f(m, base, inst.lhs_off + mir.arena_limited_offset(), 8) != 0 {
+                return trap_step(b"bounded arenas are not supported in comptime");
+            }
+            id := m.next_arena_id;
+            m.next_arena_id = id + 1;
+            write_f(m, base, inst.lhs_off, 8, id);
+            return ok_step();
+        }
+        ArenaClose -> {
+            vmem.close_arena(m, read_f(m, base, inst.lhs_off, 8));
+            return ok_step();
+        }
+        ArenaCopy -> {
+            return step_arena_copy(m, base, inst);
+        }
+        ArenaBox -> {
+            return step_arena_box(m, base, inst);
+        }
+        _ -> {
+            return step_buf_op(m, base, inst);
+        }
+    }
+}
+
+fun step_heap_extend(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    buf_p := read_f(m, base, inst.lhs_off, 8);
+    hdr := vops.read_buf_header(m, buf_p) or {
+        return trap_step(b"invalid buffer");
+    };
+    src_ptr := read_f(m, base, inst.rhs_off + mir.slice_addr_offset(), 8);
+    slen := read_f(m, base, inst.rhs_off + mir.slice_len_offset(), 8);
+    if hdr.len + slen > hdr.cap {
+        return trap_step(b"push exceeds capacity");
+    }
+    _ok := vmem.copy_ptr_to_ptr(m, vmem.ptr_add(hdr.ptr, hdr.len * inst.dst_width), src_ptr, slen * inst.dst_width);
+    _w := vops.write_buf_word(m, buf_p, 8, hdr.len + slen);
+    return ok_step();
+}
+
+// The arena of a new buffer, 0 for the heap, or none if the buffer it copies
+// the arena from is invalid.
+fun buffer_arena_id(m: &VmMem, base: usize, inst: MirInst) -> ?usize {
+    if (inst.callee & mir.reserve_like_flag()) != 0 {
+        owner := vops.read_buf_header(m, read_f(m, base, inst.args_start, 8))?;
+        return owner.arena;
+    }
+    if (inst.callee & mir.buffer_heap_flag()) != 0 {
+        return 0;
+    }
+    return read_arena_id(m, base, inst.args_start, (inst.callee & mir.buffer_arena_ptr_flag()) != 0);
+}
+
+fun step_buf_reserve(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    count := read_f(m, base, inst.lhs_off, 8);
+    aid := buffer_arena_id(m, base, inst) or {
+        return trap_step(b"invalid buffer");
+    };
+    if !vops.alloc_buf_result(
+        m,
+        base,
+        inst.dst_off,
+        inst.dst_width,
+        inst.imm,
+        count,
+        inst.rhs_off,
+        (inst.callee & (mir.buffer_alloc_flag() | mirbuf.buffer_raw_flag())) != 0,
+        aid
+    ) {
+        return mem_step();
+    }
+    return ok_step();
+}
+
+fun step_buf_op(m: &!VmMem, base: usize, inst: MirInst) -> HeapStepResult {
+    match inst.op {
+        BufEmpty -> {
+            aid := buffer_arena_id(m, base, inst) or {
+                return trap_step(b"invalid buffer");
+            };
+            for i in 0..inst.dst_width {
+                m.frames_bytes[base + inst.dst_off + i] = 0;
+            }
+            write_f(m, base, inst.dst_off + 24, 8, aid);
+            return ok_step();
+        }
+        BufReserve -> {
+            return step_buf_reserve(m, base, inst);
+        }
+        HeapReserve -> {
+            count := read_f(m, base, inst.lhs_off, 8);
+            if !vops.alloc_buf_result(
+                m,
+                base,
+                inst.dst_off,
+                inst.dst_width,
+                inst.imm,
+                count,
+                inst.rhs_off,
+                inst.callee != 0,
+                0
+            ) {
+                return mem_step();
+            }
+            return ok_step();
+        }
+        HeapGrow -> {
+            return step_heap_grow(m, base, inst);
+        }
+        HeapPush -> {
+            return step_heap_push(m, base, inst);
+        }
+        HeapExtend -> {
+            return step_heap_extend(m, base, inst);
+        }
+        HeapFree -> {
+            ptr := read_f(m, base, inst.lhs_off, 8);
+            if ptr != 0 && !vmem.free_block(m, vmem.ptr_id(ptr)) {
+                return trap_step(b"double free");
+            }
+            return ok_step();
+        }
+        BufClear -> {
+            if inst.imm == 0 {
+                _w := vops.write_buf_word(m, read_f(m, base, inst.lhs_off, 8), 8, 0);
+            }
+            return ok_step();
+        }
+        CheckEmpty -> {
+            hdr := vops.read_buf_header(m, read_f(m, base, inst.lhs_off, 8)) or {
+                return trap_step(b"invalid buffer");
+            };
+            if hdr.len != 0 {
+                return trap_step(b"free of non-empty owned buffer");
+            }
+            return ok_step();
+        }
+        _ -> {
+            return unhandled_step();
+        }
+    }
+}

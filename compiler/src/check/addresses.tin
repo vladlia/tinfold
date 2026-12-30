@@ -1,0 +1,581 @@
+import compatible "check/compatibility"
+import operand_order "check/operand_order"
+// Sequence views, place addresses and borrows.
+import flowcheck "check/flow"
+import _lowering "check/lowering"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import ctype "check/properties"
+import checkslots "check/slots"
+import avail "check/availability"
+import checklookup "check/lookup"
+import closures "check/closure"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import placeemit "check/place_emit"
+import coerce "check/coerce"
+
+// A view of a local sequence, including its element type and mutability.
+pub type SeqView struct {
+    place: MirPlace;
+    elem: TypeId;
+    mutable: bool;
+}
+
+pub fun emit_array_slice(c: &!Checker, arr_off: usize, adef: ArrayDef, is_mut: bool) -> MirPlace {
+    sl_ty := typeintern.slice_type(c, adef.elem, is_mut);
+    dst := checkslots.alloc_slot(c, sl_ty);
+    flags := mir.addr_defines_slot();
+    if flowcheck.reads_borrow(c, adef.elem, is_mut) {
+        flags = flags | mir.addr_reads_value();
+    }
+    placeemit.emit_addr_of_place(c, dst.offset + coerce.slice_addr_offset(), arr_off, adef.size, is_mut, flags);
+    placeemit.emit_word(c, dst.offset + coerce.slice_len_offset(), adef.len);
+    return dst;
+}
+
+pub fun emit_array_ptr_slice(c: &!Checker, ptr_off: usize, adef: ArrayDef, is_mut: bool) -> MirPlace {
+    sl_ty := typeintern.slice_type(c, adef.elem, is_mut);
+    dst := checkslots.alloc_slot(c, sl_ty);
+    address := checkslots.dst_inst(MirOp.Copy, dst.offset + coerce.slice_addr_offset(), 8, ptr_off);
+    address.callee = mir.addr_defines_slot();
+    _address := checkslots.emit_inst(c, address);
+    placeemit.emit_word(c, dst.offset + coerce.slice_len_offset(), adef.len);
+    return dst;
+}
+
+fun sequence_view(c: &!Checker, name: Span) -> SeqView ! Fail {
+    idx := checklookup.find_local(c, name) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, name));
+    };
+    slot := c.locals[idx];
+    c.cur_span = name;
+    avail.check_initialized(c, &slot, name)?;
+    coerce.reject_text_index(c, slot.ty, name)?;
+    if slot.ty.kind == TypeKind.SliceU8 {
+        return SeqView {
+            place = slot.place,
+            elem = c.slices[slot.ty.id],
+            mutable = false,
+        };
+    }
+    if slot.ty.kind == TypeKind.MutSlice {
+        return SeqView {
+            place = slot.place,
+            elem = c.slices[slot.ty.id],
+            mutable = true,
+        };
+    }
+    if slot.ty.kind == TypeKind.Array {
+        adef := c.array_defs[slot.ty.id];
+        return SeqView {
+            place = emit_array_slice(c, slot.place.offset, adef, true),
+            elem = adef.elem,
+            mutable = true,
+        };
+    }
+    if typeintern.is_ref(slot.ty) && typeintern.ref_inner(c, slot.ty).kind == TypeKind.Array {
+        arr_ty := typeintern.ref_inner(c, slot.ty);
+        adef := c.array_defs[arr_ty.id];
+        is_mut := slot.ty.kind == TypeKind.MutRef;
+        return SeqView {
+            place = emit_array_ptr_slice(c, slot.place.offset, adef, is_mut),
+            elem = adef.elem,
+            mutable = is_mut,
+        };
+    }
+    buf_off := slot.place.offset;
+    buf_ty := slot.ty;
+    mutable := true;
+    if typeintern.is_ref(slot.ty) && typeintern.ref_inner(c, slot.ty).kind == TypeKind.Buffer {
+        buf_ty = typeintern.ref_inner(c, slot.ty);
+        if slot.ty.kind == TypeKind.Ref {
+            mutable = false;
+        }
+        tmp := placeemit.alloc_provenance_slot(c, buf_ty);
+        _lp := checkslots.emit_inst(
+            c,
+            MirInst {
+                op = MirOp.LoadPtr,
+                bin_op = BinOp.Add,
+                dst_off = tmp.offset,
+                dst_width = tmp.width,
+                lhs_off = slot.place.offset,
+                rhs_off = 0,
+                imm = 0,
+                callee = 0,
+                args_start = 0,
+                args_len = 0,
+            }
+        );
+        buf_off = tmp.offset;
+    }
+    if buf_ty.kind != TypeKind.Buffer {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ElemBorrowInvalid, name, slot.ty));
+    }
+    elem := c.buffers[buf_ty.id];
+    return SeqView {
+        place = placeemit.emit_place_slice(c, buf_off, elem, buf_off == slot.place.offset),
+        elem,
+        mutable,
+    };
+}
+
+// A sequence that is not itself a mutable borrow must be writable.
+fun check_elem_writable(c: &!Checker, name: Span) -> void ! Fail {
+    if idx := checklookup.find_local(c, name) {
+        if !(c.locals[idx].ty.kind is MutRef | MutSlice) {
+            closures.check_writable(c, idx, name)?;
+        }
+    }
+}
+
+// `&!seq[i]` points at the element; `&seq[i]` views a buffer element as a slice.
+pub fun lower_elem_borrow[L: Lowering](c: &!Checker, eb: ElemBorrowExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    if eb.is_mut {
+        check_elem_writable(c, eb.target)?;
+    }
+    view := sequence_view(c, eb.target)?;
+    view.place = operand_order.keep_view(c, view.place, view.elem, view.mutable, eb.index);
+    index_val := Lowering.expression[L](c, eb.index, mir.prim(TypeKind.Usize))?;
+    c.cur_span = eb.span;
+    if eb.is_mut || view.elem.kind != TypeKind.Buffer || expects_shared_ref_of(c, expected, view.elem) {
+        ref_ty := typeintern.intern_ref(c, view.elem);
+        if eb.is_mut {
+            if !view.mutable {
+                return diag.fail(
+                    c.pending,
+                    checkdiag.typed(c, DiagCode.ElemBorrowImmutable, eb.span, typeintern.intern_slice(c, view.elem))
+                );
+            }
+            ref_ty = typeintern.intern_mut_ref(c, view.elem);
+        }
+        dst := checkslots.alloc_slot(c, ref_ty);
+        _ea := checkslots.emit_inst(
+            c,
+            MirInst {
+                op = MirOp.SliceElemAddr,
+                bin_op = BinOp.Add,
+                dst_off = dst.offset,
+                dst_width = 8,
+                lhs_off = view.place.offset,
+                rhs_off = index_val.place.offset,
+                imm = typeintern.type_width(c, view.elem),
+                callee = 0,
+                args_start = 0,
+                args_len = 0,
+            }
+        );
+        return coerce.wrap_if_needed(
+            c,
+            TypedPlace {
+                place = dst,
+                ty = ref_ty,
+            },
+            expected,
+            eb.span
+        );
+    }
+    header := placeemit.alloc_provenance_slot(c, view.elem);
+    _si := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.SliceIndex,
+            bin_op = BinOp.Add,
+            dst_off = header.offset,
+            dst_width = header.width,
+            lhs_off = view.place.offset,
+            rhs_off = index_val.place.offset,
+            imm = 1,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    slice_ty := typeintern.intern_slice(c, c.buffers[view.elem.id]);
+    dst := checkslots.alloc_slot(c, slice_ty);
+    _bs := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.BufferAsSlice,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = mir.slice_width(),
+            lhs_off = header.offset,
+            rhs_off = 0,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = slice_ty,
+        },
+        expected,
+        eb.span
+    );
+}
+
+// A frame slot holding the address of `pa`.
+fun place_ptr(c: &!Checker, pa: PlaceAddr, writable: bool) -> usize {
+    if !pa.in_frame {
+        return pa.off;
+    }
+    dst := placeemit.alloc_provenance_slot(c, mir.prim(TypeKind.Usize));
+    flags := flowcheck.relation_flag(c, pa.ty);
+    if ctype.preserves_storage(c, pa.ty) {
+        flags = flags | 1;
+    }
+    if !writable && pa.ty.kind == TypeKind.Buffer {
+        flags = flags | mir.addr_of_buffer();
+    }
+    if !writable && pa.ty.kind == TypeKind.SliceU8 {
+        flags = flags | mir.addr_of_slice();
+    }
+    if flowcheck.reads_borrow(c, pa.ty, writable) {
+        flags = flags | mir.addr_reads_value();
+    }
+    placeemit.emit_addr_of_place(c, dst.offset, pa.off, ctype.width(c, pa.ty), writable, flags);
+    return dst.offset;
+}
+
+pub fun place_load_ptr(c: &!Checker, pa: PlaceAddr) -> usize {
+    if pa.in_frame {
+        return pa.off;
+    }
+    dst := placeemit.alloc_provenance_slot(c, mir.prim(TypeKind.Usize));
+    // Load the reference stored at this address, including the owner's borrow
+    // origin. The address of an indexed slot alone only identifies its container.
+    load := checkslots.dst_inst(MirOp.LoadPtr, dst.offset, dst.width, pa.off);
+    load.callee = mir.load_borrowed_field();
+    _read := checkslots.emit_inst(c, load);
+    return dst.offset;
+}
+
+// Views a `VecBuffer[E]` at `pa` as `slice_ty` (`&Slice[E]` or `&!Slice[E]`).
+pub fun place_buffer_slice(c: &!Checker, pa: PlaceAddr, slice_ty: TypeId) -> TypedPlace {
+    buf_off := pa.off;
+    kind := mir.view_of_owner();
+    if !pa.in_frame {
+        buf_tmp := placeemit.alloc_provenance_slot(c, pa.ty);
+        placeemit.emit_load_ptr(c, buf_tmp, pa.off, 0);
+        buf_off = buf_tmp.offset;
+        kind = 0;
+    }
+    dst := checkslots.alloc_slot(c, slice_ty);
+    _bs := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.BufferAsSlice,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = mir.slice_width(),
+            lhs_off = buf_off,
+            rhs_off = 0,
+            imm = 0,
+            callee = kind,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    return TypedPlace {
+        place = dst,
+        ty = slice_ty,
+    };
+}
+
+// Borrow tracking needs an explicit field even when both field and optional payload start at zero.
+pub fun offset_ptr_slot(c: &!Checker, ptr_off: usize, field: StructFieldDef) -> usize {
+    if field.offset == 0 && field.ty.kind != TypeKind.Optional {
+        return ptr_off;
+    }
+    dst := placeemit.alloc_provenance_slot(c, mir.prim(TypeKind.Usize));
+    placeemit.emit_ptr_offset(c, dst.offset, ptr_off, field.offset);
+    return dst.offset;
+}
+
+// The function value held at `pa`, read in place so a call never moves a
+// closure out. A `fun<heap>` keeps its type, which tells the borrow checker that
+// the slot lists what the closure captured.
+pub fun place_callee(c: &!Checker, pa: PlaceAddr, name: Span) -> TypedPlace ! Fail {
+    if !mir.is_fun_type(pa.ty) {
+        return diag.fail(c.pending, diag.named(DiagCode.NotCallable, name));
+    }
+    dst := placeemit.alloc_provenance_slot(c, pa.ty);
+    if pa.in_frame {
+        placeemit.emit_copy(
+            c,
+            dst.offset,
+            MirPlace {
+                offset = pa.off,
+                width = 8,
+                is_ptr = false,
+            }
+        );
+    } else {
+        placeemit.emit_load_ptr(c, dst, pa.off, 0);
+    }
+    return TypedPlace {
+        place = dst,
+        ty = pa.ty,
+    };
+}
+
+// An index: an expression, or a local named where `fs[k](x)` parsed `k` as a
+// type argument.
+pub type IndexOperand enum {
+    Expr: usize;
+    Local: Span;
+}
+
+fun lower_index_operand[L: Lowering](c: &!Checker, index: IndexOperand) -> TypedPlace ! Fail {
+    usize_ty := mir.prim(TypeKind.Usize);
+    match index {
+        Expr(id) -> {
+            return Lowering.expression[L](c, id, usize_ty);
+        }
+        Local(name) -> {
+            idx := checklookup.find_local(c, name) or {
+                return diag.fail(c.pending, diag.named(DiagCode.UnknownName, name));
+            };
+            slot := c.locals[idx];
+            avail.check_whole_value(c, &slot, name)?;
+            if !mir.same_type(slot.ty, usize_ty) {
+                return diag.fail(c.pending, checkdiag.mismatch(c, name, usize_ty, slot.ty));
+            }
+            return TypedPlace {
+                place = slot.place,
+                ty = slot.ty,
+            };
+        }
+    }
+}
+
+// The element of `base` at `index`, addressed without moving it.
+pub fun index_place_at[L: Lowering](c: &!Checker, base: PlaceAddr, index: IndexOperand, span: Span) -> PlaceAddr ! Fail {
+    shared := base.via_shared;
+    c.cur_span = span;
+    slice_off: usize = 0;
+    elem := mir.prim(TypeKind.U8);
+    if base.ty.kind is SliceU8 | MutSlice {
+        if base.ty.kind == TypeKind.SliceU8 {
+            shared = true;
+        }
+        coerce.reject_text_index(c, base.ty, span)?;
+        elem = c.slices[base.ty.id];
+        if base.in_frame {
+            slice_off = base.off;
+            if index is IndexOperand.Expr(id) {
+                view := MirPlace {
+                    offset = base.off,
+                    width = mir.slice_width(),
+                    is_ptr = false,
+                };
+                slice_off = operand_order.keep_view(c, view, elem, !shared, id).offset;
+            }
+        } else {
+            desc := placeemit.alloc_provenance_slot(c, base.ty);
+            placeemit.emit_load_ptr(c, desc, base.off, 0);
+            slice_off = desc.offset;
+        }
+    } else {
+        bpa := base;
+        if typeintern.is_ref(base.ty) {
+            if base.ty.kind == TypeKind.Ref {
+                shared = true;
+            }
+            bpa = PlaceAddr {
+                in_frame = false,
+                off = place_load_ptr(c, base),
+                ty = typeintern.ref_inner(c, base.ty),
+                projection = none,
+                via_shared = shared,
+            };
+        }
+        if bpa.ty.kind == TypeKind.Array {
+            adef := c.array_defs[bpa.ty.id];
+            elem = adef.elem;
+            if bpa.in_frame {
+                slice_off = emit_array_slice(c, bpa.off, adef, !shared).offset;
+            } else {
+                slice_off = emit_array_ptr_slice(c, bpa.off, adef, !shared).offset;
+            }
+        } else {
+            if bpa.ty.kind != TypeKind.Buffer {
+                return diag.fail(c.pending, checkdiag.typed(c, DiagCode.IndexMutInvalid, span, base.ty));
+            }
+            elem = c.buffers[bpa.ty.id];
+            slice_off = place_buffer_slice(c, bpa, typeintern.intern_mut_slice(c, elem)).place.offset;
+        }
+    }
+    idx := lower_index_operand[L](c, index)?;
+    c.cur_span = span;
+    ptr := placeemit.emit_slice_elem_addr(c, slice_off, idx.place.offset, elem);
+    return PlaceAddr {
+        in_frame = false,
+        off = ptr.offset,
+        ty = elem,
+        projection = none,
+        via_shared = shared,
+    };
+}
+
+fun expects_slice(expected: ?TypeId) -> bool {
+    if exp := expected {
+        return exp.kind == TypeKind.SliceU8;
+    }
+    return false;
+}
+
+fun expects_shared_ref_of(c: &!Checker, expected: ?TypeId, inner: TypeId) -> bool {
+    if exp := coerce.value_expected(c, expected) {
+        return exp.kind == TypeKind.Ref && compatible.same_shape(c, c.refs[exp.id], inner);
+    }
+    return false;
+}
+
+// Shared borrow `&place` where `place` already holds a `&` or `&!` reference.
+fun finish_shared_ref_borrow(c: &!Checker, pa: PlaceAddr, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    inner := typeintern.ref_inner(c, pa.ty);
+    ptr_off := place_load_ptr(c, pa);
+    if inner.kind == TypeKind.Buffer {
+        want_ref := expects_shared_ref_of(c, expected, inner);
+        if pa.ty.kind == TypeKind.Ref && !expects_slice(expected) {
+            want_ref = true;
+        }
+        if !want_ref {
+            buf_pa := PlaceAddr {
+                in_frame = false,
+                off = ptr_off,
+                ty = inner,
+                projection = none,
+                via_shared = true,
+            };
+            slice_ty := typeintern.intern_slice(c, c.buffers[inner.id]);
+            return coerce.wrap_if_needed(c, place_buffer_slice(c, buf_pa, slice_ty), expected, span);
+        }
+    } else {
+        if expects_slice(expected) {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.BorrowInvalid, span, pa.ty));
+        }
+    }
+    ref_ty := typeintern.intern_ref(c, inner);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = MirPlace {
+                offset = ptr_off,
+                width = 8,
+                is_ptr = true,
+            },
+            ty = ref_ty,
+        },
+        expected,
+        span
+    );
+}
+
+// Shared borrow `&place` (docs/MEMORY.md §5).
+pub fun finish_shared_borrow(c: &!Checker, pa: PlaceAddr, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    c.cur_span = span;
+    if pa.ty.kind == TypeKind.Buffer {
+        if expects_shared_ref_of(c, expected, pa.ty) {
+            ref_ty := typeintern.intern_ref(c, pa.ty);
+            return coerce.wrap_if_needed(
+                c,
+                TypedPlace {
+                    place = MirPlace {
+                        offset = place_ptr(c, pa, false),
+                        width = 8,
+                        is_ptr = true,
+                    },
+                    ty = ref_ty,
+                },
+                expected,
+                span
+            );
+        }
+        slice_ty := typeintern.intern_slice(c, c.buffers[pa.ty.id]);
+        return coerce.wrap_if_needed(c, place_buffer_slice(c, pa, slice_ty), expected, span);
+    }
+    if typeintern.is_ref(pa.ty) {
+        return finish_shared_ref_borrow(c, pa, expected, span);
+    }
+    if expects_slice(expected) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.BorrowInvalid, span, pa.ty));
+    }
+    ref_ty := typeintern.intern_ref(c, pa.ty);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = MirPlace {
+                offset = place_ptr(c, pa, false),
+                width = 8,
+                is_ptr = true,
+            },
+            ty = ref_ty,
+        },
+        expected,
+        span
+    );
+}
+
+// Mutable borrow `&!place` (docs/MEMORY.md §5).
+pub fun finish_mut_borrow(c: &!Checker, pa: PlaceAddr, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    c.cur_span = span;
+    if pa.via_shared {
+        return diag.fail(c.pending, diag.named(DiagCode.MutBorrowThroughSharedRef, span));
+    }
+    if pa.ty.kind == TypeKind.Buffer {
+        if exp := expected {
+            if exp.kind == TypeKind.MutSlice && mir.same_type(c.buffers[pa.ty.id], c.slices[exp.id]) {
+                return place_buffer_slice(c, pa, exp);
+            }
+        }
+    }
+    ref_ty := typeintern.intern_mut_ref(c, pa.ty);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = MirPlace {
+                offset = place_ptr(c, pa, true),
+                width = 8,
+                is_ptr = true,
+            },
+            ty = ref_ty,
+        },
+        expected,
+        span
+    );
+}
+
+pub fun check_place_writable(c: &!Checker, expr_id: usize) -> void ! Fail {
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Var(name) -> {
+            if idx := checklookup.find_local(c, name) {
+                ty := c.locals[idx].ty;
+                if !(ty.kind is MutRef | MutSlice) {
+                    closures.check_writable(c, idx, name)?;
+                }
+            }
+        }
+        Field(f) -> {
+            check_place_writable(c, f.target)?;
+        }
+        Index(ix) -> {
+            check_place_writable(c, ix.target)?;
+        }
+        Call | QualCall | IndexCall | Must | Try -> {
+            return diag.fail(c.pending, diag.at(DiagCode.InvalidAssignTarget, coerce.expr_span(c, expr_id)));
+        }
+        Deref | Slice -> {}
+        _ -> {
+            return diag.fail(c.pending, diag.named(DiagCode.InvalidAssignTarget, coerce.expr_span(c, expr_id)));
+        }
+    }
+}

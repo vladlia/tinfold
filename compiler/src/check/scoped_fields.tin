@@ -1,0 +1,263 @@
+import backing "check/backing"
+import bytes "std/bytes"
+import typeargs "check/typeargs"
+import _lowering "check/lowering"
+import _callscope "check/callscope"
+import scopes "check/scopes"
+import unify "check/unify"
+import vec "std/vec"
+// Refine fields in a nominal struct without changing its layout or
+// declaration identity. A handwritten destructor owns its representation.
+import compatible "check/compatibility"
+import lookup "check/lookup"
+import slots "check/slots"
+import ctype "check/properties"
+import symbols "symbols"
+import typeintern "check/intern"
+import registration "check/registration"
+import mir "mir"
+
+pub fun record(c: &!Checker, ty: TypeId, types: &!VecBuffer[TypeId], name: Span, field: TypeId) {
+    def := c.struct_defs[ty.id];
+    if types.len == 0 {
+        for i in 0..def.fields_len {
+            slots.grow_push[TypeId](c, types, c.struct_fdefs[def.fields_start + i].ty);
+        }
+    }
+    if idx := lookup.find_field(c, ty.id, slots.span_text(c, name)) {
+        types[idx] = field;
+    }
+}
+
+fun matches(c: &!Checker, id: usize, fields: &Slice[TypeId]) -> bool {
+    def := c.struct_defs[id];
+    for i in 0..fields.len {
+        if !mir.same_type(c.struct_fdefs[def.fields_start + i].ty, fields[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fun intern(c: &!Checker, ty: TypeId, fields: &Slice[TypeId]) -> TypeId ! Fail {
+    base := compatible.base(c, ty);
+    if matches(c, base, fields) {
+        return TypeId {
+            kind = TypeKind.Struct,
+            id = base,
+        };
+    }
+    key := symbols.list_key(TypeTable.ScopedStruct, mir.prim(TypeKind.Void), base, fields);
+    if cached := typeintern.find_interned(c, key) {
+        if matches(c, cached, fields) {
+            return TypeId {
+                kind = TypeKind.Struct,
+                id = cached,
+            };
+        }
+        for i in base + 1..c.struct_defs.len {
+            if c.struct_defs[i].unscoped is Some(origin) && origin == base && matches(c, i, fields) {
+                return TypeId {
+                    kind = TypeKind.Struct,
+                    id = i,
+                };
+            }
+        }
+    }
+    def := c.struct_defs[base];
+    old := def.fields_start;
+    def.fields_start = c.struct_fdefs.len;
+    def.unscoped = base;
+    def.is_linear = false;
+    id := c.struct_defs.len;
+    for i in 0..fields.len {
+        field := c.struct_fdefs[old + i];
+        field.ty = fields[i];
+        def.is_linear = def.is_linear || ctype.is_linear(c, field.ty);
+        slots.grow_push[StructFieldDef](c, c.struct_fdefs, field);
+        lookup.add_sym(c, SymKind.Field, id, field.name, i)?;
+    }
+    index := registration.struct_state_index(id);
+    for c.layout_state.len <= index {
+        slots.grow_push[u8](c, c.layout_state, 0);
+    }
+    c.layout_state[index] = registration.layout_done();
+    slots.grow_push[StructDef](c, c.struct_defs, def);
+    typeintern.remember_interned(c, key, id);
+    return TypeId {
+        kind = TypeKind.Struct,
+        id,
+    };
+}
+
+// A constructor and an owning result instantiate fields by the same rule.
+pub fun refine[L: Lowering](c: &!Checker, ty: TypeId, actual: &Slice[TypeId]) -> TypeId ! Fail {
+    def := c.struct_defs[ty.id];
+    if def.args_len > 0 && !def.is_tuple {
+        args := vec.new[TypeId]();
+        unify.fields(c, def, actual, &!args);
+        ty = Lowering.structure[L](c, def.decl, def.name, &args)?;
+    }
+    if !matches(c, ty.id, actual) && !Lowering.manual_drop[L](c, ty) {
+        ty = intern(c, ty, actual)?;
+    }
+    return ty;
+}
+
+fun override_scope(c: &!Checker, args: StorageArgs, fname: Span, fallback: Backing) -> Backing {
+    if args.len == 0 {
+        return fallback;
+    }
+    ftext := slots.span_text(c, fname);
+    for i in 0..args.len {
+        target := backing.target_span(c, args.start + i);
+        if target.end != 0 && bytes.same[u8](slots.span_text(c, target), ftext) {
+            tag := c.decl_param_names[args.start + i];
+            if backing.is_heap_pin(c, tag) {
+                return Backing.Heap;
+            }
+            if backing.is_wildcard(c, tag) {
+                return Backing.Mixed;
+            }
+            return fallback;
+        }
+    }
+    if backing.target_span(c, args.start).end == 0 {
+        first := c.decl_param_names[args.start];
+        if backing.is_heap_pin(c, first) {
+            return Backing.Heap;
+        }
+        if backing.is_wildcard(c, first) {
+            return Backing.Mixed;
+        }
+    }
+    return fallback;
+}
+
+fun output_args[L: Lowering](c: &!Checker, ty: TypeId, scope: Backing, args: StorageArgs) -> TypeId ! Fail {
+    if ty.kind == TypeKind.Result {
+        r := c.result_defs[ty.id];
+        return typeintern.intern_result(c, output_args[L](c, r.ok, scope, args)?, r.err);
+    }
+    if ty.kind == TypeKind.Optional {
+        return typeintern.intern_optional(c, output_args[L](c, c.optionals[ty.id], scope, args)?);
+    }
+    if ty.kind != TypeKind.Struct {
+        return scopes.with_scope(c, ty, scope);
+    }
+    def := c.struct_defs[ty.id];
+    if !ctype.owns_buffer(c, ty) || def.is_tuple || Lowering.manual_drop[L](c, ty) {
+        return ty;
+    }
+    fields := vec.new[TypeId]();
+    sd := c.struct_decls[def.decl];
+    empty := StorageArgs { start = 0, len = 0 };
+    for i in 0..def.fields_len {
+        field := c.struct_fdefs[def.fields_start + i];
+        ft := c.struct_fields[sd.fields_start + i].ty;
+        if backing.field_pinned_heap(c, ft) {
+            slots.grow_push[TypeId](c, &!fields, field.ty);
+        } else {
+            fscope := override_scope(c, args, field.name, scope);
+            slots.grow_push[TypeId](c, &!fields, output_args[L](c, field.ty, fscope, empty)?);
+        }
+    }
+    return refine[L](c, ty, &fields);
+}
+
+fun return_backing_args(c: &!Checker, target: usize) -> StorageArgs {
+    if target < c.sig_to_fdecl.len && c.sig_to_fdecl[target] != 0 {
+        f := &c.funs[c.sig_to_fdecl[target] - 1];
+        base := f.ret_ty;
+        if base is TypeRef.Result(r) {
+            base = c.type_refs[r.ok];
+        }
+        return backing.arguments(c, base);
+    }
+    return StorageArgs { start = 0, len = 0 };
+}
+
+pub fun result[L: Lowering](c: &!Checker, target: usize, sig: FunSig, arena: ArenaDest) -> TypeId ! Fail {
+    args := return_backing_args(c, target);
+    if sig.storage == ReturnStorage.Out {
+        return output_args[L](c, sig.ret_ty, scopes.allocation(arena), args);
+    }
+    if args.len > 0 {
+        return output_args[L](c, sig.ret_ty, Backing.Parameter, args);
+    }
+    return sig.ret_ty;
+}
+
+// A refined instance can share the declaration's storage-polymorphic
+// cleanup when it is assigned values with different backing.
+pub fun abstract_instance(c: &!Checker, decl: usize, args: &Slice[TypeId]) -> ?usize {
+    erased := vec.new[TypeId]();
+    for i in 0..args.len {
+        arg := scopes.with_scope(c, args[i], Backing.Parameter);
+        if !mir.same_type(arg, args[i]) || erased.len > 0 {
+            for erased.len < i {
+                slots.grow_push[TypeId](c, &!erased, args[erased.len]);
+            }
+            slots.grow_push[TypeId](c, &!erased, arg);
+        }
+    }
+    if erased.len == 0 {
+        return none;
+    }
+    return typeargs.find_struct_instance(c, decl, &erased);
+}
+
+// A payload specialization has the same discriminants and offsets as
+// its declaration. The selected variant carries the typed operand.
+pub fun variant[L: Lowering](c: &!Checker, ty: TypeId, index: usize, payload: TypeId) -> TypeId ! Fail {
+    base := compatible.enum_base(c, ty);
+    def := c.enum_defs[base];
+    old := def.variants_start;
+    if mir.same_type(c.enum_vdefs[old + index].payload, payload) || Lowering.manual_drop[L](c, ty) {
+        return TypeId {
+            kind = TypeKind.PayloadEnum,
+            id = base,
+        };
+    }
+    key := symbols.type_key(
+        TypeTable.ScopedVariant,
+        TypeId {
+            kind = TypeKind.PayloadEnum,
+            id = base,
+        },
+        payload
+    );
+    key.decl = index;
+    if id := typeintern.find_interned(c, key) {
+        return TypeId {
+            kind = TypeKind.PayloadEnum,
+            id,
+        };
+    }
+    id := c.enum_defs.len;
+    def.unscoped = base;
+    def.variants_start = c.enum_vdefs.len;
+    def.is_linear = false;
+    for i in 0..def.variants_len {
+        v := c.enum_vdefs[old + i];
+        if i == index {
+            v.payload = payload;
+        }
+        if v.has_payload && ctype.is_linear(c, v.payload) {
+            def.is_linear = true;
+        }
+        slots.grow_push[EnumVariantDef](c, c.enum_vdefs, v);
+        lookup.add_sym(c, SymKind.EnumVariant, id, v.name, i)?;
+    }
+    layout := registration.payload_enum_state_index(id);
+    for c.layout_state.len <= layout {
+        slots.grow_push[u8](c, c.layout_state, 0);
+    }
+    c.layout_state[layout] = registration.layout_done();
+    slots.grow_push[EnumDef](c, c.enum_defs, def);
+    typeintern.remember_interned(c, key, id);
+    return TypeId {
+        kind = TypeKind.PayloadEnum,
+        id,
+    };
+}

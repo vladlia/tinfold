@@ -1,0 +1,155 @@
+// Finds the closure literals of a function, and how often each slot is set.
+import facts "borrow/facts"
+import bslots "borrow/slots"
+import loan_types "borrow/loan_types"
+import loans "borrow/loans"
+import mir "mir"
+import vec "std/vec"
+
+// Whether the value at `off` is or holds a `&!`.
+fun can_write(program: &!BorrowProgram, mf: &!MirFun, offsets: &Slice[u32], off: usize) -> bool {
+    at := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, off);
+    if at >= mf.slots_len {
+        return false;
+    }
+    cell := program.slots[mf.slots_start + at];
+    return bslots.is_writable(cell) || bslots.is_mut_borrow(cell);
+}
+
+// Whether each function that gets a `&!` from `inst` is self-contained too.
+fun calls_plain(program: &!BorrowProgram, mf: &!MirFun, found: &!LoanFacts, inst: MirInst) -> bool {
+    if loan_types.is_self_contained(found, inst.callee) {
+        return true;
+    }
+    offs := &found.slot_offsets;
+    for i in 0..inst.args_len {
+        arg := program.call_args[inst.args_start + i];
+        if arg.width != 0 && can_write(program, mf, offs[0..offs.len], arg.offset) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether no pointer leads to a local that holds a `&!`, here or in a callee.
+fun is_plain(program: &!BorrowProgram, mf: &!MirFun, found: &!LoanFacts) -> bool {
+    for i in mf.insts_start..mf.insts_start + mf.insts_len {
+        op := program.insts[i].op;
+        if !(op is AddrOf | Call) {
+            continue;
+        }
+        inst := mir.unpack(program.insts[i]);
+        if op == MirOp.AddrOf {
+            offs := &found.slot_offsets;
+            if can_write(program, mf, offs[0..offs.len], inst.lhs_off) {
+                return false;
+            }
+        }
+        if op == MirOp.Call && !calls_plain(program, mf, found, inst) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The parameters behind which no borrow can be stored, one bit each. Parameters
+// past the last bit count as open.
+fun closed_params(program: &!BorrowProgram, mf: &!MirFun, offsets: &Slice[u32]) -> usize {
+    closed: usize = 0;
+    for i in 0..mf.params_len {
+        param := program.params[mf.params_start + i];
+        if i >= 64 || param.width == 0 {
+            continue;
+        }
+        at := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, param.offset);
+        if at < mf.slots_len && !bslots.takes_borrow(program.slots[mf.slots_start + at]) {
+            closed = closed | (1 << i);
+        }
+    }
+    return closed;
+}
+
+// Finds the literals of the function that `propagate` visits next.
+pub fun find_literals(program: &!BorrowProgram, fi: usize, mf: &!MirFun, found: &!LoanFacts) {
+    offs := &found.slot_offsets;
+    found.closed_params = closed_params(program, mf, offs[0..offs.len]);
+    literals := &!found.literals;
+    vec.clear[u32](literals);
+    vec.clear[usize](&!found.covered);
+    for i in mf.insts_start..mf.insts_start + mf.insts_len {
+        if program.insts[i].op != MirOp.FunAddr {
+            continue;
+        }
+        inst := mir.unpack(program.insts[i]);
+        if !loans.makes_object(program, inst) {
+            continue;
+        }
+        for literals.len < mf.slots_len {
+            vec.push[u32](literals, 0) or {
+                found.failed = true;
+                return;
+            };
+        }
+        offs2 := &found.slot_offsets;
+        slot := bslots.at_fast(program.slots, offs2[0..offs2.len], mf.slots_start, mf.slots_len, inst.dst_off);
+        if slot < literals.len {
+            if i >= 0xffffffff {
+                found.failed = true;
+                return;
+            }
+            literals[slot] = @cast(u32, i + 1);
+        }
+    }
+    contained := &!found.self_contained;
+    contained[fi] = literals.len == 0 && is_plain(program, mf, found);
+    if literals.len != 0 {
+        count_writes(program, mf, found);
+    }
+}
+
+// `maker` is the writing instruction plus one, or zero for a parameter.
+fun note_write(program: &!BorrowProgram, mf: &!MirFun, found: &!LoanFacts, off: usize, times: u8, maker: usize) {
+    writes := &!found.writes;
+    makers := &!found.makers;
+    slot := facts.slot_of(program.slots, *mf, off);
+    if slot < writes.len && writes[slot] < 2 {
+        if maker > 0xffffffff {
+            found.failed = true;
+            return;
+        }
+        writes[slot] = writes[slot] + times;
+        makers[slot] = @cast(u32, maker);
+    }
+}
+
+// Fills `writes`. A `&!` to a slot counts as many writes.
+fun count_writes(program: &!BorrowProgram, mf: &!MirFun, found: &!LoanFacts) {
+    vec.clear[u8](&!found.writes);
+    vec.clear[u32](&!found.makers);
+    for _i in 0..mf.slots_len {
+        vec.push[usize](&!found.covered, 0) or {
+            found.failed = true;
+            return;
+        };
+        vec.push[u8](&!found.writes, 0) or {
+            found.failed = true;
+            return;
+        };
+        vec.push[u32](&!found.makers, 0) or {
+            found.failed = true;
+            return;
+        };
+    }
+    for i in 0..mf.params_len {
+        note_write(program, mf, found, program.params[mf.params_start + i].offset, 1, 0);
+    }
+    for i in mf.insts_start..mf.insts_start + mf.insts_len {
+        inst := mir.unpack(program.insts[i]);
+        if inst.op == MirOp.AddrOf && inst.imm != 0 {
+            note_write(program, mf, found, inst.lhs_off, 2, 0);
+        }
+        if inst.dst_width != 0 && !(inst.op is StorePtr | SliceStore | Jump | BranchFalse | Return) {
+            note_write(program, mf, found, inst.dst_off, 1, i + 1);
+        }
+    }
+}

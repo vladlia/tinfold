@@ -1,0 +1,207 @@
+// Calls that wait for something outside the program. While one thread waits,
+// the others go on, so the call itself is only made once it doesn't wait.
+import _mir "mir"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _thread "interp/thread"
+import _tables "tables"
+import capabilities "tables/capabilities"
+import host_io "interp/host_io"
+import mem "interp/memory"
+import runtime "std/interpreter"
+import files "interp/files"
+import machine "interp/machine"
+import operands "interp/operands"
+import process "std/process"
+import settings "interp/settings"
+import outside "interp/outside"
+import threads "interp/threads"
+import _problem "interp/problem"
+
+pub type Ready enum[u8] {
+    // The call can be made, or fails at once.
+    Now = 0;
+    // The thread has to wait.
+    Later = 1;
+    // The call ends with 0: its time is over, or there is no more to read.
+    Ends = 2;
+}
+
+fun set_until(x: &!Machine, until: usize) {
+    all := x.threads.all;
+    t := &!all[x.threads.current];
+    t.until = until;
+}
+
+// How long a poll waits at most, in milliseconds, as in a compiled program.
+fun longest() -> usize {
+    return 0x7fffffff;
+}
+
+// Whether a poll can end. The first time, it may wait `limit` milliseconds. A
+// negative number never ends.
+fun poll_ready(x: &!Machine, fd: usize, limit: usize) -> Ready {
+    until := x.threads.all[x.threads.current].until;
+    if until == 0 && may_block(x) {
+        return Ready.Now;
+    }
+    now := process.clock_us();
+    if until == 0 && (limit >> 63) == 0 {
+        if limit > longest() {
+            limit = longest();
+        }
+        until = now + limit * 1000;
+        set_until(x, until);
+    }
+    found := Ready.Later;
+    if files.is_ready(x.m.world, fd) {
+        found = Ready.Now;
+    } else if until != 0 && now >= until {
+        found = Ready.Ends;
+    }
+    if found != Ready.Later {
+        set_until(x, 0);
+    }
+    return found;
+}
+
+// Whether the call may stop the interpreter: no other thread can go on, and
+// nothing limits the program.
+fun may_block(x: &Machine) -> bool {
+    return x.threads.active == 1 && !x.m.world.sandbox;
+}
+
+// Whether Ctrl-C ends the call, as in a compiled program.
+fun is_interruptible(b: Builtin) -> bool {
+    return b is SysTcpAccept | SysTcpRead | SysReadSome;
+}
+
+fun read_ready(x: &Machine, fd: usize) -> Ready {
+    if may_block(x) || files.is_ready(x.m.world, fd) || outside.is_interrupted(x.m.world) {
+        return Ready.Now;
+    }
+    return Ready.Later;
+}
+
+// Whether the buffer at `b` can be filled. What was read so far stays in it.
+fun fill_ready(x: &!Machine, fd: usize, b: usize) -> Ready {
+    if may_block(x) {
+        return Ready.Now;
+    }
+    if !files.fill_now(x.m, fd, b) {
+        return Ready.Later;
+    }
+    if operands.room(x.m, b) == 0 {
+        return Ready.Now;
+    }
+    return Ready.Ends;
+}
+
+// A different guest thread may still need to feed or drain this child.
+// Check exit without consuming its status. The actual reap collects CPU time.
+fun reap_ready(x: &Machine, i: MirInst) -> Ready {
+    if x.m.world.sandbox || may_block(x) {
+        return Ready.Now;
+    }
+    pid := operands.argument(x.m, &x.p, machine.frame_address(x), i, 0);
+    watcher := process.open_watcher() or (_e) {
+        return Ready.Now;
+    };
+    defer process.close_watcher(watcher);
+    if !ProcessWatcher.watch_process(&!watcher, pid) {
+        return Ready.Now;
+    }
+    exited := process.wait_exit(&!watcher, 0) or (_e) {
+        return Ready.Now;
+    };
+    if exited is Some {
+        return Ready.Now;
+    }
+    return Ready.Later;
+}
+
+// Whether the running thread can make the call `i` now.
+pub fun ready(x: &!Machine, i: MirInst) -> Ready {
+    b := x.t.builtins[i.callee].op;
+    if b == Builtin.SysProcReap {
+        return reap_ready(x, i);
+    }
+    if !is_interruptible(b) && !(b is SysRead | SysPollRead) {
+        return Ready.Now;
+    }
+    w := x.m.world;
+    f := machine.frame_address(x);
+    fd := operands.argument(x.m, &x.p, f, i, 0);
+    if w.sandbox && (fd == 0 || !settings.is_granted(w.grants, capabilities.capability(b))) {
+        // It has all of its input, and a refused call doesn't wait.
+        return Ready.Now;
+    }
+    if b == Builtin.SysPollRead {
+        return poll_ready(x, fd, operands.argument(x.m, &x.p, f, i, 1));
+    }
+    if b == Builtin.SysRead {
+        return fill_ready(x, fd, operands.argument(x.m, &x.p, f, i, 1));
+    }
+    if b != Builtin.SysTcpAccept && operands.room(x.m, operands.argument(x.m, &x.p, f, i, 1)) == 0 {
+        // Nothing fits, so there is nothing to wait for.
+        return Ready.Now;
+    }
+    return read_ready(x, fd);
+}
+
+// Lets the running thread wait until the call `i` can be made.
+pub fun wait(x: &!Machine, i: MirInst) -> Problem {
+    fd := operands.argument(x.m, &x.p, machine.frame_address(x), i, 0);
+    if x.t.builtins[i.callee].op == Builtin.SysProcReap {
+        return threads.wait_for(x, ThreadStatus.Events(process.clock_us() + 1000));
+    }
+    if is_interruptible(x.t.builtins[i.callee].op) {
+        return threads.wait_for(x, ThreadStatus.Interruptible(fd));
+    }
+    return threads.wait_for(x, ThreadStatus.Outside(fd));
+}
+
+// Poll the actual event queue. Readiness on its descriptor alone can be
+// spurious, and a blocking wait would stop all the other guest threads.
+pub fun events(x: &!Machine, i: MirInst, op: Builtin) -> ?Problem {
+    f := machine.frame_address(x);
+    fd := operands.argument(x.m, &x.p, f, i, 0);
+    limit := operands.argument(x.m, &x.p, f, i, 1);
+    slot := operands.address(&x.p, f, i, 2);
+    len := mem.load(x.m, slot + 8, 8);
+    until := x.threads.all[x.threads.current].until;
+    wait := host_io.timeout(limit);
+    if !may_block(x) || until != 0 {
+        wait = 0;
+    }
+    // The runtime delivers at most 128 pairs of words per call.
+    out := [u8; _] { 0; 2048 };
+    if len > out.len {
+        len = out.len;
+    }
+    n: i64 = 0;
+    if op == Builtin.SysLoopWait {
+        n = runtime.loop_wait(fd, wait, &!out[0..len]);
+    } else {
+        n = runtime.proc_watch_wait(fd, wait, &!out[0..len]);
+    }
+    if n == 0 && wait == 0 && limit != 0 {
+        now := process.clock_us();
+        if until == 0 && limit >> 63 == 0 {
+            if limit > longest() {
+                limit = longest();
+            }
+            until = now + limit * 1000;
+            set_until(x, until);
+        }
+        if until == 0 || now < until {
+            return threads.wait_for(x, ThreadStatus.Events(now + 1000));
+        }
+    }
+    set_until(x, 0);
+    if n > 0 {
+        mem.put_bytes(x.m, mem.load(x.m, slot, 8), out[0..@cast(usize, n) * 16]);
+    }
+    operands.give(x.m, f, i, host_io.bits(n));
+    return none;
+}

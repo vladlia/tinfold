@@ -1,0 +1,161 @@
+// Literal operands run in a comptime thunk. Only its published shared
+// reference is materialized by the caller.
+import addresses "check/addresses"
+import ast_handles "check/ast_handles"
+import calls "check/callvalues"
+import coerce "check/coerce"
+import query "check/comptime_query"
+import checkdiag "check/diagnostics"
+import emit "check/emit"
+import intern "check/intern"
+import lookup "check/lookup"
+import _lowering "check/lowering"
+import literals "check/map_literals"
+import place "check/place_emit"
+import publication "check/publication"
+import slots "check/slots"
+import array_types "check/array_types"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import bytes "std/bytes"
+import chunked "std/chunked"
+
+fun check_types(c: &!Checker, key: TypeId, value: TypeId, at: Span) -> void ! Fail {
+    if !(key.kind is Usize | U8 | U16 | U32 | U64 | Bool | Char) {
+        if key.kind != TypeKind.SliceU8 || !(c.slices[key.id].kind is U8 | Str) {
+            return diag.fail(c.pending, diag.at(DiagCode.StaticMapKey, at));
+        }
+    }
+    query.check_publishable_type(c, value, at)?;
+}
+
+pub fun resolve[L: Lowering](c: &!Checker, al: ArrayLitExpr, expected: ?TypeId) -> MapLiteral ! Fail {
+    if dest := al.scope {
+        return diag.fail(c.pending, diag.at(DiagCode.StaticMapScope, dest));
+    }
+    hint: ?TypeId = none;
+    if expected is Some(ty) && ty.kind == TypeKind.Ref {
+        hint = c.refs[ty.id];
+    }
+    spec := literals.resolve[L](c, al, hint)?;
+    Lowering.layout[L](c, spec.value)?;
+    check_types(c, spec.key, spec.value, al.span)?;
+    literals.unique_keys[L](c, al, spec.key)?;
+    return spec;
+}
+
+pub fun probe[L: Lowering](c: &!Checker, id: usize) -> ?TypeId {
+    if chunked.at[Expr](c.exprs, id) is Expr.ArrayLit(al) && al.is_map {
+        ty := literals.probe[L](c, al)?;
+        if ty.kind == TypeKind.Result {
+            ty = c.result_defs[ty.id].ok;
+        }
+        return intern.intern_ref(c, ty);
+    }
+    return Lowering.probe[L](c, id);
+}
+
+pub fun build[L: Lowering](c: &!Checker, al: ArrayLitExpr, f: usize, expected: ?TypeId) -> TypedPlace ! Fail {
+    sig := c.sigs[f];
+    elem := c.slices[c.sig_params[sig.params_start].id];
+    Lowering.layout[L](c, elem)?;
+    arr := array_types.intern_array_checked(c, elem, al.elems_len / 2, al.span)?;
+    def := c.array_defs[arr.id];
+    data := slots.alloc_slot(c, arr);
+    fields := c.struct_defs[elem.id].fields_start;
+    for i in 0..al.elems_len {
+        field := c.struct_fdefs[fields + i % 2];
+        item := Lowering.expression[L](c, c.arg_ids[al.elems_start + i], field.ty)?;
+        place.emit_copy(c, data.offset + (i / 2) * def.elem_stride + field.offset, item.place);
+    }
+    args := calls.reserve_call_args(c, 2)?;
+    arena := calls.current_arena(c, true, al.span)?;
+    c.out_call_args[args] = addresses.emit_array_slice(c, data.offset, def, false);
+    c.out_call_args[args + 1] = calls.arena_argument(c, arena);
+    value := calls.emit_resolved[L](c, f, sig, args, 1, arena, al.span)?;
+    return coerce.wrap_if_needed(c, value, expected, al.span);
+}
+
+fun emit_publish(c: &!Checker, plan: usize, src: MirPlace, ty: TypeId) -> TypedPlace {
+    dst := slots.alloc_slot(c, ty);
+    inst := slots.dst_inst(MirOp.MetaPublish, dst.offset, dst.width, src.offset);
+    inst.imm = plan;
+    if ty.kind == TypeKind.Ref {
+        inst.callee = 1;
+    }
+    _i := slots.emit_inst(c, inst);
+    return TypedPlace {
+        place = dst,
+        ty,
+    };
+}
+
+// Keep the null address of an empty buffer. Only populated buffers need blobs.
+fun publish_buffer(c: &!Checker, off: usize, elem: TypeId) {
+    view := place.emit_buffer_slice(c, off, elem);
+    len := place.emit_slice_len(c, view.offset);
+    zero := place.emit_const(c, mir.prim(TypeKind.Usize), 0);
+    populated := place.emit_cmp(c, BinOp.Ne, len.width, len.offset, zero.offset);
+    branch := slots.dst_inst(MirOp.BranchFalse, 0, 0, populated.offset);
+    skip := slots.emit_inst(c, branch);
+    plan := publication.register_publish_plan(c, elem, false);
+    published := emit_publish(c, plan, view, intern.intern_slice(c, elem));
+    place.emit_copy(c, off, published.place);
+    emit.patch_target(c, skip, branch);
+}
+
+// Publish both backing slices first. In the temporary header replace the
+// scratch addresses with relocatable pointers. The header plan omits arenas.
+fun publish_map[L: Lowering](c: &!Checker, call: CallExpr, ty: TypeId) -> TypedPlace ! Fail {
+    if ty.kind != TypeKind.Struct || !lookup.module_has_path(c, c.current_mod, c.t.names.map_module) {
+        return diag.fail(c.pending, diag.at(DiagCode.MapTypes, call.span));
+    }
+    def := c.struct_defs[ty.id];
+    owner := c.struct_decls[def.decl].module_id;
+    if owner != c.current_mod || !bytes.same[u8](slots.span_text(c, def.name), c.t.names.map_type) {
+        return diag.fail(c.pending, diag.at(DiagCode.MapTypes, call.span));
+    }
+    if def.args_len != 2 || !publication.valid_map_layout(c, def) {
+        return diag.fail(c.pending, diag.at(DiagCode.MapTypes, call.span));
+    }
+    check_types(c, c.inst_args[def.args_start], c.inst_args[def.args_start + 1], call.span)?;
+    ref := intern.intern_ref(c, ty);
+    src := Lowering.expression[L](c, c.arg_ids[call.args_start], ref)?;
+    image := slots.alloc_slot(c, ty);
+    place.emit_load_ptr(c, image, src.place.offset, 0);
+    for i in 0..def.fields_len {
+        field := c.struct_fdefs[def.fields_start + i];
+        if field.ty.kind == TypeKind.Buffer {
+            elem := c.buffers[field.ty.id];
+            query.check_publishable_type(c, elem, call.span)?;
+            publish_buffer(c, image.offset + field.offset, elem);
+        }
+    }
+    ptr := place.alloc_ptr_slot(c);
+    place.emit_addr_of(c, ptr.offset, image.offset, false);
+    return emit_publish(c, publication.register_map_plan(c, ty), ptr, ref);
+}
+
+pub fun publish[L: Lowering](c: &!Checker, call: CallExpr, op: Builtin, expected: ?TypeId) -> TypedPlace ! Fail {
+    if call.targs_len != 1 {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityTypeArgs, call.span, call.callee, 1, call.targs_len)
+        );
+    }
+    ty := Lowering.value_type[L](c, c.type_refs[call.targs_start])?;
+    Lowering.layout[L](c, ty)?;
+    ast_handles.reject(c, ty, call.span)?;
+    if op == Builtin.MetaPublishMap {
+        return coerce.wrap_if_needed(c, publish_map[L](c, call, ty)?, expected, call.span);
+    }
+    query.check_publishable_type(c, ty, call.span)?;
+    is_value := op == Builtin.MetaPublishValue;
+    arg_ty := intern.intern_slice(c, ty);
+    if is_value {
+        arg_ty = intern.intern_ref(c, ty);
+    }
+    src := Lowering.expression[L](c, c.arg_ids[call.args_start], arg_ty)?;
+    plan := publication.register_publish_plan(c, ty, is_value);
+    return coerce.wrap_if_needed(c, emit_publish(c, plan, src.place, arg_ty), expected, call.span);
+}

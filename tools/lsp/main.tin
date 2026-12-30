@@ -1,0 +1,1390 @@
+// Native Tinfold Language Server (`tinfold-lsp`).
+// Speaks JSON-RPC 2.0 over stdio and reuses `compiler/src/` directly.
+// The compiler's spans and tables load before `std/json`, which also has a `Limits`: the
+// compiler's sources use the names of types without their module.
+import _rows "tables/rows"
+import _span "span"
+import _drop "std/drop"
+import bytes "std/bytes"
+import env "std/env"
+import json "std/json"
+import mem "std/mem"
+import time "std/time"
+import vec "std/vec"
+import project "ide/project"
+import ide "ide/index"
+import tables "tables"
+import static_tables "tables/static_data"
+import actions "actions"
+import caps "caps"
+import tests "test_scope"
+import completion "completion"
+import scan "context_scan"
+import diagnostics "diagnostics"
+import exprfuns "expression_functions"
+import typefuns "type_functions"
+import fmt_handler "format"
+import imports "imports"
+import nav "navigation"
+import disk_changes "disk_changes"
+import pending_files "pending_files"
+import pos "pos"
+import renames "rename"
+import rootindex "root_index"
+import rpc "rpc"
+import search "search"
+import searches "search_state"
+import sighelp "signature"
+import source "source"
+import tokens "tokens"
+import watch "watch"
+import vfs "vfs"
+import importrules "driver/import_rules"
+
+const DEBOUNCE_MS: usize = 100;
+
+// How long work in the background can keep a message waiting, except for the check of one file.
+const SLICE_MS: usize = 4;
+
+// How long the editor must be quiet before the server reads the root ahead of any question.
+const QUIET_MS: i64 = 20;
+
+type ServerState struct {
+    store: vfs.Vfs;
+    indices: VecBuffer[IdeIndex];
+    test_views: VecBuffer[tests.TestView];
+    has_index: VecBuffer[bool];
+    fallback_indices: VecBuffer[IdeIndex];
+    has_fallback: VecBuffer[bool];
+    import_cache: imports.ImportCache;
+    root: rootindex.RootIndex;
+    candidates: exprfuns.Candidates;
+    initial_scan: bool;
+    changes: pending_files.Changes;
+    functions_pending: bool;
+    verification: disk_changes.Cursor;
+    buffered: bool;
+    // Questions about the whole root that wait for their answer. The newest is answered first.
+    searches: VecBuffer[searches.Search];
+    can_watch: bool;
+    run_lint: bool;
+    shutdown_requested: bool;
+    should_exit: bool;
+}
+
+impl Drop for ServerState {
+    fun drop(self: Self) {
+        let ServerState{
+            store,
+            indices,
+            test_views,
+            has_index,
+            fallback_indices,
+            has_fallback,
+            import_cache,
+            root,
+            candidates,
+            initial_scan: _,
+            changes,
+            functions_pending: _,
+            verification: _,
+            buffered: _,
+            searches,
+            can_watch: _,
+            run_lint: _,
+            shutdown_requested: _,
+            should_exit: _,
+        } = self;
+        Drop.drop(searches);
+        Drop.drop(changes);
+        Drop.drop(candidates);
+        Drop.drop(root);
+        Drop.drop(import_cache);
+        Drop.drop(has_fallback);
+        Drop.drop(fallback_indices);
+        Drop.drop(has_index);
+        Drop.drop(test_views);
+        Drop.drop(indices);
+        Drop.drop(store);
+    }
+}
+
+fun index_ref(state: &ServerState, idx: usize) -> &IdeIndex {
+    idxs: &Slice[IdeIndex] = &state.indices;
+    return &idxs[idx];
+}
+
+fun index_mut(state: &!ServerState, idx: usize) -> &!IdeIndex {
+    idxs: &!Slice[IdeIndex] = &!state.indices;
+    return &!idxs[idx];
+}
+
+fun fallback_ref(state: &ServerState, idx: usize) -> &IdeIndex {
+    idxs: &Slice[IdeIndex] = &state.fallback_indices;
+    return &idxs[idx];
+}
+
+fun fallback_mut(state: &!ServerState, idx: usize) -> &!IdeIndex {
+    idxs: &!Slice[IdeIndex] = &!state.fallback_indices;
+    return &!idxs[idx];
+}
+
+fun ensure_index_slot(state: &!ServerState, idx: usize) {
+    for vec.len[IdeIndex](&state.indices) <= idx {
+        vec.push[IdeIndex](&!state.indices, ide.new()<heap>) or (_err) {
+            return;
+        };
+        vec.push[tests.TestView](&!state.test_views, tests.empty()) or (_err) {
+            return;
+        };
+        vec.push[bool](&!state.has_index, false) or (_err) {
+            return;
+        };
+        vec.push[IdeIndex](&!state.fallback_indices, ide.new()<heap>) or (_err) {
+            return;
+        };
+        vec.push[bool](&!state.has_fallback, false) or (_err) {
+            return;
+        };
+    }
+}
+
+fun test_view(state: &ServerState, idx: usize) -> &tests.TestView {
+    views: &Slice[tests.TestView] = &state.test_views;
+    return &views[idx];
+}
+
+// Outline and semantic highlighting cover the whole document, including tests.
+fun document_index(state: &ServerState, idx: usize) -> &IdeIndex {
+    view := test_view(state, idx);
+    if view.index.defs.len > 0 {
+        return &view.index;
+    }
+    return index_ref(state, idx);
+}
+
+fun view_at(state: &ServerState, idx: usize, offset: usize) -> &IdeIndex {
+    view := test_view(state, idx);
+    if tests.at(view, offset) is Some {
+        return document_index(state, idx);
+    }
+    return index_ref(state, idx);
+}
+
+fun run_and_cache_tier2(state: &!ServerState, idx: usize, t: Tables) {
+    ensure_index_slot(state, idx);
+    state.candidates.valid = false;
+    // An edited import can move the source root.
+    vfs.refresh_source_root(&!state.store, idx, t.names.source_ext);
+    view := tests.empty();
+    fresh := diagnostics.run_tier2(vfs.doc_ref(&state.store, idx), &state.store, state.run_lint, t, &!view);
+    views: &!Slice[tests.TestView] = &!state.test_views;
+    old_view := mem.replace[tests.TestView](&!views[idx], view);
+    Drop.drop(old_view);
+    fresh_empty := vec.len[DefInfo](&fresh.defs) == 0;
+    old := mem.replace[IdeIndex](index_mut(state, idx), fresh);
+    flags: &!Slice[bool] = &!state.has_index;
+    fb_flags: &!Slice[bool] = &!state.has_fallback;
+    if flags[idx] && fresh_empty && vec.len[DefInfo](&old.defs) > 0 {
+        prev_fb := mem.replace[IdeIndex](fallback_mut(state, idx), old);
+        Drop.drop(prev_fb);
+        fb_flags[idx] = true;
+    } else {
+        Drop.drop(old);
+        if !fresh_empty {
+            fb_flags[idx] = false;
+        }
+    }
+    flags[idx] = true;
+    d := vfs.doc_mut(&!state.store, idx);
+    d.dirty_tier2 = false;
+}
+
+fun ensure_fresh_index(state: &!ServerState, idx: usize, t: Tables) {
+    ensure_index_slot(state, idx);
+    flags: &Slice[bool] = &state.has_index;
+    if !flags[idx] || vfs.doc_ref(&state.store, idx).dirty_tier2 {
+        run_and_cache_tier2(state, idx, t);
+    }
+}
+
+// --- Lifecycle handlers ---
+// Records what `module` can import. A name that isn't a string can't match an
+// import, so it leaves the list stricter, never wider.
+fun add_import_list(state: &!ServerState, doc: &JsonDoc, module: &Slice[u8], names: JsonVal) {
+    with arena scratch(512) {
+        given := vec.new[u8]()<scratch>;
+        vec.extend[u8](&!given, module) or (_err) {
+            return;
+        };
+        for i in 0..json.array_len(doc, names) {
+            sep := b',';
+            if i == 0 {
+                sep = b'=';
+            }
+            vec.push[u8](&!given, sep) or (_err) {
+                return;
+            };
+            item := json.array_get(doc, names, i) or {
+                continue;
+            };
+            vec.extend[u8](&!given, json.as_str(doc, item) or b"") or (_err) {
+                return;
+            };
+        }
+        if json.array_len(doc, names) == 0 {
+            vec.push[u8](&!given, b'=') or (_err) {
+                return;
+            };
+        }
+        importrules.add(&given, &!state.store.rules, &!state.store.rule_text) or (_err) {
+            return;
+        };
+    }
+}
+
+fun add_import_lists(state: &!ServerState, doc: &JsonDoc, opts: JsonVal) {
+    lists := json.object_get(doc, opts, b"imports") or {
+        return;
+    };
+    for i in 0..json.object_len(doc, lists) {
+        module := json.object_key(doc, lists, i) or {
+            continue;
+        };
+        names := json.object_val(doc, lists, i) or {
+            continue;
+        };
+        add_import_list(state, doc, module, names);
+    }
+}
+
+fun parse_init_options(state: &!ServerState, doc: &JsonDoc, params: JsonVal, t: Tables) {
+    if rv := json.object_get(doc, params, b"rootUri") {
+        if rs := json.as_str(doc, rv) {
+            pos.uri_to_path(rs, &!state.store.workspace_root);
+        }
+    } else if rp := json.object_get(doc, params, b"rootPath") {
+        if rs := json.as_str(doc, rp) {
+            vfs.set_bytes(&!state.store.workspace_root, rs);
+        }
+    }
+    if opts := json.object_get(doc, params, b"initializationOptions") {
+        add_import_lists(state, doc, opts);
+        if sr := json.object_get(doc, opts, b"sourceRoot") {
+            if srs := json.as_str(doc, sr) {
+                vfs.set_bytes(&!state.store.configured_source_root, srs);
+            }
+        }
+        if home := json.object_get(doc, opts, b"home") {
+            vfs.set_home(&!state.store, json.as_str(doc, home) or b"", t);
+            imports.invalidate_std(&!state.import_cache);
+        }
+        if lr := json.object_get(doc, opts, b"libraryRoot") {
+            if lrs := json.as_str(doc, lr) {
+                if vfs.set_explicit_lib_root(&!state.store, lrs) {
+                    imports.invalidate_std(&!state.import_cache);
+                }
+            }
+        }
+        if lv := json.object_get(doc, opts, b"lint") {
+            if lb := json.as_bool(doc, lv) {
+                state.run_lint = lb;
+            }
+        }
+    }
+    if vfs.probe_workspace_lib(&!state.store, t.names.lib_suffix, t.names.runtime) {
+        imports.invalidate_std(&!state.import_cache);
+    }
+}
+
+fun handle_initialize(state: &!ServerState, doc: &JsonDoc, id_val: JsonVal, params: JsonVal, t: Tables) {
+    state.store.encoding = caps.negotiate_encoding(doc, params);
+    state.store.snippets = caps.snippets(doc, params);
+    state.can_watch = watch.can_watch(doc, params);
+    parse_init_options(state, doc, params, t);
+    rootindex.read_root(&!state.root, &state.store.workspace_root) or (_err) {
+        return;
+    };
+    rootindex.read_std(&!state.root, &state.store.toolchain_lib) or (_err) {
+        return;
+    };
+    with arena scratch(2048) {
+        res := vec.new[u8]()<scratch>;
+        caps.write_initialize_result(state.store.encoding, &!res) or (_err) {
+            return;
+        };
+        _ok := rpc.send_result_raw(doc, id_val, &res);
+    }
+    if vec.len[u8](&state.store.toolchain_lib) == 0 {
+        _logged := rpc.send_log_message(
+            2,
+            b"tinfold-lsp: standard library root not found; set TINFOLD_HOME, initializationOptions.home or --home=<path>",
+        );
+    }
+}
+
+// --- Document sync handlers ---
+fun depends_on(state: &ServerState, idx: usize, path: &Slice[u8]) -> bool {
+    return ide.find_file_by_path(index_ref(state, idx), path) is Some ||
+        ide.find_file_by_path(&test_view(state, idx).index, path) is Some;
+}
+
+fun invalidate_other_docs(state: &!ServerState, except_idx: usize, now_ms: usize, t: Tables, only_path: ?&Slice[u8]) {
+    n := vec.len[vfs.OpenDoc](&state.store.docs);
+    flags: &Slice[bool] = &state.has_index;
+    for i in 0..n {
+        if i == except_idx || !vfs.doc_ref(&state.store, i).open {
+            continue;
+        }
+        if dep := only_path {
+            if i < flags.len && flags[i] {
+                if !depends_on(state, i, dep) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        refresh_doc(state, i, now_ms, t);
+    }
+}
+
+fun refresh_doc(state: &!ServerState, idx: usize, now_ms: usize, t: Tables) {
+    vfs.refresh_source_root(&!state.store, idx, t.names.source_ext);
+    d := vfs.doc_mut(&!state.store, idx);
+    d.dirty_tier2 = true;
+    d.last_change_ms = now_ms;
+}
+
+// Notes that the text of an open document is not what the root index and the searches read.
+fun text_changed(state: &!ServerState, idx: usize) {
+    if vec.is_empty[u8](&state.root.root) {
+        // Without a workspace, the root is that of the first document.
+        state.initial_scan = true;
+        rootindex.read_root(&!state.root, &vfs.doc_ref(&state.store, idx).source_root) or (_err) {
+            return;
+        };
+    }
+    d := vfs.doc_mut(&!state.store, idx);
+    d.dirty_root = true;
+}
+
+fun handle_did_open(state: &!ServerState, doc: &JsonDoc, params: JsonVal, t: Tables) {
+    td := json.object_get(doc, params, b"textDocument") or {
+        return;
+    };
+    uri := json.as_str(
+        doc,
+        json.object_get(doc, td, b"uri") or {
+            return;
+        }
+    ) or {
+        return;
+    };
+    text := json.as_str(
+        doc,
+        json.object_get(doc, td, b"text") or {
+            return;
+        }
+    ) or {
+        return;
+    };
+    version: i64 = 0;
+    if vv := json.object_get(doc, td, b"version") {
+        if v := json.as_i64(doc, vv) {
+            version = v;
+        }
+    }
+    now := time.now().ms;
+    idx := vfs.open_doc(&!state.store, uri, text, version, now, t.names.source_ext);
+    ensure_index_slot(state, idx);
+    opened := vfs.doc_ref(&state.store, idx);
+    if vfs.matches_disk(&opened.canonical_path, text) {
+        with arena pbuf(256) {
+            p := vec.new[u8]()<pbuf>;
+            vec.extend[u8](&!p, &opened.canonical_path) or (_err) {
+                return;
+            };
+            invalidate_other_docs(state, idx, now, t, &p);
+        }
+    } else {
+        invalidate_other_docs(state, idx, now, t, none);
+        restart_searches(state);
+    }
+    text_changed(state, idx);
+    diagnostics.run_tier1(vfs.doc_ref(&state.store, idx), &state.store, t);
+}
+
+fun apply_single_change(state: &!ServerState, doc_idx: usize, doc: &JsonDoc, ch: JsonVal, t: Tables) {
+    tv := json.object_get(doc, ch, b"text") or {
+        return;
+    };
+    text := json.as_str(doc, tv) or {
+        return;
+    };
+    if rv := json.object_get(doc, ch, b"range") {
+        sv := json.object_get(doc, rv, b"start") or {
+            return;
+        };
+        ev := json.object_get(doc, rv, b"end") or {
+            return;
+        };
+        sl := json.as_i64(
+            doc,
+            json.object_get(doc, sv, b"line") or {
+                return;
+            }
+        ) or {
+            return;
+        };
+        sc := json.as_i64(
+            doc,
+            json.object_get(doc, sv, b"character") or {
+                return;
+            }
+        ) or {
+            return;
+        };
+        el := json.as_i64(
+            doc,
+            json.object_get(doc, ev, b"line") or {
+                return;
+            }
+        ) or {
+            return;
+        };
+        ec := json.as_i64(
+            doc,
+            json.object_get(doc, ev, b"character") or {
+                return;
+            }
+        ) or {
+            return;
+        };
+        if sl >= 0 && sc >= 0 && el >= 0 && ec >= 0 {
+            old := vfs.doc_ref(&state.store, doc_idx);
+            enc := state.store.encoding;
+            from := pos.pos_to_offset(&old.text, &old.line_starts, @cast(usize, sl), @cast(usize, sc), enc);
+            to := pos.pos_to_offset(&old.text, &old.line_starts, @cast(usize, el), @cast(usize, ec), enc);
+            follow_edit(state, doc_idx, from, to, text.len);
+            vfs.apply_range_edit(
+                vfs.doc_mut(&!state.store, doc_idx),
+                @cast(usize, sl),
+                @cast(usize, sc),
+                @cast(usize, el),
+                @cast(usize, ec),
+                text,
+                state.store.encoding,
+            );
+            return;
+        }
+    }
+    follow_edit(state, doc_idx, 0, vec.len[u8](&vfs.doc_ref(&state.store, doc_idx).text), text.len);
+    ver := vfs.doc_ref(&state.store, doc_idx).version;
+    vfs.update_doc_full(&!state.store, doc_idx, text, ver, time.now().ms, t.names.source_ext);
+}
+
+fun handle_did_change(state: &!ServerState, doc: &JsonDoc, params: JsonVal, t: Tables) {
+    td := json.object_get(doc, params, b"textDocument") or {
+        return;
+    };
+    uv := json.object_get(doc, td, b"uri") or {
+        return;
+    };
+    uri := json.as_str(doc, uv) or {
+        return;
+    };
+    doc_idx := vfs.find_by_uri(&state.store, uri) or {
+        return;
+    };
+    if vv := json.object_get(doc, td, b"version") {
+        if v := json.as_i64(doc, vv) {
+            dm := vfs.doc_mut(&!state.store, doc_idx);
+            dm.version = v;
+        }
+    }
+    changes := json.object_get(doc, params, b"contentChanges") or {
+        return;
+    };
+    for i in 0..json.array_len(doc, changes) {
+        if ch := json.array_get(doc, changes, i) {
+            apply_single_change(state, doc_idx, doc, ch, t);
+        }
+    }
+    diagnostics.run_tier1(vfs.doc_ref(&state.store, doc_idx), &state.store, t);
+    now := time.now().ms;
+    d := vfs.doc_mut(&!state.store, doc_idx);
+    d.dirty_tier2 = true;
+    d.last_change_ms = now;
+    invalidate_other_docs(state, doc_idx, now, t, none);
+    text_changed(state, doc_idx);
+}
+
+fun handle_did_save(state: &!ServerState, doc: &JsonDoc, params: JsonVal, t: Tables) {
+    uri := caps.get_text_doc_uri(doc, params) or {
+        return;
+    };
+    doc_idx := vfs.find_by_uri(&state.store, uri) or {
+        return;
+    };
+    now := time.now().ms;
+    if tv := json.object_get(doc, params, b"text") {
+        if text := json.as_str(doc, tv) {
+            ver := vfs.doc_ref(&state.store, doc_idx).version;
+            vfs.update_doc_full(&!state.store, doc_idx, text, ver, now, t.names.source_ext);
+        }
+    }
+    imports.invalidate_local(&!state.import_cache);
+    invalidate_other_docs(state, doc_idx, now, t, none);
+    text_changed(state, doc_idx);
+    restart_searches(state);
+    run_and_cache_tier2(state, doc_idx, t);
+}
+
+fun handle_did_close(state: &!ServerState, doc: &JsonDoc, params: JsonVal, t: Tables) {
+    uri := caps.get_text_doc_uri(doc, params) or {
+        return;
+    };
+    with arena scratch(1024) {
+        closed_path := vec.new[u8]()<scratch>;
+        if doc_idx := vfs.find_by_uri(&state.store, uri) {
+            if doc_idx < vec.len[bool](&state.has_index) {
+                flags: &!Slice[bool] = &!state.has_index;
+                flags[doc_idx] = false;
+                views: &!Slice[tests.TestView] = &!state.test_views;
+                old_view := mem.replace[tests.TestView](&!views[doc_idx], tests.empty());
+                Drop.drop(old_view);
+                fallback: &!Slice[bool] = &!state.has_fallback;
+                fallback[doc_idx] = false;
+            }
+            vec.extend[u8](&!closed_path, &vfs.doc_ref(&state.store, doc_idx).canonical_path) or (_err) {
+                return;
+            };
+            // The place that a search is about is gone with the document.
+            follow_edit(state, doc_idx, 0, vec.len[u8](&vfs.doc_ref(&state.store, doc_idx).text), 0);
+        }
+        _closed := vfs.close_doc(&!state.store, uri);
+        if closed_path.len > 0 {
+            pending_files.remember(&!state.changes, &closed_path);
+        }
+    }
+    invalidate_other_docs(state, vec.len[vfs.OpenDoc](&state.store.docs), time.now().ms, t, none);
+    diagnostics.clear_for_uri(uri);
+}
+
+// --- Request dispatch ---
+fun handle_formatting_request(state: &ServerState, doc_idx: usize, doc: &JsonDoc, id_val: JsonVal, t: Tables,) {
+    fdoc := vfs.doc_ref(&state.store, doc_idx);
+    dlen := vec.len[u8](&fdoc.text);
+    with arena fmt_arena(dlen + 4096) {
+        out := vec.with_cap[u8](dlen + 256)<fmt_arena> or (_err) {
+            return;
+        };
+        fmt_handler.format_document(fdoc, state.store.encoding, t, &!out);
+        _ok := rpc.send_result_raw(doc, id_val, &out);
+    }
+}
+
+// Completion and signature triggers may arrive before a token is complete.
+fun index_for_typing(state: &ServerState, idx: usize) -> &IdeIndex {
+    current := index_ref(state, idx);
+    fallback: &Slice[bool] = &state.has_fallback;
+    if vec.len[DefInfo](&current.defs) == 0 && fallback[idx] {
+        return fallback_ref(state, idx);
+    }
+    return current;
+}
+
+fun signature_index(state: &ServerState, idx: usize, offset: usize) -> &IdeIndex {
+    doc := vfs.doc_ref(&state.store, idx);
+    text: &Slice[u8] = &doc.text;
+    if offset > 0 && text[offset - 1] == b'@' {
+        return index_for_typing(state, idx);
+    }
+    return view_at(state, idx, offset);
+}
+
+fun handle_completion_request(state: &!ServerState, doc_idx: usize, offset: usize, t: Tables, out: &!VecBuffer[u8]) {
+    ensure_index_slot(state, doc_idx);
+    dref := vfs.doc_ref(&state.store, doc_idx);
+    fast := completion.is_fast_site(&dref.text, offset);
+    flags: &Slice[bool] = &state.has_index;
+    test_site: ?tests.TestRegion = none;
+    if flags[doc_idx] && fast && dref.dirty_tier2 {
+        test_site = tests.dirty_at(&dref.text, t, offset);
+        if site := test_site {
+            // A changed header or a shadowed alias needs up-to-date bindings.
+            reusable := false;
+            if prior := tests.at(test_view(state, doc_idx), site.span.start) {
+                reusable = prior.span.start == site.span.start && prior.body == site.body &&
+                    prior.param.end == site.param.end && prior.alias.end == site.alias.end && !prior.conflict;
+            }
+            if site.conflict || !reusable {
+                run_and_cache_tier2(state, doc_idx, t);
+            }
+        }
+    } else {
+        if !flags[doc_idx] || dref.dirty_tier2 {
+            run_and_cache_tier2(state, doc_idx, t);
+        }
+        test_site = tests.at(test_view(state, doc_idx), offset);
+    }
+    cached := index_for_typing(state, doc_idx);
+    if test_site is Some {
+        cached = document_index(state, doc_idx);
+    }
+    completion.handle_completion(
+        vfs.doc_ref(&state.store, doc_idx),
+        &state.store,
+        &!state.import_cache,
+        cached,
+        test_site,
+        offset,
+        t,
+        out,
+    );
+}
+
+// --- Questions about the whole root ---
+fun search_question(method: &Slice[u8]) -> ?searches.Question {
+    if bytes.same[u8](method, b"textDocument/references") {
+        return searches.Question.References;
+    }
+    if bytes.same[u8](method, b"textDocument/rename") {
+        return searches.Question.Rename;
+    }
+    return none;
+}
+
+fun keep_plain(doc: &JsonDoc, val: JsonVal, out: &!VecBuffer[u8]) {
+    w := json.writer(out);
+    rpc.write_plain(&!w, doc, val) or (_err) {
+        return;
+    };
+}
+
+fun start_search(state: &!ServerState, s: searches.Search, doc: &JsonDoc, id: JsonVal, params: JsonVal) {
+    keep_plain(doc, id, &!s.id);
+    if token := json.object_get(doc, params, b"workDoneToken") {
+        keep_plain(doc, token, &!s.token);
+    }
+    names := [b"newName", b"query"];
+    for i in 0..names.len {
+        if name := json.object_get(doc, params, names[i]) {
+            vfs.set_bytes(&!s.name, json.as_str(doc, name) or b"");
+        }
+    }
+    if context := json.object_get(doc, params, b"context") {
+        if declaration := json.object_get(doc, context, b"includeDeclaration") {
+            s.with_declaration = json.as_bool(doc, declaration) or false;
+        }
+    }
+    vec.push[searches.Search](&!state.searches, s) or (_err) {
+        return;
+    };
+}
+
+fun cancel_search(state: &!ServerState, doc: &JsonDoc, params: JsonVal) {
+    id := json.object_get(doc, params, b"id") or {
+        return;
+    };
+    with arena scratch(256) {
+        wanted := vec.new[u8]()<scratch>;
+        keep_plain(doc, id, &!wanted);
+        items: &!Slice[searches.Search] = &!state.searches;
+        for i in 0..items.len {
+            s := &!items[i];
+            if bytes.same[u8](&s.id, &wanted) {
+                searches.cancel(s);
+            }
+        }
+    }
+}
+
+// Starts the searches again after a change that may give them another answer.
+fun restart_searches(state: &!ServerState) {
+    items: &!Slice[searches.Search] = &!state.searches;
+    for i in 0..items.len {
+        searches.restart(&!items[i]);
+    }
+}
+
+fun follow_edit(state: &!ServerState, slot: usize, from: usize, to: usize, len: usize) {
+    items: &!Slice[searches.Search] = &!state.searches;
+    for i in 0..items.len {
+        searches.follow_edit(&!items[i], slot, from, to, len);
+    }
+}
+
+fun read_root(state: &!ServerState, t: Tables) {
+    start := time.now();
+    for time.elapsed_ms(start) < SLICE_MS {
+        if state.initial_scan || state.functions_pending {
+            if !rootindex.step(&!state.root, &state.store, t) {
+                state.initial_scan = false;
+                state.functions_pending = false;
+                return;
+            }
+        } else if !rootindex.step_workspace(&!state.root, &state.store, t) {
+            return;
+        }
+    }
+}
+
+fun has_background_work(state: &ServerState) -> bool {
+    // No client is waiting for function matches after an edit. Leave the dirty
+    // files queued until a search asks for them, even if the editor goes idle.
+    return vec.len[searches.Search](&state.searches) > 0 || state.initial_scan || state.functions_pending;
+}
+
+// Does a little of the work that waits.
+fun work_in_background(state: &!ServerState, t: Tables) {
+    if !pending_files.apply(&!state.changes, &!state.root, &!state.store, t, SLICE_MS) {
+        return;
+    }
+    s := vec.pop[searches.Search](&!state.searches) or {
+        read_root(state, t);
+        return;
+    };
+    context := searches.Context {
+        store = &state.store,
+        indices = &state.indices,
+        root = &state.root,
+        tables = &t,
+    };
+    progress := search.step(&!s, context) or (_err) {
+        searches.outdated(&!s);
+        Drop.drop(s);
+        return;
+    };
+    if progress == searches.Progress.Answered {
+        Drop.drop(s);
+        return;
+    }
+    if progress == searches.Progress.NeedsRoot {
+        read_root(state, t);
+    }
+    vec.push[searches.Search](&!state.searches, s) or (_err) {
+        return;
+    };
+}
+
+// --- Changes on disk ---
+fun has_error(idx: &IdeIndex) -> bool {
+    return renames.first_error(idx) is Some;
+}
+
+// A manifest decides what every import of its project means.
+fun refresh_projects(state: &!ServerState, now: usize, t: Tables) {
+    for i in 0..vec.len[vfs.OpenDoc](&state.store.docs) {
+        if vfs.doc_ref(&state.store, i).open {
+            refresh_doc(state, i, now, t);
+        }
+    }
+    state.changes.manifest = true;
+}
+
+// Text in the editor wins over the file, so only the documents that import it change. A document
+// with an error may import a file that is new.
+fun handle_changed_files(state: &!ServerState, doc: &JsonDoc, params: JsonVal, t: Tables) {
+    now := time.now().ms;
+    with arena scratch(1024) {
+        path := vec.new[u8]()<scratch>;
+        at: usize = 0;
+        for true {
+            ev := watch.changed_event(doc, params, at, &!path) or {
+                break;
+            };
+            at = at + 1;
+            if project.is_project_file(&path) {
+                refresh_projects(state, now, t);
+                continue;
+            }
+            pending_files.remember(&!state.changes, &path);
+            if ev == watch.WatchKind.Created {
+                state.changes.created = true;
+            }
+            for i in 0..vec.len[vfs.OpenDoc](&state.store.docs) {
+                flags: &Slice[bool] = &state.has_index;
+                if vfs.doc_ref(&state.store, i).open && flags[i] && (
+                    has_error(index_ref(state, i)) || has_error(&test_view(state, i).index) || depends_on(state, i, &path)
+                ) {
+                    refresh_doc(state, i, now, t);
+                }
+            }
+        }
+    }
+    imports.invalidate_local(&!state.import_cache);
+    restart_searches(state);
+}
+
+fun write_null(out: &!VecBuffer[u8]) -> void ! JsonErr {
+    vec.extend[u8](out, b"null") or (_err) {
+        return JsonErr.AllocFailed;
+    };
+}
+
+fun write_actions(state: &!ServerState, idx: usize, doc: &JsonDoc, params: JsonVal, t: Tables, out: &!VecBuffer[u8]) -> void ! JsonErr {
+    range := caps.get_range(doc, params) or {
+        return write_null(out);
+    };
+    if !actions.wants_fixes(doc, params) {
+        return write_null(out);
+    }
+    ensure_fresh_index(state, idx, t);
+    d := vfs.doc_ref(&state.store, idx);
+    start := range.0;
+    end := range.1;
+    asked := actions.Asked {
+        start = pos.pos_to_offset(&d.text, &d.line_starts, start.0, start.1, state.store.encoding),
+        end = pos.pos_to_offset(&d.text, &d.line_starts, end.0, end.1, state.store.encoding),
+    };
+    return actions.write(d, index_ref(state, idx), &state.store, &!state.import_cache, asked, t, out);
+}
+
+fun handle_functions(
+    state: &!ServerState,
+    doc_idx: usize,
+    offset: usize,
+    doc: &JsonDoc,
+    params: JsonVal,
+    t: Tables,
+    out: &!VecBuffer[u8]
+) {
+    // A first request can return local matches immediately. Repeated
+    // requests also advance the scan when there is no idle time.
+    if state.functions_pending {
+        read_root(state, t);
+    }
+    verify := rootindex.is_all_ready(&state.root) || (!state.initial_scan && !state.functions_pending);
+    if verify && disk_changes.reconcile(
+        &!state.verification, &!state.root, &state.store, t, SLICE_MS, state.buffered
+    ) {
+        exprfuns.discard(&!state.candidates, false);
+        invalidate_other_docs(state, state.store.docs.len, time.now().ms, t, none);
+    }
+    if state.verification.directory != 0 || state.verification.file != 0 {
+        exprfuns.write_empty(state.root.index_revision, b"indexing", out);
+        return;
+    }
+    ensure_fresh_index(state, doc_idx, t);
+    if !pending_files.apply(&!state.changes, &!state.root, &!state.store, t, SLICE_MS) {
+        // Until all pending paths are marked, even an apparently clean row could be stale.
+        state.functions_pending = true;
+        exprfuns.write_empty(state.root.index_revision, b"indexing", out);
+        return;
+    }
+    exprfuns.prepare(&!state.candidates, doc_idx, &state.store, &!state.root);
+    rootindex.flush_open_files(&!state.root, &state.store, t, SLICE_MS);
+    state.functions_pending = !rootindex.is_all_ready(&state.root);
+    if !state.functions_pending {
+        state.initial_scan = false;
+    }
+    edref := vfs.doc_ref(&state.store, doc_idx);
+    start_off := offset;
+    end_off := offset;
+    if rng := caps.get_range(doc, params) {
+        rstart := rng.0;
+        rend := rng.1;
+        start_off = pos.pos_to_offset(&edref.text, &edref.line_starts, rstart.0, rstart.1, state.store.encoding);
+        end_off = pos.pos_to_offset(&edref.text, &edref.line_starts, rend.0, rend.1, state.store.encoding);
+    }
+    q_str: &Slice[u8] = b"";
+    if qv := json.object_get(doc, params, b"query") {
+        q_str = json.as_str(doc, qv) or b"";
+    }
+    scope_name: &Slice[u8] = b"";
+    if value := json.object_get(doc, params, b"scope") {
+        scope_name = json.as_str(doc, value) or b"";
+    }
+    lim := exprfuns.DEFAULT_LIMIT;
+    if lv := json.object_get(doc, params, b"limit") {
+        if li := json.as_i64(doc, lv) {
+            if li > 0 {
+                lim = @cast(usize, li);
+            }
+        }
+    }
+    no_bloom := false;
+    if nb := json.object_get(doc, params, b"exhaustive") {
+        no_bloom = json.as_bool(doc, nb) or false;
+    }
+    profile := false;
+    if flag := json.object_get(doc, params, b"profile") {
+        profile = json.as_bool(doc, flag) or false;
+    }
+    indices: &Slice[IdeIndex] = &state.indices;
+    exprfuns.handle_expression_functions(
+        &!state.candidates,
+        doc_idx,
+        edref,
+        &indices[doc_idx],
+        &state.store,
+        &state.root,
+        start_off,
+        end_off,
+        q_str,
+        scope_name,
+        lim,
+        no_bloom,
+        profile,
+        false,
+        0,
+        t,
+        out,
+    );
+}
+
+fun handle_type_functions(
+    state: &!ServerState,
+    doc_idx: usize,
+    offset: usize,
+    doc: &JsonDoc,
+    params: JsonVal,
+    t: Tables,
+    out: &!VecBuffer[u8],
+) {
+    if state.verification.directory != 0 || state.verification.file != 0 {
+        exprfuns.write_empty(state.root.index_revision, b"indexing", out);
+        return;
+    }
+    ensure_fresh_index(state, doc_idx, t);
+    if !pending_files.apply(&!state.changes, &!state.root, &!state.store, t, SLICE_MS) {
+        state.functions_pending = true;
+        exprfuns.write_empty(state.root.index_revision, b"indexing", out);
+        return;
+    }
+    exprfuns.prepare(&!state.candidates, doc_idx, &state.store, &!state.root);
+    rootindex.flush_open_files(&!state.root, &state.store, t, SLICE_MS);
+    state.functions_pending = !rootindex.is_all_ready(&state.root);
+    if !state.functions_pending {
+        state.initial_scan = false;
+    }
+    edref := vfs.doc_ref(&state.store, doc_idx);
+    q_str: &Slice[u8] = b"";
+    if qv := json.object_get(doc, params, b"query") {
+        q_str = json.as_str(doc, qv) or b"";
+    }
+    scope_name: &Slice[u8] = b"";
+    if value := json.object_get(doc, params, b"scope") {
+        scope_name = json.as_str(doc, value) or b"";
+    }
+    lim := exprfuns.DEFAULT_LIMIT;
+    if lv := json.object_get(doc, params, b"limit") {
+        if li := json.as_i64(doc, lv) {
+            if li > 0 {
+                lim = @cast(usize, li);
+            }
+        }
+    }
+    typefuns.handle_type_functions(
+        edref,
+        view_at(state, doc_idx, offset),
+        &state.store,
+        &state.root,
+        offset,
+        q_str,
+        scope_name,
+        lim,
+        t,
+        out,
+    );
+}
+
+fun dispatch_doc_request(
+    state: &!ServerState,
+    method: &Slice[u8],
+    doc: &JsonDoc,
+    id_val: JsonVal,
+    params: JsonVal,
+    t: Tables,
+) -> bool {
+    if !caps.is_doc_request_method(method) {
+        return false;
+    }
+    uri := caps.get_text_doc_uri(doc, params) or {
+        _ok := rpc.send_null_result(doc, id_val);
+        return true;
+    };
+    doc_idx := vfs.find_by_uri(&state.store, uri) or {
+        _ok := rpc.send_null_result(doc, id_val);
+        return true;
+    };
+    if bytes.same[u8](method, b"textDocument/formatting") {
+        handle_formatting_request(state, doc_idx, doc, id_val, t);
+        return true;
+    }
+    with arena scratch(16384) {
+        out := vec.with_cap[u8](4096)<scratch> or (_err) {
+            return true;
+        };
+        if bytes.same[u8](method, b"textDocument/documentSymbol") {
+            ensure_fresh_index(state, doc_idx, t);
+            nav.handle_document_symbols(
+                vfs.doc_ref(&state.store, doc_idx),
+                document_index(state, doc_idx),
+                state.store.encoding,
+                &!out,
+            );
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if bytes.same[u8](method, b"textDocument/semanticTokens/full") {
+            ensure_fresh_index(state, doc_idx, t);
+            tokens.handle(vfs.doc_ref(&state.store, doc_idx), document_index(state, doc_idx), state.store.encoding, &!out,) or (
+                _err
+            ) {
+                return true;
+            };
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if bytes.same[u8](method, b"textDocument/codeAction") {
+            write_actions(state, doc_idx, doc, params, t, &!out) or (_err) {
+                return true;
+            };
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        p := caps.get_position(doc, params) or {
+            _ok := rpc.send_null_result(doc, id_val);
+            return true;
+        };
+        dref := vfs.doc_ref(&state.store, doc_idx);
+        offset := pos.pos_to_offset(&dref.text, &dref.line_starts, p.0, p.1, state.store.encoding);
+        if !bytes.same[u8](method, b"tinfold/expressionFunctions") && !bytes.same[u8](method, b"tinfold/resolveSource") && scan.inside_literal(
+            &dref.text,
+            offset
+        ) {
+            _ok := rpc.send_null_result(doc, id_val);
+            return true;
+        }
+        if bytes.same[u8](method, b"textDocument/completion") {
+            handle_completion_request(state, doc_idx, offset, t, &!out);
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if question := search_question(method) {
+            start_search(state, searches.new(question, doc_idx, offset), doc, id_val, params);
+            return true;
+        }
+        if bytes.same[u8](method, b"tinfold/expressionFunctions") {
+            handle_functions(state, doc_idx, offset, doc, params, t, &!out);
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if bytes.same[u8](method, b"tinfold/typeFunctions") {
+            handle_type_functions(state, doc_idx, offset, doc, params, t, &!out);
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        ensure_fresh_index(state, doc_idx, t);
+        if bytes.same[u8](method, b"textDocument/hover") {
+            nav.handle_hover(
+                vfs.doc_ref(&state.store, doc_idx),
+                view_at(state, doc_idx, offset),
+                offset,
+                state.store.encoding,
+                t,
+                &!out,
+            );
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if bytes.same[u8](method, b"textDocument/definition") {
+            nav.handle_definition(
+                vfs.doc_ref(&state.store, doc_idx),
+                view_at(state, doc_idx, offset),
+                &state.store,
+                offset,
+                &!out,
+            );
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if bytes.same[u8](method, b"textDocument/typeDefinition") {
+            nav.handle_type_definition(
+                vfs.doc_ref(&state.store, doc_idx),
+                view_at(state, doc_idx, offset),
+                &state.store,
+                offset,
+                &!out,
+            );
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if bytes.same[u8](method, b"tinfold/source") {
+            source.handle_source(
+                vfs.doc_ref(&state.store, doc_idx),
+                view_at(state, doc_idx, offset),
+                &state.store,
+                offset,
+                caps.wants_definition(doc, params),
+                source.FileName.Path,
+                t,
+                &!out,
+            );
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if bytes.same[u8](method, b"tinfold/resolveSource") {
+            loc_path: &Slice[u8] = b"";
+            if pv := json.object_get(doc, params, b"path") {
+                loc_path = json.as_str(doc, pv) or b"";
+            }
+            active := vfs.doc_ref(&state.store, doc_idx);
+            if !bytes.same[u8](loc_path, &active.canonical_path) && rootindex.find(&state.root, loc_path) is None {
+                _missing := rpc.send_result_raw(doc, id_val, b"null");
+                return true;
+            }
+            source.handle_locator(
+                vfs.doc_ref(&state.store, doc_idx),
+                &state.store,
+                loc_path,
+                loc_path,
+                p.0,
+                p.1,
+                &!out,
+            );
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+        if bytes.same[u8](method, b"textDocument/signatureHelp") {
+            sighelp.handle_signature_help(
+                vfs.doc_ref(&state.store, doc_idx),
+                signature_index(state, doc_idx, offset),
+                offset,
+                t,
+                &!out,
+            );
+            _ok := rpc.send_result_raw(doc, id_val, &out);
+            return true;
+        }
+    }
+    return false;
+}
+
+fun dispatch_message(state: &!ServerState, doc: &JsonDoc, t: Tables) {
+    root := json.root(doc);
+    mv := json.object_get(doc, root, b"method") or {
+        return;
+    };
+    method := json.as_str(doc, mv) or {
+        return;
+    };
+    params := root;
+    if p := json.object_get(doc, root, b"params") {
+        params = p;
+    }
+    id_opt := json.object_get(doc, root, b"id");
+    if bytes.same[u8](method, b"exit") {
+        state.should_exit = true;
+        return;
+    }
+    if bytes.same[u8](method, b"initialized") {
+        if state.can_watch {
+            watch.register() or (_err) {
+                return;
+            };
+        }
+        return;
+    }
+    if bytes.same[u8](method, b"$/cancelRequest") {
+        cancel_search(state, doc, params);
+        return;
+    }
+    if id_opt is None {
+        state.verification = disk_changes.start();
+        state.functions_pending = false;
+        exprfuns.discard(&!state.candidates, bytes.same[u8](method, b"textDocument/didChange"));
+    }
+    if bytes.same[u8](method, b"workspace/didChangeWatchedFiles") {
+        handle_changed_files(state, doc, params, t);
+        return;
+    }
+    if bytes.same[u8](method, b"textDocument/didOpen") {
+        handle_did_open(state, doc, params, t);
+        return;
+    }
+    if bytes.same[u8](method, b"textDocument/didChange") {
+        handle_did_change(state, doc, params, t);
+        return;
+    }
+    if bytes.same[u8](method, b"textDocument/didSave") {
+        handle_did_save(state, doc, params, t);
+        return;
+    }
+    if bytes.same[u8](method, b"textDocument/didClose") {
+        handle_did_close(state, doc, params, t);
+        return;
+    }
+    id_val := id_opt or {
+        return;
+    };
+    if bytes.same[u8](method, b"initialize") {
+        handle_initialize(state, doc, id_val, params, t);
+        return;
+    }
+    if bytes.same[u8](method, b"shutdown") {
+        state.shutdown_requested = true;
+        _ok := rpc.send_null_result(doc, id_val);
+        return;
+    }
+    if bytes.same[u8](method, b"workspace/symbol") {
+        start_search(state, searches.new(searches.Question.Symbols, 0, 0), doc, id_val, params);
+        return;
+    }
+    if dispatch_doc_request(state, method, doc, id_val, params, t) {
+        return;
+    }
+    _ok := rpc.send_error(doc, id_val, -32601, b"method not found");
+}
+
+fun run_loop(state: &!ServerState, transport: &!rpc.RpcTransport, t: Tables) {
+    is_quiet := false;
+    for !state.should_exit {
+        with arena req_arena(65536) {
+            timeout_ms: i64 = -1;
+            is_idle := true;
+            if pending := vfs.next_dirty_wait(&state.store, time.now().ms, DEBOUNCE_MS) {
+                if pending.1 == 0 {
+                    run_and_cache_tier2(state, pending.0, t);
+                    continue;
+                }
+                timeout_ms = pending.1;
+                is_idle = false;
+            }
+            has_work := is_idle && has_background_work(state);
+            if has_work {
+                is_asked := vec.len[searches.Search](&state.searches) > 0;
+                timeout_ms = if is_quiet || is_asked {
+                    0
+                } else {
+                    QUIET_MS
+                };
+            }
+            msg_buf := vec.new[u8]()<req_arena>;
+            status := rpc.read_message(transport, timeout_ms, &!msg_buf);
+            is_quiet = status == rpc.ReadStatus.Timeout;
+            if is_quiet {
+                if has_work {
+                    work_in_background(state, t);
+                }
+                continue;
+            }
+            if status is Eof | Error {
+                break;
+            }
+            doc := json.parse(&msg_buf)<req_arena> or (_err) {
+                continue;
+            };
+            state.buffered = transport.pos < transport.rx.len;
+            dispatch_message(state, &doc, t);
+        }
+    }
+}
+
+fun use_home_of_environment(state: &!ServerState, t: Tables) {
+    found := env.get(b"TINFOLD_HOME") or (_err) {
+        return;
+    };
+    if home := found {
+        vfs.set_home(&!state.store, &home, t);
+    } else {
+        vfs.set_home(&!state.store, b"", t);
+    }
+}
+
+fun parse_cli_args(state: &!ServerState, t: Tables) {
+    argc := env.arg_count();
+    i: usize = 1;
+    for i < argc {
+        arg := env.arg(i) or (_err) {
+            break;
+        };
+        defer Drop.drop(arg);
+        if (bytes.same[u8](&arg, b"--lib") || bytes.same[u8](&arg, b"--library-root")) && i + 1 < argc {
+            val := env.arg(i + 1) or (_err) {
+                break;
+            };
+            defer Drop.drop(val);
+            if vfs.set_explicit_lib_root(&!state.store, &val) {
+                imports.invalidate_std(&!state.import_cache);
+            }
+            i = i + 2;
+            continue;
+        }
+        if bytes.starts_with[u8](&arg, b"--home=") {
+            given: &Slice[u8] = &arg;
+            vfs.set_home(&!state.store, given[b"--home=".len..given.len], t);
+        }
+        i = i + 1;
+    }
+}
+
+fun main() {
+    prims := vec.new[PrimRow]();
+    defer Drop.drop(prims);
+    tables.prim_rows(&!prims);
+    errors := vec.new[ErrorRow]();
+    defer Drop.drop(errors);
+    tables.error_rows(&!errors);
+    panics := vec.new[PanicRow]();
+    defer Drop.drop(panics);
+    tables.panic_rows(&!panics);
+    commands := vec.new[CommandRow]();
+    defer Drop.drop(commands);
+    tables.command_rows(&!commands);
+    flags := vec.new[FlagRow]();
+    defer Drop.drop(flags);
+    tables.flag_rows(&!flags);
+    search := vec.new[SearchRow]();
+    defer Drop.drop(search);
+    tables.search_rows(&!search);
+    names := tables.names();
+    limits := tables.limits();
+    t := Tables {
+        keywords = static_tables.keywords(),
+        builtins = static_tables.builtins(),
+        keyword_index = static_tables.keyword_index(),
+        builtin_index = static_tables.builtin_index(),
+        prims = &prims,
+        errors = &errors,
+        panics = &panics,
+        commands = &commands,
+        flags = &flags,
+        search = &search,
+        names = &names,
+        limits = &limits,
+    };
+    state := ServerState {
+        store = vfs.new_vfs(),
+        indices = vec.new[IdeIndex](),
+        test_views = vec.new[tests.TestView](),
+        has_index = vec.new[bool](),
+        fallback_indices = vec.new[IdeIndex](),
+        has_fallback = vec.new[bool](),
+        import_cache = imports.new_cache(),
+        root = rootindex.new_index(),
+        candidates = exprfuns.new_candidates(),
+        initial_scan = true,
+        changes = pending_files.new(),
+        functions_pending = false,
+        verification = disk_changes.start(),
+        buffered = false,
+        searches = vec.new[searches.Search](),
+        can_watch = false,
+        run_lint = true,
+        shutdown_requested = false,
+        should_exit = false,
+    };
+    defer Drop.drop(state);
+    use_home_of_environment(&!state, t);
+    parse_cli_args(&!state, t);
+    transport := rpc.new_transport();
+    defer Drop.drop(transport);
+    run_loop(&!state, &!transport, t);
+    if !state.shutdown_requested {
+        env.exit(1);
+    }
+}

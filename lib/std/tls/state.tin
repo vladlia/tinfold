@@ -1,0 +1,273 @@
+// TLS 1.3 core state types and secret-wiping helpers (docs/TLS13-SPEC.md §5.4–§5.6).
+import bytes "std/bytes"
+import chain "std/crypto/chain"
+import keys "std/tls/keys"
+import mem "std/mem"
+import num "std/num"
+import record "std/tls/record"
+import sha256 "std/sha256"
+import tables "std/tls/tables"
+
+// Why a TLS operation or trust-store load failed.
+pub type TlsErr error {
+    UnknownAuthority;
+    WrongName;
+    Expired;
+    BadCertificate;
+    BadSignature;
+    NoCommonCipher;
+    Refused;
+    Damaged;
+    CutOff;
+    NotOpen;
+    BadTrustStore;
+    InvalidHost;
+    InvalidConfig;
+    OutOfMemory;
+    RandomFailed;
+}
+
+pub type State enum[u8] {
+    WaitServerHello = 0;
+    WaitServerHello2 = 1;
+    WaitEncryptedExtensions = 2;
+    WaitCertOrCertReq = 3;
+    WaitCertificate = 4;
+    WaitCertVerify = 5;
+    WaitFinished = 6;
+    Open = 7;
+    Failed = 8;
+}
+
+// Buffers borrowed by `TlsCore` operations. Steady-state recv+out are packed contiguously;
+// `hs` is the 72 KiB handshake scratch slice (empty after reaching `Open`).
+pub type Bufs struct {
+    recv: &!Slice[u8];
+    out: &!Slice[u8];
+    hs: &!Slice[u8];
+}
+
+// Fixed-size, borrow-free TLS 1.3 connection metadata (~1.4 KiB).
+pub type TlsCore struct {
+    state: State;
+    host: [
+        u8;
+        253
+    ];
+    host_len: u8;
+    alpn: [
+        u8;
+        255
+    ];
+    alpn_len: u8;
+    alpn_negotiated: bool;
+    client_random: [
+        u8;
+        32
+    ];
+    session_id: [
+        u8;
+        32
+    ];
+    eph_priv: [
+        u8;
+        32
+    ];
+    eph_pub: [
+        u8;
+        32
+    ];
+    transcript: sha256.Hasher;
+    hs_secret: [
+        u8;
+        32
+    ];
+    c_hs_secret: [
+        u8;
+        32
+    ];
+    s_hs_secret: [
+        u8;
+        32
+    ];
+    c_app_secret: [
+        u8;
+        32
+    ];
+    s_app_secret: [
+        u8;
+        32
+    ];
+    read_keys: keys.TrafficKeys;
+    write_keys: keys.TrafficKeys;
+    leaf_key: ?chain.LeafKey;
+    // Buffer cursors (bounded by <= 72 KiB handshake / <= 18 KiB record buffers).
+    recv_len: u32;
+    plain_start: u32;
+    plain_len: u32;
+    out_start: u32;
+    out_len: u32;
+    hs_len: u32;
+    // Incremental post-handshake parser (active after `Open`).
+    post_hdr: [
+        u8;
+        4
+    ];
+    post_hdr_len: u8;
+    post_type: u8;
+    post_rem: u32;
+    ccs_count: u8;
+    client_cert_requested: bool;
+    key_update_pending: bool;
+    peer_closed: bool;
+    local_closed: bool;
+    hs_scratch_done: bool;
+}
+
+pub const MAX_CCS: u8 = 32;
+
+pub const MAX_NST_LEN: usize = 16384;
+
+pub fun empty_core() -> TlsCore {
+    return TlsCore {
+        state = State.Failed,
+        host = [
+            0;
+            253
+        ],
+        host_len = 0,
+        alpn = [
+            0;
+            255
+        ],
+        alpn_len = 0,
+        alpn_negotiated = false,
+        client_random = [
+            0;
+            32
+        ],
+        session_id = [
+            0;
+            32
+        ],
+        eph_priv = [
+            0;
+            32
+        ],
+        eph_pub = [
+            0;
+            32
+        ],
+        transcript = sha256.new(),
+        hs_secret = [
+            0;
+            32
+        ],
+        c_hs_secret = [
+            0;
+            32
+        ],
+        s_hs_secret = [
+            0;
+            32
+        ],
+        c_app_secret = [
+            0;
+            32
+        ],
+        s_app_secret = [
+            0;
+            32
+        ],
+        read_keys = keys.empty_keys(),
+        write_keys = keys.empty_keys(),
+        leaf_key = none,
+        recv_len = 0,
+        plain_start = 0,
+        plain_len = 0,
+        out_start = 0,
+        out_len = 0,
+        hs_len = 0,
+        post_hdr = [
+            0;
+            4
+        ],
+        post_hdr_len = 0,
+        post_type = 0,
+        post_rem = 0,
+        ccs_count = 0,
+        client_cert_requested = false,
+        key_update_pending = false,
+        peer_closed = false,
+        local_closed = false,
+        hs_scratch_done = true,
+    };
+}
+
+// Wipes all secret key material held by `c`.
+pub fun wipe(c: &!TlsCore) {
+    mem.wipe(&!c.eph_priv[..]);
+    mem.wipe(&!c.hs_secret[..]);
+    mem.wipe(&!c.c_hs_secret[..]);
+    mem.wipe(&!c.s_hs_secret[..]);
+    mem.wipe(&!c.c_app_secret[..]);
+    mem.wipe(&!c.s_app_secret[..]);
+    keys.wipe_keys(&!c.read_keys);
+    keys.wipe_keys(&!c.write_keys);
+    sha256.wipe(&!c.transcript);
+    c.leaf_key = none;
+    c.key_update_pending = false;
+    c.hs_scratch_done = true;
+}
+
+pub fun fail(c: &!TlsCore, err: TlsErr) -> TlsErr {
+    c.state = State.Failed;
+    wipe(c);
+    return err;
+}
+
+// Copies `n` bytes downward (`dst < src`), reading each 8-byte word first so overlapping shifts are safe.
+@inline
+pub fun copy_down(buf: &!Slice[u8], dst: usize, src: usize, n: usize) {
+    k: usize = 0;
+    for n - k >= 8 {
+        w := bytes.read_word_le(buf[..], num.wrapping_add[usize](src, k));
+        bytes.write_word_le(buf, num.wrapping_add[usize](dst, k), w);
+        k = num.wrapping_add[usize](k, 8);
+    }
+    for k < n {
+        buf[num.wrapping_add[usize](dst, k)] = buf[num.wrapping_add[usize](src, k)];
+        k = num.wrapping_add[usize](k, 1);
+    }
+}
+
+pub fun write_plain_out(c: &!TlsCore, rec_type: u8, minor: u8, payload: &Slice[u8], out_buf: &!Slice[u8]) -> bool {
+    olen := @cast(usize, c.out_len);
+    if !record.write_plain(rec_type, minor, payload, out_buf, &!olen) {
+        return false;
+    }
+    c.out_len = @cast(u32, olen);
+    return true;
+}
+
+pub fun write_encrypted_out(c: &!TlsCore, kind: u8, data: &Slice[u8], out: &!Slice[u8], reserve: bool) -> bool {
+    olen := @cast(usize, c.out_len);
+    if !record.write_encrypted(&!c.write_keys, kind, data, out, &!olen, reserve) {
+        return false;
+    }
+    c.out_len = @cast(u32, olen);
+    return true;
+}
+
+pub fun try_flush_key_update(c: &!TlsCore, out_buf: &!Slice[u8]) -> bool {
+    if !c.key_update_pending || c.state != State.Open || c.local_closed {
+        return false;
+    }
+    msg := &Slice[u8] { tables.HS_KEY_UPDATE, 0, 0, 1, 0 };
+    if !write_encrypted_out(c, tables.REC_HANDSHAKE, msg, out_buf, true) {
+        return false;
+    }
+    keys.update_traffic(&!c.c_app_secret, &!c.write_keys);
+    c.key_update_pending = false;
+    return true;
+}

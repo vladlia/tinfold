@@ -1,0 +1,476 @@
+// Chapter manifest loader, heading/anchor scanner, and fenced code block parser.
+import _drop "std/drop"
+import bytes "std/bytes"
+import dir "std/dir"
+import fmt "std/fmt"
+import fs "std/fs"
+import strbuf "std/strbuf"
+import vec "std/vec"
+import model "model"
+import util "util"
+
+pub fun parse_anchor_tag(line: &Slice[u8]) -> ?&Slice[u8] {
+    t := util.trim_ws(line);
+    if !bytes.starts_with[u8](t, b"<a id=\"") {
+        return none;
+    }
+    rest := t[7..t.len];
+    q: ?usize = none;
+    for i in 0..rest.len {
+        if rest[i] == b'"' {
+            q = i;
+            break;
+        }
+    }
+    qi := q?;
+    if qi == 0 || !bytes.same[u8](rest[(qi + 1)..rest.len], b"></a>") {
+        return none;
+    }
+    return rest[0..qi];
+}
+
+pub fun heading_level(line: &Slice[u8]) -> u8 {
+    n: u8 = 0;
+    for i in 0..line.len {
+        if line[i] == b'#' && n < 6 {
+            n = n + 1;
+        } else {
+            break;
+        }
+    }
+    if n >= 1 && n <= 4 && @cast(usize, n) < line.len && line[@cast(usize, n)] == b' ' {
+        return n;
+    }
+    return 0;
+}
+
+fun slugify(chapter_slug: &Slice[u8], title: &Slice[u8], out: &!VecBuffer[u8]) -> void ! AllocErr {
+    vec.extend[u8](out, chapter_slug)?;
+    vec.push[u8](out, b'-')?;
+    prev_dash := true;
+    for i in 0..title.len {
+        b := title[i];
+        if (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') {
+            vec.push[u8](out, b)?;
+            prev_dash = false;
+        } else if b >= b'A' && b <= b'Z' {
+            vec.push[u8](out, b + 32)?;
+            prev_dash = false;
+        } else if !prev_dash {
+            vec.push[u8](out, b'-')?;
+            prev_dash = true;
+        }
+    }
+    if vec.len(out) > 0 && out[vec.len(out) - 1] == b'-' {
+        _pop := vec.pop[u8](out);
+    }
+}
+
+pub fun load_chapters(docs_dir: &Slice[u8], out: &!VecBuffer[model.ChapterEntry]) -> void ! model.GenErr {
+    manifest_path := fs.join(docs_dir, b"chapters.txt");
+    raw := fs.read_file(strbuf.as_slice(&manifest_path)) or (_err) {
+        model.log_err("langref: missing docs/langref/chapters.txt");
+        return model.GenErr.Io;
+    };
+    current_part := vec.new[u8]();
+    pos: usize = 0;
+    for pos < raw.len {
+        end := pos;
+        for end < raw.len && raw[end] != b'\n' {
+            end = end + 1;
+        }
+        line := util.trim_ws(raw[pos..end]);
+        pos = end + 1;
+        if line.len == 0 {
+            continue;
+        }
+        if bytes.starts_with[u8](line, b"# ") {
+            vec.clear[u8](&!current_part);
+            vec.extend[u8](&!current_part, util.trim_ws(line[2..line.len])) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            continue;
+        }
+        if line[0] == b'#' {
+            continue;
+        }
+        if !util.has_suffix(line, b".md") {
+            model.log_err("langref: chapters.txt entry must end with .md");
+            return model.GenErr.Parse;
+        }
+        for k in 0..vec.len(out) {
+            existing := &out[k];
+            if bytes.same[u8](&existing.filename, line) {
+                model.log_err("langref: duplicate chapter in chapters.txt");
+                return model.GenErr.Parse;
+            }
+        }
+        slug := line[0..(line.len - 3)];
+        entry := model.ChapterEntry {
+            part_title = model.clone_bytes(&current_part)<heap> or (_err) {
+                return model.GenErr.Alloc;
+            },
+            filename = model.clone_bytes(line)<heap> or (_err) {
+                return model.GenErr.Alloc;
+            },
+            slug = model.clone_bytes(slug)<heap> or (_err) {
+                return model.GenErr.Alloc;
+            },
+        };
+        vec.push[model.ChapterEntry](out, entry) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    }
+    entries := dir.read_dir(docs_dir) or (_err) {
+        return model.GenErr.Io;
+    };
+    for i in 0..dir.len(&entries) {
+        name := dir.entry_name(&entries, i);
+        if util.has_suffix(name, b".md") {
+            found := false;
+            for k in 0..vec.len(out) {
+                existing := &out[k];
+                if bytes.same[u8](&existing.filename, name) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                model.log_err("langref: orphaned chapter .md file not listed in chapters.txt");
+                return model.GenErr.Parse;
+            }
+        }
+    }
+}
+
+fun strip_quotes(val: &Slice[u8]) -> &Slice[u8] {
+    if val.len >= 2 && val[0] == b'"' && val[val.len - 1] == b'"' {
+        return val[1..(val.len - 1)];
+    }
+    return val;
+}
+
+fun parse_fence_mode(tok: &Slice[u8], blk: &!model.CodeBlock) -> void ! model.GenErr {
+    if bytes.same[u8](tok, b"run") {
+        blk.mode = model.CodeMode.Run;
+    } else if bytes.same[u8](tok, b"check") {
+        blk.mode = model.CodeMode.Check;
+    } else if bytes.same[u8](tok, b"syntax") {
+        blk.mode = model.CodeMode.Syntax;
+    } else if bytes.same[u8](tok, b"file") {
+        blk.mode = model.CodeMode.File;
+    } else if bytes.starts_with[u8](tok, b"compile_error=") {
+        blk.mode = model.CodeMode.CompileError;
+        vec.extend[u8](&!blk.expected_codes, tok[14..tok.len]) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else if bytes.starts_with[u8](tok, b"panic=") {
+        blk.mode = model.CodeMode.Panic;
+        vec.extend[u8](&!blk.expected_codes, tok[6..tok.len]) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else {
+        model.log_err("langref: unknown tin fence mode");
+        return model.GenErr.Parse;
+    }
+}
+
+fun parse_fence_attr(tok: &Slice[u8], blk: &!model.CodeBlock) -> void ! model.GenErr {
+    if bytes.same[u8](tok, b"no_fmt") {
+        if !(blk.mode is CompileError) {
+            model.log_err("langref: no_fmt is only permitted on compile_error examples");
+            return model.GenErr.Parse;
+        }
+        blk.no_fmt = true;
+    } else if bytes.starts_with[u8](tok, b"name=") {
+        vec.clear[u8](&!blk.name);
+        vec.extend[u8](&!blk.name, tok[5..tok.len]) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else if bytes.starts_with[u8](tok, b"example=") {
+        vec.clear[u8](&!blk.example_group);
+        vec.extend[u8](&!blk.example_group, tok[8..tok.len]) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else if bytes.starts_with[u8](tok, b"file=") {
+        vec.clear[u8](&!blk.rel_file);
+        vec.extend[u8](&!blk.rel_file, tok[5..tok.len]) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else if bytes.starts_with[u8](tok, b"line=") {
+        ln := util.parse_usize(tok[5..tok.len]) or {
+            return model.GenErr.Parse;
+        };
+        blk.expected_line = ln;
+    } else if bytes.starts_with[u8](tok, b"message=") {
+        vec.clear[u8](&!blk.expected_message);
+        vec.extend[u8](&!blk.expected_message, strip_quotes(tok[8..tok.len])) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else if bytes.starts_with[u8](tok, b"flags=") {
+        vec.clear[u8](&!blk.flags);
+        vec.extend[u8](&!blk.flags, strip_quotes(tok[6..tok.len])) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else if bytes.starts_with[u8](tok, b"requires=") {
+        vec.clear[u8](&!blk.requires_token);
+        vec.extend[u8](&!blk.requires_token, tok[9..tok.len]) or (_err) {
+            return model.GenErr.Alloc;
+        };
+    } else {
+        model.log_err("langref: unknown fence attribute");
+        return model.GenErr.Parse;
+    }
+}
+
+fun parse_fence_header(
+    info: &Slice[u8],
+    chapter_idx: usize,
+    chapter_slug: &Slice[u8],
+    chapter_file: &Slice[u8],
+    line_num: usize,
+    block_idx: usize
+) -> model.CodeBlock ! model.GenErr {
+    t := util.trim_ws(info);
+    if !bytes.starts_with[u8](t, b"tin") {
+        return model.GenErr.Parse;
+    }
+    if t.len == 3 {
+        model.log_err("langref: unannotated ```tin block is forbidden");
+        return model.GenErr.Parse;
+    }
+    if t[3] != b' ' && t[3] != b'\t' {
+        return model.GenErr.Parse;
+    }
+    blk := model.CodeBlock {
+        id = block_idx,
+        chapter_idx,
+        chapter_file = model.clone_bytes(chapter_file)<heap> or (_err) {
+            return model.GenErr.Alloc;
+        },
+        line_num,
+        mode = model.CodeMode.Syntax,
+        name = vec.new[u8]()<heap>,
+        example_group = vec.new[u8]()<heap>,
+        rel_file = vec.new[u8]()<heap>,
+        expected_codes = vec.new[u8]()<heap>,
+        expected_line = 0,
+        expected_message = vec.new[u8]()<heap>,
+        flags = vec.new[u8]()<heap>,
+        requires_token = vec.new[u8]()<heap>,
+        no_fmt = false,
+        source = vec.new[u8]()<heap>,
+        has_expected_output = false,
+        expected_output = vec.new[u8]()<heap>,
+        output_start_line = 0,
+        output_end_line = 0,
+        outcome = model.ObsOutcome.NotRun,
+        exit_code = 0,
+        observed_stdout = vec.new[u8]()<heap>,
+        observed_stderr = vec.new[u8]()<heap>,
+        rendered_output = vec.new[u8]()<heap>,
+        skip_reason = vec.new[u8]()<heap>,
+        verified = false,
+    };
+    p: usize = 3;
+    first := true;
+    for p < t.len {
+        for p < t.len && (t[p] == b' ' || t[p] == b'\t') {
+            p = p + 1;
+        }
+        if p >= t.len {
+            break;
+        }
+        start := p;
+        in_quote := false;
+        for p < t.len {
+            if t[p] == b'"' {
+                in_quote = !in_quote;
+            } else if !in_quote && (t[p] == b' ' || t[p] == b'\t') {
+                break;
+            }
+            p = p + 1;
+        }
+        tok := t[start..p];
+        if first {
+            first = false;
+            parse_fence_mode(tok, &!blk)?;
+        } else {
+            parse_fence_attr(tok, &!blk)?;
+        }
+    }
+    if vec.len(&blk.name) == 0 {
+        vec.extend[u8](&!blk.name, chapter_slug) or (_err) {
+            return model.GenErr.Alloc;
+        };
+        vec.push[u8](&!blk.name, b'_') or (_err) {
+            return model.GenErr.Alloc;
+        };
+        fmt.push_dec(&!blk.name, block_idx);
+    }
+    return blk;
+}
+
+fun is_forbidden_raw_html(trimmed: &Slice[u8]) -> bool {
+    if trimmed.len < 3 || trimmed[0] != b'<' {
+        return false;
+    }
+    b := trimmed[1];
+    is_tag := (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'/';
+    if !is_tag {
+        return false;
+    }
+    return parse_anchor_tag(trimmed) is None;
+}
+
+pub fun scan_chapter(
+    chapter_idx: usize,
+    chapter: &model.ChapterEntry,
+    raw: &Slice[u8],
+    headings: &!VecBuffer[model.Heading],
+    blocks: &!VecBuffer[model.CodeBlock]
+) -> void ! model.GenErr {
+    pos: usize = 0;
+    line_num: usize = 0;
+    pending_id := vec.new[u8]();
+    prev_was_run := false;
+    for pos < raw.len {
+        end := pos;
+        for end < raw.len && raw[end] != b'\n' {
+            end = end + 1;
+        }
+        line := raw[pos..end];
+        if line.len > 0 && line[line.len - 1] == b'\r' {
+            line = line[0..(line.len - 1)];
+        }
+        line_num = line_num + 1;
+        pos = end + 1;
+        if anc := parse_anchor_tag(line) {
+            prev_was_run = false;
+            vec.clear[u8](&!pending_id);
+            vec.extend[u8](&!pending_id, anc) or (_err) {
+                return model.GenErr.Alloc;
+            };
+            continue;
+        }
+        if util.trim_ws(line).len == 0 {
+            continue;
+        }
+        if bytes.starts_with[u8](line, b"```") {
+            info := util.trim_ws(line[3..line.len]);
+            body := vec.new[u8]()<heap>;
+            body_start := line_num + 1;
+            closed := false;
+            for pos < raw.len {
+                cend := pos;
+                for cend < raw.len && raw[cend] != b'\n' {
+                    cend = cend + 1;
+                }
+                cline := raw[pos..cend];
+                if cline.len > 0 && cline[cline.len - 1] == b'\r' {
+                    cline = cline[0..(cline.len - 1)];
+                }
+                line_num = line_num + 1;
+                pos = cend + 1;
+                if bytes.same[u8](util.trim_ws(cline), b"```") {
+                    closed = true;
+                    break;
+                }
+                vec.extend[u8](&!body, cline) or (_err) {
+                    return model.GenErr.Alloc;
+                };
+                vec.push[u8](&!body, b'\n') or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            }
+            if !closed {
+                model.log_err("langref: unterminated fenced code block");
+                return model.GenErr.Parse;
+            }
+            if bytes.same[u8](info, b"output") {
+                if !prev_was_run || vec.len(blocks) == 0 {
+                    model.log_err("langref: output block must immediately follow a tin run block in the same chapter");
+                    return model.GenErr.Parse;
+                }
+                last := &!blocks[vec.len(blocks) - 1];
+                if last.has_expected_output {
+                    model.log_err("langref: duplicate output block for the same tin run example");
+                    return model.GenErr.Parse;
+                }
+                last.has_expected_output = true;
+                last.expected_output = body;
+                last.output_start_line = body_start;
+                last.output_end_line = line_num - 1;
+                prev_was_run = false;
+            } else if bytes.starts_with[u8](info, b"tin") {
+                blk := parse_fence_header(
+                    info,
+                    chapter_idx,
+                    &chapter.slug,
+                    &chapter.filename,
+                    body_start - 1,
+                    vec.len(blocks)
+                )?;
+                blk.source = body;
+                prev_was_run = blk.mode is Run;
+                vec.push[model.CodeBlock](blocks, blk) or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            } else {
+                prev_was_run = false;
+            }
+            continue;
+        }
+        prev_was_run = false;
+        if is_forbidden_raw_html(util.trim_ws(line)) {
+            model.log_err("langref: raw HTML other than <a id=\"...\"></a> is forbidden");
+            return model.GenErr.Parse;
+        }
+        lvl := heading_level(line);
+        if lvl > 0 {
+            title := util.trim_ws(line[(@cast(usize, lvl) + 1)..line.len]);
+            id_buf := vec.new[u8]()<heap>;
+            explicit := vec.len(&pending_id) > 0;
+            if explicit {
+                vec.extend[u8](&!id_buf, &pending_id) or (_err) {
+                    return model.GenErr.Alloc;
+                };
+                vec.clear[u8](&!pending_id);
+            } else if lvl == 1 {
+                vec.extend[u8](&!id_buf, &chapter.slug) or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            } else {
+                slugify(&chapter.slug, title, &!id_buf) or (_err) {
+                    return model.GenErr.Alloc;
+                };
+            }
+            for h in 0..vec.len(headings) {
+                hd := &headings[h];
+                if bytes.same[u8](&hd.id, &id_buf) {
+                    model.log_err("langref: duplicate heading/anchor ID");
+                    return model.GenErr.Link;
+                }
+            }
+            vec.push[model.Heading](
+                headings,
+                model.Heading {
+                    chapter_slug = model.clone_bytes(&chapter.slug)<heap> or (_err) {
+                        return model.GenErr.Alloc;
+                    },
+                    chapter_file = model.clone_bytes(&chapter.filename)<heap> or (_err) {
+                        return model.GenErr.Alloc;
+                    },
+                    id = id_buf,
+                    title = model.clone_bytes(title)<heap> or (_err) {
+                        return model.GenErr.Alloc;
+                    },
+                    level = lvl,
+                    explicit_id = explicit,
+                }
+            ) or (_err) {
+                return model.GenErr.Alloc;
+            };
+        }
+    }
+}

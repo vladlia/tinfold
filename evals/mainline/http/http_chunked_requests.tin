@@ -1,0 +1,188 @@
+import _drop "std/drop"
+import bytes "std/bytes"
+import env "std/env"
+import http "std/http"
+import io "std/io"
+import net "std/net"
+import thread "std/thread"
+import vec "std/vec"
+
+fun assert_true(label: &Slice[u8], ok: bool) {
+    if !ok {
+        io.eprint("FAIL: ")!;
+        _n := io.write_stderr(label);
+        io.eprintln("")!;
+        env.exit(1);
+    }
+}
+
+fun contains(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len > hay.len { return false; }
+    for i in 0..hay.len - needle.len + 1 {
+        if bytes.same[u8](hay[i..i + needle.len], needle) { return true; }
+    }
+    return false;
+}
+
+fun read_all(stream: &TcpStream, out: &!VecBuffer[u8]) {
+    vec.clear[u8](out);
+    tmp := vec.with_cap[u8](1024)!;
+    defer Drop.drop(tmp);
+    for true {
+        vec.clear[u8](&!tmp);
+        n := net.read(stream, &!tmp) or (_e) { break; };
+        if n == 0 { break; }
+        vec.extend[u8](out, &tmp)!;
+    }
+}
+
+fun roundtrip(port: usize, raw: &Slice[u8], out: &!VecBuffer[u8]) {
+    s := net.connect(b"127.0.0.1", port)!;
+    defer net.close_stream(s);
+    net.write_all(&s, raw)!;
+    read_all(&s, out);
+}
+
+fun send_and_close(port: usize, raw: &Slice[u8]) {
+    s := net.connect(b"127.0.0.1", port)!;
+    net.write_all(&s, raw)!;
+    net.close_stream(s);
+}
+
+fun handle_echo(req: &http.Request, res: &!http.Response) -> void ! http.HttpErr {
+    http.res_bytes(res, b"application/octet-stream", req.body)?;
+}
+
+fun handle_ping(_req: &http.Request, res: &!http.Response) -> void ! http.HttpErr {
+    http.res_text(res, b"pong")?;
+}
+
+fun screen_reject(req: &http.Request, res: &!http.Response) -> bool ! http.HttpErr {
+    if bytes.same[u8](req.path, b"/busy") {
+        http.res_status(res, http.Status.ServiceUnavailable);
+        http.res_header(res, b"Retry-After", b"7")?;
+        http.res_text(res, b"busy")?;
+        return true;
+    }
+    return false;
+}
+
+fun run_client(port: usize) -> usize {
+    test_positive_cases(port);
+    test_negative_cases(port);
+    return 0;
+}
+
+fun main() {
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.max_body_bytes = 64;
+    cfg.max_requests = 15;
+    server := http.bind(cfg)!;
+    port := http.local_port(&server);
+    routes := http.router_new();
+    http.use_first_reply(&!routes, screen_reject)!;
+    http.post(&!routes, b"/echo", handle_echo)!;
+    http.get(&!routes, b"/ping", handle_ping)!;
+    handle := thread.spawn[usize, usize](port, run_client)!;
+    http.serve(server, &routes)!;
+    rc := thread.join(handle)!;
+    assert_true(b"client exit 0", rc == 0);
+    io.println("ok")!;
+}
+
+fun read_until_head_end(stream: &TcpStream, out: &!VecBuffer[u8], max_bytes: usize) {
+    vec.clear[u8](out);
+    tmp := vec.with_cap[u8](128)!;
+    defer Drop.drop(tmp);
+    for out.len < max_bytes {
+        vec.clear[u8](&!tmp);
+        n := net.read(stream, &!tmp) or (_e) { break; };
+        if n == 0 { break; }
+        vec.extend[u8](out, &tmp)!;
+        if contains(out[..], b"\r\n\r\n") { break; }
+    }
+}
+
+fun test_positive_cases(port: usize) {
+    resp := vec.new[u8]();
+    defer Drop.drop(resp);
+
+    // 1. Single-chunk POST
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n", &!resp);
+    assert_true(b"single chunk 200", contains(&resp, b"200 OK\r\n") && contains(&resp, b"\r\n\r\nhello"));
+
+    // 2. Multi-chunk + extension + trailer + case-insensitive Chunked
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Checksum: abc\r\n\r\n", &!resp);
+    assert_true(b"multi chunk 200", contains(&resp, b"200 OK\r\n") && contains(&resp, b"\r\n\r\nhello world"));
+
+    // 3. 0-byte chunked POST
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n", &!resp);
+    assert_true(b"zero chunk 200", contains(&resp, b"200 OK\r\n") && contains(&resp, b"Content-Length: 0\r\n"));
+
+    // 4. Keep-alive pipelined second request on the same socket after chunked POST
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp);
+    assert_true(b"keepalive chunked+ping", contains(&resp, b"\r\n\r\nabcHTTP/1.1 200 OK\r\n") && contains(&resp, b"\r\n\r\npong"));
+
+    // 5. Expect: 100-continue with chunked POST
+    s := net.connect(b"127.0.0.1", port)!;
+    defer net.close_stream(s);
+    net.write_all(&s, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")!;
+    cont_buf := vec.with_cap[u8](64)!;
+    defer Drop.drop(cont_buf);
+    read_until_head_end(&s, &!cont_buf, 256);
+    assert_true(b"100 continue", contains(&cont_buf, b"100 Continue\r\n\r\n"));
+    net.write_all(&s, b"4\r\npart\r\n0\r\n\r\n")!;
+    read_all(&s, &!resp);
+    assert_true(b"100 continue echo", contains(&resp, b"200 OK\r\n") && contains(&resp, b"\r\n\r\npart"));
+}
+
+fun test_negative_cases(port: usize) {
+    resp := vec.new[u8]();
+    defer Drop.drop(resp);
+
+    // 6. TE + CL smuggling -> 400
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n", &!resp);
+    assert_true(b"te+cl 400", contains(&resp, b"400 Bad Request\r\n"));
+
+    // 7. Non-chunked / duplicate coding -> 501
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", &!resp);
+    assert_true(b"gzip chunked 501", contains(&resp, b"501 Not Implemented\r\n"));
+
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n", &!resp);
+    assert_true(b"dup chunked 501", contains(&resp, b"501 Not Implemented\r\n"));
+
+    // 8. Exceeding max_body_bytes (64 bytes) -> 413 Payload Too Large
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n0123456789abcdef0123456789abcdef\r\n21\r\n0123456789abcdef0123456789abcdefX\r\n0\r\n\r\n", &!resp);
+    assert_true(b"oversize accumulated 413", contains(&resp, b"413 Payload Too Large\r\n"));
+
+    // 9. Huge declared chunk size -> fail fast 413 before body arrives
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nffffff\r\n", &!resp);
+    assert_true(b"oversize declared 413", contains(&resp, b"413 Payload Too Large\r\n"));
+
+    // 10. Malformed chunk size & missing CRLF -> 400
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", &!resp);
+    assert_true(b"bad chunk size 400", contains(&resp, b"400 Bad Request\r\n"));
+
+    roundtrip(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n", &!resp);
+    assert_true(b"missing crlf 400", contains(&resp, b"400 Bad Request\r\n"));
+
+    // 11. Truncated stream (EOF before 0\r\n\r\n) -> server aborts cleanly and stays healthy
+    send_and_close(port, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel");
+
+    // 12. Oversized trailer section (> 64 trailer fields) -> 400
+    many_trailers := vec.new[u8]();
+    defer Drop.drop(many_trailers);
+    vec.extend[u8](&!many_trailers, b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")!;
+    for _i in 0..70 {
+        vec.extend[u8](&!many_trailers, b"X-T: 1\r\n")!;
+    }
+    vec.extend[u8](&!many_trailers, b"\r\n")!;
+    roundtrip(port, &many_trailers, &!resp);
+    assert_true(b"oversize trailers 400", contains(&resp, b"400 Bad Request\r\n"));
+
+    // 13. Pre-body use_first_reply rejection (503 + Retry-After) BEFORE chunked body arrives
+    roundtrip(port, b"POST /busy HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", &!resp);
+    assert_true(b"pre-body 503", contains(&resp, b"503 Service Unavailable\r\n") && contains(&resp, b"Retry-After: 7\r\n"));
+}

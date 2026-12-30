@@ -1,0 +1,251 @@
+// Typed, borrowing INI decoder and searchable scalar document.
+enable @internals
+
+import "std/bytes"
+import "std/file"
+import "std/fmt"
+import "std/ini/scan"
+import "std/ini/schema"
+import "std/map"
+import "std/str"
+import "std/stream"
+import "std/vec"
+
+pub type Value = scan.Value;
+
+pub type IniErr = scan.IniErr;
+
+pub type Diagnostic = scan.Diagnostic;
+
+pub type Section = Map[&str, Value];
+
+pub type Document = Map[&str, Section];
+
+// Count candidate keys on a copy of the cursor. Blank lines and comments
+// need no storage, and brackets inside values do not end the section.
+fun new_section(data: &Slice[u8], look: scan.Cursor) -> Section<out> ! AllocErr {
+    count: usize = 0;
+    for scan.next(data, &!look) is Some(line) && data[line.start] != b'[' {
+        count += 1;
+    }
+    if count == 0 {
+        return map.new[&str, Value]()<out>;
+    }
+    return map.with_cap[&str, Value](count)<out>;
+}
+
+fun index<src>(text: &<src>str, c: &!scan.Cursor) -> Document<out> ! IniErr where src outlives out {
+    doc := map.new[&str, Section]()<out>;
+    data := str.as_bytes(text);
+    line := scan.next(data, c);
+    for line is Some(header) {
+        _header := scan.header(data, header, c)?;
+        id := text[header.start + 1..header.end - 1];
+        section := new_section(data, *c)<out> or {
+            return IniErr.OutOfMemory;
+        };
+        added := map.insert_if_absent(&!doc, id, section) or {
+            return IniErr.OutOfMemory;
+        };
+        if !added {
+            return IniErr.DuplicateSection;
+        }
+        fields := map.get_mut(&!doc, id)!;
+        line = scan.next(data, c);
+        for line is Some(entry) && data[entry.start] != b'[' {
+            _key := scan.key(data, entry, c)?;
+            key := text[entry.start..c.key!.end];
+            // On the normal path insertion is the only probe. A malformed
+            // value must not mask a duplicate earlier on the same line.
+            val := scan.value(text, entry, c) or (err) {
+                if map.contains(fields, key) {
+                    c.at = entry.start;
+                    return IniErr.DuplicateKey;
+                }
+                return err;
+            };
+            fresh := map.insert_if_absent(fields, key, val) or {
+                return IniErr.OutOfMemory;
+            };
+            if !fresh {
+                c.at = entry.start;
+                return IniErr.DuplicateKey;
+            }
+            line = scan.next(data, c);
+        }
+    }
+    return doc;
+}
+
+fun cursor() -> scan.Cursor {
+    return scan.Cursor {
+        offset = 0,
+        line = 0,
+        start = 0,
+        section = none,
+        key = none,
+        missing = none,
+        at = 0,
+    };
+}
+
+// Builds a borrowed index and records the first error in d.
+pub fun parse_with<src>(text: &<src>str, d: &!Diagnostic) -> Document<out> ! IniErr where src outlives out {
+    *d = diagnostic();
+    c := cursor();
+    return index(text, &!c)<out> or (e) {
+        scan.report(&c, d);
+        return e;
+    };
+}
+
+// Indexes sections and keys in the selected arena. Keep text alive for the lifetime of the document.
+pub fun parse<src>(text: &<src>str) -> Document<out> ! IniErr where src outlives out {
+    d := diagnostic();
+    return parse_with(text, &!d)<out>;
+}
+
+// Returns the tagged scalar, or none if the section or key is absent.
+pub fun lookup(doc: &Document, section: &str, key: &str) -> ?Value {
+    value := map.get_in_ref(doc, section, key)?;
+    return *value;
+}
+
+// Returns none for a missing key or section. A wrong kind or an out-of-range number is an error.
+pub fun get[T](doc: &Document, section: &str, key: &str) -> ?T ! IniErr {
+    if value := lookup(doc, section, key) {
+        return schema.convert[T](value)?;
+    }
+    return none;
+}
+
+// Creates an empty diagnostic. Line and byte column start at one on a source error.
+pub fun diagnostic() -> Diagnostic {
+    return Diagnostic {
+        line = 0,
+        column = 0,
+        section = none,
+        key = none,
+        missing = none,
+    };
+}
+
+// Decodes a schema and records the first error in d. String fields borrow text.
+pub fun decode_with[T](text: &str, d: &!Diagnostic) -> T ! IniErr {
+    *d = diagnostic();
+    c := cursor();
+    return schema.decode[T](text, &!c) or (e) {
+        scan.report(&c, d);
+        return e;
+    };
+}
+
+// Decodes directly into T. Fields name sections and keys. String fields borrow text.
+pub fun decode[T](text: &str) -> T ! IniErr {
+    d := diagnostic();
+    return decode_with[T](text, &!d);
+}
+
+// Stream the file directly into the result arena through a fixed 64 KiB scratch buffer
+// so peak memory stays 1x the file size instead of holding a second full copy in scratch.
+const READ_CHUNK_BYTES: usize = 65536;
+
+@internal
+fun read(path: &str, max_bytes: usize, d: &!Diagnostic, err: &!IniErr) -> &<out>str ! AllocErr {
+    *d = diagnostic();
+    *err = IniErr.OutOfMemory;
+    handle := file.open(str.as_bytes(path), FileMode.Read) or (_e) {
+        *err = IniErr.IoFailure;
+        return AllocErr.OutOfMemory;
+    };
+    defer {
+        _closed := file.close(handle);
+    }
+    size := file.size(&handle) or {
+        *err = IniErr.IoFailure;
+        return AllocErr.OutOfMemory;
+    };
+    if size > max_bytes {
+        *err = IniErr.FileTooLarge;
+        return AllocErr.OutOfMemory;
+    }
+    dst := @arena_alloc_bytes_mut(size)<out>?;
+    if size == 0 {
+        return @str_from_bytes_unchecked(dst[..]);
+    }
+    chunk_cap := if size < READ_CHUNK_BYTES {
+        size
+    } else {
+        READ_CHUNK_BYTES
+    };
+    with arena scratch {
+        chunk := vec.with_cap[u8](chunk_cap)<scratch>?;
+        off: usize = 0;
+        for off < size {
+            vec.clear[u8](&!chunk);
+            n := stream.read_some(file.fd(&handle), &!chunk) or (_e) {
+                *err = IniErr.IoFailure;
+                return AllocErr.OutOfMemory;
+            };
+            if n == 0 {
+                *err = IniErr.IoFailure;
+                return AllocErr.OutOfMemory;
+            }
+            take := n;
+            if take > size - off {
+                take = size - off;
+            }
+            bytes.copy[u8](&!dst[off..off + take], chunk[0..take]);
+            off = off + take;
+        }
+    }
+    if bad := str.first_invalid_utf8(dst[..]) {
+        d.line = fmt.line_at(dst[..], bad);
+        d.column = fmt.column_at(dst[..], bad);
+        *err = IniErr.InvalidUtf8;
+        return AllocErr.OutOfMemory;
+    }
+    return @str_from_bytes_unchecked(dst[..]);
+}
+
+const DEFAULT_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+// Loads up to 16 MiB and records the first error in d.
+pub fun load_with[T](path: &str, d: &!Diagnostic) -> T ! IniErr {
+    return load_bounded[T](path, DEFAULT_FILE_BYTES, d);
+}
+
+// Rejects files larger than max_bytes before allocating the input buffer.
+pub fun load_bounded[T](path: &str, max_bytes: usize, d: &!Diagnostic) -> T ! IniErr {
+    err := IniErr.OutOfMemory;
+    text := read(path, max_bytes, d, &!err) or {
+        return err;
+    };
+    return decode_with[T](text, d);
+}
+
+// Decodes a UTF-8 file up to 16 MiB into T. The selected arena holds the text backing string fields.
+pub fun load[T](path: &str) -> T ! IniErr {
+    d := diagnostic();
+    return load_with[T](path, &!d);
+}
+
+// Loads a searchable document and records the first error in d.
+pub fun load_document_with(path: &str, d: &!Diagnostic) -> Document<out> ! IniErr {
+    return load_document_bounded(path, DEFAULT_FILE_BYTES, d)<out>;
+}
+
+// Like load_bounded, with a searchable document as the result.
+pub fun load_document_bounded(path: &str, max_bytes: usize, d: &!Diagnostic) -> Document<out> ! IniErr {
+    err := IniErr.OutOfMemory;
+    text := read(path, max_bytes, d, &!err) or {
+        return err;
+    };
+    return parse_with(text, d)<out>;
+}
+
+// Loads a UTF-8 file up to 16 MiB and keeps both text and indexes in the selected arena.
+pub fun load_document(path: &str) -> Document<out> ! IniErr {
+    d := diagnostic();
+    return load_document_with(path, &!d)<out>;
+}

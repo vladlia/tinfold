@@ -1,0 +1,115 @@
+
+import tensor_rt "std/tensor_rt"
+import r "ml/tensor/resident"
+import batch "ml/tensor/batch"
+import t "ml/tensor"
+import simd "std/simd"
+import vec "std/vec"
+
+const TRANSFER_KV_PLAN: usize = 349;
+
+pub type KvSegment struct {
+    layer_row: usize;
+    node_row: usize;
+    count: usize;
+    block_rows: usize;
+}
+
+fun push_u64(dst: &!VecBuffer[f32], value: usize) -> void ! t.TensorErr {
+    lo := @cast(u32, value & 0xffffffff);
+    hi := @cast(u32, value >> 32);
+    pair := simd.to_array(simd.from_bits([lo, hi, 0, 0]));
+    vec.push(dst, pair[0]) or (_e) { return t.TensorErr.OutOfMemory; };
+    vec.push(dst, pair[1]) or (_e) { return t.TensorErr.OutOfMemory; };
+}
+
+fun encode_dense_kv(layers: &Slice[r.DecoderBlock], dst: &!VecBuffer[f32]) -> void ! t.TensorErr {
+    for i in 0..layers.len {
+        l := &layers[i];
+        push_u64(dst, r.id(&l.keys))?;
+        push_u64(dst, r.id(&l.values))?;
+    }
+}
+
+fun encode_segments(segments: &Slice[KvSegment], dst: &!VecBuffer[f32]) -> void ! t.TensorErr {
+    for i in 0..segments.len {
+        s := &segments[i];
+        push_u64(dst, s.layer_row)?;
+        push_u64(dst, s.node_row)?;
+        push_u64(dst, s.count)?;
+        push_u64(dst, s.block_rows)?;
+    }
+}
+
+fun dispatch_transfer(
+    layers_len: usize, kv_words: &Slice[f32], node_words: &Slice[f32],
+    seg_words: &Slice[f32], seg_count: usize, compact: bool, save: bool
+) -> void ! t.TensorErr {
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    args := [&Slice[f32]; 3] { kv_words, node_words, seg_words };
+    cflag: usize = 0;
+    if compact { cflag = 1; }
+    sflag: usize = 0;
+    if save { sflag = 1; }
+    d := [usize; 10] { layers_len, seg_count, cflag, sflag, 0, 0, TRANSFER_KV_PLAN, 0, 0, 0 };
+    status := tensor_rt.chain(args, dst, d);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+}
+
+// Allocate one packed cache node matrix for `layers` K/V pairs of `block_rows` rows.
+pub fun alloc_node(layers: usize, block_rows: usize, kv_cols: usize, compact: bool) -> r.Matrix ! t.TensorErr {
+    total_rows := layers * 2 * block_rows;
+    if compact { return r.zeros_bf16_cache(total_rows, kv_cols); }
+    return r.zeros(total_rows, kv_cols);
+}
+
+// Conservative page-rounded allocation charge (16 KiB Apple Silicon page size).
+pub fun node_alloc_bytes(layers: usize, block_rows: usize, kv_cols: usize, compact: bool) -> usize {
+    elem_bytes: usize = 4;
+    if compact { elem_bytes = 2; }
+    payload := layers * 2 * block_rows * kv_cols * elem_bytes;
+    page: usize = 16384;
+    return ((payload + page - 1) / page) * page;
+}
+
+pub fun node_payload_bytes(layers: usize, block_rows: usize, kv_cols: usize, compact: bool) -> usize {
+    elem_bytes: usize = 4;
+    if compact { elem_bytes = 2; }
+    return layers * 2 * block_rows * kv_cols * elem_bytes;
+}
+
+// Restore: shared cached nodes -> mutable session layers in one Metal blit submission.
+pub fun restore_dense(
+    layers: &!Slice[r.DecoderBlock], node_handles: &Slice[usize],
+    segments: &Slice[KvSegment], compact: bool
+) -> void ! t.TensorErr {
+    if layers.len == 0 || segments.len == 0 || node_handles.len != segments.len {
+        return t.TensorErr.ShapeMismatch;
+    }
+    kv_words := vec.with_cap[f32](layers.len * 4) or (_e) { return t.TensorErr.OutOfMemory; };
+    encode_dense_kv(layers[..], &!kv_words)?;
+    node_words := vec.with_cap[f32](segments.len * 2) or (_e) { return t.TensorErr.OutOfMemory; };
+    for h in node_handles { push_u64(&!node_words, h)?; }
+    seg_words := vec.with_cap[f32](segments.len * 8) or (_e) { return t.TensorErr.OutOfMemory; };
+    encode_segments(segments, &!seg_words)?;
+    dispatch_transfer(layers.len, &kv_words, &node_words, &seg_words, segments.len, compact, false)?;
+}
+
+// Save: shared session layers -> mutable unpublished nodes in one Metal blit submission.
+pub fun save_dense_plan(
+    layers: &Slice[r.DecoderBlock], nodes: &!Slice[r.Matrix],
+    segments: &Slice[KvSegment], compact: bool
+) -> void ! t.TensorErr {
+    if layers.len == 0 || segments.len == 0 || nodes.len != segments.len {
+        return t.TensorErr.ShapeMismatch;
+    }
+    kv_words := vec.with_cap[f32](layers.len * 4) or (_e) { return t.TensorErr.OutOfMemory; };
+    encode_dense_kv(layers, &!kv_words)?;
+    node_words := vec.with_cap[f32](nodes.len * 2) or (_e) { return t.TensorErr.OutOfMemory; };
+    for i in 0..nodes.len { push_u64(&!node_words, r.id(&nodes[i]))?; }
+    seg_words := vec.with_cap[f32](segments.len * 8) or (_e) { return t.TensorErr.OutOfMemory; };
+    encode_segments(segments, &!seg_words)?;
+    dispatch_transfer(layers.len, &kv_words, &node_words, &seg_words, segments.len, compact, true)?;
+}

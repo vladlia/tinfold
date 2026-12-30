@@ -1,0 +1,396 @@
+// JSON-RPC 2.0 Content-Length framed stdio transport for tinfold-lsp.
+import _drop "std/drop"
+import bytes "std/bytes"
+import fmt "std/fmt"
+import io "std/io"
+import json "std/json"
+import stream "std/stream"
+import vec "std/vec"
+
+pub type ReadStatus enum[u8] {
+    Message = 0;
+    Timeout = 1;
+    Eof = 2;
+    Error = 3;
+}
+
+pub type RpcTransport struct {
+    rx: VecBuffer[u8];
+    pos: usize;
+}
+
+impl Drop for RpcTransport {
+    fun drop(self: Self) {
+        let RpcTransport{rx, pos: _} = self;
+        Drop.drop(rx);
+    }
+}
+
+pub fun new_transport() -> RpcTransport {
+    rx := vec.with_cap[u8](8192) or (_err) {
+        return RpcTransport {
+            rx = vec.new[u8](),
+            pos = 0,
+        };
+    };
+    return RpcTransport {
+        rx,
+        pos = 0,
+    };
+}
+
+fun compact_rx(t: &!RpcTransport) {
+    if t.pos == 0 {
+        return;
+    }
+    n := vec.len[u8](&t.rx);
+    rem := n - t.pos;
+    if rem == 0 {
+        for vec.len[u8](&t.rx) > 0 {
+            _b := vec.pop[u8](&!t.rx);
+        }
+        t.pos = 0;
+        return;
+    }
+    if t.pos < 4096 && t.pos * 2 < n {
+        return;
+    }
+    buf: &!Slice[u8] = &!t.rx;
+    for i in 0..rem {
+        buf[i] = buf[t.pos + i];
+    }
+    for _i in 0..t.pos {
+        _b := vec.pop[u8](&!t.rx);
+    }
+    t.pos = 0;
+}
+
+fun find_header_end(buf: &Slice[u8], start: usize) -> ?usize {
+    if buf.len < start + 4 {
+        return none;
+    }
+    limit := buf.len - 3;
+    for i in start..limit {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun ascii_lower(b: u8) -> u8 {
+    if b is b'A'..=b'Z' {
+        return b + 32;
+    }
+    return b;
+}
+
+fun eq_ignore_case(a: &Slice[u8], b: &Slice[u8]) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun parse_dec_usize(s: &Slice[u8]) -> ?usize {
+    start: usize = 0;
+    for start < s.len && s[start] is b' ' | b'\t' {
+        start = start + 1;
+    }
+    end := s.len;
+    for end > start && s[end - 1] is b' ' | b'\t' | b'\r' {
+        end = end - 1;
+    }
+    if start >= end {
+        return none;
+    }
+    val: usize = 0;
+    for i in start..end {
+        b := s[i];
+        if !(b is b'0'..=b'9') {
+            return none;
+        }
+        if val > 67108864 {
+            return none;
+        }
+        val = val * 10 + @cast(usize, b - b'0');
+    }
+    return val;
+}
+
+fun parse_content_length(headers: &Slice[u8]) -> ?usize {
+    prefix := b"content-length:";
+    pos: usize = 0;
+    for pos < headers.len {
+        line_end := pos;
+        for line_end < headers.len && headers[line_end] != b'\n' {
+            line_end = line_end + 1;
+        }
+        line := headers[pos..line_end];
+        if line.len >= prefix.len && eq_ignore_case(line[0..prefix.len], prefix) {
+            return parse_dec_usize(line[prefix.len..line.len]);
+        }
+        if line_end < headers.len {
+            pos = line_end + 1;
+        } else {
+            break;
+        }
+    }
+    return none;
+}
+
+fun try_extract_message(t: &!RpcTransport, body_out: &!VecBuffer[u8]) -> ?bool {
+    buf: &Slice[u8] = &t.rx;
+    header_end := find_header_end(buf, t.pos)?;
+    headers := buf[t.pos..header_end];
+    content_len := parse_content_length(headers) or {
+        return false;
+    };
+    body_start := header_end + 4;
+    if buf.len - body_start < content_len {
+        return none;
+    }
+    vec.extend[u8](body_out, buf[body_start..body_start + content_len]) or (_err) {
+        return false;
+    };
+    t.pos = body_start + content_len;
+    compact_rx(t);
+    return true;
+}
+
+fun ensure_read_cap(rx: &!VecBuffer[u8]) -> bool {
+    vec.reserve[u8](rx, 4096) or (_err) {
+        return false;
+    };
+    return true;
+}
+
+// Reads the next Content-Length framed JSON-RPC message into `body_out`.
+// If `timeout_ms >= 0`, polls stdin for up to `timeout_ms` when no complete
+// message is buffered yet. If `timeout_ms < 0`, blocks until data or EOF.
+pub fun read_message(t: &!RpcTransport, timeout_ms: i64, body_out: &!VecBuffer[u8]) -> ReadStatus {
+    for vec.len[u8](body_out) > 0 {
+        _b := vec.pop[u8](body_out);
+    }
+    for true {
+        if extracted := try_extract_message(t, body_out) {
+            if extracted {
+                return ReadStatus.Message;
+            }
+            return ReadStatus.Error;
+        }
+        ready := stream.poll_stdin(timeout_ms) or (_err) {
+            return ReadStatus.Error;
+        };
+        if !ready {
+            return ReadStatus.Timeout;
+        }
+        if !ensure_read_cap(&!t.rx) {
+            return ReadStatus.Error;
+        }
+        n := stream.read_stdin(&!t.rx) or (_err) {
+            return ReadStatus.Error;
+        };
+        if n == 0 {
+            return ReadStatus.Eof;
+        }
+        // Once we started reading a message, block until the rest arrives.
+        timeout_ms = -1;
+    }
+    return ReadStatus.Eof;
+}
+
+// Writes a framed JSON-RPC message (Content-Length header + body) to stdout.
+pub fun send_raw(body: &Slice[u8]) -> bool {
+    with arena frame(256) {
+        hdr := vec.new[u8]()<frame>;
+        fmt.push_slice[u8](&!hdr, b"Content-Length: ");
+        fmt.push_dec[usize](&!hdr, body.len);
+        fmt.push_slice[u8](&!hdr, b"\r\n\r\n");
+        io.write_stdout(&hdr) or (_err) {
+            return false;
+        };
+    }
+    io.write_stdout(body) or (_err) {
+        return false;
+    };
+    return true;
+}
+
+// Writes a number, a string or null, which is all that an `id` or a progress token can be.
+pub fun write_plain(w: &!JsonWriter, doc: &JsonDoc, val: JsonVal) -> void ! JsonErr {
+    if number := json.as_i64(doc, val) {
+        return json.write_i64(w, number);
+    }
+    if text := json.as_str(doc, val) {
+        return json.write_str(w, text);
+    }
+    return json.write_null(w);
+}
+
+// Writes a JSON-RPC request `id` field into `w` (int, string, or null).
+pub fun write_id_field(w: &!JsonWriter, doc: &JsonDoc, id_val: JsonVal) -> void ! JsonErr {
+    json.field_key(w, b"id")?;
+    write_plain(w, doc, id_val)?;
+}
+
+// Sends a JSON-RPC response with a pre-serialized JSON result payload.
+pub fun send_result_raw(doc: &JsonDoc, id_val: JsonVal, result_json: &Slice[u8]) -> bool {
+    with arena resp(1024) {
+        buf := vec.new[u8]()<resp>;
+        w := json.writer(&!buf);
+        json.begin_obj(&!w) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"jsonrpc", b"2.0") or (_err) {
+            return false;
+        };
+        write_id_field(&!w, doc, id_val) or (_err) {
+            return false;
+        };
+        json.field_key(&!w, b"result") or (_err) {
+            return false;
+        };
+        vec.extend[u8](&!buf, result_json) or (_err) {
+            return false;
+        };
+        w.need_comma = true;
+        w.after_key = false;
+        json.end_obj(&!w) or (_err) {
+            return false;
+        };
+        return send_raw(&buf);
+    }
+}
+
+// Sends a JSON-RPC response with `result: null`.
+pub fun send_null_result(doc: &JsonDoc, id_val: JsonVal) -> bool {
+    return send_result_raw(doc, id_val, b"null");
+}
+
+// Sends a JSON-RPC error response.
+pub fun send_error(doc: &JsonDoc, id_val: JsonVal, code: i64, message: &Slice[u8]) -> bool {
+    with arena resp(512) {
+        buf := vec.new[u8]()<resp>;
+        w := json.writer(&!buf);
+        json.begin_obj(&!w) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"jsonrpc", b"2.0") or (_err) {
+            return false;
+        };
+        write_id_field(&!w, doc, id_val) or (_err) {
+            return false;
+        };
+        json.field_key(&!w, b"error") or (_err) {
+            return false;
+        };
+        json.begin_obj(&!w) or (_err) {
+            return false;
+        };
+        json.field_i64(&!w, b"code", code) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"message", message) or (_err) {
+            return false;
+        };
+        json.end_obj(&!w) or (_err) {
+            return false;
+        };
+        json.end_obj(&!w) or (_err) {
+            return false;
+        };
+        return send_raw(&buf);
+    }
+}
+
+// Sends a JSON-RPC notification with a pre-serialized JSON params payload.
+pub fun send_notification_raw(method: &Slice[u8], params_json: &Slice[u8]) -> bool {
+    with arena notif(1024) {
+        buf := vec.new[u8]()<notif>;
+        w := json.writer(&!buf);
+        json.begin_obj(&!w) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"jsonrpc", b"2.0") or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"method", method) or (_err) {
+            return false;
+        };
+        json.field_key(&!w, b"params") or (_err) {
+            return false;
+        };
+        vec.extend[u8](&!buf, params_json) or (_err) {
+            return false;
+        };
+        w.need_comma = true;
+        w.after_key = false;
+        json.end_obj(&!w) or (_err) {
+            return false;
+        };
+        return send_raw(&buf);
+    }
+}
+
+// Asks the client something whose answer the server doesn't need.
+pub fun send_request_raw(id: &Slice[u8], method: &Slice[u8], params_json: &Slice[u8]) -> void ! JsonErr {
+    with arena request(1024) {
+        buf := vec.new[u8]()<request>;
+        w := json.writer(&!buf);
+        json.begin_obj(&!w)?;
+        json.field_str(&!w, b"jsonrpc", b"2.0")?;
+        json.field_str(&!w, b"id", id)?;
+        json.field_str(&!w, b"method", method)?;
+        json.field_key(&!w, b"params")?;
+        write_raw(&!w, params_json)?;
+        json.end_obj(&!w)?;
+        _sent := send_raw(&buf);
+    }
+}
+
+// Writes a value that is JSON already.
+pub fun write_raw(w: &!JsonWriter, value: &Slice[u8]) -> void ! JsonErr {
+    vec.extend[u8](w.out, value) or (_err) {
+        return JsonErr.AllocFailed;
+    };
+    w.need_comma = true;
+    w.after_key = false;
+}
+
+// Sends a `window/logMessage` notification (`msg_type`: 1=Error, 2=Warning, 3=Info, 4=Log).
+pub fun send_log_message(msg_type: i64, message: &Slice[u8]) -> bool {
+    with arena log_buf(512) {
+        buf := vec.new[u8]()<log_buf>;
+        w := json.writer(&!buf);
+        json.begin_obj(&!w) or (_err) {
+            return false;
+        };
+        json.field_i64(&!w, b"type", msg_type) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"message", message) or (_err) {
+            return false;
+        };
+        json.end_obj(&!w) or (_err) {
+            return false;
+        };
+        return send_notification_raw(b"window/logMessage", &buf);
+    }
+}
+
+// Checks whether a JSON-RPC request has a specific method name.
+pub fun method_is(doc: &JsonDoc, root: JsonVal, expected: &Slice[u8]) -> bool {
+    mv := json.object_get(doc, root, b"method") or {
+        return false;
+    };
+    ms := json.as_str(doc, mv) or {
+        return false;
+    };
+    return bytes.same[u8](ms, expected);
+}

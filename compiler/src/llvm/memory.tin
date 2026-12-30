@@ -1,0 +1,493 @@
+// Memory and integer primitives for the LLVM backend: slot addresses,
+// loads and stores, copies, integer operations, overflow intrinsics, and the
+// shadow-stack call site (docs/COMPILER.md §3, §5, §7).
+import mir "mir"
+import t "llvm/text"
+import gen "llvm/builder"
+import copies "llvm/copies"
+import ssa "llvm/ssa_slots"
+
+pub const POINTER_PARAM: u8 = 3;
+
+pub const SCALAR_PARAM: u8 = 4;
+
+pub const PTR_SSA: u8 = 5;
+
+// A niche-encoded Some is exactly its payload. For composite producers
+// initialize None before the conditional payload copy.
+pub fun store_absent(g: &!Gen, inst: MirInst, size: usize) {
+    zero_frame(g, inst.dst_off, size);
+    if inst.args_len == 0 {
+        return;
+    }
+    layout := g.opt_layouts[inst.args_len - 1];
+    if layout.none_value != 0 {
+        stf(g, layout.tag_width, gen.k(layout.none_value), inst.dst_off + layout.tag_offset);
+    }
+}
+
+// Once presence is established the only valid bool bytes are 0 and 1.
+// Exposing the low bit lets LLVM combine the two branches in a bool scan.
+pub fun unwrap_some(g: &!Gen, inst: MirInst) {
+    if g.opt_layouts[inst.args_len - 1].bool_payload {
+        raw := ldf(g, 1, inst.lhs_off);
+        bit := arith(g, b"and", 1, gen.v(raw), gen.k(1));
+        stf(g, 1, gen.v(bit), inst.dst_off);
+        return;
+    }
+    copy_frame(g, inst.dst_off, inst.lhs_off + inst.imm, inst.dst_width);
+}
+
+pub fun store_present(g: &!Gen, inst: MirInst) {
+    if g.opt_layouts[inst.args_len - 1].payload_offset != 0 {
+        stf(g, 1, gen.k(1), inst.dst_off);
+    }
+}
+
+pub fun present(g: &!Gen, inst: MirInst) -> usize {
+    layout := g.opt_layouts[inst.args_len - 1];
+    raw := ldf(g, layout.tag_width, inst.lhs_off + layout.tag_offset);
+    return flag_byte(g, icmp(g, b"ne", layout.tag_width, gen.v(raw), gen.k(layout.none_value)));
+}
+
+// A ZST buffer can have a null data pointer; its element needs only an aligned, non-null address.
+pub fun borrow_element(g: &!Gen, inst: MirInst, elem: Ref) -> Ref {
+    if inst.imm == 0 {
+        return addr(g, inst.dst_off);
+    }
+    return elem;
+}
+
+// The slot of this function that contains frame offset `off`.
+@inline
+pub fun slot_of(g: &Gen, off: usize) -> usize {
+    lo: usize = 0;
+    hi := g.slots_len;
+    for hi - lo > 1 {
+        mid := (lo + hi) / 2;
+        if @cast(usize, g.slot_offs[mid]) <= off {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// `base + rel`, as a new value unless `rel` is 0.
+pub fun offset(g: &!Gen, base: Ref, rel: usize) -> Ref {
+    if rel == 0 {
+        return base;
+    }
+    n := gen.def(g);
+    gen.put(g, b"getelementptr i8, ptr ");
+    gen.put_ref(g, base);
+    gen.put(g, b", i64 ");
+    gen.num(g, rel);
+    gen.eol(g);
+    return gen.tmp_ref(n);
+}
+
+@inline
+fun addr_of_slot(g: &!Gen, s: usize, base: usize, off: usize) -> Ref {
+    r := gen.slot_ref(s);
+    if s < g.param_alias.len && g.param_alias[s] != 0 {
+        r.kind = RefKind.Param;
+        r.n = g.param_alias[s] - 1;
+    }
+    return offset(g, r, off - base);
+}
+
+// The address of frame offset `off`.
+pub fun addr(g: &!Gen, off: usize) -> Ref {
+    if g.slots_len == 0 {
+        return gen.null_ref();
+    }
+    s := slot_of(g, off);
+    return addr_of_slot(g, s, @cast(usize, g.slot_offs[s]), off);
+}
+
+fun put_typed(g: &!Gen, width: usize, value: Val) {
+    gen.ity(g, width);
+    gen.put(g, b" ");
+    gen.put_val(g, value);
+}
+
+fun put_ptr_to(g: &!Gen, at: Ref) {
+    gen.put(g, b", ptr ");
+    gen.put_ref(g, at);
+}
+
+// Loads and stores.
+fun ld_aligned(g: &!Gen, width: usize, at: Ref, aligned: bool) -> usize {
+    n := gen.def(g);
+    gen.put(g, b"load ");
+    gen.ity(g, width);
+    put_ptr_to(g, at);
+    if !aligned && width > 1 {
+        gen.put(g, b", align 1");
+    }
+    gen.eol(g);
+    return n;
+}
+
+pub fun ld(g: &!Gen, width: usize, at: Ref) -> usize {
+    return ld_aligned(g, width, at, false);
+}
+
+pub fun ldp(g: &!Gen, at: Ref) -> usize {
+    n := gen.def(g);
+    gen.put(g, b"load ptr");
+    put_ptr_to(g, at);
+    gen.eol(g);
+    return n;
+}
+
+fun st_aligned(g: &!Gen, width: usize, value: Val, at: Ref, aligned: bool) {
+    gen.put(g, b"  store ");
+    put_typed(g, width, value);
+    put_ptr_to(g, at);
+    if !aligned && width > 1 {
+        gen.put(g, b", align 1");
+    }
+    gen.eol(g);
+}
+
+pub fun st(g: &!Gen, width: usize, value: Val, at: Ref) {
+    st_aligned(g, width, value, at, false);
+}
+
+pub fun stp(g: &!Gen, value: Ref, at: Ref) {
+    if ssa.try_stp(g, value, at) {
+        return;
+    }
+    gen.put(g, b"  store ptr ");
+    gen.put_ref(g, value);
+    put_ptr_to(g, at);
+    gen.eol(g);
+}
+
+@inline
+fun is_aligned(align: usize, base: usize, off: usize, width: usize) -> bool {
+    return width <= 1 || (align >= width && ((off - base) % width) == 0);
+}
+
+// Frame scalars and words.
+fun ldf_slot(g: &!Gen, width: usize, off: usize, s: usize) -> usize {
+    idx := g.slots_start + s;
+    base := @cast(usize, g.slot_offs[s]);
+    align := @cast(usize, g.slots[idx].align);
+    return ld_aligned(g, width, addr_of_slot(g, s, base, off), is_aligned(align, base, off, width));
+}
+
+pub fun ldf(g: &!Gen, width: usize, off: usize) -> usize {
+    if g.slots_len == 0 {
+        return ld_aligned(g, width, gen.null_ref(), true);
+    }
+    return ldf_slot(g, width, off, slot_of(g, off));
+}
+
+fun ldf_val_slot(g: &!Gen, width: usize, off: usize, s: usize) -> Val {
+    if v := ssa.try_ldf_val(g, width, off, s) {
+        return v;
+    }
+    return gen.v(ldf_slot(g, width, off, s));
+}
+
+pub fun ldf_val(g: &!Gen, width: usize, off: usize) -> Val {
+    if g.slots_len == 0 {
+        return gen.v(ldf(g, width, off));
+    }
+    return ldf_val_slot(g, width, off, slot_of(g, off));
+}
+
+fun stf_slot(g: &!Gen, width: usize, value: Val, off: usize, s: usize) {
+    if ssa.try_stf(g, width, value, off, s) {
+        return;
+    }
+    idx := g.slots_start + s;
+    base := @cast(usize, g.slot_offs[s]);
+    align := @cast(usize, g.slots[idx].align);
+    st_aligned(g, width, value, addr_of_slot(g, s, base, off), is_aligned(align, base, off, width));
+}
+
+pub fun stf(g: &!Gen, width: usize, value: Val, off: usize) {
+    if g.slots_len == 0 {
+        st_aligned(g, width, value, gen.null_ref(), true);
+        return;
+    }
+    stf_slot(g, width, value, off, slot_of(g, off));
+}
+
+fun ldf_ptr_ref(g: &!Gen, at: Ref) -> usize {
+    if p := ssa.try_ldf_ptr(g, at) {
+        return p;
+    }
+    return ldp(g, at);
+}
+
+pub fun ldf_ptr(g: &!Gen, off: usize) -> usize {
+    return ldf_ptr_ref(g, addr(g, off));
+}
+
+// A word at `rel` bytes into the block `base` points to (16-byte aligned).
+pub fun ld_at(g: &!Gen, base: usize, rel: usize) -> usize {
+    return ld_aligned(g, 8, offset(g, gen.tmp_ref(base), rel), true);
+}
+
+pub fun st_at(g: &!Gen, value: Val, base: usize, rel: usize) {
+    st_aligned(g, 8, value, offset(g, gen.tmp_ref(base), rel), true);
+}
+
+// Per-thread runtime state fields addressed off hidden parameter `%tls`.
+pub fun tls_ptr(g: &!Gen, off: usize) -> Ref {
+    return offset(g, gen.tls_ref(), off);
+}
+
+pub fun ld_tls(g: &!Gen, off: usize) -> usize {
+    return ld_aligned(g, 8, tls_ptr(g, off), true);
+}
+
+pub fun ldp_tls(g: &!Gen, off: usize) -> usize {
+    return ldp(g, tls_ptr(g, off));
+}
+
+pub fun st_tls(g: &!Gen, off: usize, value: Val) {
+    st_aligned(g, 8, value, tls_ptr(g, off), true);
+}
+
+fun mem_intrinsic(g: &!Gen, name: &Slice[u8], dst: Ref) {
+    gen.put(g, b"  call void @llvm.");
+    gen.put(g, name);
+    gen.put(g, b"(ptr ");
+    gen.put_ref(g, dst);
+}
+
+// Copies `width` bytes from `src` to `dst`.
+pub fun copy(g: &!Gen, dst: Ref, src: Ref, width: usize) {
+    if width == 0 {
+        return;
+    }
+    if t.is_scalar(width) {
+        st(g, width, gen.v(ld(g, width, src)), dst);
+        return;
+    }
+    copy_n(g, dst, src, gen.k(width));
+}
+
+// Copies `bytes` bytes from `src` to `dst` (dynamic length).
+pub fun copy_n(g: &!Gen, dst: Ref, src: Ref, bytes: Val) {
+    copies.count(g, bytes);
+    mem_intrinsic(g, b"memcpy.p0.p0.i64", dst);
+    gen.put(g, b", ptr ");
+    gen.put_ref(g, src);
+    gen.put(g, b", i64 ");
+    gen.put_val(g, bytes);
+    t.ln(g.out, b", i1 false)");
+}
+
+pub fun zero(g: &!Gen, dst: Ref, width: usize) {
+    if width == 0 {
+        return;
+    }
+    if t.is_scalar(width) {
+        st(g, width, gen.k(0), dst);
+        return;
+    }
+    mem_intrinsic(g, b"memset.p0.i64", dst);
+    gen.put(g, b", i8 0, i64 ");
+    gen.num(g, width);
+    gen.put(g, b", i1 false)");
+    gen.put_dbg(g);
+    gen.eol(g);
+}
+
+@inline
+fun is_ptr_slot(g: &Gen, s: usize, off: usize) -> bool {
+    idx := g.slots_start + s;
+    return (g.slots[idx].flags & 0x20) != 0 && @cast(usize, g.slots[idx].offset) == off;
+}
+
+pub fun slot_is_ptr(g: &!Gen, off: usize, width: usize) -> bool {
+    if width != 8 || g.slots_len == 0 {
+        return false;
+    }
+    return is_ptr_slot(g, slot_of(g, off), off);
+}
+
+pub fun copy_frame(g: &!Gen, dst_off: usize, src_off: usize, width: usize) {
+    if width == 0 {
+        return;
+    }
+    if t.is_scalar(width) && g.slots_len > 0 {
+        ds := slot_of(g, dst_off);
+        ss := slot_of(g, src_off);
+        if width == 8 && is_ptr_slot(g, ds, dst_off) && is_ptr_slot(g, ss, src_off) {
+            pv := ldf_ptr_ref(g, addr_of_slot(g, ss, src_off, src_off));
+            stp(g, gen.tmp_ref(pv), addr_of_slot(g, ds, dst_off, dst_off));
+            return;
+        }
+        stf_slot(g, width, ldf_val_slot(g, width, src_off, ss), dst_off, ds);
+        return;
+    }
+    copy(g, addr(g, dst_off), addr(g, src_off), width);
+}
+
+pub fun zero_frame(g: &!Gen, off: usize, width: usize) {
+    if width == 0 {
+        return;
+    }
+    if t.is_scalar(width) {
+        stf(g, width, gen.k(0), off);
+        return;
+    }
+    zero(g, addr(g, off), width);
+}
+
+pub fun zero_slot(g: &!Gen, slot: usize, width: usize, align: usize) {
+    if width == 0 {
+        return;
+    }
+    dst := gen.slot_ref(slot);
+    if t.is_scalar(width) {
+        st_aligned(g, width, gen.k(0), dst, align >= width);
+        return;
+    }
+    zero(g, dst, width);
+}
+
+fun emit_bin(g: &!Gen, prefix: &Slice[u8], op: &Slice[u8], width: usize, a: Val, b: Val) -> usize {
+    n := gen.def(g);
+    gen.put(g, prefix);
+    gen.put(g, op);
+    gen.put(g, b" ");
+    put_typed(g, width, a);
+    gen.put(g, b", ");
+    gen.put_val(g, b);
+    gen.eol(g);
+    return n;
+}
+
+// `%v = <op> iW a, b`.
+pub fun arith(g: &!Gen, op: &Slice[u8], width: usize, a: Val, b: Val) -> usize {
+    return emit_bin(g, b"", op, width, a, b);
+}
+
+pub fun icmp(g: &!Gen, cond: &Slice[u8], width: usize, a: Val, b: Val) -> usize {
+    return emit_bin(g, b"icmp ", cond, width, a, b);
+}
+
+pub fun is_null(g: &!Gen, p: usize) -> usize {
+    n := gen.def(g);
+    gen.put(g, b"icmp eq ptr ");
+    gen.put_tmp(g, p);
+    t.ln(g.out, b", null");
+    return n;
+}
+
+// `zext` or `trunc` between integer widths; nothing when they're equal.
+pub fun resize_ext_val(g: &!Gen, value: Val, from: usize, to: usize, signed: bool) -> Val {
+    if from == to {
+        return value;
+    }
+    n := gen.def(g);
+    op := b"trunc ";
+    if from < to {
+        op = b"zext ";
+        if signed {
+            op = b"sext ";
+        }
+    }
+    gen.put(g, op);
+    put_typed(g, from, value);
+    gen.put(g, b" to ");
+    gen.ity(g, to);
+    gen.eol(g);
+    return gen.v(n);
+}
+
+pub fun resize_ext(g: &!Gen, value: usize, from: usize, to: usize, signed: bool) -> usize {
+    return resize_ext_val(g, gen.v(value), from, to, signed).n;
+}
+
+pub fun resize(g: &!Gen, value: usize, from: usize, to: usize) -> usize {
+    return resize_ext(g, value, from, to, false);
+}
+
+// `zext i1` to a byte.
+pub fun flag_byte(g: &!Gen, cond: usize) -> usize {
+    n := gen.def(g);
+    gen.put(g, b"zext i1 ");
+    gen.put_tmp(g, cond);
+    t.ln(g.out, b" to i8");
+    return n;
+}
+
+fun extract(g: &!Gen, width: usize, pair: usize, index: usize) -> usize {
+    n := gen.def(g);
+    gen.put(g, b"extractvalue { ");
+    gen.ity(g, width);
+    gen.put(g, b", i1 } ");
+    gen.put_tmp(g, pair);
+    gen.put(g, b", ");
+    gen.num(g, index);
+    gen.eol(g);
+    return n;
+}
+
+// The result of an overflow intrinsic: `[0]` the value, `[1]` overflowed.
+pub type OverflowPair struct {
+    value: usize;
+    failed: usize;
+}
+
+pub fun with_overflow_signed(g: &!Gen, op: &Slice[u8], width: usize, a: Val, b: Val, signed: bool) -> OverflowPair {
+    pair := gen.def(g);
+    gen.put(g, b"call { ");
+    gen.ity(g, width);
+    tag := b", i1 } @llvm.u";
+    if signed {
+        tag = b", i1 } @llvm.s";
+    }
+    gen.put(g, tag);
+    gen.put(g, op);
+    gen.put(g, b".with.overflow.");
+    gen.ity(g, width);
+    gen.put(g, b"(");
+    put_typed(g, width, a);
+    gen.put(g, b", ");
+    put_typed(g, width, b);
+    t.ln(g.out, b")");
+    return OverflowPair {
+        value = extract(g, width, pair, 0),
+        failed = extract(g, width, pair, 1),
+    };
+}
+
+pub fun with_overflow(g: &!Gen, op: &Slice[u8], width: usize, a: usize, b: usize) -> OverflowPair {
+    return with_overflow_signed(g, op, width, gen.v(a), gen.v(b), false);
+}
+
+pub fun elem_addr(g: &!Gen, base: usize, index: Val, width: usize) -> Ref {
+    off := index;
+    if width == 0 {
+        off = gen.k(0);
+    } else if width != 1 && index.is_const && index.n <= (0xffffffffffffffff / width) {
+        off = gen.k(index.n * width);
+    } else if width != 1 {
+        off = gen.v(arith(g, b"mul nuw", 8, index, gen.k(width)));
+    }
+    n := gen.def(g);
+    gen.put(g, b"getelementptr inbounds i8, ptr ");
+    gen.put_tmp(g, base);
+    gen.put(g, b", i64 ");
+    gen.put_val(g, off);
+    gen.eol(g);
+    return gen.tmp_ref(n);
+}
+
+// Records the current allocation site index in `tf_tls.alloc_site` for
+// memory hooks and `--mem-profile`.
+pub fun record_alloc_site(g: &!Gen, at: usize) {
+    st_tls(g, g.rt.tls_alloc_site, gen.k(@cast(usize, g.inst_sites[at])));
+}

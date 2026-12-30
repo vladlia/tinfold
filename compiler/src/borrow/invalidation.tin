@@ -1,0 +1,498 @@
+// Invalidation checks for loans that remain live.
+import bitset "std/bitset"
+import borrowcontext "borrow/context"
+import borroweffects "borrow/effects"
+import bslots "borrow/slots"
+import closurecalls "borrow/closure_calls"
+import diag "diagnostics/diagnostic"
+import facts "borrow/facts"
+import flow "borrow/flow"
+import invalsc "borrow/inval_scratch"
+import liveness "borrow/liveness"
+import mir "mir"
+import origins "borrow/candidates"
+import projection "borrow/projection"
+import scoped "borrow/scoped"
+import storedtext "borrow/storedtext"
+import textviews "borrow/text"
+import textwalk "borrow/text_walk"
+import vec "std/vec"
+
+pub fun new_scratch() -> InvalidationScratch<out> {
+    return invalsc.new_scratch()<out>;
+}
+
+@inline
+fun bit_has_mut(bits: &!Slice[usize], base: usize, bit: usize) -> bool {
+    return ((bits[base + bit / 64] >> (bit % 64)) & 1) != 0;
+}
+
+fun check_live(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    effect: &Invalidated,
+    live: &!Slice[usize],
+    base: usize,
+    candidates: &BorrowCandidates,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    origin := origins.effect_origin(candidates, effect);
+    if origin == facts.no_slot() {
+        return;
+    }
+    moff := @cast(usize, candidates.mask_off[origin]);
+    if moff == 0 {
+        return;
+    }
+    mbase := moff - 1;
+    w_lo := @cast(usize, candidates.word_lo[origin]);
+    w_hi := @cast(usize, candidates.word_hi[origin]);
+    has_param := effect.param is Some;
+    for w in w_lo..(w_hi + 1) {
+        bits := candidates.masks[mbase + w] & live[base + w];
+        for bits != 0 {
+            slot := w * 64 + bitset.ctz(bits);
+            bits = bits & (bits - 1);
+            if slot == effect.skip || (has_param && slot == effect.root) {
+                continue;
+            }
+            cur := facts.row_head(f.regions.table, slot);
+            for cur != 0 {
+                r := facts.row_val(f.regions.table, cur);
+                cur = facts.row_next(f.regions.table, cur);
+                if borroweffects.intersects(r, effect) && borrowcontext.reaches_origin_pc(
+                    f,
+                    effect.root,
+                    effect.param,
+                    slot,
+                    point.pc
+                )? {
+                    d := borrowcontext.invalidation_diag(f, point, effect, slot, text)?;
+                    return diag.fail(f.program.pending, d);
+                }
+            }
+        }
+    }
+}
+
+// Checks the other fields of struct `holder` against an effect that reaches
+// the borrow stored in field `field`: they stay live across the call.
+fun check_sibling_fields(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    effect: &Invalidated,
+    holder: usize,
+    field: usize,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    cur := facts.row_head(f.regions.table, holder);
+    for cur != 0 {
+        r := facts.row_val(f.regions.table, cur);
+        cur = facts.row_next(f.regions.table, cur);
+        tag := facts.reg_field(r);
+        if tag == 0 || (field != 0 && tag == field) || facts.reg_held(r) != 0 {
+            continue;
+        }
+        if borroweffects.intersects(r, effect) && borrowcontext.reaches_origin_pc(
+            f,
+            effect.root,
+            effect.param,
+            holder,
+            point.pc
+        )? {
+            d := borrowcontext.invalidation_diag(f, point, effect, holder, text)?;
+            return diag.fail(f.program.pending, d);
+        }
+    }
+}
+
+// An effect on field `field` of a pointer to local struct `holder` also
+// reaches whatever the borrow stored in that field points to.
+fun follow_field_pointers(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    effect: &Invalidated,
+    origin: usize,
+    live: &!Slice[usize],
+    base: usize,
+    candidates: &BorrowCandidates,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if effect.relation != 0 || effect.field == 0 || !facts.is_local(origin) || facts.reg_held(origin) != 0 {
+        return;
+    }
+    if facts.reg_depth(origin) != 0 {
+        return;
+    }
+    holder := facts.reg_id(origin);
+    mf := &f.function;
+    if holder >= mf.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, holder);
+    if cur == 0 {
+        return;
+    }
+    base_field := facts.reg_field(origin);
+    elements := effect.field == facts.element_field() || base_field >= 4094;
+    slot := mir.unpack_slot(f.program.slots[mf.slots_start + holder]);
+    field := projection.outer_field(slot, (effect.field - 1) * 8);
+    for cur != 0 {
+        q := facts.row_val(f.regions.table, cur);
+        cur = facts.row_next(f.regions.table, cur);
+        qfield := facts.reg_field(q);
+        if !elements {
+            if base_field != 0 {
+                if qfield > base_field && !projection.may_share_field(slot, qfield, base_field) {
+                    continue;
+                }
+            } else {
+                if (qfield == 0 && slot.is_buffer_owner) || !projection.may_share_field(slot, qfield, field) {
+                    continue;
+                }
+            }
+        }
+        inner := *effect;
+        inner.field = 0;
+        inner.param = none;
+        if mapped := borroweffects.map_pointer_effect(f, &inner, facts.with_local_field(q, 0)) {
+            check_live(f, point, &mapped, live, base, candidates, text)?;
+            check_sibling_fields(f, point, &mapped, holder, qfield, text)?;
+        }
+    }
+}
+
+fun check_pointer_invalidation(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    effect: &Invalidated,
+    live: &!Slice[usize],
+    base: usize,
+    candidates: &BorrowCandidates,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    check_live(f, point, effect, live, base, candidates, text)?;
+    cur := facts.row_head(f.regions.table, effect.root);
+    for cur != 0 {
+        r := facts.row_val(f.regions.table, cur);
+        cur = facts.row_next(f.regions.table, cur);
+        if mapped := borroweffects.map_pointer_effect(f, effect, r) {
+            check_live(f, point, &mapped, live, base, candidates, text)?;
+            follow_field_pointers(f, point, &mapped, r, live, base, candidates, text)?;
+        }
+    }
+}
+
+fun has_other_arg_slot(f: &!BorrowFn, inst: MirInst, operand: usize, root: usize) -> bool {
+    for j in 0..inst.args_len {
+        if j != operand && borrowcontext.arg_slot(f, inst, j) == root {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun check_call_operand(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    effect: usize,
+    live: &!Slice[usize],
+    call_live: &!Slice[usize],
+    candidates: &BorrowCandidates,
+    result: usize,
+    has_dup_args: bool,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    inst := point.inst;
+    operand := facts.inv_param(effect);
+    root := borrowcontext.arg_slot(f, inst, operand);
+    mf := &f.function;
+    if root >= mf.slots_len {
+        return;
+    }
+    if facts.effect_operation(effect) == InvalOp.ClosureCall {
+        closurecalls.check_closure_call(f, *point, operand, root, effect, live, candidates.slots, text)?;
+        return;
+    }
+    base := point.pc * candidates.slots.len;
+    clear_root := bitset.has(candidates.slots, 0, root) && !bit_has_mut(live, base, root) && (
+        !has_dup_args || !has_other_arg_slot(f, inst, operand, root)
+    );
+    if clear_root {
+        flow.bit_clear(call_live, 0, root);
+    }
+    mapped := Invalidated {
+        relation = 0,
+        root,
+        param = none,
+        field = facts.inv_field(effect),
+        depth = facts.inv_depth(effect),
+        exact = facts.inv_exact(effect) != 0,
+        skip = result,
+        kind = InvalOp.Call,
+        reason = effect,
+    };
+    res := check_pointer_invalidation(f, point, &mapped, call_live, 0, candidates, text);
+    if clear_root {
+        flow.bit_set(call_live, 0, root);
+    }
+    return res;
+}
+
+fun check_call_invalidations(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    live: &!Slice[usize],
+    call_live: &!Slice[usize],
+    candidates: &BorrowCandidates,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    call := point.inst;
+    if !(call.op is Call | CallIndirect) {
+        return;
+    }
+    it := borroweffects.call_effects(f, call);
+    first := borroweffects.next_call_effect(f, call, &!it) or {
+        return;
+    };
+    base := point.pc * candidates.slots.len;
+    for word in 0..candidates.slots.len {
+        call_live[word] = live[base + word];
+    }
+    has_dup_args := false;
+    for j in 0..call.args_len {
+        arg := borrowcontext.arg_slot(f, call, j);
+        if arg != facts.no_slot() {
+            if bit_has_mut(call_live, 0, arg) && !bit_has_mut(live, base, arg) {
+                has_dup_args = true;
+            }
+            bitset.set(call_live, 0, arg);
+        }
+    }
+    result := facts.no_slot();
+    if call.dst_width > 0 {
+        result = borrowcontext.point_slot(f, call.dst_off);
+    }
+    check_call_operand(f, point, first, live, call_live, candidates, result, has_dup_args, text)?;
+    for true {
+        effect := borroweffects.next_call_effect(f, call, &!it) or {
+            break;
+        };
+        check_call_operand(f, point, effect, live, call_live, candidates, result, has_dup_args, text)?;
+    }
+}
+
+fun alloc_walk(f: &!BorrowFn, slots: usize, words: usize) -> TextWalk<out> ! Fail {
+    return textwalk.new_walk(slots, words)<out> or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+fun alloc_words(f: &!BorrowFn, count: usize) -> VecBuffer[usize] ! Fail {
+    return vec.alloc[usize](count) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+// Checks what one instruction invalidates in this function's own frame.
+fun check_local(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    live: &!Slice[usize],
+    candidates: &BorrowCandidates,
+    has_heap_free: bool,
+    freed: &Slice[usize],
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    effect := borroweffects.local_invalidation(f, point.inst) or {
+        return;
+    };
+    base := point.pc * candidates.slots.len;
+    if invalsc.is_pointer_invalidation(point.inst, &effect) {
+        check_pointer_invalidation(f, point, &effect, live, base, candidates, text)?;
+        return;
+    }
+    check_live(f, point, &effect, live, base, candidates, text)?;
+    if has_heap_free && effect.kind == InvalOp.ArenaExit {
+        invalsc.check_arena_exit_frees(f, point, &effect, freed, text)?;
+    }
+}
+
+// Checks every instruction in order, for text too if there is any.
+fun check_points(
+    f: &!BorrowFn,
+    live: &!Slice[usize],
+    call_live: &!Slice[usize],
+    candidates: &BorrowCandidates,
+    has_heap_free: bool,
+    freed: &Slice[usize],
+    text_work: ?TextWork,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    has_text := text_work is Some;
+    mf := &f.function;
+    for pc in 0..mf.insts_len {
+        at := mf.insts_start + pc;
+        cell := f.program.insts[at];
+        is_call := cell.op is Call | CallIndirect;
+        may_local := bslots.may_locally_invalidate(cell.op);
+        if !is_call && !may_local && !has_text {
+            continue;
+        }
+        point := BorrowPoint {
+            pc,
+            span = f.program.spans[at],
+            inst = mir.unpack(cell),
+        };
+        if may_local {
+            check_local(f, &point, live, candidates, has_heap_free, freed, text)?;
+        }
+        if is_call {
+            check_call_invalidations(f, &point, live, call_live, candidates, text)?;
+        }
+        if work := text_work {
+            textviews.check_write(f, point, live, work, work.views)?;
+        }
+    }
+}
+
+// `check_points` in a function that has text to check.
+fun check_with_text(
+    f: &!BorrowFn,
+    live: &!Slice[usize],
+    call_live: &!Slice[usize],
+    candidates: &BorrowCandidates,
+    has_heap_free: bool,
+    freed: &Slice[usize],
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    words := candidates.slots.len;
+    slots := f.function.slots_len;
+    with arena scratch {
+        views := alloc_words(f, words)?;
+        textwalk.mark_views(f, &!views);
+        tcall_live := alloc_words(f, words)?;
+        followed := alloc_words(f, words)?;
+        borrowed := alloc_words(f, words + 1)?;
+        textwalk.mark_borrowed(f, &!borrowed);
+        checked := textwalk.new_checked();
+        view_walk := alloc_walk(f, slots, words)?;
+        walk := alloc_walk(f, slots, words)?;
+        work := TextWork {
+            stored = none,
+            views = &views,
+            call_live = &!tcall_live,
+            followed = &!followed,
+            search = TextSearch {
+                borrowed = &borrowed,
+                checked = &!checked,
+                view_walk = &!view_walk,
+                walk = &!walk,
+            },
+        };
+        check_points(f, live, call_live, candidates, has_heap_free, freed, work, text)?;
+        storedtext.check(f, live, work, &views)?;
+    }
+}
+
+fun prepare_live(f: &!BorrowFn, sc: &!InvalidationScratch, lsc: &!LivenessScratch, count: usize, words: usize) -> void ! Fail {
+    bslots.reset[usize](&!sc.live, count * words, 0) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+    bslots.reset[usize](&!sc.call_live, words, 0) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+    live_buf := &!sc.live;
+    found := f.summaries.loans;
+    offs := &found.slot_offsets;
+    liveness.compute(
+        &f.function,
+        f.program.slots,
+        offs[0..offs.len],
+        f.program.insts,
+        f.program.call_args,
+        words,
+        &!live_buf[0..count * words],
+        lsc
+    ) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+pub fun check_invalidations_with(
+    f: &!BorrowFn,
+    text: &!VecBuffer[u8],
+    sc: &!InvalidationScratch,
+    lsc: &!LivenessScratch
+) -> void ! Fail {
+    mf := &f.function;
+    count := mf.insts_len;
+    ns := mf.slots_len;
+    np := mf.params_len;
+    if count == 0 || ns == 0 {
+        return;
+    }
+    has_scoped := invalsc.has_scoped_handle(f);
+    has_text := textwalk.has_work(f);
+    scan := invalsc.scan_fn_invals(f);
+    has_inval := has_text || scan.has_inval;
+    if !has_inval && !has_scoped {
+        return;
+    }
+    words := bitset.words_for(ns);
+    origin_len := ns + np;
+    has_borrows := invalsc.prepare_candidates(f, sc, words, origin_len)?;
+    if !has_borrows && !has_scoped {
+        return;
+    }
+    prepare_live(f, sc, lsc, count, words)?;
+    live_buf := &!sc.live;
+    if has_scoped {
+        scoped.check_scoped(f.program, f.function, f.regions, f.summaries, &!live_buf[0..count * words], words, text)?;
+    }
+    if !has_borrows || !has_inval {
+        return;
+    }
+    has_freed := scan.has_arena_close && scan.has_heap_free;
+    freed_len: usize = 0;
+    if has_freed {
+        bslots.reset[usize](&!sc.freed_slots, words, 0) or (_e) {
+            return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+        };
+        freed_mut := &!sc.freed_slots;
+        invalsc.mark_freed_slots(f, &!freed_mut[0..words]);
+        freed_len = words;
+    }
+    candidates := invalsc.view_candidates(sc, words, ns, np);
+    freed_slice := &sc.freed_slots;
+    call_live_buf := &!sc.call_live;
+    if has_text {
+        return check_with_text(
+            f,
+            &!live_buf[0..count * words],
+            &!call_live_buf[0..words],
+            &candidates,
+            has_freed,
+            freed_slice[0..freed_len],
+            text
+        );
+    }
+    return check_points(
+        f,
+        &!live_buf[0..count * words],
+        &!call_live_buf[0..words],
+        &candidates,
+        has_freed,
+        freed_slice[0..freed_len],
+        none,
+        text
+    );
+}
+
+pub fun check_invalidations(f: &!BorrowFn, text: &!VecBuffer[u8]) -> void ! Fail {
+    with arena scratch {
+        sc := new_scratch();
+        lsc := liveness.new_scratch();
+        return check_invalidations_with(f, text, &!sc, &!lsc);
+    }
+}

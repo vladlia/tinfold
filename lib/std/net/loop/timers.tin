@@ -1,0 +1,351 @@
+// Fixed-array 4-ary min-heap for connection deadlines and standalone timers (docs/NET.md §4).
+enable @internals
+
+import api "std/net/loop/api"
+import queues "std/net/loop/queues"
+import ty "std/net/loop/types"
+import vec "std/vec"
+
+fun set_node_index(l: &!LoopState, id: u64, idx: u32) {
+    raw := @cast(usize, id);
+    if (raw & ty.timer_tag()) != 0 {
+        ts := raw & (ty.timer_tag() - 1);
+        l.timers[ts].heap_idx = idx;
+    } else {
+        l.slots[raw].timer_idx = idx;
+    }
+}
+
+fun swap_nodes(l: &!LoopState, a: usize, b: usize) {
+    h := &!l.heap;
+    tmp := h[a];
+    h[a] = h[b];
+    h[b] = tmp;
+    set_node_index(l, h[a].id, @cast(u32, a));
+    set_node_index(l, h[b].id, @cast(u32, b));
+}
+
+fun sift_up(l: &!LoopState, start: usize) {
+    i := start;
+    for i > 0 {
+        parent := (i - 1) / 4;
+        if l.heap[i].at_ms >= l.heap[parent].at_ms {
+            return;
+        }
+        swap_nodes(l, i, parent);
+        i = parent;
+    }
+}
+
+fun smallest_child(l: &LoopState, i: usize) -> usize {
+    first := i * 4 + 1;
+    if first >= l.heap_len {
+        return i;
+    }
+    best := first;
+    end := first + 4;
+    if end > l.heap_len {
+        end = l.heap_len;
+    }
+    for c in (first + 1)..end {
+        if l.heap[c].at_ms < l.heap[best].at_ms {
+            best = c;
+        }
+    }
+    return best;
+}
+
+fun sift_down(l: &!LoopState, start: usize) {
+    i := start;
+    for true {
+        best := smallest_child(l, i);
+        if best == i || l.heap[best].at_ms >= l.heap[i].at_ms {
+            return;
+        }
+        swap_nodes(l, i, best);
+        i = best;
+    }
+}
+
+fun empty_timer_slot() -> TimerSlot {
+    return TimerSlot {
+        at_ms = 0,
+        gen = 1,
+        heap_idx = ty.none_idx(),
+        active = 0,
+        pad0 = 0,
+        pad1 = 0,
+        pad2 = 0,
+    };
+}
+
+@internal
+fun heap_push(l: &!LoopState, at_ms: u64, id: u64) -> bool {
+    if l.heap_len >= l.heap.cap {
+        return false;
+    }
+    idx := l.heap_len;
+    l.heap_len = idx + 1;
+    node := TimerNode {
+        at_ms,
+        id,
+    };
+    if idx < vec.len[TimerNode](&l.heap) {
+        h := &!l.heap;
+        h[idx] = node;
+    } else {
+        @buf_push_unchecked(&!l.heap, node);
+    }
+    set_node_index(l, id, @cast(u32, idx));
+    sift_up(l, idx);
+    return true;
+}
+
+fun heap_remove_at(l: &!LoopState, idx: usize) {
+    if idx >= l.heap_len {
+        return;
+    }
+    removed_id := l.heap[idx].id;
+    set_node_index(l, removed_id, ty.none_idx());
+    last := l.heap_len - 1;
+    l.heap_len = last;
+    if idx == last {
+        return;
+    }
+    h := &!l.heap;
+    h[idx] = h[last];
+    moved_id := h[idx].id;
+    set_node_index(l, moved_id, @cast(u32, idx));
+    sift_up(l, idx);
+    sift_down(l, idx);
+}
+
+// Extending a deadline only updates the slot field; shortening sifts up immediately.
+pub fun set_conn_deadline(l: &!LoopState, slot_idx: usize, at_ms: usize) {
+    at := @cast(u64, at_ms);
+    extra := l.slots[slot_idx].extra;
+    cur := l.slots[slot_idx].timer_idx;
+    if (extra & ty.extra_has_deadline()) != 0 && cur != ty.none_idx() && l.slots[slot_idx].deadline_ms == at {
+        return;
+    }
+    l.slots[slot_idx].deadline_ms = at;
+    l.slots[slot_idx].extra = extra | ty.extra_has_deadline();
+    if cur == ty.none_idx() {
+        _ok := heap_push(l, at, @cast(u64, slot_idx));
+        return;
+    }
+    idx := @cast(usize, cur);
+    if at < l.heap[idx].at_ms {
+        l.heap[idx].at_ms = at;
+        sift_up(l, idx);
+    }
+}
+
+// Removes the deadline of a connection.
+pub fun clear_conn_deadline(l: &!LoopState, slot_idx: usize) {
+    l.slots[slot_idx].extra = l.slots[slot_idx].extra & (255 - ty.extra_has_deadline());
+    cur := l.slots[slot_idx].timer_idx;
+    if cur != ty.none_idx() {
+        heap_remove_at(l, @cast(usize, cur));
+    }
+}
+
+// Starts a timer that expires once at `at_ms`.
+//
+// - **Errors:** `Full`.
+@internal
+pub fun start_timer(l: &!LoopState, at_ms: usize) -> Timer ! LoopErr {
+    tlen := vec.len[TimerSlot](&l.timers);
+    found: ?usize = none;
+    for i in 0..tlen {
+        if l.timers[i].active == 0 {
+            found = i;
+            break;
+        }
+    }
+    slot_idx: usize = 0;
+    if i := found {
+        slot_idx = i;
+    } else if tlen < l.timers.cap {
+        @buf_push_unchecked(&!l.timers, empty_timer_slot());
+        slot_idx = tlen;
+    } else {
+        return LoopErr.Full;
+    }
+    at := @cast(u64, at_ms);
+    l.timers[slot_idx].at_ms = at;
+    l.timers[slot_idx].active = 1;
+    id := @cast(u64, slot_idx | ty.timer_tag());
+    if !heap_push(l, at, id) {
+        l.timers[slot_idx].active = 0;
+        return LoopErr.Full;
+    }
+    return Timer {
+        slot = slot_idx,
+        gen = @cast(usize, l.timers[slot_idx].gen),
+    };
+}
+
+// Stops a timer. An old handle does nothing.
+pub fun stop_timer(l: &!LoopState, timer: Timer) {
+    if timer.slot >= vec.len[TimerSlot](&l.timers) {
+        return;
+    }
+    if l.timers[timer.slot].active == 0 || @cast(usize, l.timers[timer.slot].gen) != timer.gen {
+        return;
+    }
+    l.timers[timer.slot].active = 0;
+    l.timers[timer.slot].gen = ty.next_gen(l.timers[timer.slot].gen);
+    cur := l.timers[timer.slot].heap_idx;
+    if cur != ty.none_idx() {
+        heap_remove_at(l, @cast(usize, cur));
+    }
+}
+
+// Whether the first wakeup time has come. The deadline behind it may have moved.
+pub fun has_expired(l: &LoopState, now_ms: usize) -> bool {
+    if l.heap_len == 0 {
+        return false;
+    }
+    return @cast(usize, l.heap[0].at_ms) <= now_ms;
+}
+
+// The first wakeup time.
+pub fun earliest_ms(l: &LoopState) -> ?usize {
+    if l.heap_len == 0 {
+        return none;
+    }
+    return @cast(usize, l.heap[0].at_ms);
+}
+
+fun handle_expired_conn(l: &!LoopState, slot_idx: usize, node_at: u64) {
+    kind := l.slots[slot_idx].kind;
+    has_dl := (l.slots[slot_idx].extra & ty.extra_has_deadline()) != 0;
+    if kind == ty.kind_free() || !has_dl {
+        heap_remove_at(l, 0);
+        return;
+    }
+    actual := l.slots[slot_idx].deadline_ms;
+    if actual > node_at {
+        l.heap[0].at_ms = actual;
+        sift_down(l, 0);
+        return;
+    }
+    l.slots[slot_idx].extra = l.slots[slot_idx].extra & (255 - ty.extra_has_deadline());
+    heap_remove_at(l, 0);
+    conn := Conn {
+        slot = slot_idx,
+        gen = @cast(usize, l.slots[slot_idx].gen),
+    };
+    _ok := ty.enqueue_event(
+        l,
+        api.Event.Expired(
+            ExpiredEvent {
+                is_conn = true,
+                conn,
+                timer = ty.zero_timer(),
+            }
+        )
+    );
+}
+
+fun handle_expired_timer(l: &!LoopState, ts: usize, node_at: u64) {
+    if l.timers[ts].active == 0 {
+        heap_remove_at(l, 0);
+        return;
+    }
+    actual := l.timers[ts].at_ms;
+    if actual > node_at {
+        l.heap[0].at_ms = actual;
+        sift_down(l, 0);
+        return;
+    }
+    timer := Timer {
+        slot = ts,
+        gen = @cast(usize, l.timers[ts].gen),
+    };
+    l.timers[ts].active = 0;
+    l.timers[ts].gen = ty.next_gen(l.timers[ts].gen);
+    heap_remove_at(l, 0);
+    _ok := ty.enqueue_event(
+        l,
+        api.Event.Expired(
+            ExpiredEvent {
+                is_conn = false,
+                conn = ty.zero_conn(),
+                timer,
+            }
+        )
+    );
+}
+
+// Lets listeners go on whose rest is over.
+pub fun check_resting_timers(l: &!LoopState, now_ms: usize) {
+    if !l.has_resting {
+        return;
+    }
+    still := false;
+    slen := vec.len[ConnSlot](&l.slots);
+    for i in 0..slen {
+        k := l.slots[i].kind;
+        if k != ty.kind_listener() && k != ty.kind_accept_for() {
+            continue;
+        }
+        extra := l.slots[i].extra;
+        if (extra & ty.extra_resting()) != 0 {
+            if @cast(usize, l.slots[i].rest_until_ms) <= now_ms {
+                l.slots[i].extra = extra & (255 - ty.extra_resting());
+                l.slots[i].rest_until_ms = 0;
+                if (extra & ty.extra_waiting_slot()) == 0 && (l.slots[i].flags & ty.flag_paused()) == 0 {
+                    l.slots[i].flags = l.slots[i].flags | ty.flag_readable();
+                    queues.push_rr(l, i);
+                }
+            } else {
+                still = true;
+            }
+        } else if (extra & ty.extra_waiting_slot()) != 0 {
+            still = true;
+        }
+    }
+    l.has_resting = still;
+}
+
+// When the first listener's rest ends.
+pub fun earliest_rest_ms(l: &LoopState) -> ?usize {
+    if !l.has_resting {
+        return none;
+    }
+    best: ?usize = none;
+    slen := vec.len[ConnSlot](&l.slots);
+    for i in 0..slen {
+        k := l.slots[i].kind;
+        if (k == ty.kind_listener() || k == ty.kind_accept_for()) && (l.slots[i].extra & ty.extra_resting()) != 0 {
+            at := @cast(usize, l.slots[i].rest_until_ms);
+            if cur := best {
+                if at < cur {
+                    best = at;
+                }
+            } else {
+                best = at;
+            }
+        }
+    }
+    return best;
+}
+
+// Queues `Expired` for each deadline and timer whose time is over.
+pub fun drain_expired(l: &!LoopState, now_ms: usize) {
+    now := @cast(u64, now_ms);
+    for l.heap_len > 0 && l.heap[0].at_ms <= now {
+        if !ty.has_event_room(l, 1) {
+            return;
+        }
+        node := l.heap[0];
+        raw := @cast(usize, node.id);
+        if (raw & ty.timer_tag()) != 0 {
+            handle_expired_timer(l, raw & (ty.timer_tag() - 1), node.at_ms);
+        } else {
+            handle_expired_conn(l, raw, node.at_ms);
+        }
+    }
+}

@@ -1,0 +1,275 @@
+// AWS Signature Version 4 (`AWS4-HMAC-SHA256`) header signing and query-string presigning
+// for S3 and DigitalOcean Spaces. Wipes derived signing keys before returning.
+import bytes "std/bytes"
+import fmt "std/fmt"
+import hmac "std/crypto/hmac"
+import mem "std/mem"
+import sha256 "std/sha256"
+import time "std/time"
+import url "std/url"
+import vec "std/vec"
+
+pub const UNSIGNED_PAYLOAD: &Slice[u8] = b"UNSIGNED-PAYLOAD";
+
+pub const EMPTY_SHA256_HEX: &Slice[u8] = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+const HEX_LOWER: &Slice[u8] = b"0123456789abcdef";
+
+const HEX_UPPER: &Slice[u8] = b"0123456789ABCDEF";
+
+pub type SigErr error {
+    InvalidArgument;
+    OutOfMemory;
+}
+
+pub type Timestamps struct {
+    amz_date: [
+        u8;
+        16
+    ];
+    date_stamp: [
+        u8;
+        8
+    ];
+}
+
+// Formats Unix seconds into AWS SigV4 UTC `YYYYMMDDTHHMMSSZ` and `YYYYMMDD`.
+pub fun format_timestamps(unix_s: usize) -> Timestamps ! SigErr {
+    d := time.date_of(unix_s) or {
+        return SigErr.InvalidArgument;
+    };
+    amz := [u8; _] { 0; 16 };
+    put4(&!amz[0..4], @cast(usize, d.year));
+    put2(&!amz[4..6], @cast(usize, d.month));
+    put2(&!amz[6..8], @cast(usize, d.day));
+    amz[8] = b'T';
+    put2(&!amz[9..11], @cast(usize, d.hour));
+    put2(&!amz[11..13], @cast(usize, d.minute));
+    put2(&!amz[13..15], @cast(usize, d.second));
+    amz[15] = b'Z';
+    day := [u8; _] { 0; 8 };
+    bytes.copy[u8](&!day[..], amz[0..8]);
+    return Timestamps {
+        amz_date = amz,
+        date_stamp = day,
+    };
+}
+
+// Encodes an S3 canonical URI path per RFC 3986, preserving `/` separators.
+pub fun encode_uri_path(out: &!VecBuffer[u8], path: &Slice[u8]) -> void ! SigErr {
+    if path.len == 0 || path[0] != b'/' {
+        push_byte(out, b'/')?;
+    }
+    for b in path {
+        if b == b'/' || bytes.is_alpha(b) || bytes.is_digit(b) || b is b'-' | b'.' | b'_' | b'~' {
+            push_byte(out, b)?;
+        } else {
+            push_byte(out, b'%')?;
+            push_byte(out, HEX_UPPER[@cast(usize, b >> 4)])?;
+            push_byte(out, HEX_UPPER[@cast(usize, b & 15)])?;
+        }
+    }
+}
+
+// Lowercase hex-encoded SHA-256 of `data` (64 bytes).
+pub fun sha256_hex(data: &Slice[u8]) -> [
+    u8;
+    64
+] {
+    digest := sha256.hash(data);
+    return to_hex_lower(digest[..]);
+}
+
+// Computes the SigV4 signature (64 lowercase hex bytes) for `string_to_sign` and wipes all derived keys.
+pub fun compute_signature(
+    secret_key: &Slice[u8],
+    date_stamp: &Slice[u8],
+    region: &Slice[u8],
+    service: &Slice[u8],
+    string_to_sign: &Slice[u8]
+) -> [
+    u8;
+    64
+] ! SigErr {
+    k_secret := vec.new[u8]();
+    push_raw(&!k_secret, b"AWS4")?;
+    push_raw(&!k_secret, secret_key)?;
+    hk0 := hmac.key(&k_secret);
+    mem.wipe(&!k_secret[..]);
+    k_date := hmac.sign(&hk0, date_stamp);
+    hk1 := hmac.key(k_date[..]);
+    k_region := hmac.sign(&hk1, region);
+    hk2 := hmac.key(k_region[..]);
+    k_service := hmac.sign(&hk2, service);
+    hk3 := hmac.key(k_service[..]);
+    k_signing := hmac.sign(&hk3, b"aws4_request");
+    hk4 := hmac.key(k_signing[..]);
+    sig_raw := hmac.sign(&hk4, string_to_sign);
+
+    mem.wipe(&!k_date[..]);
+    mem.wipe(&!k_region[..]);
+    mem.wipe(&!k_service[..]);
+    mem.wipe(&!k_signing[..]);
+    return to_hex_lower(sig_raw[..]);
+}
+
+// Builds `Authorization: AWS4-HMAC-SHA256 ...` header value into `auth_out`.
+// `canonical_headers` must already be lowercase, sorted, and terminated with `\n`.
+pub fun sign_authorization(
+    access_key: &Slice[u8],
+    secret_key: &Slice[u8],
+    region: &Slice[u8],
+    method: &Slice[u8],
+    canonical_uri: &Slice[u8],
+    canonical_query: &Slice[u8],
+    canonical_headers: &Slice[u8],
+    signed_headers: &Slice[u8],
+    payload_hash_hex: &Slice[u8],
+    ts: &Timestamps,
+    auth_out: &!VecBuffer[u8]
+) -> void ! SigErr {
+    with arena scratch {
+        canon_req := vec.new[u8]();
+        build_canon_req(
+            &!canon_req,
+            method,
+            canonical_uri,
+            canonical_query,
+            canonical_headers,
+            signed_headers,
+            payload_hash_hex
+        )?;
+        sts := vec.new[u8]();
+        build_sts(&!sts, ts, region, &canon_req)?;
+        sig_hex := compute_signature(secret_key, ts.date_stamp[..], region, b"s3", &sts)?;
+        push_all(
+            auth_out,
+            [
+                b"AWS4-HMAC-SHA256 Credential=",
+                access_key,
+                b"/",
+                ts.date_stamp[..],
+                b"/",
+                region,
+                b"/s3/aws4_request, SignedHeaders=",
+                signed_headers,
+                b", Signature=",
+                sig_hex[..],
+            ]
+        )?;
+    }
+}
+
+// Writes a presigned HTTPS `GET` URL for `host` + `raw_path` into `url_out`.
+pub fun presign_get_url(
+    access_key: &Slice[u8],
+    secret_key: &Slice[u8],
+    region: &Slice[u8],
+    host: &Slice[u8],
+    raw_path: &Slice[u8],
+    expires_in: usize,
+    unix_s: usize,
+    url_out: &!VecBuffer[u8]
+) -> void ! SigErr {
+    if expires_in == 0 || expires_in > 604800 || host.len == 0 || access_key.len == 0 || secret_key.len == 0 {
+        return SigErr.InvalidArgument;
+    }
+    ts := format_timestamps(unix_s)?;
+    with arena scratch {
+        canon_uri := vec.new[u8]();
+        encode_uri_path(&!canon_uri, raw_path)?;
+        query := vec.new[u8]();
+        build_presign_query(&!query, access_key, region, &ts, expires_in)?;
+        canon_hdrs := vec.new[u8]();
+        push_all(&!canon_hdrs, [b"host:", host, b"\n"])?;
+        canon_req := vec.new[u8]();
+        build_canon_req(&!canon_req, b"GET", &canon_uri, &query, &canon_hdrs, b"host", UNSIGNED_PAYLOAD)?;
+        sts := vec.new[u8]();
+        build_sts(&!sts, &ts, region, &canon_req)?;
+        sig_hex := compute_signature(secret_key, ts.date_stamp[..], region, b"s3", &sts)?;
+        push_all(url_out, [b"https://", host, &canon_uri, b"?", &query, b"&X-Amz-Signature=", sig_hex[..]])?;
+    }
+}
+
+fun build_canon_req(
+    out: &!VecBuffer[u8],
+    method: &Slice[u8],
+    uri: &Slice[u8],
+    query: &Slice[u8],
+    hdrs: &Slice[u8],
+    signed: &Slice[u8],
+    payload_hash: &Slice[u8]
+) -> void ! SigErr {
+    push_all(out, [method, b"\n", uri, b"\n", query, b"\n", hdrs, b"\n", signed, b"\n", payload_hash])?;
+}
+
+fun build_sts(out: &!VecBuffer[u8], ts: &Timestamps, region: &Slice[u8], canon_req: &Slice[u8]) -> void ! SigErr {
+    req_hash := sha256_hex(canon_req);
+    push_all(
+        out,
+        [
+            b"AWS4-HMAC-SHA256\n",
+            ts.amz_date[..],
+            b"\n",
+            ts.date_stamp[..],
+            b"/",
+            region,
+            b"/s3/aws4_request\n",
+            req_hash[..],
+        ]
+    )?;
+}
+
+fun build_presign_query(
+    out: &!VecBuffer[u8],
+    access_key: &Slice[u8],
+    region: &Slice[u8],
+    ts: &Timestamps,
+    expires_in: usize
+) -> void ! SigErr {
+    cred := vec.new[u8]();
+    push_all(&!cred, [access_key, b"/", ts.date_stamp[..], b"/", region, b"/s3/aws4_request"])?;
+    push_raw(out, b"X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=")?;
+    url.encode(out, &cred) or (_e) { return SigErr.OutOfMemory; };
+    push_all(out, [b"&X-Amz-Date=", ts.amz_date[..], b"&X-Amz-Expires="])?;
+    fmt.push_dec[usize](out, expires_in);
+    push_raw(out, b"&X-Amz-SignedHeaders=host")?;
+}
+
+fun push_all(out: &!VecBuffer[u8], parts: &Slice[&Slice[u8]]) -> void ! SigErr {
+    for p in parts {
+        push_raw(out, p)?;
+    }
+}
+
+fun to_hex_lower(raw: &Slice[u8]) -> [
+    u8;
+    64
+] {
+    out := [u8; _] { 0; 64 };
+    for i in 0..32 {
+        out[2 * i] = HEX_LOWER[@cast(usize, raw[i] >> 4)];
+        out[2 * i + 1] = HEX_LOWER[@cast(usize, raw[i] & 15)];
+    }
+    return out;
+}
+
+fun put2(out: &!Slice[u8], v: usize) {
+    out[0] = b'0' + @cast(u8, (v / 10) % 10);
+    out[1] = b'0' + @cast(u8, v % 10);
+}
+
+fun put4(out: &!Slice[u8], v: usize) {
+    out[0] = b'0' + @cast(u8, (v / 1000) % 10);
+    out[1] = b'0' + @cast(u8, (v / 100) % 10);
+    out[2] = b'0' + @cast(u8, (v / 10) % 10);
+    out[3] = b'0' + @cast(u8, v % 10);
+}
+
+fun push_raw(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! SigErr {
+    vec.extend[u8](out, s) or (_e) { return SigErr.OutOfMemory; };
+}
+
+fun push_byte(out: &!VecBuffer[u8], b: u8) -> void ! SigErr {
+    vec.push[u8](out, b) or (_e) { return SigErr.OutOfMemory; };
+}

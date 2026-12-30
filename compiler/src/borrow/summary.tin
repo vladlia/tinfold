@@ -1,0 +1,459 @@
+// Transfer dispatch and interprocedural summary iteration.
+// Splits local region fixpoint (`solve_local_regions`) from post-convergence
+// summary emission (`emit_summary_effects`) so pure summary work runs once per
+// visit instead of on every local fixpoint iteration, and `rebuild_regions`
+// skips summary work altogether during `check_functions`.
+import bslots "borrow/slots"
+import facts "borrow/facts"
+import heapops "borrow/summary/heap_ops"
+import invs "borrow/summary/invalidations"
+import lends "borrow/summary/lends"
+import literals "borrow/literals"
+import loads "borrow/loads"
+import _liveness "borrow/liveness"
+import mir "mir"
+import ownviews "borrow/summary/own_views"
+import replacements "borrow/summary/replacements"
+import send "borrow/summary/send"
+import spawns "borrow/summary/spawns"
+import stores "borrow/summary/stores"
+import textfacts "borrow/summary/text"
+import values "borrow/summary/values"
+
+fun skips_borrow_copy(cell: MirCell) -> bool {
+    if cell.op == MirOp.Copy && cell.imm == mir.copy_without_borrows() {
+        return true;
+    }
+    return cell.op == MirOp.LoadPtr && @cast(usize, cell.callee) == mir.copy_without_borrows();
+}
+
+@inline
+fun is_local_op(op: MirOp) -> bool {
+    if values.is_value_transfer(op) {
+        return true;
+    }
+    return op is Call | CallIndirect | FunAddr | ThreadSpawnIn | HeapPop | HeapPush | SliceStore | StorePtr | HeapExtend;
+}
+
+@inline
+fun is_summary_only_op(op: MirOp) -> bool {
+    if op is Copy | LoadPtr | Call | CallIndirect | Return | ThreadSpawn | ChanSend | ThreadSpawnIn | Sys {
+        return true;
+    }
+    return op is HeapFree | HeapGrow | HeapPop | BufClear | HeapPush | SliceStore | StorePtr | HeapExtend;
+}
+
+fun propagate_local_call(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    cell: MirCell,
+    span: Span,
+    changed: &!Changed
+) {
+    if cell.op == MirOp.Call {
+        found := sums.loans;
+        callee := @cast(usize, cell.callee);
+        need_call := callee < program.funs.len && (
+            (cell.dst_width > 0 && facts.row_len(sums.rets, callee) > 0) || facts.row_len(sums.stores, callee) > 0
+        );
+        moves := &found.moves;
+        has_moves := callee < moves.len && (moves[callee] != 0 || @cast(usize, cell.args_len) > 64);
+        has_lends := callee < facts.row_count(sums.lends) && facts.row_len(sums.lends, callee) > 0;
+        if !need_call && !has_moves && !has_lends {
+            return;
+        }
+        inst := mir.unpack(cell);
+        if need_call || has_moves {
+            stores.propagate_direct_local(
+                program.funs,
+                program.slots,
+                mf,
+                program.call_args,
+                inst,
+                span,
+                fi,
+                sums,
+                regions.table,
+                regions.spans,
+                changed
+            );
+        }
+        if has_lends {
+            lends.propagate(program, mf, regions, fi, sums, inst, span, changed);
+        }
+        return;
+    }
+    if cell.op == MirOp.CallIndirect {
+        inst := mir.unpack(cell);
+        stores.propagate_indirect(
+            program.slots,
+            mf,
+            regions.table,
+            regions.spans,
+            sums,
+            fi,
+            program.call_args,
+            inst,
+            span,
+            changed
+        );
+        lends.propagate(program, mf, regions, fi, sums, inst, span, changed);
+        return;
+    }
+    if bslots.makes_object_cell(program, cell) {
+        lends.propagate(program, mf, regions, fi, sums, mir.unpack(cell), span, changed);
+    }
+}
+
+fun propagate_local_inst(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    cell: MirCell,
+    span: Span,
+    changed: &!Changed
+) {
+    if skips_borrow_copy(cell) {
+        return;
+    }
+    if values.is_value_transfer(cell.op) {
+        found := sums.loans;
+        offs := &found.slot_offsets;
+        inst := mir.unpack(cell);
+        if values.transfer_value(program, mf, regions, offs[0..offs.len], inst, span) {
+            changed.local = true;
+        }
+        return;
+    }
+    if cell.op is Call | CallIndirect | FunAddr {
+        propagate_local_call(program, mf, regions, fi, sums, cell, span, changed);
+        return;
+    }
+    match cell.op {
+        ThreadSpawnIn -> {
+            found := sums.loans;
+            offs := &found.slot_offsets;
+            send.propagate_thread_spawn_in_local(
+                program,
+                offs[0..offs.len],
+                mf,
+                regions,
+                mir.unpack(cell),
+                span,
+                changed
+            );
+        }
+        HeapPop -> {
+            found := sums.loans;
+            offs := &found.slot_offsets;
+            heapops.propagate_heap_local(program, mf, regions, offs[0..offs.len], mir.unpack(cell), span, changed);
+        }
+        HeapPush | SliceStore | StorePtr -> {
+            heapops.propagate_store_local(program, mf, regions, fi, sums, mir.unpack(cell), span, changed);
+        }
+        HeapExtend -> {
+            if cell.imm != mir.copy_without_borrows() {
+                heapops.propagate_extend(program, mf, regions, fi, sums, mir.unpack(cell), span, changed);
+            }
+        }
+        _ -> {}
+    }
+}
+
+fun emit_summary_other(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    changed: &!Changed
+) {
+    match inst.op {
+        HeapFree | HeapGrow | HeapPop | BufClear -> {
+            heapops.propagate_heap_summary(program, mf, regions, fi, sums, inst, changed);
+        }
+        HeapPush | SliceStore | StorePtr -> {
+            heapops.propagate_store_summary(program, mf, regions, fi, sums, inst, changed);
+        }
+        HeapExtend -> {
+            found := sums.loans;
+            offs := &found.slot_offsets;
+            dst := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+            send.record_param_write(regions.table, sums, fi, dst, changed);
+        }
+        Sys -> {
+            if inst.imm == 1 {
+                found := sums.loans;
+                offs := &found.slot_offsets;
+                dst := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+                send.record_param_write(regions.table, sums, fi, dst, changed);
+            }
+        }
+        ThreadSpawn -> {
+            send.propagate_thread_spawn(program, mf, inst, fi, sums, regions.table, changed);
+        }
+        ChanSend -> {
+            if inst.args_start > 0 {
+                found := sums.loans;
+                offs := &found.slot_offsets;
+                slot := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.rhs_off);
+                send.record_send_slot(regions.table, sums, fi, slot, changed);
+            }
+        }
+        ThreadSpawnIn -> {
+            send.propagate_thread_spawn_in_summary(program, mf, regions, inst, fi, sums, changed);
+            heapops.propagate_spawn_in_writes(program, mf, regions, fi, sums, inst, changed);
+        }
+        _ -> {}
+    }
+}
+
+fun emit_summary_inst(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    cell: MirCell,
+    changed: &!Changed
+) {
+    if skips_borrow_copy(cell) {
+        return;
+    }
+    if cell.op == MirOp.Copy {
+        inst := mir.unpack(cell);
+        found := sums.loans;
+        offs := &found.slot_offsets;
+        if loads.makes_text(program.slots, offs[0..offs.len], mf, inst) {
+            found_text := sums.text;
+            found_text.any = true;
+            src := bslots.at_fast(program.slots, offs[0..offs.len], mf.slots_start, mf.slots_len, inst.lhs_off);
+            textfacts.record_view(regions.table, sums, fi, src, changed);
+        }
+        return;
+    }
+    if cell.op == MirOp.LoadPtr {
+        heapops.emit_load_summary(program, mf, regions, fi, sums, mir.unpack(cell), changed);
+        return;
+    }
+    inst := mir.unpack(cell);
+    if textfacts.is_write_op(cell.op, cell.imm) {
+        textfacts.propagate_write(program, mf, regions.table, fi, sums, inst, changed);
+    }
+    if cell.op == MirOp.Call {
+        if inst.callee < program.funs.len {
+            invs.propagate_direct_invs(
+                program.slots,
+                mf,
+                program.call_args,
+                inst,
+                fi,
+                inst.callee,
+                sums,
+                regions.table,
+                changed
+            );
+        }
+        send.propagate_send_call(program, mf, inst, fi, sums, regions.table, changed);
+        textfacts.propagate_call(program, mf, regions.table, fi, sums, inst, changed);
+        return;
+    }
+    if cell.op == MirOp.CallIndirect {
+        textfacts.propagate_call(program, mf, regions.table, fi, sums, inst, changed);
+        return;
+    }
+    if cell.op == MirOp.Return {
+        infer := mf.storage == ReturnStorage.Unspecified || mf.owner_return != OwnerReturn.No;
+        bound := mf.element_outlives != 0 || (mf.storage == ReturnStorage.Out && mf.named_scope is Some);
+        if infer || bound {
+            found := sums.loans;
+            offs := &found.slot_offsets;
+            if values.collect_return(program, offs[0..offs.len], mf, regions, fi, sums, inst) {
+                changed.sum = true;
+            }
+        }
+        return;
+    }
+    emit_summary_other(program, mf, regions, fi, sums, inst, changed);
+}
+
+fun declared_return_origin(mf: MirFun) -> ?usize {
+    match mf.storage {
+        Unspecified -> {
+            return none;
+        }
+        Out -> {
+            return facts.out_region(mf);
+        }
+        Static -> {
+            return facts.static_region();
+        }
+        Named -> {
+            if mf.owner_return != OwnerReturn.No {
+                return none;
+            }
+            return facts.named_region(mf);
+        }
+    }
+}
+
+// Remembers where a closure body first stores into a capture, for E0420.
+// `stored` is how many stores were known before the one at `span`.
+fun note_site(sums: &!Summaries, fi: usize, stored: usize, span: Span) {
+    found := sums.loans;
+    sites := &!found.sites;
+    if fi >= sites.len || sites[fi].end != 0 {
+        return;
+    }
+    cur := facts.row_head(sums.stores, fi);
+    for cur != 0 {
+        val := facts.row_val(sums.stores, cur);
+        if cur > stored && facts.store_target(val) == 0 {
+            sites[fi] = span;
+            return;
+        }
+        cur = facts.row_next(sums.stores, cur);
+    }
+}
+
+// Phase 1: converges local `regions` for `fi`.
+fun solve_local_regions(
+    program: &!BorrowProgram,
+    fi: usize,
+    mf: &!MirFun,
+    sums: &!Summaries,
+    regions: &!FnRegions,
+    changed: &!Changed
+) {
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    values.init_regions(program, mf, regions, offs[0..offs.len]);
+    literals.find_literals(program, fi, mf, sums.loans);
+    for true {
+        changed.local = false;
+        for pc in 0..mf.insts_len {
+            at := mf.insts_start + pc;
+            cell := program.insts[at];
+            if !is_local_op(cell.op) {
+                continue;
+            }
+            stored := sums.stores.used;
+            propagate_local_inst(program, mf, regions, fi, sums, cell, program.spans[at], changed);
+            if mf.has_env && stored != sums.stores.used {
+                note_site(sums, fi, stored, program.spans[at]);
+            }
+        }
+        if !changed.local {
+            return;
+        }
+    }
+}
+
+// Phase 2: runs summary-only propagation once after local regions converge.
+fun emit_summary_pass(
+    program: &!BorrowProgram,
+    fi: usize,
+    mf: &!MirFun,
+    sums: &!Summaries,
+    regions: &!FnRegions,
+    changed: &!Changed
+) {
+    for pc in 0..mf.insts_len {
+        cell := program.insts[mf.insts_start + pc];
+        if !is_summary_only_op(cell.op) {
+            continue;
+        }
+        emit_summary_inst(program, mf, regions, fi, sums, cell, changed);
+    }
+}
+
+fun seed_declared_returns(mf: &MirFun, fi: usize, sums: &!Summaries, changed: &!Changed) {
+    if origin := declared_return_origin(*mf) {
+        if facts.set_add(sums.rets, fi, origin) {
+            changed.sum = true;
+        }
+    }
+    if elements := mf.elements.result {
+        if facts.set_add(sums.rets, fi, facts.element_scope_region(elements)) {
+            changed.sum = true;
+        }
+    }
+}
+
+// Rebuilds `regions` and literal metadata for `fi` after all summaries converged.
+pub fun rebuild_regions(program: &!BorrowProgram, fi: usize, sums: &!Summaries, regions: &!FnRegions) {
+    mf := program.funs[fi];
+    changed := Changed {
+        inv_cursor = sums.invs.used,
+        local = false,
+        sum = false,
+    };
+    solve_local_regions(program, fi, &!mf, sums, regions, &!changed);
+}
+
+pub fun propagate_fun(program: &!BorrowProgram, fi: usize, sums: &!Summaries, regions: &!FnRegions) -> bool {
+    return propagate_delta(program, fi, sums, regions, 0);
+}
+
+// Worklist entry point reusing hoisted `ViewScratch` across visits.
+pub fun propagate_delta_with(
+    program: &!BorrowProgram,
+    fi: usize,
+    sums: &!Summaries,
+    regions: &!FnRegions,
+    inv_cursor: usize,
+    vsc: &!ViewScratch,
+    lsc: &!LivenessScratch
+) -> bool {
+    mf := program.funs[fi];
+    changed := Changed {
+        inv_cursor,
+        local = false,
+        sum = false,
+    };
+    seed_declared_returns(&mf, fi, sums, &!changed);
+    solve_local_regions(program, fi, &!mf, sums, regions, &!changed);
+    emit_summary_pass(program, fi, &!mf, sums, regions, &!changed);
+    ownviews.pair_own_views_with(program, &!mf, regions.table, fi, sums, vsc, lsc, &!changed);
+    spawns.track_shared_spawns(program, &!mf, regions, fi, sums, &!changed);
+    if effects := sums.replacements {
+        found := sums.loans;
+        offs := &found.slot_offsets;
+        return replacements.collect(program, offs[0..offs.len], fi, &mf, effects, regions.table) || changed.sum;
+    }
+    return changed.sum;
+}
+
+// A cursor of zero replays all invalidations. Local regions are rebuilt
+// on every visit, so replay the same delta on each local iteration.
+pub fun propagate_delta(program: &!BorrowProgram, fi: usize, sums: &!Summaries, regions: &!FnRegions, inv_cursor: usize) -> bool {
+    mf := program.funs[fi];
+    changed := Changed {
+        inv_cursor,
+        local = false,
+        sum = false,
+    };
+    seed_declared_returns(&mf, fi, sums, &!changed);
+    solve_local_regions(program, fi, &!mf, sums, regions, &!changed);
+    emit_summary_pass(program, fi, &!mf, sums, regions, &!changed);
+    ownviews.pair_own_views(program, &!mf, regions.table, fi, sums, &!changed);
+    spawns.track_shared_spawns(program, &!mf, regions, fi, sums, &!changed);
+    if effects := sums.replacements {
+        found := sums.loans;
+        offs := &found.slot_offsets;
+        return replacements.collect(program, offs[0..offs.len], fi, &mf, effects, regions.table) || changed.sum;
+    }
+    return changed.sum;
+}
+
+pub fun tables_failed(regs: &RowTable, sums: &!Summaries) -> bool {
+    return facts.table_failed(regs) || facts.table_failed(sums.rets) || facts.table_failed(sums.invs) || facts.table_failed(
+        sums.stores
+    ) || facts.table_failed(sums.view_writes) || facts.table_failed(sums.lends) || sums.loans.failed;
+}

@@ -1,0 +1,496 @@
+// Type-level store/supply capability analysis for `MirOp.CallIndirect`.
+// Every recursive walk shares a bounded visit budget so DAG-shaped structs
+// never trigger exponential traversal (falling back conservatively to true).
+import checkcache "check/cache"
+import mir "mir"
+import _state "check/state"
+
+const VISIT_BUDGET: usize = 256;
+
+type VisitBudget struct {
+    left: usize;
+    ready: bool;
+}
+
+type CapKind enum[u8] {
+    StoresShared = 0;
+    StoresMut = 1;
+    StoresBuf = 2;
+    SuppliesMut = 3;
+    SuppliesBuf = 4;
+    HasClosure = 5;
+}
+
+fun consume_budget(b: &!VisitBudget) -> bool {
+    if b.left == 0 {
+        return false;
+    }
+    b.left = b.left - 1;
+    return true;
+}
+
+fun walk_struct(c: &!Checker, sid: usize, kind: CapKind, writable: bool, b: &!VisitBudget) -> bool {
+    sd := checkcache.at[StructDef](c.struct_defs, sid);
+    if !sd.is_tuple && (sid * 2 >= c.layout_state.len || c.layout_state[sid * 2] != 2) {
+        b.ready = false;
+    }
+    fstart := sd.fields_start;
+    flen := sd.fields_len;
+    for i in 0..flen {
+        if walk_cap(c, c.struct_fdefs[fstart + i].ty, kind, writable, b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun walk_payload_enum(c: &!Checker, uid: usize, kind: CapKind, writable: bool, b: &!VisitBudget) -> bool {
+    if uid * 2 + 1 >= c.layout_state.len || c.layout_state[uid * 2 + 1] != 2 {
+        b.ready = false;
+    }
+    ud := checkcache.at[EnumDef](c.enum_defs, uid);
+    vstart := ud.variants_start;
+    vlen := ud.variants_len;
+    for i in 0..vlen {
+        v := c.enum_vdefs[vstart + i];
+        if v.has_payload && walk_cap(c, v.payload, kind, writable, b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun walk_aggregate(c: &!Checker, ty: TypeId, kind: CapKind, writable: bool, b: &!VisitBudget) -> bool {
+    match ty.kind {
+        Array -> {
+            ad := c.array_defs[ty.id];
+            return ad.len > 0 && walk_cap(c, ad.elem, kind, writable, b);
+        }
+        Optional -> {
+            return walk_cap(c, c.optionals[ty.id], kind, writable, b);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            return walk_cap(c, r.ok, kind, writable, b) || walk_cap(c, r.err, kind, writable, b);
+        }
+        Struct -> {
+            return walk_struct(c, ty.id, kind, writable, b);
+        }
+        PayloadEnum -> {
+            return walk_payload_enum(c, ty.id, kind, writable, b);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun is_opaque_shared_kind(k: TypeKind) -> bool {
+    return k is Any | FunRef | FunHeap | Scoped;
+}
+
+fun walk_stores_shared(c: &!Checker, ty: TypeId, writable: bool, b: &!VisitBudget) -> bool {
+    if is_opaque_shared_kind(ty.kind) {
+        return writable;
+    }
+    match ty.kind {
+        MutRef -> {
+            return walk_cap(c, c.mut_refs[ty.id], CapKind.StoresShared, true, b);
+        }
+        MutSlice -> {
+            return walk_cap(c, c.slices[ty.id], CapKind.StoresShared, true, b);
+        }
+        Mutex | Guard -> {
+            return walk_cap(c, c.sync_elems[ty.id], CapKind.StoresShared, true, b);
+        }
+        Ref -> {
+            return writable || walk_cap(c, c.refs[ty.id], CapKind.StoresShared, false, b);
+        }
+        SliceU8 -> {
+            return writable || walk_cap(c, c.slices[ty.id], CapKind.StoresShared, false, b);
+        }
+        Buffer -> {
+            return walk_cap(c, c.buffers[ty.id], CapKind.StoresShared, writable, b);
+        }
+        _ -> {
+            return walk_aggregate(c, ty, CapKind.StoresShared, writable, b);
+        }
+    }
+}
+
+fun walk_stores_mut(c: &!Checker, ty: TypeId, writable: bool, b: &!VisitBudget) -> bool {
+    match ty.kind {
+        MutRef -> {
+            return writable || walk_cap(c, c.mut_refs[ty.id], CapKind.StoresMut, true, b);
+        }
+        MutSlice -> {
+            return writable || walk_cap(c, c.slices[ty.id], CapKind.StoresMut, true, b);
+        }
+        Mutex | Guard -> {
+            return walk_cap(c, c.sync_elems[ty.id], CapKind.StoresMut, true, b);
+        }
+        Ref -> {
+            return walk_cap(c, c.refs[ty.id], CapKind.StoresMut, false, b);
+        }
+        SliceU8 -> {
+            return walk_cap(c, c.slices[ty.id], CapKind.StoresMut, false, b);
+        }
+        Buffer -> {
+            return walk_cap(c, c.buffers[ty.id], CapKind.StoresMut, writable, b);
+        }
+        _ -> {
+            return walk_aggregate(c, ty, CapKind.StoresMut, writable, b);
+        }
+    }
+}
+
+fun walk_stores_buf(c: &!Checker, ty: TypeId, writable: bool, b: &!VisitBudget) -> bool {
+    match ty.kind {
+        Buffer -> {
+            return writable || walk_cap(c, c.buffers[ty.id], CapKind.StoresBuf, false, b);
+        }
+        MutRef -> {
+            return walk_cap(c, c.mut_refs[ty.id], CapKind.StoresBuf, true, b);
+        }
+        MutSlice -> {
+            return walk_cap(c, c.slices[ty.id], CapKind.StoresBuf, true, b);
+        }
+        Mutex | Guard -> {
+            return walk_cap(c, c.sync_elems[ty.id], CapKind.StoresBuf, true, b);
+        }
+        Ref -> {
+            return walk_cap(c, c.refs[ty.id], CapKind.StoresBuf, false, b);
+        }
+        SliceU8 -> {
+            return walk_cap(c, c.slices[ty.id], CapKind.StoresBuf, false, b);
+        }
+        _ -> {
+            return walk_aggregate(c, ty, CapKind.StoresBuf, writable, b);
+        }
+    }
+}
+
+fun walk_supplies_mut(c: &!Checker, ty: TypeId, b: &!VisitBudget) -> bool {
+    match ty.kind {
+        MutRef | MutSlice | Mutex | Guard -> {
+            return true;
+        }
+        Ref -> {
+            return walk_cap(c, c.refs[ty.id], CapKind.SuppliesMut, false, b);
+        }
+        SliceU8 -> {
+            return walk_cap(c, c.slices[ty.id], CapKind.SuppliesMut, false, b);
+        }
+        Buffer -> {
+            return walk_cap(c, c.buffers[ty.id], CapKind.SuppliesMut, false, b);
+        }
+        _ -> {
+            return walk_aggregate(c, ty, CapKind.SuppliesMut, false, b);
+        }
+    }
+}
+
+fun walk_has_closure(c: &!Checker, ty: TypeId, b: &!VisitBudget) -> bool {
+    match ty.kind {
+        FunRef | FunHeap -> {
+            return true;
+        }
+        Ref -> {
+            return walk_cap(c, c.refs[ty.id], CapKind.HasClosure, false, b);
+        }
+        MutRef -> {
+            return walk_cap(c, c.mut_refs[ty.id], CapKind.HasClosure, false, b);
+        }
+        SliceU8 | MutSlice -> {
+            return walk_cap(c, c.slices[ty.id], CapKind.HasClosure, false, b);
+        }
+        Buffer -> {
+            return walk_cap(c, c.buffers[ty.id], CapKind.HasClosure, false, b);
+        }
+        Mutex | Guard -> {
+            return walk_cap(c, c.sync_elems[ty.id], CapKind.HasClosure, false, b);
+        }
+        _ -> {
+            return walk_aggregate(c, ty, CapKind.HasClosure, false, b);
+        }
+    }
+}
+
+fun walk_cap(c: &!Checker, ty: TypeId, kind: CapKind, writable: bool, b: &!VisitBudget) -> bool {
+    if !consume_budget(b) {
+        return true;
+    }
+    match kind {
+        StoresShared -> {
+            return walk_stores_shared(c, ty, writable, b);
+        }
+        StoresMut -> {
+            return walk_stores_mut(c, ty, writable, b);
+        }
+        StoresBuf -> {
+            return walk_stores_buf(c, ty, writable, b);
+        }
+        SuppliesMut -> {
+            return walk_supplies_mut(c, ty, b);
+        }
+        SuppliesBuf -> {
+            if ty.kind == TypeKind.Buffer {
+                return true;
+            }
+            return walk_aggregate(c, ty, CapKind.SuppliesBuf, false, b);
+        }
+        HasClosure -> {
+            return walk_has_closure(c, ty, b);
+        }
+    }
+}
+
+pub fun has_closure(c: &!Checker, ty: TypeId) -> bool {
+    cached := checkcache.closure_get(c.cache, ty.kind, ty.id);
+    if cached != 0 {
+        return cached == 2;
+    }
+    budget := VisitBudget {
+        left = VISIT_BUDGET,
+        ready = true,
+    };
+    ans := walk_cap(c, ty, CapKind.HasClosure, false, &!budget);
+    if budget.ready {
+        checkcache.closure_set(c.cache, ty.kind, ty.id, ans);
+    }
+    return ans;
+}
+
+fun check_cap(c: &!Checker, ty: TypeId, kind: CapKind) -> bool {
+    budget := VisitBudget {
+        left = VISIT_BUDGET,
+        ready = true,
+    };
+    return walk_cap(c, ty, kind, false, &!budget);
+}
+
+fun same_type(a: TypeId, b: TypeId) -> bool {
+    return a.kind == b.kind && a.id == b.id;
+}
+
+fun owns_struct(c: &!Checker, sid: usize, needle: TypeId, need_slice: bool, b: &!VisitBudget) -> bool {
+    sd := c.struct_defs[sid];
+    for i in 0..sd.fields_len {
+        if type_owns_value_of(c, c.struct_fdefs[sd.fields_start + i].ty, needle, need_slice, b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun owns_payload_enum(c: &!Checker, uid: usize, needle: TypeId, need_slice: bool, b: &!VisitBudget) -> bool {
+    ud := c.enum_defs[uid];
+    for i in 0..ud.variants_len {
+        v := c.enum_vdefs[ud.variants_start + i];
+        if v.has_payload && type_owns_value_of(c, v.payload, needle, need_slice, b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun type_owns_value_of(c: &!Checker, hay: TypeId, needle: TypeId, need_slice: bool, b: &!VisitBudget) -> bool {
+    if !consume_budget(b) {
+        return true;
+    }
+    if !need_slice && same_type(hay, needle) {
+        return true;
+    }
+    match hay.kind {
+        Array -> {
+            ad := c.array_defs[hay.id];
+            if ad.len == 0 {
+                return false;
+            }
+            if need_slice && same_type(ad.elem, needle) {
+                return true;
+            }
+            return type_owns_value_of(c, ad.elem, needle, need_slice, b);
+        }
+        Buffer -> {
+            elem := c.buffers[hay.id];
+            if need_slice && same_type(elem, needle) {
+                return true;
+            }
+            return type_owns_value_of(c, elem, needle, need_slice, b);
+        }
+        Optional -> {
+            return type_owns_value_of(c, c.optionals[hay.id], needle, need_slice, b);
+        }
+        Result -> {
+            r := c.result_defs[hay.id];
+            return type_owns_value_of(c, r.ok, needle, need_slice, b) || type_owns_value_of(
+                c,
+                r.err,
+                needle,
+                need_slice,
+                b
+            );
+        }
+        Struct -> {
+            return owns_struct(c, hay.id, needle, need_slice, b);
+        }
+        PayloadEnum -> {
+            return owns_payload_enum(c, hay.id, needle, need_slice, b);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun ref_targets_struct(c: &!Checker, root: TypeId, sid: usize, b: &!VisitBudget) -> bool {
+    sd := c.struct_defs[sid];
+    for i in 0..sd.fields_len {
+        if ref_targets_owned(c, root, c.struct_fdefs[sd.fields_start + i].ty, b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun ref_targets_payload_enum(c: &!Checker, root: TypeId, uid: usize, b: &!VisitBudget) -> bool {
+    ud := c.enum_defs[uid];
+    for i in 0..ud.variants_len {
+        v := c.enum_vdefs[ud.variants_start + i];
+        if v.has_payload && ref_targets_owned(c, root, v.payload, b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun ref_targets_owned(c: &!Checker, root: TypeId, cur: TypeId, b: &!VisitBudget) -> bool {
+    if !consume_budget(b) {
+        return true;
+    }
+    if is_opaque_shared_kind(cur.kind) {
+        return true;
+    }
+    match cur.kind {
+        Ref -> {
+            return type_owns_value_of(c, root, c.refs[cur.id], false, b);
+        }
+        SliceU8 -> {
+            return type_owns_value_of(c, root, c.slices[cur.id], true, b);
+        }
+        MutRef -> {
+            return type_owns_value_of(c, root, c.mut_refs[cur.id], false, b);
+        }
+        MutSlice -> {
+            return type_owns_value_of(c, root, c.slices[cur.id], true, b);
+        }
+        Buffer -> {
+            return ref_targets_owned(c, root, c.buffers[cur.id], b);
+        }
+        Array -> {
+            ad := c.array_defs[cur.id];
+            return ad.len > 0 && ref_targets_owned(c, root, ad.elem, b);
+        }
+        Optional -> {
+            return ref_targets_owned(c, root, c.optionals[cur.id], b);
+        }
+        Result -> {
+            r := c.result_defs[cur.id];
+            return ref_targets_owned(c, root, r.ok, b) || ref_targets_owned(c, root, r.err, b);
+        }
+        Struct -> {
+            return ref_targets_struct(c, root, cur.id, b);
+        }
+        PayloadEnum -> {
+            return ref_targets_payload_enum(c, root, cur.id, b);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun type_can_self_store(c: &!Checker, ty: TypeId, stores_shared: bool, b: &!VisitBudget) -> bool {
+    if !consume_budget(b) {
+        return true;
+    }
+    match ty.kind {
+        MutRef -> {
+            owner := c.mut_refs[ty.id];
+            if check_cap(c, owner, CapKind.StoresShared) || check_cap(c, owner, CapKind.StoresMut) {
+                return true;
+            }
+            if stores_shared && owner.kind != TypeKind.Buffer {
+                return true;
+            }
+            return ref_targets_owned(c, owner, owner, b);
+        }
+        Struct -> {
+            if stores_shared {
+                return true;
+            }
+            sd := c.struct_defs[ty.id];
+            mut_count: usize = 0;
+            single := ty;
+            for i in 0..sd.fields_len {
+                fty := c.struct_fdefs[sd.fields_start + i].ty;
+                if check_cap(c, fty, CapKind.SuppliesMut) {
+                    mut_count = mut_count + 1;
+                    single = fty;
+                    if mut_count >= 2 {
+                        return true;
+                    }
+                }
+            }
+            if mut_count == 0 {
+                return false;
+            }
+            return type_can_self_store(c, single, false, b);
+        }
+        _ -> {
+            return true;
+        }
+    }
+}
+
+// Packs 6-bit store/supply capabilities for up to 10 user parameters of an
+// indirect call (see `mir.indirect_param_can_store`).
+pub fun indirect_store_caps(c: &!Checker, ft: FunTypeDef) -> usize {
+    caps: usize = 0;
+    for i in 0..ft.params_len {
+        if i >= 10 {
+            break;
+        }
+        ty := c.sig_params[ft.params_start + i];
+        bits: usize = 0;
+        stores_shared := check_cap(c, ty, CapKind.StoresShared);
+        stores_mut := check_cap(c, ty, CapKind.StoresMut);
+        if stores_shared {
+            bits = bits | mir.indirect_store_shared_bit();
+        }
+        if stores_mut {
+            bits = bits | mir.indirect_store_mut_bit();
+        }
+        if check_cap(c, ty, CapKind.StoresBuf) {
+            bits = bits | mir.indirect_store_buf_bit();
+        }
+        if check_cap(c, ty, CapKind.SuppliesMut) {
+            bits = bits | mir.indirect_supply_mut_bit();
+        }
+        if check_cap(c, ty, CapKind.SuppliesBuf) {
+            bits = bits | mir.indirect_supply_buf_bit();
+        }
+        if stores_shared || stores_mut {
+            budget := VisitBudget {
+                left = VISIT_BUDGET,
+                ready = true,
+            };
+            if type_can_self_store(c, ty, stores_shared, &!budget) {
+                bits = bits | mir.indirect_self_store_bit();
+            }
+        }
+        caps = caps | (bits << (i * 6));
+    }
+    return caps;
+}

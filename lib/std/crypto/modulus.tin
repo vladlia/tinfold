@@ -1,0 +1,441 @@
+// Arithmetic modulo an odd number of up to 4,096 bits, for checking signatures. The
+// time depends on the numbers, so none of them may be a secret.
+//
+// Numbers are slices of `len` digits with 64 bits, the lowest first. `multiply` divides
+// its result by R = 2^(64 * len), as Montgomery does. So numbers are kept times R.
+import bitset "std/bitset"
+import bytes "std/bytes"
+import env "std/env"
+import mod_x64 "std/crypto/modulus/x64"
+import num "std/num"
+
+// Feature bits matching lib/runtime/tinfold-os.h.
+const CPU_BMI2: usize = 32;
+
+const CPU_ADX: usize = 64;
+
+// The most 64-bit digits that a number can have: 4,096 bits.
+pub const MOST_DIGITS: usize = 64;
+
+// An odd modulus with what `multiply` needs precomputed. Create it with `new`.
+pub type Modulus struct {
+    digits: [
+        u64;
+        MOST_DIGITS
+    ];
+    // R * R, which brings a number into the form times R.
+    priv square: [
+        u64;
+        MOST_DIGITS
+    ];
+    // -1 / digits[0], modulo 2^64.
+    inverse: u64;
+    len: usize;
+    // The number of bytes.
+    size: usize;
+}
+
+// From bytes, the highest first. `none` if it is even, starts with a zero, or has a
+// length that isn't a multiple of 4 or is too long.
+pub fun new(raw: &Slice[u8]) -> ?Modulus {
+    if raw.len % 4 != 0 {
+        return none;
+    }
+    return new_odd(raw);
+}
+
+// From bytes, the highest first, for any odd modulus up to 4,096 bits (used for CRT primes).
+pub fun new_odd(raw: &Slice[u8]) -> ?Modulus {
+    len := (raw.len + 7) / 8;
+    if len == 0 || len > MOST_DIGITS || raw[0] == 0 || raw[raw.len - 1] % 2 == 0 {
+        return none;
+    }
+    m := Modulus {
+        digits = [
+            0;
+            MOST_DIGITS
+        ],
+        square = [
+            0;
+            MOST_DIGITS
+        ],
+        inverse = 0,
+        len,
+        size = raw.len,
+    };
+    read(&!m.digits[..len], raw);
+    // Each step doubles the number of right bits, which starts with 3.
+    x := m.digits[0];
+    for _i in 0..5 {
+        x = num.wrapping_mul[u64](x, num.wrapping_sub[u64](2, num.wrapping_mul[u64](x, m.digits[0])));
+    }
+    m.inverse = num.wrapping_sub[u64](0, x);
+    m.square = square_of_r(&m);
+    return m;
+}
+
+// Doubles the highest power of two below the modulus up to R * 2^k, then squares. Each
+// `multiply` of R * 2^k by itself doubles k, until R * 2^k is R * R.
+fun square_of_r(m: &Modulus) -> [
+    u64;
+    MOST_DIGITS
+] {
+    len := m.len;
+    k := 64 * len;
+    squares: usize = 0;
+    for k % 2 == 0 && k > len {
+        k = k / 2;
+        squares += 1;
+    }
+    highest := 63 - num.clz(@cast(usize, m.digits[len - 1]));
+    a := [u64; _] { 0; MOST_DIGITS };
+    a[len - 1] = 1 << @cast(u64, highest);
+    for _i in 0..64 + k - highest {
+        double(&!a[..len], digits(m));
+    }
+    for _i in 0..squares {
+        b := a;
+        square(&!a[..len], b[..len], m);
+    }
+    return a;
+}
+
+// The modulus itself, with the lowest digit first.
+pub fun digits(m: &Modulus) -> &Slice[u64] {
+    return m.digits[..m.len];
+}
+
+// R^2 mod m, with the lowest digit first (for constant-time Montgomery entry).
+pub fun r_squared(m: &Modulus) -> &Slice[u64] {
+    return m.square[..m.len];
+}
+
+// Reads a number from bytes, the highest first. It must fit.
+pub fun read(to: &!Slice[u64], raw: &Slice[u8]) {
+    for i in 0..to.len {
+        to[i] = 0;
+    }
+    full := raw.len / 8;
+    for w in 0..full {
+        to[w] = bytes.read_u64_be(raw, raw.len - (w + 1) * 8);
+    }
+    rem := raw.len % 8;
+    if rem > 0 {
+        acc: u64 = 0;
+        for j in 0..rem {
+            acc = (acc << 8) | @cast(u64, raw[j]);
+        }
+        to[full] = acc;
+    }
+}
+
+// Writes a number as bytes, the highest first. `to` can be at most as long as the number.
+pub fun write(to: &!Slice[u8], a: &Slice[u64]) {
+    full := to.len / 8;
+    for w in 0..full {
+        bytes.write_u64_be(to, to.len - (w + 1) * 8, a[w]);
+    }
+    rem := to.len % 8;
+    if rem > 0 {
+        val := a[full];
+        for j in 0..rem {
+            to[rem - 1 - j] = @cast(u8, (val >> @cast(u64, j * 8)) & 0xff);
+        }
+    }
+}
+
+// Whether `a` is less than `b`. Both need the same number of digits.
+pub fun is_less(a: &Slice[u64], b: &Slice[u64]) -> bool {
+    for i in 0..a.len {
+        at := a.len - 1 - i;
+        if a[at] != b[at] {
+            return a[at] < b[at];
+        }
+    }
+    return false;
+}
+
+// Whether every digit is zero.
+pub fun is_zero(a: &Slice[u64]) -> bool {
+    for digit in a {
+        if digit != 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+@inline
+fun one_if(is_set: bool) -> u64 {
+    return if is_set {
+        1
+    } else {
+        0
+    };
+}
+
+// A sum or product: `high` * 2^64 + `low`.
+pub type Wide struct {
+    low: u64;
+    high: u64;
+}
+
+// The sums of the upper digits below never overflow, and an overflow check would end the
+// processor's chain of carries, so they wrap.
+//
+// `carry` is 0 or 1, and so is `high`. The compiler turns a row of these into a chain of
+// the processor's additions with carry, if `high` is written with `|`.
+@inline
+pub fun sum(a: u64, b: u64, carry: u64) -> Wide {
+    first := num.wrapping_add[u64](a, b);
+    low := num.wrapping_add[u64](first, carry);
+    return Wide {
+        low,
+        high = one_if(first < a) | one_if(low < first),
+    };
+}
+
+// a * b + c + d, which always fits.
+@inline
+fun plus_product(a: u64, b: u64, c: u64, d: u64) -> Wide {
+    x := sum(num.wrapping_mul[u64](a, b), c, 0);
+    y := sum(x.low, d, 0);
+    return Wide {
+        low = y.low,
+        high = num.wrapping_add[u64](num.wrapping_add[u64](num.mul_high[u64](a, b), x.high), y.high),
+    };
+}
+
+// Brings `a`, which has another digit `top`, below the modulus. It must be below twice that.
+fun reduce(a: &!Slice[u64], top: u64, m: &Slice[u64]) {
+    if top == 0 && is_less(a, m) {
+        return;
+    }
+    // a - m is a + ~m + 1.
+    carry: u64 = 1;
+    for i in 0..a.len {
+        x := sum(a[i], ~m[i], carry);
+        a[i] = x.low;
+        carry = x.high;
+    }
+}
+
+fun double(a: &!Slice[u64], m: &Slice[u64]) {
+    carry: u64 = 0;
+    for i in 0..a.len {
+        next := a[i] >> 63;
+        a[i] = (a[i] << 1) | carry;
+        carry = next;
+    }
+    reduce(a, carry, m);
+}
+
+// a * b / R. One of them must be below the modulus, the other below R.
+// Kept syscall-free so `curves.tin` can call `enter` at `comptime`.
+pub fun multiply(to: &!Slice[u64], a: &Slice[u64], b: &Slice[u64], m: &Modulus) {
+    wide := [u64; _] { 0; 2 * MOST_DIGITS };
+    set_product(&!wide[..2 * m.len], a, b);
+    divide_by_r(to, &!wide[..2 * m.len], digits(m), m.inverse);
+}
+
+// a * a / R, in three quarters of the time.
+// Kept syscall-free so `modulus.new` can run at `comptime`.
+pub fun square(to: &!Slice[u64], a: &Slice[u64], m: &Modulus) {
+    wide := [u64; _] { 0; 2 * MOST_DIGITS };
+    set_square(&!wide[..2 * m.len], a);
+    divide_by_r(to, &!wide[..2 * m.len], digits(m), m.inverse);
+}
+
+fun set_product_adx(wide: &!Slice[u64], a: &Slice[u64], b: &Slice[u64]) {
+    for i in 0..a.len {
+        wide[i + b.len] = mod_x64.add_product_adx(&!wide[i..i + b.len], b, a[i]);
+    }
+}
+
+fun set_square_adx(wide: &!Slice[u64], a: &Slice[u64]) {
+    mod_x64.square_adx(wide, a);
+}
+
+fun divide_by_r_adx(to: &!Slice[u64], wide: &!Slice[u64], m: &Slice[u64], inverse: u64) {
+    top := mod_x64.divide_by_r_fused_adx(wide, m, inverse);
+    bytes.copy[u64](to, wide[m.len..2 * m.len]);
+    reduce(to, top, m);
+}
+
+// `wide` must be zero.
+fun set_product(wide: &!Slice[u64], a: &Slice[u64], b: &Slice[u64]) {
+    for i in 0..a.len {
+        wide[i + b.len] = add_product(&!wide[i..i + b.len], b, a[i]);
+    }
+}
+
+// `wide` must be zero.
+fun set_square(wide: &!Slice[u64], a: &Slice[u64]) {
+    // The products of two different digits, which are needed twice.
+    for i in 0..a.len {
+        wide[i + a.len] = add_product(&!wide[2 * i + 1..i + a.len], a[i + 1..], a[i]);
+    }
+    carry: u64 = 0;
+    for i in 0..a.len {
+        carry = double_and_add_square(&!wide[2 * i..2 * i + 2], a[i], carry);
+    }
+}
+
+// Adds multiples of m that make the lower half zero. The upper half is the result.
+fun divide_by_r(to: &!Slice[u64], wide: &!Slice[u64], m: &Slice[u64], inverse: u64) {
+    top: u64 = 0;
+    for i in 0..m.len {
+        top = clear_digit(&!wide[i..i + m.len + 1], m, inverse, top);
+    }
+    bytes.copy[u64](to, wide[m.len..]);
+    reduce(to, top, m);
+}
+
+// The steps for one digit. They are inlined, so that a caller with a fixed number of digits
+// gets a version for it.
+// Doubles two digits and adds a * a. `carry`, before and after, is at most 2.
+@inline
+pub fun double_and_add_square(to: &!Slice[u64], a: u64, carry: u64) -> u64 {
+    return mod_x64.double_and_add_square(to, a, carry);
+}
+
+// Makes the lowest digit zero by adding a multiple of m, and `top` to the highest one.
+@inline
+pub fun clear_digit(to: &!Slice[u64], m: &Slice[u64], inverse: u64, top: u64) -> u64 {
+    above := add_product(&!to[..m.len], m, num.wrapping_mul[u64](to[0], inverse));
+    x := sum(to[m.len], above, top);
+    to[m.len] = x.low;
+    return x.high;
+}
+
+// to += b * digit. Returns the digit above.
+@inline
+pub fun add_product(to: &!Slice[u64], b: &Slice[u64], digit: u64) -> u64 {
+    above: u64 = 0;
+    at: usize = 0;
+    for at + 8 <= b.len {
+        above = add_block[8](&!to[at..at + 8], b[at..at + 8], digit, above);
+        at += 8;
+    }
+    if at + 4 <= b.len {
+        above = add_block[4](&!to[at..at + 4], b[at..at + 4], digit, above);
+        at += 4;
+    }
+    for at < b.len {
+        x := plus_product(b[at], digit, to[at], above);
+        to[at] = x.low;
+        above = x.high;
+        at += 1;
+    }
+    return above;
+}
+
+// Adds the lower halves of the products and then the upper ones, each in a chain of
+// carries of its own. Digits are read before any is written, and a chain ends before the
+// next one starts, so that the carries stay in the processor's flag.
+@inline
+fun add_block[const N: usize](to: &!Slice[u64], b: &Slice[u64], digit: u64, from_below: u64) -> u64 {
+    lower := [u64; _] { 0; N };
+    upper := [u64; _] { from_below; N + 1 };
+    carry: u64 = 0;
+    for i in 0..N {
+        x := sum(to[i], num.wrapping_mul[u64](b[i], digit), carry);
+        lower[i] = x.low;
+        carry = x.high;
+        upper[i + 1] = num.mul_high[u64](b[i], digit);
+    }
+    above := num.wrapping_add[u64](upper[N], carry);
+    carry = 0;
+    for i in 0..N {
+        x := sum(lower[i], upper[i], carry);
+        to[i] = x.low;
+        carry = x.high;
+    }
+    return num.wrapping_add[u64](above, carry);
+}
+
+// The number times R.
+pub fun enter(to: &!Slice[u64], a: &Slice[u64], m: &Modulus) {
+    multiply(to, a, m.square[..m.len], m);
+}
+
+// a to the power of an odd `exponent` above 1. `a` and the result aren't times R.
+// Callers ensure `to` and `a` do not overlap.
+pub fun power(to: &!Slice[u64], a: &Slice[u64], exponent: u64, m: &Modulus) {
+    if (env.cpu_features() & (CPU_BMI2 | CPU_ADX)) == (CPU_BMI2 | CPU_ADX) {
+        power_with[1](to, a, exponent, m);
+        return;
+    }
+    power_with[0](to, a, exponent, m);
+}
+
+fun mul_step[const USE_ADX: usize](dst: &!Slice[u64], x: &Slice[u64], y: &Slice[u64], m: &Modulus, wide: &!Slice[u64]) {
+    // Only the lower half is read before being written; row carries overwrite the upper half.
+    for i in 0..m.len {
+        wide[i] = 0;
+    }
+    comptime if USE_ADX != 0 {
+        set_product_adx(&!wide[..2 * m.len], x, y);
+        divide_by_r_adx(dst, &!wide[..2 * m.len], digits(m), m.inverse);
+    } else {
+        set_product(&!wide[..2 * m.len], x, y);
+        divide_by_r(dst, &!wide[..2 * m.len], digits(m), m.inverse);
+    }
+}
+
+fun sqr_step[const USE_ADX: usize](dst: &!Slice[u64], x: &Slice[u64], m: &Modulus, wide: &!Slice[u64]) {
+    for i in 0..m.len {
+        wide[i] = 0;
+    }
+    comptime if USE_ADX != 0 {
+        set_square_adx(&!wide[..2 * m.len], x);
+        divide_by_r_adx(dst, &!wide[..2 * m.len], digits(m), m.inverse);
+    } else {
+        set_square(&!wide[..2 * m.len], x);
+        divide_by_r(dst, &!wide[..2 * m.len], digits(m), m.inverse);
+    }
+}
+
+fun power_with[const USE_ADX: usize](to: &!Slice[u64], a: &Slice[u64], exponent: u64, m: &Modulus) {
+    base := [u64; _] { 0; MOST_DIGITS };
+    work := [u64; _] { 0; MOST_DIGITS };
+    wide := [u64; _] { 0; 2 * MOST_DIGITS };
+    mul_step[USE_ADX](&!base[..m.len], a, m.square[..m.len], m, &!wide[..]);
+    start := num.clz(@cast(usize, exponent)) + 1;
+    total_ops := (63 - start) + (bitset.popcount(@cast(usize, exponent)) - 2);
+    cur_is_base := true;
+    dst_is_work := (total_ops % 2) == 0;
+    for i in start..63 {
+        if dst_is_work {
+            if cur_is_base {
+                sqr_step[USE_ADX](&!work[..m.len], base[..m.len], m, &!wide[..]);
+            } else {
+                sqr_step[USE_ADX](&!work[..m.len], to, m, &!wide[..]);
+            }
+            cur_is_base = false;
+        } else {
+            if cur_is_base {
+                sqr_step[USE_ADX](to, base[..m.len], m, &!wide[..]);
+            } else {
+                sqr_step[USE_ADX](to, work[..m.len], m, &!wide[..]);
+            }
+            cur_is_base = false;
+        }
+        dst_is_work = !dst_is_work;
+        if (exponent >> @cast(u64, 63 - i)) & 1 == 1 {
+            if dst_is_work {
+                mul_step[USE_ADX](&!work[..m.len], to, base[..m.len], m, &!wide[..]);
+            } else {
+                mul_step[USE_ADX](to, work[..m.len], base[..m.len], m, &!wide[..]);
+            }
+            dst_is_work = !dst_is_work;
+        }
+    }
+    if cur_is_base {
+        sqr_step[USE_ADX](&!work[..m.len], base[..m.len], m, &!wide[..]);
+    } else {
+        sqr_step[USE_ADX](&!work[..m.len], to, m, &!wide[..]);
+    }
+    // As `a` isn't times R, neither is the result.
+    mul_step[USE_ADX](to, work[..m.len], a, m, &!wide[..]);
+}

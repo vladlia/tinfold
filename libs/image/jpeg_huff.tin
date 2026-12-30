@@ -1,0 +1,492 @@
+// JPEG Huffman decoder, byte-stuffed 64-bit reader, and baseline/progressive block decoders.
+import it "image/types"
+import jt "image/jpeg_tables"
+import num "std/num"
+
+pub type ImageErr = it.ImageErr;
+
+const FAST_BITS: usize = 10;
+const FAST_SIZE: usize = 1024;
+const FAST_MASK: u64 = 1023;
+
+pub type HuffTable struct {
+    valid: bool;
+    counts: [u8; 16];
+    vals: [u8; 256];
+    max_code: [i32; 17];
+    val_off: [i32; 17];
+    fast: [u16; 1024];
+}
+
+pub fun empty_huff() -> HuffTable {
+    return HuffTable {
+        valid = false,
+        counts = [u8; _] { 0; 16 },
+        vals = [u8; _] { 0; 256 },
+        max_code = [i32; _] { -1; 17 },
+        val_off = [i32; _] { 0; 17 },
+        fast = [u16; _] { 0; 1024 },
+    };
+}
+
+pub fun build_huff_into(t: &!HuffTable, counts: &Slice[u8], vals: &Slice[u8]) -> void ! ImageErr {
+    if counts.len != 16 || vals.len > 256 {
+        return ImageErr.Corrupt;
+    }
+    t.valid = false;
+    for i in 0..FAST_SIZE { t.fast[i] = 0; }
+    code: i32 = 0;
+    k: i32 = 0;
+    for i in 1..=16 {
+        c := @cast(i32, counts[i - 1]);
+        t.counts[i - 1] = counts[i - 1];
+        if c > 0 {
+            max_codes: i32 = 1 << @cast(i32, i);
+            if @cast(usize, k + c) > vals.len || code + c > max_codes {
+                return ImageErr.Corrupt;
+            }
+            t.val_off[i] = k - code;
+            if i <= FAST_BITS {
+                sh := FAST_BITS - i;
+                span := 1 << sh;
+                for j in 0..c {
+                    sym := vals[@cast(usize, k + j)];
+                    entry: u16 = (@cast(u16, i) << 8) | @cast(u16, sym);
+                    base := @cast(usize, code + j) << sh;
+                    for f in 0..span { t.fast[base + f] = entry; }
+                }
+            }
+            k = k + c;
+            code = code + c;
+            t.max_code[i] = code - 1;
+        } else {
+            t.max_code[i] = -1;
+        }
+        code = code << 1;
+    }
+    if @cast(usize, k) != vals.len {
+        return ImageErr.Corrupt;
+    }
+    for i in 0..vals.len {
+        t.vals[i] = vals[i];
+    }
+    t.valid = true;
+}
+
+pub type BitReader struct {
+    pos: usize;
+    buf: u64;
+    nbits: usize;
+    eof_marker: u8;
+    eof_pad: usize;
+    truncated: bool;
+}
+
+pub fun new_reader(start: usize) -> BitReader {
+    return BitReader { pos = start, buf = 0, nbits = 0, eof_marker = 0, eof_pad = 0, truncated = false };
+}
+
+pub fun reset_bits(br: &!BitReader) {
+    if br.eof_pad > br.nbits / 8 {
+        br.truncated = true;
+    }
+    br.buf = 0;
+    br.nbits = 0;
+    br.eof_pad = 0;
+}
+
+fun next_byte(br: &!BitReader, data: &Slice[u8]) -> u8 {
+    if br.eof_marker != 0 || br.pos >= data.len {
+        br.eof_pad = br.eof_pad + 1;
+        return 0;
+    }
+    b := data[br.pos];
+    br.pos = br.pos + 1;
+    if b != 0xff {
+        return b;
+    }
+    for br.pos < data.len && data[br.pos] == 0xff {
+        br.pos = br.pos + 1;
+    }
+    if br.pos >= data.len {
+        br.eof_marker = 0xd9;
+        br.eof_pad = br.eof_pad + 1;
+        return 0;
+    }
+    m := data[br.pos];
+    br.pos = br.pos + 1;
+    if m == 0x00 {
+        return 0xff;
+    }
+    br.eof_marker = m;
+    br.eof_pad = br.eof_pad + 1;
+    return 0;
+}
+
+// Refills up to 56..63 bits, loading 4 bytes at once when none is `0xff`.
+fun refill(br: &!BitReader, data: &Slice[u8]) {
+    pos := br.pos;
+    buf := br.buf;
+    nbits := br.nbits;
+    if br.eof_marker == 0 {
+        for nbits <= 24 && pos + 4 <= data.len {
+            blk := data[pos..][..4];
+            b3 := @cast(u32, blk[3]);
+            b0 := @cast(u32, blk[0]);
+            b1 := @cast(u32, blk[1]);
+            b2 := @cast(u32, blk[2]);
+            w := (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+            inv := w ^ 0xffffffff;
+            if (num.wrapping_sub[u32](inv, 0x01010101) & (inv ^ 0xffffffff) & 0x80808080) != 0 {
+                break;
+            }
+            buf = (buf << 32) | @cast(u64, w);
+            nbits = num.wrapping_add[usize](nbits, 32);
+            pos = num.wrapping_add[usize](pos, 4);
+        }
+    }
+    br.pos = pos;
+    br.buf = buf;
+    br.nbits = nbits;
+    for br.nbits < 56 {
+        br.buf = (br.buf << 8) | @cast(u64, next_byte(br, data));
+        br.nbits = num.wrapping_add[usize](br.nbits, 8);
+    }
+}
+
+@inline
+fun read_bit_local(
+    br: &!BitReader, data: &Slice[u8], buf: &!u64, nbits: &!usize
+) -> u32 {
+    if *nbits == 0 {
+        br.buf = *buf; br.nbits = *nbits;
+        refill(br, data);
+        *buf = br.buf; *nbits = br.nbits;
+    }
+    *nbits = num.wrapping_sub[usize](*nbits, 1);
+    return @cast(u32, (*buf >> @cast(u64, *nbits)) & 1);
+}
+
+@inline
+fun read_bits_local(
+    br: &!BitReader, data: &Slice[u8], buf: &!u64, nbits: &!usize, n: usize
+) -> u32 {
+    if n == 0 { return 0; }
+    if *nbits < n {
+        br.buf = *buf; br.nbits = *nbits;
+        refill(br, data);
+        *buf = br.buf; *nbits = br.nbits;
+    }
+    *nbits = num.wrapping_sub[usize](*nbits, n);
+    mask: u64 = (1 << @cast(u64, n)) - 1;
+    return @cast(u32, (*buf >> @cast(u64, *nbits)) & mask);
+}
+
+pub fun read_bit(br: &!BitReader, data: &Slice[u8]) -> u32 {
+    if br.nbits == 0 {
+        refill(br, data);
+    }
+    br.nbits = num.wrapping_sub[usize](br.nbits, 1);
+    return @cast(u32, (br.buf >> @cast(u64, br.nbits)) & 1);
+}
+
+@inline
+pub fun extend_sign(v: u32, n: usize) -> i32 {
+    if n == 0 { return 0; }
+    one: u32 = 1;
+    vt := one << @cast(u32, num.wrapping_sub[usize](n, 1));
+    if v < vt {
+        return num.wrapping_sub[i32](@cast(i32, v), @cast(i32, num.wrapping_sub[u32](one << @cast(u32, n), 1)));
+    }
+    return @cast(i32, v);
+}
+
+fun decode_sym_slow(tbl: &HuffTable, code_in: i32, buf: u64, nbits: &!usize) -> u8 ! ImageErr {
+    code := code_in;
+    nb := num.wrapping_sub[usize](*nbits, FAST_BITS);
+    for len in 11..=16 {
+        nb = num.wrapping_sub[usize](nb, 1);
+        code = (code << 1) | @cast(i32, (buf >> @cast(u64, nb)) & 1);
+        if tbl.max_code[len] >= 0 && code <= tbl.max_code[len] {
+            idx := code + tbl.val_off[len];
+            if idx < 0 || idx >= 256 { return ImageErr.Corrupt; }
+            *nbits = nb;
+            return tbl.vals[@cast(usize, idx)];
+        }
+    }
+    *nbits = nb;
+    return ImageErr.Corrupt;
+}
+
+@inline
+fun decode_sym_local(
+    br: &!BitReader, data: &Slice[u8], tbl: &HuffTable, buf: &!u64, nbits: &!usize
+) -> u8 ! ImageErr {
+    if *nbits < 16 {
+        br.buf = *buf; br.nbits = *nbits;
+        refill(br, data);
+        *buf = br.buf; *nbits = br.nbits;
+    }
+    p := @cast(usize, (*buf >> @cast(u64, num.wrapping_sub[usize](*nbits, FAST_BITS))) & FAST_MASK);
+    entry := tbl.fast[p];
+    if entry != 0 {
+        *nbits = num.wrapping_sub[usize](*nbits, @cast(usize, entry >> 8));
+        return @cast(u8, entry & 0xff);
+    }
+    return decode_sym_slow(tbl, @cast(i32, p), *buf, nbits);
+}
+
+pub fun decode_sym(br: &!BitReader, data: &Slice[u8], tbl: &HuffTable) -> u8 ! ImageErr {
+    if !tbl.valid { return ImageErr.Corrupt; }
+    buf := br.buf;
+    nbits := br.nbits;
+    sym := decode_sym_local(br, data, tbl, &!buf, &!nbits)?;
+    br.buf = buf;
+    br.nbits = nbits;
+    return sym;
+}
+
+// Decodes one baseline (SOF0/SOF1) 8x8 block (DC + AC) into `coeffs[off..off+64]` (natural order).
+// Returns `true` if any AC coefficient was written, `false` for a DC-only block.
+pub fun decode_baseline_block(
+    br: &!BitReader, data: &Slice[u8], dc_tbl: &HuffTable, ac_tbl: &HuffTable,
+    prev_dc: &!i32, coeffs: &!Slice[i16], off: usize
+) -> bool ! ImageErr {
+    if !dc_tbl.valid || !ac_tbl.valid { return ImageErr.Corrupt; }
+    buf := br.buf;
+    nbits := br.nbits;
+    s := @cast(usize, decode_sym_local(br, data, dc_tbl, &!buf, &!nbits)?);
+    if s > 15 { br.buf = buf; br.nbits = nbits; return ImageErr.Corrupt; }
+    diff := extend_sign(read_bits_local(br, data, &!buf, &!nbits, s), s);
+    *prev_dc = num.wrapping_add[i32](*prev_dc, diff);
+    tail := &!coeffs[off..];
+    blk := &!tail[..64];
+    blk[0] = @cast(i16, *prev_dc);
+
+    has_ac := false;
+    k: usize = 1;
+    for k < 64 {
+        rs := @cast(usize, decode_sym_local(br, data, ac_tbl, &!buf, &!nbits)?);
+        r := rs >> 4;
+        sz := rs & 0x0f;
+        if sz == 0 {
+            if r == 15 {
+                k = num.wrapping_add[usize](k, 16);
+                continue;
+            }
+            break; // EOB
+        }
+        k = num.wrapping_add[usize](k, r);
+        if k >= 64 { br.buf = buf; br.nbits = nbits; return ImageErr.Corrupt; }
+        val := extend_sign(read_bits_local(br, data, &!buf, &!nbits, sz), sz);
+        blk[@cast(usize, jt.ZIGZAG[k])] = @cast(i16, val);
+        has_ac = true;
+        k = num.wrapping_add[usize](k, 1);
+    }
+    br.buf = buf;
+    br.nbits = nbits;
+    return has_ac;
+}
+
+// Progressive DC first scan (Ah == 0).
+pub fun decode_dc_first(
+    br: &!BitReader, data: &Slice[u8], dc_tbl: &HuffTable, al: u8,
+    prev_dc: &!i32, coeffs: &!Slice[i16], off: usize
+) -> void ! ImageErr {
+    s := @cast(usize, decode_sym(br, data, dc_tbl)?);
+    if s > 15 { return ImageErr.Corrupt; }
+    buf := br.buf; nbits := br.nbits;
+    diff := extend_sign(read_bits_local(br, data, &!buf, &!nbits, s), s);
+    br.buf = buf; br.nbits = nbits;
+    *prev_dc = num.wrapping_add[i32](*prev_dc, diff);
+    coeffs[off] = @cast(i16, (*prev_dc) << @cast(i32, al));
+}
+
+// Progressive DC refinement scan (Ah > 0).
+pub fun decode_dc_refine(br: &!BitReader, data: &Slice[u8], al: u8, coeffs: &!Slice[i16], off: usize) {
+    bit := read_bit(br, data);
+    if bit != 0 {
+        coeffs[off] = coeffs[off] | @cast(i16, 1 << @cast(i32, al));
+    }
+}
+
+// Progressive AC first scan (Ah == 0, Ss..Se).
+pub fun decode_ac_first(
+    br: &!BitReader, data: &Slice[u8], ac_tbl: &HuffTable, ss: usize, se: usize,
+    al: u8, eob_run: &!usize, coeffs: &!Slice[i16], off: usize
+) -> void ! ImageErr {
+    if *eob_run > 0 {
+        *eob_run = num.wrapping_sub[usize](*eob_run, 1);
+        return;
+    }
+    if !ac_tbl.valid { return ImageErr.Corrupt; }
+    buf := br.buf;
+    nbits := br.nbits;
+    tail := &!coeffs[off..];
+    blk := &!tail[..64];
+    al_i := @cast(i32, al);
+    k := ss;
+    for k <= se {
+        rs := @cast(usize, decode_sym_local(br, data, ac_tbl, &!buf, &!nbits)?);
+        r := rs >> 4;
+        sz := rs & 0x0f;
+        if sz == 0 {
+            if r == 15 {
+                k = num.wrapping_add[usize](k, 16);
+                continue;
+            }
+            if r > 0 {
+                one: usize = 1;
+                extra := @cast(usize, read_bits_local(br, data, &!buf, &!nbits, r));
+                *eob_run = num.wrapping_sub[usize](num.wrapping_add[usize](one << r, extra), 1);
+            }
+            break;
+        }
+        k = num.wrapping_add[usize](k, r);
+        if k > se { br.buf = buf; br.nbits = nbits; return ImageErr.Corrupt; }
+        val := extend_sign(read_bits_local(br, data, &!buf, &!nbits, sz), sz);
+        blk[k] = @cast(i16, val << al_i);
+        k = num.wrapping_add[usize](k, 1);
+    }
+    br.buf = buf;
+    br.nbits = nbits;
+}
+
+@inline
+fun refine_skip_local(
+    br: &!BitReader, data: &Slice[u8], buf: &!u64, nbits: &!usize,
+    blk: &!Slice[i16], k_in: usize, se: usize, zeros_in: usize, p1: i16, m1: i16
+) -> usize {
+    k := k_in;
+    z := zeros_in;
+    b := *buf;
+    nb := *nbits;
+    for k <= se {
+        v := blk[k];
+        if v != 0 {
+            if nb == 0 {
+                br.buf = b; br.nbits = 0;
+                refill(br, data);
+                b = br.buf; nb = br.nbits;
+            }
+            nb = num.wrapping_sub[usize](nb, 1);
+            if ((b >> @cast(u64, nb)) & 1) != 0 {
+                blk[k] = if v > 0 { num.wrapping_add[i16](v, p1) } else { num.wrapping_add[i16](v, m1) };
+            }
+        } else {
+            if z == 0 { *buf = b; *nbits = nb; return k; }
+            z = num.wrapping_sub[usize](z, 1);
+        }
+        k = num.wrapping_add[usize](k, 1);
+    }
+    *buf = b;
+    *nbits = nb;
+    return k;
+}
+
+@inline
+fun sync_refill(br: &!BitReader, data: &Slice[u8], buf: &!u64, nbits: &!usize) {
+    br.buf = *buf;
+    br.nbits = *nbits;
+    refill(br, data);
+    *buf = br.buf;
+    *nbits = br.nbits;
+}
+
+@inline
+fun refine_one_nz(blk: &!Slice[i16], idx: usize, v: i16, b: u64, nb: &!usize, p1: i16, m1: i16) {
+    *nb = num.wrapping_sub[usize](*nb, 1);
+    if ((b >> @cast(u64, *nb)) & 1) != 0 {
+        blk[idx] = if v > 0 { num.wrapping_add[i16](v, p1) } else { num.wrapping_add[i16](v, m1) };
+    }
+}
+
+@inline
+fun refine_range_fast(
+    br: &!BitReader, data: &Slice[u8], buf: &!u64, nbits: &!usize,
+    blk: &!Slice[i16], k_start: usize, k_end: usize, p1: i16, m1: i16
+) {
+    // Caller guarantees `k_end - k_start + 1 <= 56`, so one refill covers all candidates.
+    need := num.wrapping_add[usize](num.wrapping_sub[usize](k_end, k_start), 1);
+    if *nbits < need {
+        sync_refill(br, data, buf, nbits);
+    }
+    b := *buf;
+    nb := *nbits;
+    k := k_start;
+    for k + 3 <= k_end {
+        v0 := blk[k];
+        v1 := blk[num.wrapping_add[usize](k, 1)];
+        v2 := blk[num.wrapping_add[usize](k, 2)];
+        v3 := blk[num.wrapping_add[usize](k, 3)];
+        if (v0 | v1 | v2 | v3) != 0 {
+            if v0 != 0 { refine_one_nz(blk, k, v0, b, &!nb, p1, m1); }
+            if v1 != 0 { refine_one_nz(blk, num.wrapping_add[usize](k, 1), v1, b, &!nb, p1, m1); }
+            if v2 != 0 { refine_one_nz(blk, num.wrapping_add[usize](k, 2), v2, b, &!nb, p1, m1); }
+            if v3 != 0 { refine_one_nz(blk, num.wrapping_add[usize](k, 3), v3, b, &!nb, p1, m1); }
+        }
+        k = num.wrapping_add[usize](k, 4);
+    }
+    for k <= k_end {
+        v := blk[k];
+        if v != 0 { refine_one_nz(blk, k, v, b, &!nb, p1, m1); }
+        k = num.wrapping_add[usize](k, 1);
+    }
+    *nbits = nb;
+}
+
+// Progressive AC refinement scan (Ah > 0, Ss..Se); coeffs are stored in zigzag order.
+pub fun decode_ac_refine(
+    br: &!BitReader, data: &Slice[u8], ac_tbl: &HuffTable, ss: usize, se: usize,
+    al: u8, eob_run: &!usize, coeffs: &!Slice[i16], off: usize
+) -> void ! ImageErr {
+    p1: i16 = @cast(i16, 1 << @cast(i32, al));
+    m1: i16 = -p1;
+    buf := br.buf;
+    nbits := br.nbits;
+    tail := &!coeffs[off..];
+    blk := &!tail[..64];
+    k := ss;
+    if *eob_run == 0 {
+        if !ac_tbl.valid { return ImageErr.Corrupt; }
+        for k <= se {
+            rs := @cast(usize, decode_sym_local(br, data, ac_tbl, &!buf, &!nbits)?);
+            r := rs >> 4;
+            sz := rs & 0x0f;
+            new_val: i16 = 0;
+            if sz == 0 {
+                if r != 15 {
+                    one: usize = 1;
+                    extra := @cast(usize, read_bits_local(br, data, &!buf, &!nbits, r));
+                    *eob_run = num.wrapping_add[usize](one << r, extra);
+                    break;
+                }
+            } else if sz == 1 {
+                new_val = if read_bit_local(br, data, &!buf, &!nbits) != 0 { p1 } else { m1 };
+            } else {
+                br.buf = buf; br.nbits = nbits;
+                return ImageErr.Corrupt;
+            }
+            k = refine_skip_local(br, data, &!buf, &!nbits, blk, k, se, r, p1, m1);
+            if sz == 1 {
+                if k > se { br.buf = buf; br.nbits = nbits; return ImageErr.Corrupt; }
+                blk[k] = new_val;
+            }
+            k = num.wrapping_add[usize](k, 1);
+        }
+    }
+    if *eob_run > 0 {
+        if k <= se {
+            if se - k >= 56 {
+                mid := num.wrapping_add[usize](k, 55);
+                refine_range_fast(br, data, &!buf, &!nbits, blk, k, mid, p1, m1);
+                refine_range_fast(br, data, &!buf, &!nbits, blk, num.wrapping_add[usize](mid, 1), se, p1, m1);
+            } else {
+                refine_range_fast(br, data, &!buf, &!nbits, blk, k, se, p1, m1);
+            }
+        }
+        *eob_run = num.wrapping_sub[usize](*eob_run, 1);
+    }
+    br.buf = buf;
+    br.nbits = nbits;
+}

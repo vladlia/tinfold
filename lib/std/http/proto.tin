@@ -1,0 +1,520 @@
+// Pure, zero-copy, zero-allocation HTTP/1.1 parser and response serializer (docs/HTTP.md).
+import ascii "std/http/ascii"
+import bytes "std/bytes"
+import status_table "std/http/status"
+import num "std/num"
+import vec "std/vec"
+
+// The most headers that a request can have.
+pub const MAX_HEADERS: usize = 64;
+
+// Why a message can't be parsed or written. `Incomplete` means that more bytes are needed.
+pub type ProtoErr error {
+    Incomplete;
+    MalformedRequestLine;
+    UnknownMethod;
+    UnsupportedVersion;
+    MalformedHeader;
+    TooManyHeaders;
+    HeadersTooLarge;
+    InvalidContentLength;
+    UnsupportedTransferEncoding;
+    MissingHost;
+    MalformedStatusLine;
+    MalformedChunk;
+    OutOfMemory;
+}
+
+// A request method.
+pub type Method enum[u8] {
+    Get = 0;
+    Head = 1;
+    Post = 2;
+    Put = 3;
+    Patch = 4;
+    Delete = 5;
+    Options = 6;
+}
+
+// HTTP/1.0 or HTTP/1.1.
+pub type Version enum[u8] {
+    Http10 = 0;
+    Http11 = 1;
+}
+
+// A response status. The value is its code.
+pub type Status enum[u16] {
+    Ok = 200;
+    Created = 201;
+    Accepted = 202;
+    NoContent = 204;
+    PartialContent = 206;
+    MultiStatus = 207;
+    MovedPermanently = 301;
+    Found = 302;
+    NotModified = 304;
+    TemporaryRedirect = 307;
+    PermanentRedirect = 308;
+    BadRequest = 400;
+    Unauthorized = 401;
+    Forbidden = 403;
+    NotFound = 404;
+    MethodNotAllowed = 405;
+    RequestTimeout = 408;
+    Conflict = 409;
+    Gone = 410;
+    PayloadTooLarge = 413;
+    UriTooLong = 414;
+    RangeNotSatisfiable = 416;
+    UnprocessableEntity = 422;
+    UpgradeRequired = 426;
+    TooManyRequests = 429;
+    HeaderFieldsTooLarge = 431;
+    InternalServerError = 500;
+    InsufficientStorage = 507;
+    NotImplemented = 501;
+    BadGateway = 502;
+    ServiceUnavailable = 503;
+}
+
+// A header's name and value, both borrowed.
+pub type Header struct {
+    name: &Slice[u8];
+    value: &Slice[u8];
+}
+
+// A parsed request line, and what the headers say about the body and the connection. It
+// borrows from the request.
+pub type RequestHead struct {
+    method: Method;
+    version: Version;
+    target: &Slice[u8];
+    path: &Slice[u8];
+    query: &Slice[u8];
+    header_count: usize;
+    body_offset: usize;
+    content_length: usize;
+    chunked: bool;
+    keep_alive: bool;
+}
+
+// What the headers read so far say about the body and the connection.
+pub type HeaderFlags struct {
+    has_coding: bool;
+    bad_coding: bool;
+    te_count: usize;
+    bad_length: bool;
+    says_close: bool;
+    says_keep: bool;
+    host_count: usize;
+    cl_count: usize;
+    content_length: usize;
+}
+
+// Case-insensitive ASCII comparison (zero allocations).
+@inline
+pub fun eq_ignore_ascii_case(a: &Slice[u8], b: &Slice[u8]) -> bool {
+    return ascii.eq_ignore_ascii_case(a, b);
+}
+
+// The method with this name (case-sensitive).
+pub fun parse_method(token: &Slice[u8]) -> ?Method {
+    if token.len == 3 && bytes.same[u8](token, b"GET") {
+        return Method.Get;
+    }
+    for m in [Method.Head, Method.Post, Method.Put, Method.Patch, Method.Delete, Method.Options] {
+        name := method_name(m);
+        if token.len == name.len && bytes.same[u8](token, name) {
+            return m;
+        }
+    }
+    return none;
+}
+
+// The name of a method, in capitals.
+pub fun method_name(m: Method) -> &<static>Slice[u8] {
+    table := b"GETHEADPOSTPUTPATCHDELETEOPTIONS";
+    offs := [0, 3, 7, 11, 14, 19, 25, 32];
+    idx := @cast(usize, m);
+    return table[offs[idx]..offs[idx + 1]];
+}
+
+// The three-digit code of a status.
+pub fun status_code(s: Status) -> u16 {
+    return @cast(u16, s);
+}
+
+// The words that go with a status, such as `Not Found`.
+pub fun status_reason(s: Status) -> &<static>Slice[u8] {
+    return status_table.reason(@cast(u16, s));
+}
+
+// The version as it is written in a message.
+pub fun version_bytes(v: Version) -> &<static>Slice[u8] {
+    if v == Version.Http10 {
+        return b"HTTP/1.0";
+    }
+    return b"HTTP/1.1";
+}
+
+// Case-insensitive header lookup over a parsed header slice.
+pub fun find_header(headers: &Slice[Header], name: &Slice[u8]) -> ?&Slice[u8] {
+    for i in 0..headers.len {
+        if eq_ignore_ascii_case(headers[i].name, name) {
+            return headers[i].value;
+        }
+    }
+    return none;
+}
+
+// --- Parsing helpers ---
+// The position of the first `needle` at or after `start`.
+@inline
+pub fun find_byte(data: &Slice[u8], start: usize, needle: u8) -> ?usize {
+    return ascii.find_byte(data, start, needle);
+}
+
+// The position of the first line end that lies within `start..end`.
+pub fun find_crlf(data: &Slice[u8], start: usize, end: usize) -> ?usize {
+    return ascii.find_crlf(data, start, end);
+}
+
+fun find_head_end_line(raw: &Slice[u8], max_bytes: usize) -> (usize, usize) ! ProtoErr {
+    return ascii.find_head_end_line(raw, max_bytes) or {
+        if raw.len > max_bytes {
+            return ProtoErr.HeadersTooLarge;
+        }
+        return ProtoErr.Incomplete;
+    };
+}
+
+// Whether a header name may contain `b`.
+@inline
+pub fun is_tchar(b: u8) -> bool {
+    return ascii.is_tchar(b);
+}
+
+// Drops spaces and tabs at both ends.
+pub fun trim_ows(data: &Slice[u8]) -> &Slice[u8] {
+    return ascii.trim_ows(data);
+}
+
+// Whether `data` has a control character. With `allow_tab`, tabs don't count.
+pub fun has_ctl(data: &Slice[u8], allow_tab: bool) -> bool {
+    return ascii.has_ctl(data, allow_tab);
+}
+
+fun parse_request_line(line: &Slice[u8]) -> RequestHead ! ProtoErr {
+    if has_ctl(line, false) {
+        return ProtoErr.MalformedRequestLine;
+    }
+    sp1 := find_byte(line, 0, b' ') or {
+        return ProtoErr.MalformedRequestLine;
+    };
+    sp2 := find_byte(line, sp1 + 1, b' ') or {
+        return ProtoErr.MalformedRequestLine;
+    };
+    if sp1 == 0 || sp2 == sp1 + 1 || sp2 + 1 >= line.len {
+        return ProtoErr.MalformedRequestLine;
+    }
+    if _extra := find_byte(line, sp2 + 1, b' ') {
+        return ProtoErr.MalformedRequestLine;
+    }
+    method := parse_method(line[0..sp1]) or {
+        return ProtoErr.UnknownMethod;
+    };
+    ver_tok := line[sp2 + 1..line.len];
+    version := Version.Http11;
+    if ver_tok.len != 8 {
+        return ProtoErr.UnsupportedVersion;
+    }
+    ver_word := bytes.read_word_le(ver_tok, 0);
+    if ver_word == 0x302e312f50545448 {
+        version = Version.Http10;
+    } else if ver_word != 0x312e312f50545448 {
+        return ProtoErr.UnsupportedVersion;
+    }
+    target := line[sp1 + 1..sp2];
+    path := target;
+    query := target[target.len..target.len];
+    if q := find_byte(target, 0, b'?') {
+        path = target[0..q];
+        query = target[q + 1..target.len];
+    }
+    return RequestHead {
+        method, version, target, path, query,
+        header_count = 0, body_offset = 0, content_length = 0, chunked = false, keep_alive = false,
+    };
+}
+
+// The flags before any header was read.
+pub fun no_flags() -> HeaderFlags {
+    return HeaderFlags {
+        has_coding = false, bad_coding = false, te_count = 0, bad_length = false,
+        says_close = false, says_keep = false, host_count = 0, cl_count = 0, content_length = 0,
+    };
+}
+
+fun scan_connection_header(value: &Slice[u8], flags: &!HeaderFlags) {
+    pos: usize = 0;
+    for pos <= value.len {
+        end := find_byte(value, pos, b',') or value.len;
+        tok := trim_ows(value[pos..end]);
+        if ascii.is_close(tok) {
+            flags.says_close = true;
+        } else if ascii.is_keep_alive(tok) {
+            flags.says_keep = true;
+        }
+        if end == value.len {
+            break;
+        }
+        pos = end + 1;
+    }
+}
+
+// Updates `flags` if the header is about the host, the body or the connection.
+pub fun record_special_header(name: &Slice[u8], value: &Slice[u8], flags: &!HeaderFlags) {
+    if ascii.is_host(name) {
+        flags.host_count = flags.host_count + 1;
+    } else if ascii.is_transfer_encoding(name) {
+        flags.has_coding = true;
+        flags.te_count = flags.te_count + 1;
+        if !eq_ignore_ascii_case(value, b"chunked") {
+            flags.bad_coding = true;
+        }
+    } else if ascii.is_content_length(name) {
+        flags.cl_count = flags.cl_count + 1;
+        if parsed := num.parse_uint[usize](value, 10) {
+            flags.content_length = parsed;
+        } else {
+            flags.bad_length = true;
+        }
+    } else if ascii.is_connection(name) {
+        scan_connection_header(value, flags);
+    }
+}
+
+// Splits a line without its end into name and value.
+//
+// - **Errors:** `MalformedHeader`.
+pub fun parse_header_line(line: &Slice[u8]) -> Header ! ProtoErr {
+    colon := find_byte(line, 0, b':') or {
+        return ProtoErr.MalformedHeader;
+    };
+    if colon == 0 {
+        return ProtoErr.MalformedHeader;
+    }
+    name := line[0..colon];
+    for i in 0..name.len {
+        if !is_tchar(name[i]) {
+            return ProtoErr.MalformedHeader;
+        }
+    }
+    value := trim_ows(line[colon + 1..line.len]);
+    if has_ctl(value, true) {
+        return ProtoErr.MalformedHeader;
+    }
+    return Header {
+        name,
+        value,
+    };
+}
+
+fun validate_header_flags(version: Version, flags: HeaderFlags) -> bool ! ProtoErr {
+    if flags.has_coding && flags.cl_count > 0 {
+        return ProtoErr.MalformedHeader;
+    }
+    if flags.has_coding {
+        if version == Version.Http10 { return ProtoErr.MalformedHeader; }
+        if flags.te_count > 1 || flags.bad_coding { return ProtoErr.UnsupportedTransferEncoding; }
+    }
+    if flags.cl_count > 1 || flags.bad_length { return ProtoErr.InvalidContentLength; }
+    if flags.host_count > 1 { return ProtoErr.MalformedHeader; }
+    if version == Version.Http11 && flags.host_count == 0 { return ProtoErr.MissingHost; }
+    return !flags.says_close && (version == Version.Http11 || flags.says_keep);
+}
+
+// Result of internal head parsing with first `Expect` header status:
+// 0 = absent, 1 = `100-continue`, 2 = invalid value.
+pub type ParsedHead struct {
+    head: RequestHead;
+    expect: u8;
+}
+
+// Zero-copy HTTP/1.1 request-head parser recording the first `Expect` header in the same pass.
+pub fun parse_request_head_expect(raw: &Slice[u8], max_bytes: usize, out: &!Slice[Header]) -> ParsedHead ! ProtoErr {
+    ends := find_head_end_line(raw, max_bytes)?;
+    body_offset := ends.0;
+    line_end := ends.1;
+    head := parse_request_line(raw[0..line_end])?;
+    headers_end := body_offset - 2;
+    pos := line_end + 2;
+    count: usize = 0;
+    flags := no_flags();
+    expect: u8 = 0;
+    for pos < headers_end {
+        eol := find_crlf(raw, pos, headers_end) or {
+            return ProtoErr.MalformedHeader;
+        };
+        hdr := parse_header_line(raw[pos..eol])?;
+        if count >= out.len {
+            return ProtoErr.TooManyHeaders;
+        }
+        out[count] = hdr;
+        count = count + 1;
+        record_special_header(hdr.name, hdr.value, &!flags);
+        if expect == 0 && ascii.is_expect(hdr.name) {
+            expect = if ascii.is_100_continue(hdr.value) {
+                1
+            } else {
+                2
+            };
+        }
+        pos = eol + 2;
+    }
+    head.header_count = count;
+    head.body_offset = body_offset;
+    head.content_length = flags.content_length;
+    head.chunked = flags.has_coding;
+    head.keep_alive = validate_header_flags(head.version, flags)?;
+    return ParsedHead {
+        head,
+        expect,
+    };
+}
+
+// Zero-copy HTTP/1.1 request-head parser.
+// Populates headers_out[0..head.header_count] with views into `raw`.
+pub fun parse_request_head(raw: &Slice[u8], max_bytes: usize, headers_out: &!Slice[Header]) -> RequestHead ! ProtoErr {
+    return parse_request_head_expect(raw, max_bytes, headers_out)?.head;
+}
+
+// --- Serialization helpers ---
+@inline
+fun append_bytes(out: &!VecBuffer[u8], data: &Slice[u8]) -> void ! ProtoErr {
+    vec.extend[u8](out, data) or {
+        return ProtoErr.OutOfMemory;
+    };
+}
+
+// Checks headers that a program wants to send.
+//
+// - **Errors:** `MalformedHeader` if a name or value has forbidden bytes, or the header is
+//   `Content-Length` or `Transfer-Encoding`, which the library writes itself.
+pub fun validate_headers(hdrs: &Slice[Header]) -> void ! ProtoErr {
+    for i in 0..hdrs.len {
+        name := hdrs[i].name;
+        if name.len == 0 || has_ctl(hdrs[i].value, true) {
+            return ProtoErr.MalformedHeader;
+        }
+        for j in 0..name.len {
+            if !is_tchar(name[j]) {
+                return ProtoErr.MalformedHeader;
+            }
+        }
+        if eq_ignore_ascii_case(name, b"Content-Length") || eq_ignore_ascii_case(name, b"Transfer-Encoding") {
+            return ProtoErr.MalformedHeader;
+        }
+    }
+}
+
+@inline
+fun copy_into(buf: &!Slice[u8], pos: usize, src: &Slice[u8]) -> usize {
+    bytes.copy[u8](&!buf[pos..pos + src.len], src);
+    return pos + src.len;
+}
+
+@inline
+fun write_dec_into(buf: &!Slice[u8], pos: usize, value: usize) -> usize {
+    if value < 10 {
+        buf[pos] = @cast(u8, 48 + value);
+        return pos + 1;
+    }
+    if value < 100 {
+        buf[pos] = @cast(u8, 48 + value / 10);
+        buf[pos + 1] = @cast(u8, 48 + value % 10);
+        return pos + 2;
+    }
+    tmp := [u8; _] { 0; 20 };
+    k: usize = 20;
+    v := value;
+    for v > 0 {
+        k = k - 1;
+        tmp[k] = @cast(u8, 48 + v % 10);
+        v = v / 10;
+    }
+    return copy_into(buf, pos, tmp[k..20]);
+}
+
+// Writes the status line, `Content-Length` except for 204, and `Connection` if `conn` is set.
+// The caller adds other headers and the empty line.
+//
+// - **Errors:** `OutOfMemory`.
+pub fun write_framing(o: &!VecBuffer[u8], v: Version, s: Status, cl: usize, ka: bool, conn: bool) -> void ! ProtoErr {
+    // Max framing length is 97 bytes ("HTTP/1.1 507 Insufficient Storage\r\n" +
+    // "Content-Length: " + 20 digits + "\r\nConnection: keep-alive\r\n").
+    buf := [u8; _] { 0; 112 };
+    pos: usize = 0;
+    if v == Version.Http11 && s == Status.Ok {
+        pos = copy_into(&!buf[..], pos, b"HTTP/1.1 200 OK\r\nContent-Length: ");
+        pos = write_dec_into(&!buf[..], pos, cl);
+    } else {
+        pos = copy_into(&!buf[..], pos, version_bytes(v));
+        buf[pos] = b' ';
+        pos = pos + 1;
+        pos = write_dec_into(&!buf[..], pos, @cast(usize, status_code(s)));
+        buf[pos] = b' ';
+        pos = pos + 1;
+        pos = copy_into(&!buf[..], pos, status_reason(s));
+        if s != Status.NoContent {
+            pos = copy_into(&!buf[..], pos, b"\r\nContent-Length: ");
+            pos = write_dec_into(&!buf[..], pos, cl);
+        }
+    }
+    if conn {
+        conn_hdr := b"\r\nConnection: close\r\n";
+        if ka {
+            conn_hdr = b"\r\nConnection: keep-alive\r\n";
+        }
+        pos = copy_into(&!buf[..], pos, conn_hdr);
+    } else {
+        pos = copy_into(&!buf[..], pos, b"\r\n");
+    }
+    append_bytes(o, buf[0..pos])?;
+}
+
+// Writes status line, Content-Length (omitted for 204), Connection, structured headers, and CRLF terminator.
+pub fun write_response_head(
+    out: &!VecBuffer[u8],
+    ver: Version,
+    status: Status,
+    hdrs: &Slice[Header],
+    cl: usize,
+    ka: bool
+) -> void ! ProtoErr {
+    validate_headers(hdrs)?;
+    has_conn := !(find_header(hdrs, b"Connection") is None);
+    write_framing(out, ver, status, cl, ka, !has_conn)?;
+    for i in 0..hdrs.len {
+        append_bytes(out, hdrs[i].name)?;
+        append_bytes(out, b": ")?;
+        append_bytes(out, hdrs[i].value)?;
+        append_bytes(out, b"\r\n")?;
+    }
+    append_bytes(out, b"\r\n")?;
+}
+
+// Convenience: writes response head followed by `body` into `out` (omitting body for 204/304).
+pub fun write_response(
+    out: &!VecBuffer[u8],
+    ver: Version,
+    status: Status,
+    hdrs: &Slice[Header],
+    body: &Slice[u8],
+    ka: bool
+) -> void ! ProtoErr {
+    write_response_head(out, ver, status, hdrs, body.len, ka)?;
+    if !(status is NoContent | NotModified) {
+        append_bytes(out, body)?;
+    }
+}

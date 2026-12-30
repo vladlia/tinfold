@@ -1,0 +1,2394 @@
+import wrappers "ide/integer_wrapper"
+import argprobe "ide/arg_probe"
+import arglist "ide/arg_list"
+import recovery "ide/recover_target"
+import facts "ide/target_facts"
+import traits "ide/trait_keys"
+import _shape_model "ide/shape_model"
+import pools "ide/shape_pool"
+import syntax "ide/syntax"
+// `tinfold/expressionFunctions`: finds functions taking the type of the expression (or declaration)
+// under the cursor/selection across current file, imported modules, `std`, and importable workspace.
+import _drop "std/drop"
+import bytes "std/bytes"
+import fmt "std/fmt"
+import hash "std/hash"
+import json "std/json"
+import mem "std/mem"
+import set "std/set"
+import sort "std/sort"
+import time "std/time"
+import vec "std/vec"
+import importrules "driver/import_rules"
+import paths "driver/paths"
+import manifest "driver/manifest"
+import _module_model "driver/module_model"
+import headers "ide/headers"
+import ide "ide/index"
+import lookup "ide/lookup"
+import ide_match "ide/match"
+import resolve_shapes "ide/resolve_shapes"
+import actions "actions"
+import diagnostics "diagnostics"
+import pos "pos"
+import rootindex "root_index"
+import vfs "vfs"
+
+pub const DEFAULT_LIMIT: usize = 200;
+
+type DirectImport struct {
+    // Index in `doc.imports` / `IdeIndex` or canonical path range in scratch `imp_bytes`.
+    path_start: usize;
+    path_len: usize;
+    alias_start: usize;
+    alias_len: usize;
+    is_underscore: bool;
+}
+
+type CandidateRow struct {
+    // 0..7 strict 8-bucket tier
+    bucket: u8;
+    // 0 = exact, 1 = borrow/coercion, 2 = structured generic, 3 = trait-bounded generic
+    specificity: u8;
+    arg_count: u8;
+    borrows: [ide_match.MatchBorrow; 8];
+    consumes: bool;
+    file_index: usize;
+    function_index: usize;
+    explicit_types: ?usize;
+    param_index: u32;
+    extra_params: u32;
+    // Byte slices in `CandidateArena.text`
+    is_trait: bool;
+    name_start: usize;
+    name_len: usize;
+    qual_start: usize;
+    qual_len: usize;
+    mod_start: usize;
+    mod_len: usize;
+    symbol: u32;
+    // Source locator
+    src_path_start: usize;
+    src_path_len: usize;
+    src_line: u32;
+    src_char: u32;
+    // Auto-import edit (empty if not needed)
+    import_line_start: usize;
+    import_line_len: usize;
+}
+
+type SortKey struct {
+    idx: usize;
+    bucket: u8;
+    specificity: u8;
+    param_index: u32;
+    extra_params: u32;
+    name_start: usize;
+    name_len: usize;
+    mod_start: usize;
+    mod_len: usize;
+    trait_start: usize;
+    trait_len: usize;
+    text: &Slice[u8];
+}
+
+fun cmp_bytes(a: &Slice[u8], b: &Slice[u8]) -> i32 {
+    n := if a.len < b.len {
+        a.len
+    } else {
+        b.len
+    };
+    for i in 0..n {
+        if a[i] < b[i] {
+            return -1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+    }
+    if a.len < b.len {
+        return -1;
+    }
+    if a.len > b.len {
+        return 1;
+    }
+    return 0;
+}
+
+impl Ord for SortKey {
+    fun less(a: Self, b: Self) -> bool {
+        if a.bucket != b.bucket {
+            return a.bucket < b.bucket;
+        }
+        if a.extra_params != b.extra_params {
+            return a.extra_params < b.extra_params;
+        }
+        if a.specificity != b.specificity {
+            return a.specificity < b.specificity;
+        }
+        if a.param_index != b.param_index {
+            return a.param_index < b.param_index;
+        }
+        nc := cmp_bytes(
+            a.text[a.name_start..a.name_start + a.name_len],
+            b.text[b.name_start..b.name_start + b.name_len]
+        );
+        if nc != 0 {
+            return nc < 0;
+        }
+        mc := cmp_bytes(a.text[a.mod_start..a.mod_start + a.mod_len], b.text[b.mod_start..b.mod_start + b.mod_len]);
+        if mc != 0 {
+            return mc < 0;
+        }
+        return cmp_bytes(
+            a.text[a.trait_start..a.trait_start + a.trait_len],
+            b.text[b.trait_start..b.trait_start + b.trait_len]
+        ) < 0;
+    }
+}
+
+fun push_str(buf: &!VecBuffer[u8], s: &Slice[u8]) -> (usize, usize) {
+    start := vec.len[u8](buf);
+    vec.extend[u8](buf, s) or (_err) {
+        return (start, 0);
+    };
+    return (start, s.len);
+}
+
+fun contains_ci(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if needle.len > hay.len {
+        return false;
+    }
+    first := bytes.to_lower_ascii(needle[0]);
+    for i in 0..hay.len - needle.len + 1 {
+        if bytes.to_lower_ascii(hay[i]) != first {
+            continue;
+        }
+        ok := true;
+        for j in 1..needle.len {
+            if bytes.to_lower_ascii(hay[i + j]) != bytes.to_lower_ascii(needle[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A term spanning the dot must match the end of the qualifier and the start of the name.
+fun qualified_match(qual: &Slice[u8], name: &Slice[u8], term: &Slice[u8]) -> bool {
+    dot := bytes.rfind_byte(term, b'.') or { return false; };
+    tail := term[dot + 1..];
+    return qual.len > 0 && dot <= qual.len && tail.len <= name.len
+        && contains_ci(qual[qual.len - dot..], term[..dot]) && contains_ci(name[..tail.len], tail);
+}
+
+// Client/server-consistent filter: whitespace-separated terms, all terms must match
+// (case-insensitively) against qualifier, name, module, or signature.
+pub fun matches_query(qual: &Slice[u8], name: &Slice[u8], module: &Slice[u8], sig: &Slice[u8], query: &Slice[u8]) -> bool {
+    if query.len == 0 {
+        return true;
+    }
+    i: usize = 0;
+    for i < query.len {
+        for i < query.len && bytes.is_space(query[i]) {
+            i = i + 1;
+        }
+        if i >= query.len {
+            break;
+        }
+        start := i;
+        for i < query.len && !bytes.is_space(query[i]) {
+            i = i + 1;
+        }
+        term := query[start..i];
+        if !contains_ci(qual, term) && !contains_ci(name, term) && !contains_ci(module, term) && !contains_ci(sig, term) {
+            if !qualified_match(qual, name, term) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fun module_basename(mod_path: &Slice[u8]) -> &Slice[u8] {
+    start := mod_path.len;
+    for start > 0 && mod_path[start - 1] != b'/' {
+        start = start - 1;
+    }
+    return mod_path[start..mod_path.len];
+}
+
+// Index names once per search. Verify hits against the source to handle hash collisions.
+fun occupied_names(idx: &IdeIndex, hdr: &headers.FileHeaderData, t: Tables) -> Set[usize]<out> {
+    names := set.new[usize]()<out>;
+    for i in 0..t.keywords.len {
+        _added := set.insert[usize](&!names, hash.fnv1a(t.keywords[i].word))!;
+    }
+    for i in 0..hdr.imports.len {
+        _added := set.insert[usize](&!names, hash.fnv1a(headers.text_of(hdr, hdr.imports[i].alias)))!;
+    }
+    for i in 0..idx.defs.len {
+        d := idx.defs[i];
+        if d.file_id == 0 {
+            _added := set.insert[usize](&!names, hash.fnv1a(ide.str_of(idx, d.name)))!;
+        }
+    }
+    return names;
+}
+
+fun is_alias_taken(
+    occupied: &Set[usize],
+    alias: &Slice[u8],
+    doc_hdrs: &headers.FileHeaderData,
+    idx: &IdeIndex,
+    t: Tables
+) -> bool {
+    if alias.len == 0 {
+        return true;
+    }
+    if !set.contains[usize](occupied, hash.fnv1a(alias)) {
+        return false;
+    }
+    // Reject keywords.
+    for i in 0..t.keywords.len {
+        if bytes.same[u8](t.keywords[i].word, alias) {
+            return true;
+        }
+    }
+    imps: &Slice[headers.HeaderImport] = &doc_hdrs.imports;
+    for i in 0..imps.len {
+        if bytes.same[u8](headers.text_of(doc_hdrs, imps[i].alias), alias) {
+            return true;
+        }
+    }
+    for i in 0..idx.defs.len {
+        def := idx.defs[i];
+        if def.file_id == 0 && bytes.same[u8](ide.str_of(idx, def.name), alias) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun import_line(out: &!VecBuffer[u8], alias: &Slice[u8], path: &Slice[u8], blank: bool) {
+    vec.extend[u8](out, b"import ")!;
+    vec.extend[u8](out, alias)!;
+    vec.extend[u8](out, b" \"")!;
+    vec.extend[u8](out, path)!;
+    vec.extend[u8](out, b"\"\n")!;
+    if blank {
+        vec.push[u8](out, b'\n')!;
+    }
+}
+
+fun choose_alias(
+    occupied: &Set[usize],
+    mod_path: &Slice[u8],
+    is_trait: bool,
+    idx: &IdeIndex,
+    doc_hdrs: &headers.FileHeaderData,
+    t: Tables,
+    out: &!VecBuffer[u8]
+) {
+    vec.clear[u8](out);
+    base := module_basename(mod_path);
+    if is_trait {
+        vec.push[u8](out, b'_') or (_err) {
+            return;
+        };
+    }
+    // An initial underscore denotes a trait-only import.
+    if base.len == 0 || !bytes.is_ident_start(base[0]) || base[0] == b'_' {
+        vec.extend[u8](out, b"mod")!;
+    }
+    for i in 0..base.len {
+        vec.push[u8](
+            out,
+            if bytes.is_ident_continue(base[i]) {
+                base[i]
+            } else {
+                b'_'
+            }
+        )!;
+    }
+    if !is_alias_taken(occupied, &out, doc_hdrs, idx, t) {
+        return;
+    }
+    // Disambiguate with numeric suffix (`name2`, `name3`, ...).
+    base_len := vec.len[u8](out);
+    for suffix in 2..idx.defs.len + doc_hdrs.imports.len + t.keywords.len + 3 {
+        for vec.len[u8](out) > base_len {
+            _b := vec.pop[u8](out);
+        }
+        fmt.push_u64(out, @cast(u64, suffix)) or (_err) {
+            return;
+        };
+        if !is_alias_taken(occupied, &out, doc_hdrs, idx, t) {
+            return;
+        }
+    }
+}
+
+fun collect_direct_imports(
+    doc: &vfs.OpenDoc,
+    doc_hdrs: &headers.FileHeaderData,
+    store: &vfs.Vfs,
+    overlay: &SourceOverlay,
+    roots: SourceRoots,
+    t: Tables,
+    out_bytes: &!VecBuffer[u8],
+    out_imps: &!VecBuffer[DirectImport]
+) {
+    imps: &Slice[headers.HeaderImport] = &doc_hdrs.imports;
+    with arena scratch(2048) {
+        rel := vec.new[u8]()<scratch>;
+        resolved := vec.with_cap[u8](paths.capacity())<scratch> or (_err) {
+            return;
+        };
+        doc_is_std := vec.len[u8](&store.toolchain_lib) > 0 && paths.under(&doc.canonical_path, &store.toolchain_lib);
+        origin := if doc_is_std {
+            ModuleOrigin.Standard
+        } else {
+            ModuleOrigin.Program
+        };
+        for i in 0..imps.len {
+            written := headers.text_of(doc_hdrs, imps[i].path);
+            prefix := t.names.lib_prefix;
+            lib_only := bytes.starts_with[u8](written, prefix) || doc_is_std;
+            raw_p := if bytes.starts_with[u8](written, prefix) {
+                written[prefix.len..written.len]
+            } else {
+                written
+            };
+            vec.clear[u8](&!rel);
+            if !paths.normalize(raw_p, t.names.source_ext, &!rel) {
+                continue;
+            }
+            vec.clear[u8](&!resolved);
+            if _r := paths.resolve_with_overlay_origin(roots, &rel, origin, 0, lib_only, t, overlay, &!resolved) {
+                ps := push_str(out_bytes, &resolved);
+                al := headers.text_of(doc_hdrs, imps[i].alias);
+                if al.len == 0 {
+                    al = module_basename(&rel);
+                }
+                als := push_str(out_bytes, al);
+                vec.push[DirectImport](
+                    out_imps,
+                    DirectImport {
+                        path_start = ps.0,
+                        path_len = ps.1,
+                        alias_start = als.0,
+                        alias_len = als.1,
+                        is_underscore = imps[i].is_underscore,
+                    }
+                ) or (_err) {
+                    return;
+                };
+            }
+        }
+    }
+}
+
+fun find_direct_import(imps: &Slice[DirectImport], imp_bytes: &Slice[u8], phys_path: &Slice[u8], allow_underscore: bool) -> ?usize {
+    for i in 0..imps.len {
+        im := imps[i];
+        if !allow_underscore && im.is_underscore {
+            continue;
+        }
+        p := imp_bytes[im.path_start..im.path_start + im.path_len];
+        if bytes.same[u8](p, phys_path) {
+            return i;
+        }
+    }
+    return none;
+}
+
+// Computes the logical import path for `phys_path` if importable from the active document's environment,
+// verifying via origin- and overlay-aware `paths.resolve_with_overlay_origin` (Invariant II).
+fun logical_import_if_valid(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    project: &ResolvedManifest,
+    roots: SourceRoots,
+    overlay: &SourceOverlay,
+    phys_path: &Slice[u8],
+    is_std: bool,
+    fast_ws_ok: bool,
+    t: Tables,
+    out_logical: &!VecBuffer[u8]
+) -> bool {
+    vec.clear[u8](out_logical);
+    from_doc_root := false;
+    external := project.libs.len;
+    if is_std {
+        if vec.len[u8](&store.toolchain_lib) == 0 || !paths.under(phys_path, &store.toolchain_lib) {
+            return false;
+        }
+        rel := phys_path[paths.relative_start(&store.toolchain_lib)..phys_path.len];
+        stem := importrules.stem(rel, t);
+        if stem.len == rel.len {
+            return false;
+        }
+        vec.extend[u8](out_logical, stem) or (_err) {
+            return false;
+        };
+    } else {
+        matched_root := false;
+        if vec.len[u8](&doc.source_root) > 0 && paths.under(phys_path, &doc.source_root) {
+            rel := phys_path[paths.relative_start(&doc.source_root)..phys_path.len];
+            stem := importrules.stem(rel, t);
+            if stem.len < rel.len {
+                vec.extend[u8](out_logical, stem) or (_err) {
+                    return false;
+                };
+                matched_root = true;
+                from_doc_root = true;
+            }
+        }
+        if !matched_root {
+            // Check external project libraries (`<lib.name>/<rel>`).
+            libs: &Slice[ExternalLib] = &project.libs;
+            ltext: &Slice[u8] = &project.text;
+            for i in 0..libs.len {
+                lroot := ltext[libs[i].root.start..libs[i].root.end];
+                if lroot.len > 0 && paths.under(phys_path, lroot) {
+                    rel := phys_path[paths.relative_start(lroot)..phys_path.len];
+                    stem := importrules.stem(rel, t);
+                    if stem.len < rel.len {
+                        lname := ltext[libs[i].name.start..libs[i].name.end];
+                        vec.extend[u8](out_logical, lname) or (_err) {
+                            return false;
+                        };
+                        vec.push[u8](out_logical, b'/') or (_err) {
+                            return false;
+                        };
+                        vec.extend[u8](out_logical, stem) or (_err) {
+                            return false;
+                        };
+                        matched_root = true;
+                        external = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched_root {
+            return false;
+        }
+    }
+    // Respect import rules (`store.rules`, e.g. TinStudy allowlist).
+    if vec.len[ImportRule](&store.rules) > 0 {
+        entry := importrules.stem(&doc.canonical_path, t);
+        if !importrules.allows(vfs.import_rules(store), entry, &out_logical) {
+            return false;
+        }
+    }
+    // Fast paths avoiding redundant `realpath()` syscalls when canonical & unshadowed.
+    // The compiler always resolves std/ in the toolchain, even for a standard importer.
+    if is_std && paths.is_std_prefix(&out_logical, t) {
+        return true;
+    }
+    // A canonical registry entry underneath the selected dependency root
+    // already names the file the resolver would locate. Check prefix priority
+    // before skipping the filesystem, including collisions with the workspace.
+    if fast_ws_ok && !paths.is_std_prefix(&out_logical, t) {
+        if lib := paths.find_external_lib(roots, &out_logical) {
+            if lib == external {
+                return true;
+            }
+        } else if from_doc_root {
+            return true;
+        }
+    }
+    // Verify via origin- and overlay-aware resolver that importing `out_logical` reaches `phys_path`.
+    with arena scratch(paths.capacity() + 512) {
+        resolved := vec.with_cap[u8](paths.capacity())<scratch> or (_err) {
+            return false;
+        };
+        doc_is_std := vec.len[u8](&store.toolchain_lib) > 0 && paths.under(&doc.canonical_path, &store.toolchain_lib);
+        origin := if doc_is_std {
+            ModuleOrigin.Standard
+        } else {
+            ModuleOrigin.Program
+        };
+        if _r := paths.resolve_with_overlay_origin(roots, &out_logical, origin, 0, doc_is_std, t, overlay, &!resolved) {
+            return bytes.same[u8](&resolved, phys_path);
+        }
+    }
+    return false;
+}
+
+// Builds the alternative Bloom query masks for `ef` (Invariant I: OR across alternatives).
+fun build_query_blooms(ep: &pools.ShapePool, ef: ide_match.ExprFacts, is_copy: bool, out: &!VecBuffer[pools.Bloom]) {
+    if key := pools.shape_discovery_key(ep, ef.shape, 0) {
+        vec.push[pools.Bloom](out, pools.bloom_for_key(key)) or (_err) {
+            return;
+        };
+    }
+    if ef.shape != NO_SHAPE && @cast(usize, ef.shape) < vec.len[ShapeNode](&ep.nodes) {
+        nodes: &Slice[ShapeNode] = &ep.nodes;
+        e := nodes[@cast(usize, ef.shape)];
+        if e.kind == IdeShapeKind.IntegerLiteral {
+            for i in 0..@cast(usize, e.b) {
+                key := pools.key_prim(@cast(u8, ep.args[@cast(usize, e.a) + i]));
+                vec.push[pools.Bloom](out, pools.bloom_for_key(key))!;
+            }
+            return;
+        }
+        // Coercion targets: `VecBuffer[A]` / `&VecBuffer[A]` / `[A; N]` -> `Slice`.
+        if e.kind is Buffer | Array {
+            vec.push[pools.Bloom](out, pools.bloom_for_key(pools.key_kind(IdeShapeKind.Slice))) or (_err) {
+                return;
+            };
+        } else if e.kind is Ref | MutRef && e.a != NO_SHAPE && @cast(usize, e.a) < nodes.len {
+            if nodes[@cast(usize, e.a)].kind == IdeShapeKind.Buffer {
+                vec.push[pools.Bloom](out, pools.bloom_for_key(pools.key_kind(IdeShapeKind.Slice))) or (_err) {
+                    return;
+                };
+            }
+        }
+    }
+    if is_copy {
+        vec.push[pools.Bloom](out, pools.bloom_for_key(pools.key_copy_trait())) or (_err) {
+            return;
+        };
+    }
+}
+
+fun collect_traits_for_expr(
+    ep: &pools.ShapePool,
+    reg: &rootindex.RootIndex,
+    copy_name: &Slice[u8],
+    out: &!VecBuffer[ide_match.Evidence]
+) {
+    files: &Slice[rootindex.RootFile] = &reg.files;
+    summaries: &Slice[pools.FileSummary] = &reg.summaries;
+    // The copied shape graph stores children first. Resolve their bounds
+    // before testing generic impls on a parent, regardless of file order.
+    for j in 0..ep.nodes.len {
+        if ep.nodes[j].kind is IntegerLiteral | CallerTypeParam { continue; }
+        for fi in 0..files.len {
+            if fi < summaries.len && (summaries[fi].flags & pools.SUMMARY_HAS_IMPLS) == 0 {
+                continue;
+            }
+            f := &files[fi];
+            if !f.alive || f.stale || f.stale_resolved || !f.deps_verified {
+                continue;
+            }
+            for i in 0..f.impl_target_shapes.len {
+                impl_shape := f.impl_target_shapes[i];
+                shape := @cast(u32, j);
+                accepted := ide_match.impl_matches(
+                    ep,
+                    &f.pool,
+                    impl_shape.target,
+                    ide_match.TraitSet {
+                        evidence = out[0..out.len],
+                        is_copy = ep.nodes[j].copyable,
+                        copy_name,
+                        target = shape,
+                    }
+                );
+                if accepted {
+                    vec.push[ide_match.Evidence](
+                        out,
+                        ide_match.Evidence {
+                            shape,
+                            name = pools.pool_str(&f.pool, impl_shape.key),
+                        }
+                    )!;
+                }
+            }
+        }
+    }
+}
+
+fun mark_used_tparams(pool: &pools.ShapePool, sid: u32, used: &!Slice[bool], depth: usize) {
+    if depth >= 16 || sid == NO_SHAPE || @cast(usize, sid) >= vec.len[ShapeNode](&pool.nodes) {
+        return;
+    }
+    nodes: &Slice[ShapeNode] = &pool.nodes;
+    n := nodes[@cast(usize, sid)];
+    if n.kind == IdeShapeKind.TypeParam {
+        idx := @cast(usize, n.a);
+        if idx < used.len {
+            used[idx] = true;
+        }
+        return;
+    }
+    if n.kind is Ref | MutRef | Slice | MutSlice | Buffer | Array | Optional | Builtin1 {
+        mark_used_tparams(pool, n.a, used, depth + 1);
+    } else if n.kind == IdeShapeKind.Result {
+        mark_used_tparams(pool, n.a, used, depth + 1);
+        mark_used_tparams(pool, n.b, used, depth + 1);
+    } else if n.kind is Tuple | Callable | Nominal {
+        args: &Slice[u32] = &pool.args;
+        for i in 0..@cast(usize, n.b) {
+            if @cast(usize, n.a) + i < args.len {
+                mark_used_tparams(pool, args[@cast(usize, n.a) + i], used, depth + 1);
+            }
+        }
+    }
+}
+
+fun has_uninferable_tparams(
+    hdr: &headers.FileHeaderData,
+    pool: &pools.ShapePool,
+    param_shapes: &Slice[u32],
+    f: headers.HeaderFun,
+    p_start: usize
+) -> bool {
+    tlen := @cast(usize, f.tparams_len);
+    if tlen == 0 || tlen > 16 {
+        return false;
+    }
+    used := [
+        false;
+        16
+    ];
+    plen := @cast(usize, f.params_len);
+    for pi in 0..plen {
+        if p_start + pi < param_shapes.len {
+            mark_used_tparams(pool, param_shapes[p_start + pi], &!used[..], 0);
+        }
+    }
+    tparams: &Slice[headers.HeaderTParam] = &hdr.tparams;
+    tbase := @cast(usize, f.tparams_start);
+    for ti in 0..tlen {
+        if tbase + ti < tparams.len && !used[ti] {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A hash collision must never hide a distinct declaration.
+fun has_seen_id(
+    rows: &Slice[CandidateRow],
+    text: &Slice[u8],
+    module: &Slice[u8],
+    name: &Slice[u8],
+    qual: &Slice[u8],
+    trait_op: bool,
+    slot: u32
+) -> bool {
+    for i in 0..rows.len {
+        r := rows[i];
+        if r.param_index != slot || r.is_trait != trait_op {
+            continue;
+        }
+        if !bytes.same[u8](text[r.name_start..r.name_start + r.name_len], name) {
+            continue;
+        }
+        if !bytes.same[u8](text[r.mod_start..r.mod_start + r.mod_len], module) {
+            continue;
+        }
+        if !trait_op || bytes.same[u8](text[r.qual_start..r.qual_start + r.qual_len], qual) {
+            return true;
+        }
+    }
+    return false;
+}
+
+type SearchInput struct {
+    pool: &pools.ShapePool;
+    facts: &Slice[ide_match.ExprFacts];
+    integers: wrappers.IntegerOperands;
+    place_overlaps: [u8; 8];
+    evidence: &Slice[ide_match.Evidence];
+    query: &Slice[u8];
+    tables: Tables;
+    path: &Slice[u8];
+    imports: &Slice[DirectImport];
+    names: &Slice[u8];
+}
+
+// Use only spellings visible in the caller. A failed render is rolled back
+// so a type with an inaccessible child remains a single editable hole.
+fun render_type(input: &SearchInput, node: ShapeNode, out: &!VecBuffer[u8], depth: usize) -> bool {
+    if depth >= 24 {
+        return false;
+    }
+    pool := input.pool;
+    if node.kind == IdeShapeKind.IntegerLiteral {
+        vec.extend[u8](out, b"integer literal")!;
+        return true;
+    }
+    if node.kind == IdeShapeKind.CallerTypeParam {
+        vec.extend[u8](out, pools.pool_str(pool, node.decl_name))!;
+        return true;
+    }
+    if node.kind == IdeShapeKind.Slice && node.a != NO_SHAPE {
+        elem := pool.nodes[@cast(usize, node.a)];
+        if elem.kind == IdeShapeKind.Prim && elem.tag == @cast(u8, TypeKind.Str) {
+            vec.push[u8](out, b'&')!;
+            return render_type(input, elem, out, depth + 1);
+        }
+    }
+    if node.kind == IdeShapeKind.Prim {
+        for i in 0..input.tables.prims.len {
+            row := input.tables.prims[i];
+            if @cast(u8, row.kind) == node.tag {
+                vec.extend[u8](out, row.name)!;
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind == IdeShapeKind.Nominal {
+        path := pools.pool_str(pool, node.mod_path);
+        if !bytes.same[u8](path, input.path) {
+            at := find_direct_import(input.imports, input.names, path, false) or {
+                return false;
+            };
+            im := input.imports[at];
+            vec.extend[u8](out, input.names[im.alias_start..im.alias_start + im.alias_len])!;
+            vec.push[u8](out, b'.')!;
+        }
+        vec.extend[u8](out, pools.pool_str(pool, node.decl_name))!;
+        if node.b == 0 {
+            return true;
+        }
+        vec.push[u8](out, b'[')!;
+        for i in 0..@cast(usize, node.b) {
+            if i > 0 {
+                vec.extend[u8](out, b", ")!;
+            }
+            child := pool.args[@cast(usize, node.a) + i];
+            if child == NO_SHAPE || !render_type(input, pool.nodes[@cast(usize, child)], out, depth + 1) {
+                return false;
+            }
+        }
+        vec.push[u8](out, b']')!;
+        return true;
+    }
+    if node.a == NO_SHAPE {
+        return false;
+    }
+    match node.kind {
+        Ref -> {
+            vec.push[u8](out, b'&')!;
+        }
+        MutRef -> {
+            vec.extend[u8](out, b"&!")!;
+        }
+        Optional -> {
+            vec.push[u8](out, b'?')!;
+        }
+        Slice | MutSlice | Buffer -> {
+            if node.kind == IdeShapeKind.Buffer {
+                vec.extend[u8](out, input.tables.names.buffer_type)!;
+            } else {
+                vec.extend[u8](
+                    out,
+                    if node.kind == IdeShapeKind.Slice {
+                        b"&"
+                    } else {
+                        b"&!"
+                    }
+                )!;
+                vec.extend[u8](out, input.tables.names.slice_type)!;
+            }
+            vec.push[u8](out, b'[')!;
+        }
+        Array -> {
+            vec.push[u8](out, b'[')!;
+        }
+        _ -> {
+            return false;
+        }
+    }
+    if !render_type(input, pool.nodes[@cast(usize, node.a)], out, depth + 1) {
+        return false;
+    }
+    if node.kind == IdeShapeKind.Array {
+        vec.extend[u8](out, b"; ")!;
+        fmt.push_u64(out, @cast(u64, node.b))!;
+    }
+    if node.kind is Slice | MutSlice | Buffer | Array {
+        vec.push[u8](out, b']')!;
+    }
+    return true;
+}
+
+fun explicit_arguments(
+    input: &SearchInput,
+    pool: &pools.ShapePool,
+    param_shapes: &Slice[u32],
+    borrows: &Slice[ide_match.MatchBorrow],
+    count: usize,
+    out: &!VecBuffer[u8]
+) -> usize {
+    start := out.len;
+    for i in 0..count {
+        if node := ide_match.inferred_multi(input.pool, input.facts, pool, param_shapes, borrows, i) {
+            before := out.len;
+            if !render_type(input, node, out, 0) {
+                vec.truncate[u8](out, before);
+            }
+        }
+        vec.push[u8](out, 0)!;
+    }
+    return start;
+}
+
+fun has_borrow_conflict(
+    input: &SearchInput,
+    pool: &pools.ShapePool,
+    param_shapes: &Slice[u32],
+    borrows: &Slice[ide_match.MatchBorrow]
+) -> bool {
+    one: u8 = 1;
+    mut_mask: u8 = 0;
+    for i in 0..input.facts.len {
+        ps := param_shapes[i];
+        is_mut := borrows[i] == ide_match.MatchBorrow.MutRef
+            || (input.facts[i].flags & EXPR_EXPLICIT_MUT_BORROW) != 0
+            || (ps != NO_SHAPE && @cast(usize, ps) < pool.nodes.len && pool.nodes[@cast(usize, ps)].kind is MutRef | MutSlice);
+        if is_mut {
+            mut_mask = mut_mask | (one << @cast(u8, i));
+        }
+    }
+    for i in 0..input.facts.len {
+        if (mut_mask & (one << @cast(u8, i))) != 0 && (input.place_overlaps[i] & mut_mask) != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun scan_file_candidates(
+    hdr: &headers.FileHeaderData,
+    pool: &pools.ShapePool,
+    param_shapes: &Slice[u32],
+    file_index: usize,
+    file_text: &Slice[u8],
+    file_lines: &Slice[usize],
+    encoding: pos.PositionEncoding,
+    is_local: bool,
+    is_imported_mod: bool,
+    is_imported_trait: bool,
+    is_std: bool,
+    qual_for_free: &Slice[u8],
+    logical_mod: &Slice[u8],
+    shown_src_path: &Slice[u8],
+    import_line_free: &Slice[u8],
+    import_line_trait: &Slice[u8],
+    input: &SearchInput,
+    seen_ids: &!Set[usize],
+    text_pool: &!VecBuffer[u8],
+    rows: &!VecBuffer[CandidateRow]
+) {
+    ep := input.pool;
+    arg_count := input.facts.len;
+    query := input.query;
+    funs: &Slice[headers.HeaderFun] = &hdr.funs;
+    params: &Slice[headers.HeaderParam] = &hdr.params;
+    // Store shared strings once per module, only after the first match.
+    first := rows.len;
+    md_r: (usize, usize) = (0, 0);
+    sp_r: (usize, usize) = (0, 0);
+    free_edit: (usize, usize) = (0, 0);
+    trait_edit: (usize, usize) = (0, 0);
+    free_qual: (usize, usize) = (0, 0);
+    module_hash := hash.mix(hash.fnv1a(logical_mod));
+    p_cursor: usize = 0;
+    for fi in 0..funs.len {
+        f := funs[fi];
+        plen := @cast(usize, f.params_len);
+        p_start := p_cursor;
+        p_cursor = p_cursor + plen;
+        if !is_local && !f.is_pub {
+            continue;
+        }
+        fname := headers.text_of(hdr, f.name);
+        qual := if f.is_trait_op {
+            headers.text_of(hdr, f.trait_name)
+        } else {
+            qual_for_free
+        };
+        if query.len > 0 && !matches_query(qual, fname, logical_mod, headers.text_of(hdr, f.signature), query) {
+            continue;
+        }
+        imported := if f.is_trait_op {
+            is_imported_trait
+        } else {
+            is_imported_mod
+        };
+        tier: u8 = if is_local {
+            0
+        } else if imported {
+            2
+        } else if is_std {
+            4
+        } else {
+            6
+        };
+        pbase := @cast(usize, f.params_start);
+        // All matching slots in this function share the spelling, location and inference scan.
+        first_slot := rows.len;
+        nm_r: (usize, usize) = (0, 0);
+        ql_r: (usize, usize) = (0, 0);
+        loc := pos.LspPos {
+            line = 0,
+            character = 0,
+        };
+        needs_types := false;
+        id_base: usize = 0;
+        if plen < arg_count {
+            continue;
+        }
+        integer_wrapper := !(f.integer_bound is None);
+        if integer_wrapper {
+            if !wrappers.matches(f.integer_bound, input.integers) {
+                continue;
+            }
+            needs_types = input.integers.needs_type;
+        }
+        slots := plen - arg_count + 1;
+        for pi in 0..slots {
+            if p_start + pi + arg_count > param_shapes.len || pbase + pi + arg_count > params.len {
+                break;
+            }
+            specificity: u8 = 0;
+            consumes := false;
+            borrows := [ide_match.MatchBorrow.None; 8];
+            extra_params: u32 = 0;
+            if integer_wrapper {
+                specificity = 3;
+            } else if arg_count == 1 {
+                pshape := param_shapes[p_start + pi];
+                ts := ide_match.TraitSet {
+                    evidence = input.evidence,
+                    is_copy = input.facts[0].ownership == OwnershipKind.Copy,
+                    copy_name = input.tables.names.copy_bound,
+                    target = input.facts[0].shape,
+                };
+                outcome := ide_match.match_param(ep, input.facts[0], pool, pshape, ts) or {
+                    continue;
+                };
+                specificity = outcome.specificity;
+                borrows[0] = outcome.borrow;
+                consumes = outcome.consumes;
+            } else {
+                outcome := ide_match.match_params(
+                    ep,
+                    input.facts,
+                    pool,
+                    param_shapes[p_start + pi..p_start + pi + arg_count],
+                    input.evidence,
+                    input.tables.names.copy_bound
+                ) or {
+                    continue;
+                };
+                if has_borrow_conflict(input, pool, param_shapes[p_start + pi..p_start + pi + arg_count], outcome.borrows[0..arg_count]) {
+                    continue;
+                }
+                specificity = outcome.specificity;
+                borrows = outcome.borrows;
+                consumes = outcome.consumes;
+                extra_params = @cast(u32, plen - arg_count);
+            }
+            bucket := tier;
+            if pi != 0 {
+                bucket = bucket + 1;
+            }
+            if rows.len == first_slot {
+                h := module_hash ^ hash.fnv1a(fname);
+                if f.is_trait_op {
+                    h = h ^ hash.mix(hash.fnv1a(qual));
+                }
+                id_base = hash.mix(h);
+            }
+            inserted := set.insert[usize](seen_ids, id_base ^ pi) or (_err) {
+                continue;
+            };
+            if !inserted && has_seen_id(&rows, &text_pool, logical_mod, fname, qual, f.is_trait_op, @cast(u32, pi)) {
+                continue;
+            }
+            if rows.len == first {
+                md_r = push_str(text_pool, logical_mod);
+                sp_r = push_str(text_pool, shown_src_path);
+                free_qual = push_str(text_pool, qual_for_free);
+                free_edit = push_str(text_pool, import_line_free);
+                trait_edit = push_str(text_pool, import_line_trait);
+            }
+            if rows.len == first_slot {
+                nm_r = push_str(text_pool, fname);
+                ql_r = free_qual;
+                if f.is_trait_op {
+                    ql_r = push_str(text_pool, qual);
+                }
+                if file_text.len > 0 && @cast(usize, f.name_offset) <= file_text.len {
+                    loc = pos.offset_to_pos(file_text, file_lines, @cast(usize, f.name_offset), encoding);
+                }
+                needs_types = needs_types || has_uninferable_tparams(hdr, pool, param_shapes, f, p_start);
+            }
+            il_r := if f.is_trait_op {
+                trait_edit
+            } else {
+                free_edit
+            };
+            explicit: ?usize = none;
+            if needs_types {
+                explicit = explicit_arguments(
+                    input,
+                    pool,
+                    param_shapes[p_start + pi..p_start + pi + arg_count],
+                    borrows[0..arg_count],
+                    @cast(usize, f.tparams_len),
+                    text_pool
+                );
+            }
+            vec.push[CandidateRow](
+                rows,
+                CandidateRow {
+                    symbol = f.symbol,
+                    bucket,
+                    specificity,
+                    arg_count = @cast(u8, arg_count),
+                    borrows,
+                    consumes,
+                    file_index,
+                    function_index = fi,
+                    explicit_types = explicit,
+                    param_index = @cast(u32, pi),
+                    extra_params,
+                    is_trait = f.is_trait_op,
+                    name_start = nm_r.0,
+                    name_len = nm_r.1,
+                    qual_start = ql_r.0,
+                    qual_len = ql_r.1,
+                    mod_start = md_r.0,
+                    mod_len = md_r.1,
+                    src_path_start = sp_r.0,
+                    src_path_len = sp_r.1,
+                    src_line = @cast(u32, loc.line),
+                    src_char = @cast(u32, loc.character),
+                    import_line_start = il_r.0,
+                    import_line_len = il_r.1,
+                }
+            ) or (_err) {
+                continue;
+            };
+        }
+    }
+}
+
+const ALL_SCOPES: u8 = 4;
+
+// Each source occupies two adjacent buckets (first argument, then other slots).
+fun scope_index(scope: &Slice[u8]) -> u8 {
+    for i in 0..@cast(usize, ALL_SCOPES) {
+        if bytes.same[u8](scope, tier_name(@cast(u8, i * 2))) {
+            return @cast(u8, i);
+        }
+    }
+    return ALL_SCOPES;
+}
+
+fun tier_name(bucket: u8) -> &Slice[u8] {
+    if bucket < 2 {
+        return b"local";
+    }
+    if bucket < 4 {
+        return b"imported";
+    }
+    if bucket < 6 {
+        return b"std";
+    }
+    return b"workspace";
+}
+
+fun borrow_name(b: ide_match.MatchBorrow) -> &Slice[u8] {
+    if b == ide_match.MatchBorrow.Ref {
+        return b"ref";
+    }
+    if b == ide_match.MatchBorrow.MutRef {
+        return b"mutRef";
+    }
+    return b"none";
+}
+
+fun write_pos_obj(w: &!JsonWriter, p: pos.LspPos) -> void ! JsonErr {
+    json.begin_obj(w)?;
+    json.field_i64(w, b"line", @cast(i64, p.line))?;
+    json.field_i64(w, b"character", @cast(i64, p.character))?;
+    json.end_obj(w)?;
+}
+
+fun write_range_obj(w: &!JsonWriter, start: pos.LspPos, end: pos.LspPos) -> void ! JsonErr {
+    json.begin_obj(w)?;
+    json.field_key(w, b"start")?;
+    write_pos_obj(w, start)?;
+    json.field_key(w, b"end")?;
+    write_pos_obj(w, end)?;
+    json.end_obj(w)?;
+}
+
+fun write_call_plan(w: &!JsonWriter, r: CandidateRow, text: &Slice[u8], hdr: &headers.FileHeaderData) -> void ! JsonErr {
+    json.begin_obj(w)?;
+    json.field_key(w, b"parts")?;
+    json.begin_array(w)?;
+    f := hdr.funs[r.function_index];
+    // Opening: `<qual>.<name>` + optional `[T1, T2]` + `(`
+    with arena scratch(256) {
+        head := vec.new[u8]()<scratch>;
+        if r.qual_len > 0 {
+            vec.extend[u8](&!head, text[r.qual_start..r.qual_start + r.qual_len]) or (_err) {
+                return JsonErr.AllocFailed;
+            };
+            vec.push[u8](&!head, b'.') or (_err) {
+                return JsonErr.AllocFailed;
+            };
+        }
+        vec.extend[u8](&!head, text[r.name_start..r.name_start + r.name_len]) or (_err) {
+            return JsonErr.AllocFailed;
+        };
+        if r.explicit_types is None {
+            vec.push[u8](&!head, b'(') or (_err) {
+                return JsonErr.AllocFailed;
+            };
+            json.begin_obj(w)?;
+            json.field_str(w, b"text", &head)?;
+            json.end_obj(w)?;
+        } else {
+            vec.push[u8](&!head, b'[') or (_err) {
+                return JsonErr.AllocFailed;
+            };
+            json.begin_obj(w)?;
+            json.field_str(w, b"text", &head)?;
+            json.end_obj(w)?;
+            cursor := r.explicit_types or 0;
+            for ti in 0..@cast(usize, f.tparams_len) {
+                if ti > 0 {
+                    json.begin_obj(w)?;
+                    json.field_str(w, b"text", b", ")?;
+                    json.end_obj(w)?;
+                }
+                tnm := headers.text_of(hdr, hdr.tparams[@cast(usize, f.tparams_start) + ti].name);
+                json.begin_obj(w)?;
+                start := cursor;
+                for text[cursor] != 0 {
+                    cursor = cursor + 1;
+                }
+                if cursor > start {
+                    json.field_str(w, b"text", text[start..cursor])?;
+                } else {
+                    json.field_str(
+                        w,
+                        b"hole",
+                        if tnm.len > 0 {
+                            tnm
+                        } else {
+                            b"T"
+                        }
+                    )?;
+                }
+                cursor = cursor + 1;
+                json.end_obj(w)?;
+            }
+            json.begin_obj(w)?;
+            json.field_str(w, b"text", b"](")?;
+            json.end_obj(w)?;
+        }
+    }
+    for k in 0..@cast(usize, f.params_len) {
+        if k > 0 {
+            json.begin_obj(w)?;
+            json.field_str(w, b"text", b", ")?;
+            json.end_obj(w)?;
+        }
+        if @cast(u32, k) >= r.param_index && @cast(u32, k) < r.param_index + @cast(u32, r.arg_count) {
+            arg_idx := @cast(usize, @cast(u32, k) - r.param_index);
+            json.begin_obj(w)?;
+            json.field_bool(w, b"expression", true)?;
+            if r.arg_count > 1 {
+                json.field_i64(w, b"index", @cast(i64, arg_idx))?;
+            }
+            json.field_str(w, b"borrow", borrow_name(r.borrows[arg_idx]))?;
+            json.end_obj(w)?;
+        } else {
+            json.begin_obj(w)?;
+            pnm := headers.text_of(hdr, hdr.params[@cast(usize, f.params_start) + k].name);
+            json.field_str(
+                w,
+                b"hole",
+                if pnm.len > 0 {
+                    pnm
+                } else {
+                    b"arg"
+                }
+            )?;
+            json.end_obj(w)?;
+        }
+    }
+    json.begin_obj(w)?;
+    json.field_str(w, b"text", b")")?;
+    json.end_obj(w)?;
+    json.end_array(w)?;
+    json.end_obj(w)?;
+}
+
+// Read signature text and hole names only for the rows that survived ranking.
+fun write_candidate(
+    w: &!JsonWriter,
+    r: CandidateRow,
+    tp_slice: &Slice[u8],
+    imp_pos: pos.LspPos,
+    hdr: &headers.FileHeaderData
+) -> void ! JsonErr {
+    f := hdr.funs[r.function_index];
+    first_pr := hdr.params[@cast(usize, f.params_start) + @cast(usize, r.param_index)];
+    last_pr := hdr.params[@cast(usize, f.params_start) + @cast(usize, r.param_index) + @cast(usize, r.arg_count) - 1];
+    json.begin_obj(w)?;
+    with arena temp(128) {
+        id := vec.new[u8]()<temp>;
+        vec.extend[u8](
+            &!id,
+            if r.is_trait {
+                b"trait::"
+            } else {
+                b"fn::"
+            }
+        )!;
+        vec.extend[u8](&!id, tp_slice[r.mod_start..r.mod_start + r.mod_len])!;
+        if r.is_trait {
+            vec.extend[u8](&!id, b"::")!;
+            vec.extend[u8](&!id, tp_slice[r.qual_start..r.qual_start + r.qual_len])!;
+        }
+        vec.extend[u8](&!id, b"::")!;
+        vec.extend[u8](&!id, tp_slice[r.name_start..r.name_start + r.name_len])!;
+        vec.extend[u8](&!id, b"::")!;
+        fmt.push_u64(&!id, @cast(u64, r.param_index))!;
+        json.field_str(w, b"id", &id)?;
+    }
+    json.field_i64(w, b"bucket", @cast(i64, r.bucket))?;
+    json.field_str(w, b"tier", tier_name(r.bucket))?;
+    json.field_str(w, b"name", tp_slice[r.name_start..r.name_start + r.name_len])?;
+    json.field_str(w, b"qualifier", tp_slice[r.qual_start..r.qual_start + r.qual_len])?;
+    json.field_str(w, b"module", tp_slice[r.mod_start..r.mod_start + r.mod_len])?;
+    json.field_str(w, b"signature", headers.text_of(hdr, f.signature))?;
+    json.field_key(w, b"matchParam")?;
+    json.begin_array(w)?;
+    json.write_i64(w, @cast(i64, first_pr.sig_utf16_start))?;
+    json.write_i64(w, @cast(i64, last_pr.sig_utf16_end))?;
+    json.end_array(w)?;
+    json.field_bool(w, b"consumes", r.consumes)?;
+    json.field_str(w, b"doc", headers.text_of(hdr, f.doc))?;
+    json.field_key(w, b"callPlan")?;
+    write_call_plan(w, r, tp_slice, hdr)?;
+    json.field_key(w, b"importEdit")?;
+    if r.import_line_len > 0 {
+        json.begin_obj(w)?;
+        json.field_key(w, b"range")?;
+        write_range_obj(w, imp_pos, imp_pos)?;
+        json.field_str(w, b"newText", tp_slice[r.import_line_start..r.import_line_start + r.import_line_len])?;
+        json.end_obj(w)?;
+    } else {
+        json.write_null(w)?;
+    }
+    json.field_key(w, b"sourceLocator")?;
+    json.begin_obj(w)?;
+    json.field_str(w, b"path", tp_slice[r.src_path_start..r.src_path_start + r.src_path_len])?;
+    json.field_i64(w, b"line", @cast(i64, r.src_line))?;
+    json.field_i64(w, b"character", @cast(i64, r.src_char))?;
+    json.end_obj(w)?;
+    json.end_obj(w)?;
+}
+
+pub fun write_empty(index_rev: u64, status: &Slice[u8], out: &!VecBuffer[u8]) {
+    w := json.writer(out);
+    json.begin_obj(&!w) or (_err) {
+        return;
+    };
+    json.field_str(&!w, b"status", status) or (_err) {
+        return;
+    };
+    json.field_bool(&!w, b"truncated", false) or (_err) {
+        return;
+    };
+    json.field_i64(&!w, b"indexRevision", @cast(i64, index_rev)) or (_err) {
+        return;
+    };
+    json.field_str(&!w, b"type", b"") or (_err) {
+        return;
+    };
+    json.field_bool(&!w, b"canWrap", false) or (_err) {
+        return;
+    };
+    json.field_i64(&!w, b"totalMatched", 0) or (_err) {
+        return;
+    };
+    json.field_key(&!w, b"items") or (_err) {
+        return;
+    };
+    json.begin_array(&!w) or (_err) {
+        return;
+    };
+    json.end_array(&!w) or (_err) {
+        return;
+    };
+    json.end_obj(&!w) or (_err) {
+        return;
+    };
+}
+
+// One popup owns a ranked snapshot. Offsets into other files are valid only
+// until the next VFS notification, semantic refresh or registry revision.
+pub type Candidates struct {
+    valid: bool;
+    slot: usize;
+    revision: u64;
+    start: usize;
+    end: usize;
+    project: ResolvedManifest;
+    project_slot: ?usize;
+    local: headers.FileHeaderData;
+    local_pool: pools.ShapePool;
+    local_shapes: VecBuffer[u32];
+    rows: VecBuffer[CandidateRow];
+    text: VecBuffer[u8];
+    order: VecBuffer[usize];
+    import_pos: pos.LspPos;
+    total: usize;
+    filter_text: VecBuffer[u8];
+    filter_scope: u8;
+    recovered: ?recovery.Target;
+    arg_list: ?arglist.ArgList;
+    label: VecBuffer[u8];
+}
+
+impl Drop for Candidates {
+    fun drop(self: Self) {
+        let Candidates{
+            valid: _,
+            slot: _,
+            revision: _,
+            start: _,
+            end: _,
+            local,
+            local_pool,
+            local_shapes,
+            rows,
+            text,
+            order,
+            import_pos: _,
+            project,
+            project_slot: _,
+            total: _,
+            recovered: _,
+            arg_list: _,
+            label,
+            filter_scope: _,
+            filter_text
+        } = self;
+        Drop.drop(project);
+        Drop.drop(label);
+        Drop.drop(filter_text);
+        Drop.drop(order);
+        Drop.drop(text);
+        Drop.drop(rows);
+        Drop.drop(local_shapes);
+        Drop.drop(local_pool);
+        Drop.drop(local);
+    }
+}
+
+pub fun new_candidates() -> Candidates {
+    return Candidates {
+        valid = false,
+        slot = 0,
+        revision = 0,
+        start = 0,
+        end = 0,
+        local = headers.empty_headers()<heap>,
+        local_pool = pools.new_pool()<heap>,
+        local_shapes = vec.new[u32]()<heap>,
+        rows = vec.new[CandidateRow]()<heap>,
+        text = vec.new[u8]()<heap>,
+        order = vec.new[usize]()<heap>,
+        total = 0,
+        recovered = none,
+        arg_list = none,
+        label = vec.new[u8]()<heap>,
+        filter_scope = ALL_SCOPES,
+        filter_text = vec.new[u8]()<heap>,
+        project = manifest.empty_resolved()<heap>,
+        project_slot = none,
+        import_pos = pos.LspPos {
+            line = 0,
+            character = 0,
+        },
+    };
+}
+
+pub fun prepare(cache: &!Candidates, slot: usize, store: &vfs.Vfs, index: &!rootindex.RootIndex) {
+    doc := vfs.doc_ref(store, slot);
+    if !has_project(cache, slot) {
+        remember_project(cache, slot, vfs.find_project(store, &doc.canonical_path)<heap>);
+        rootindex.read_libraries(index, &cache.project)!;
+    }
+    rootindex.focus(index, &doc.source_root)!;
+}
+
+// Keep the project across text edits until a filesystem event changes its dependencies.
+pub fun remember_project(cache: &!Candidates, slot: usize, project: ResolvedManifest) {
+    Drop.drop(mem.replace[ResolvedManifest](&!cache.project, project));
+    cache.project_slot = slot;
+}
+
+pub fun discard(cache: &!Candidates, text_edit: bool) {
+    if !text_edit {
+        cache.project_slot = none;
+    }
+    if cache.valid || cache.rows.len > 0 || cache.local.funs.len > 0 {
+        fresh := new_candidates();
+        if slot := cache.project_slot {
+            remember_project(
+                &!fresh,
+                slot,
+                mem.replace[ResolvedManifest](&!cache.project, manifest.empty_resolved()<heap>)
+            );
+        }
+        Drop.drop(mem.replace[Candidates](cache, fresh));
+    }
+}
+
+fun has_project(cache: &Candidates, slot: usize) -> bool {
+    current := cache.project_slot or {
+        return false;
+    };
+    return current == slot;
+}
+
+fun matches_row(r: CandidateRow, text: &Slice[u8], hdr: &headers.FileHeaderData, query: &Slice[u8]) -> bool {
+    f := hdr.funs[r.function_index];
+    return matches_query(
+        text[r.qual_start..r.qual_start + r.qual_len],
+        text[r.name_start..r.name_start + r.name_len],
+        text[r.mod_start..r.mod_start + r.mod_len],
+        headers.text_of(hdr, f.signature),
+        query
+    );
+}
+
+// Rank only the requested prefix. The remaining rows are available if the
+// user filters the results or asks for a longer prefix.
+fun rank(
+    rows: &Slice[CandidateRow],
+    tp_slice: &Slice[u8],
+    local: &headers.FileHeaderData,
+    reg: &rootindex.RootIndex,
+    query: &Slice[u8],
+    scope: u8,
+    limit: usize,
+    order: &!VecBuffer[usize]
+) -> ?usize {
+    files: &Slice[rootindex.RootFile] = &reg.files;
+    vec.clear[usize](order);
+    // Keep a sorted prefix and at most one more batch of possible winners.
+    capacity := if limit < rows.len / 2 {
+        limit * 2
+    } else {
+        rows.len
+    };
+    with arena sort_arena(capacity * 96 + 256) {
+        keys := vec.with_cap[SortKey](capacity)<sort_arena> or (_err) {
+            return none;
+        };
+        total: usize = 0;
+        // Adjacent slots of one function share every field the query sees.
+        accepted := true;
+        for i in 0..rows.len {
+            r := rows[i];
+            if scope != ALL_SCOPES && r.bucket / 2 != scope {
+                continue;
+            }
+            if query.len > 0 {
+                if i == 0 || rows[i - 1].file_index != r.file_index || rows[i - 1].function_index != r.function_index || rows[
+                    i - 1
+                ].bucket < 2 && r.bucket >= 2 {
+                    if r.bucket < 2 {
+                        accepted = matches_row(r, tp_slice, local, query);
+                    } else {
+                        file := &files[r.file_index];
+                        accepted = matches_row(r, tp_slice, &file.headers, query);
+                    }
+                }
+                if !accepted {
+                    continue;
+                }
+            }
+            total = total + 1;
+            key := SortKey {
+                idx = i,
+                bucket = r.bucket,
+                specificity = r.specificity,
+                param_index = r.param_index,
+                extra_params = r.extra_params,
+                name_start = r.name_start,
+                name_len = r.name_len,
+                mod_start = r.mod_start,
+                mod_len = r.mod_len,
+                trait_start = r.qual_start,
+                trait_len = if r.is_trait {
+                    r.qual_len
+                } else {
+                    0
+                },
+                text = tp_slice,
+            };
+            if keys.len == capacity {
+                sort.sort[SortKey](&!keys);
+                vec.truncate[SortKey](&!keys, limit);
+            }
+            if total > capacity && !SortKey.less(key, keys[limit - 1]) {
+                continue;
+            }
+            vec.push[SortKey](&!keys, key) or (_err) {
+                return none;
+            };
+        }
+        sort.sort[SortKey](&!keys);
+        emit_count := if total < limit {
+            total
+        } else {
+            limit
+        };
+        for i in 0..emit_count {
+            vec.push[usize](order, keys[i].idx) or (_err) {
+                return none;
+            };
+        }
+        return total;
+    }
+}
+
+// Main entry point shared by `tinfold-lsp` and TinStudy's worker.
+// Set `disable_bloom = true` for the exhaustive-vs-Bloom equivalence oracle.
+fun target_for(
+    cache: &!Candidates, idx: &IdeIndex, text: &Slice[u8], start: usize, end: usize, reuse: bool, t: Tables
+) -> ?lookup.TargetHit {
+    if !reuse {
+        cache.recovered = none;
+        cache.arg_list = none;
+    }
+    if !reuse {
+        if list := arglist.detect(text, idx, start, end, t) {
+            cache.arg_list = list;
+            return lookup.TargetHit {
+                kind = lookup.TargetKind.Expr,
+                span = list.full_span,
+                id = 0,
+            };
+        }
+    } else if list := cache.arg_list {
+        return lookup.TargetHit {
+            kind = lookup.TargetKind.Expr,
+            span = list.full_span,
+            id = 0,
+        };
+    }
+    if hit := lookup.target_at(idx, text, 0, start, end) {
+        return hit;
+    }
+    if !reuse {
+        cache.valid = false;
+        empty_span := Span { start = 0, end = 0 };
+        request := recovery.Request {
+            start,
+            end,
+            result = none,
+            batch_count = 0,
+            batch_spans = [empty_span; 8],
+            batch_results = [none; 8],
+        };
+        fresh := syntax.recover(text, t, &!request)<heap>;
+        Drop.drop(mem.replace[headers.FileHeaderData](&!cache.local, fresh));
+        cache.recovered = request.result;
+    }
+    if recovered := cache.recovered {
+        return lookup.TargetHit {
+            kind = if recovered.declaration { lookup.TargetKind.Decl } else { lookup.TargetKind.Expr },
+            span = recovered.span,
+            id = 0,
+        };
+    }
+    if !reuse {
+        if list := arglist.detect_single(text, idx, start, end, t) {
+            cache.arg_list = list;
+            return lookup.TargetHit {
+                kind = lookup.TargetKind.Expr,
+                span = list.full_span,
+                id = 0,
+            };
+        }
+    }
+    return none;
+}
+
+pub fun handle_expression_functions(
+    cache: &!Candidates,
+    slot: usize,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    reg: &rootindex.RootIndex,
+    start_off: usize,
+    end_off: usize,
+    query: &Slice[u8],
+    scope_name: &Slice[u8],
+    limit: usize,
+    disable_bloom: bool,
+    profile: bool,
+    logical_paths_only: bool,
+    byte_limit: usize,
+    t: Tables,
+    out: &!VecBuffer[u8]
+) {
+    started := time.now_us();
+    ready := !disable_bloom && !logical_paths_only && rootindex.is_all_ready(reg);
+    reuse_local := ready && cache.valid && cache.slot == slot && cache.revision == reg.index_revision;
+    reuse := reuse_local && cache.start == start_off && cache.end == end_off;
+    hit := target_for(cache, idx, &doc.text, start_off, end_off, reuse, t) or {
+        write_empty(reg.index_revision, b"noExpression", out);
+        return;
+    };
+    if cache.recovered is Some || !cache.valid { reuse_local = false; }
+    indexing := false;
+    cap := if limit == 0 {
+        DEFAULT_LIMIT
+    } else {
+        limit
+    };
+    if !reuse {
+        cache.valid = false;
+        if !has_project(cache, slot) {
+            remember_project(cache, slot, vfs.find_project(store, &doc.canonical_path)<heap>);
+        }
+        result := collect(
+            cache,
+            doc,
+            idx,
+            store,
+            reg,
+            reuse_local,
+            hit,
+            if ready {
+                b""
+            } else {
+                query
+            },
+            disable_bloom,
+            logical_paths_only,
+            t
+        ) or {
+            // An imported parameter type may still be waiting for its header.
+            waiting := !logical_paths_only && (cache.recovered is Some || cache.arg_list is Some) && !rootindex.is_all_ready(reg);
+            write_empty(reg.index_revision, if waiting { b"indexing" } else { b"noExpression" }, out);
+            return;
+        };
+        indexing = result;
+        cache.slot = slot;
+        cache.revision = reg.index_revision;
+        cache.start = start_off;
+        cache.end = end_off;
+        cache.valid = ready && !indexing;
+    }
+    scope := scope_index(scope_name);
+    if !reuse || cache.filter_scope != scope || !bytes.same[u8](&cache.filter_text, query) || (
+        cache.order.len < cap && cache.order.len < cache.total
+    ) {
+        count := rank(
+            &cache.rows,
+            &cache.text,
+            &cache.local,
+            reg,
+            if ready {
+                query
+            } else {
+                b""
+            },
+            scope,
+            cap,
+            &!cache.order
+        ) or {
+            cache.valid = false;
+            write_empty(reg.index_revision, b"noExpression", out);
+            return;
+        };
+        cache.total = count;
+        cache.filter_scope = scope;
+        vfs.set_bytes(&!cache.filter_text, query);
+    }
+    emit(cache, doc, idx, store, reg, hit, &cache.order, cache.total, cap, indexing, started, profile, byte_limit, out);
+}
+
+fun emit(
+    cache: &Candidates,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    reg: &rootindex.RootIndex,
+    hit: lookup.TargetHit,
+    order: &Slice[usize],
+    total: usize,
+    cap: usize,
+    is_indexing: bool,
+    started: usize,
+    profile: bool,
+    byte_limit: usize,
+    out: &!VecBuffer[u8]
+) {
+    serialized_from := time.now_us();
+    files: &Slice[rootindex.RootFile] = &reg.files;
+    status_str := if is_indexing {
+        b"indexing"
+    } else {
+        b"complete"
+    };
+    truncated := total > cap;
+    emit_count := if truncated {
+        cap
+    } else {
+        total
+    };
+    can_wrap := hit.kind == lookup.TargetKind.Expr;
+    type_text: &Slice[u8] = if cache.recovered is Some || cache.arg_list is Some {
+        &cache.label
+    } else if can_wrap {
+        ide.str_of(idx, idx.expr_types[hit.id].type_text)
+    } else {
+        ide.str_of(idx, idx.defs[hit.id].signature)
+    };
+    expr_start_pos := pos.offset_to_pos(&doc.text, &doc.line_starts, hit.span.start, store.encoding);
+    expr_end_pos := pos.offset_to_pos(&doc.text, &doc.line_starts, hit.span.end, store.encoding);
+    w := json.writer(out);
+    json.begin_obj(&!w) or (_err) {
+        return;
+    };
+    json.field_str(&!w, b"status", status_str) or (_err) {
+        return;
+    };
+    json.field_i64(&!w, b"indexRevision", @cast(i64, reg.index_revision)) or (_err) {
+        return;
+    };
+    json.field_str(&!w, b"type", type_text) or (_err) {
+        return;
+    };
+    json.field_key(&!w, b"exprRange") or (_err) {
+        return;
+    };
+    write_range_obj(&!w, expr_start_pos, expr_end_pos) or (_err) {
+        return;
+    };
+    if list := cache.arg_list {
+        if list.count > 1 {
+            json.field_key(&!w, b"argRanges") or (_err) {
+                return;
+            };
+            json.begin_array(&!w) or (_err) {
+                return;
+            };
+            for i in 0..list.count {
+                sp := list.spans[i];
+                a_start := pos.offset_to_pos(&doc.text, &doc.line_starts, sp.start, store.encoding);
+                a_end := pos.offset_to_pos(&doc.text, &doc.line_starts, sp.end, store.encoding);
+                write_range_obj(&!w, a_start, a_end) or (_err) {
+                    return;
+                };
+            }
+            json.end_array(&!w) or (_err) {
+                return;
+            };
+        }
+    }
+    json.field_bool(&!w, b"canWrap", can_wrap) or (_err) {
+        return;
+    };
+    json.field_i64(&!w, b"totalMatched", @cast(i64, total)) or (_err) {
+        return;
+    };
+    json.field_key(&!w, b"items") or (_err) {
+        return;
+    };
+    json.begin_array(&!w) or (_err) {
+        return;
+    };
+    for i in 0..emit_count {
+        before := w.out.len;
+        r := cache.rows[order[i]];
+        if r.bucket < 2 {
+            write_candidate(&!w, r, &cache.text, cache.import_pos, &cache.local) or (_err) {
+                return;
+            };
+        } else {
+            file := &files[r.file_index];
+            write_candidate(&!w, r, &cache.text, cache.import_pos, &file.headers) or (_err) {
+                return;
+            };
+        }
+        if byte_limit > 0 && w.out.len + 32 > byte_limit {
+            vec.truncate[u8](w.out, before);
+            truncated = true;
+            break;
+        }
+    }
+    json.end_array(&!w) or (_err) {
+        return;
+    };
+    if profile {
+        json.field_i64(&!w, b"matchUs", @cast(i64, serialized_from - started)) or (_err) {
+            return;
+        };
+        json.field_i64(&!w, b"jsonUs", @cast(i64, time.elapsed_us(serialized_from))) or (_err) {
+            return;
+        };
+    }
+    json.field_bool(&!w, b"truncated", truncated) or (_err) {
+        return;
+    };
+    json.end_obj(&!w) or (_err) {
+        return;
+    };
+}
+
+fun imported_targets(
+    path: &Slice[u8],
+    reg: &rootindex.RootIndex,
+    ib: &Slice[u8],
+    direct_imps: &Slice[DirectImport],
+    targets: &!VecBuffer[traits.ImportTarget]
+) {
+    files: &Slice[rootindex.RootFile] = &reg.files;
+    for i in 0..direct_imps.len {
+        im := direct_imps[i];
+        pp := ib[im.path_start..im.path_start + im.path_len];
+        if tid := rootindex.find(reg, pp) {
+            tf := &files[tid];
+            if tf.alive && !tf.stale {
+                vec.push[traits.ImportTarget](
+                    targets,
+                    traits.ImportTarget {
+                        owner = path,
+                        alias = ib[im.alias_start..im.alias_start + im.alias_len],
+                        target_path = &tf.path,
+                        target_headers = &tf.headers,
+                    }
+                ) or (_err) {
+                    continue;
+                };
+            }
+        }
+    }
+}
+
+fun expr_facts_from_index(
+    idx: &IdeIndex,
+    text: &Slice[u8],
+    sp: Span,
+    expr_pool: &!pools.ShapePool
+) -> ?(ide_match.ExprFacts, Span) {
+    phit := lookup.target_at(idx, text, 0, sp.start, sp.end)?;
+    if phit.kind != lookup.TargetKind.Expr || phit.span.start != sp.start || phit.span.end != sp.end {
+        return none;
+    }
+    et := idx.expr_types[phit.id];
+    sid := pools.copy_from_ide(expr_pool, idx, et.type_shape, 0);
+    if sid == NO_SHAPE {
+        return none;
+    }
+    return (
+        ide_match.ExprFacts {
+            shape = sid,
+            borrow_forms = et.borrow_forms,
+            flags = et.expr_flags,
+            ownership = et.ownership,
+        },
+        et.type_text,
+    );
+}
+
+fun resolve_arg_list(
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    env: &traits.ResolveEnv,
+    direct_imps: &Slice[DirectImport],
+    imp_bytes: &Slice[u8],
+    list: arglist.ArgList,
+    expr_pool: &!pools.ShapePool,
+    ef_out: &!Slice[ide_match.ExprFacts],
+    label_out: &!VecBuffer[u8],
+    t: Tables
+) -> bool {
+    vec.clear[u8](label_out);
+    empty_span := Span { start = 0, end = 0 };
+    lbl_text := vec.new[u8]();
+    lbl_spans := [empty_span; 8];
+    resolved := [false; 8];
+    unresolved: usize = 0;
+    // Pass 1: resolve standalone integer literals and already-checked spans from `idx`.
+    for i in 0..list.count {
+        sp := list.spans[i];
+        arg_text := doc.text[sp.start..sp.end];
+        if argprobe.is_integer_literal(arg_text, t) {
+            if lit := facts.integer_facts(expr_pool, arg_text, t) {
+                ef_out[i] = lit;
+                s := lbl_text.len;
+                vec.extend[u8](&!lbl_text, b"integer literal") or (_err) { return false; };
+                lbl_spans[i] = Span { start = s, end = lbl_text.len };
+                resolved[i] = true;
+                continue;
+            }
+        }
+        if found := expr_facts_from_index(idx, &doc.text, sp, expr_pool) {
+            ef_out[i] = found.0;
+            s := lbl_text.len;
+            vec.extend[u8](&!lbl_text, ide.str_of(idx, found.1)) or (_err) { return false; };
+            lbl_spans[i] = Span { start = s, end = lbl_text.len };
+            resolved[i] = true;
+            continue;
+        }
+        unresolved = unresolved + 1;
+    }
+    // Pass 2: if any arguments remain unresolved and we are in statement/RHS position,
+    // typecheck a temporary probe buffer once for all unresolved arguments.
+    if unresolved > 0 && list.can_probe {
+        with arena probe_arena(doc.text.len * 2 + 8192) {
+            full_ov_bytes := vec.new[u8]()<probe_arena>;
+            full_ov_entries := vec.new[OverlaySpan]()<probe_arena>;
+            diagnostics.build_overlay(store, &!full_ov_bytes, &!full_ov_entries);
+            full_overlay := SourceOverlay {
+                bytes = &full_ov_bytes,
+                entries = &full_ov_entries,
+            };
+            probe_text := vec.with_cap[u8](doc.text.len + list.count * 24 + 16)<probe_arena> or (_err) {
+                return false;
+            };
+            probe_spans := [empty_span; 8];
+            if argprobe.build_probe(&doc.text, list, 0, &!probe_text, &!probe_spans[..]) {
+                probe_idx := diagnostics.analyzed_text(
+                    &doc.canonical_path,
+                    &doc.source_root,
+                    &probe_text,
+                    &full_overlay,
+                    store,
+                    AnalysisDepth.Names,
+                    t
+                );
+                for i in 0..list.count {
+                    if resolved[i] { continue; }
+                    if found := expr_facts_from_index(&probe_idx, &probe_text, probe_spans[i], expr_pool) {
+                        ef_out[i] = found.0;
+                        s := lbl_text.len;
+                        vec.extend[u8](&!lbl_text, ide.str_of(&probe_idx, found.1)) or (_err) { return false; };
+                        lbl_spans[i] = Span { start = s, end = lbl_text.len };
+                        resolved[i] = true;
+                        unresolved = unresolved - 1;
+                    }
+                }
+            }
+            // Retry unresolved bracketed array literals (e.g. `[42, "count"]`) under `&Slice[any]`.
+            if unresolved > 0 {
+                one: u8 = 1;
+                any_mask: u8 = 0;
+                for i in 0..list.count {
+                    sp := list.spans[i];
+                    if !resolved[i] && argprobe.is_bracketed(doc.text[sp.start..sp.end]) {
+                        any_mask = any_mask | (one << @cast(u8, i));
+                    }
+                }
+                if any_mask != 0 {
+                    vec.clear[u8](&!probe_text);
+                    if argprobe.build_probe(&doc.text, list, any_mask, &!probe_text, &!probe_spans[..]) {
+                        any_idx := diagnostics.analyzed_text(
+                            &doc.canonical_path,
+                            &doc.source_root,
+                            &probe_text,
+                            &full_overlay,
+                            store,
+                            AnalysisDepth.Names,
+                            t
+                        );
+                        for i in 0..list.count {
+                            if resolved[i] || (any_mask & (one << @cast(u8, i))) == 0 { continue; }
+                            if found := expr_facts_from_index(&any_idx, &probe_text, probe_spans[i], expr_pool) {
+                                ef_out[i] = found.0;
+                                s := lbl_text.len;
+                                vec.extend[u8](&!lbl_text, ide.str_of(&any_idx, found.1)) or (_err) { return false; };
+                                lbl_spans[i] = Span { start = s, end = lbl_text.len };
+                                resolved[i] = true;
+                                unresolved = unresolved - 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Pass 3: recover any remaining arguments (e.g. uninstantiated generic bodies) in a single parse.
+    if unresolved > 0 {
+        req := recovery.Request {
+            start = 0,
+            end = 0,
+            result = none,
+            batch_count = 0,
+            batch_spans = [empty_span; 8],
+            batch_results = [none; 8],
+        };
+        slot_map := [usize; _] { 0; 8 };
+        for i in 0..list.count {
+            if !resolved[i] {
+                req.batch_spans[req.batch_count] = list.spans[i];
+                slot_map[req.batch_count] = i;
+                req.batch_count = req.batch_count + 1;
+            }
+        }
+        _hdr := syntax.recover(&doc.text, t, &!req);
+        for bi in 0..req.batch_count {
+            i := slot_map[bi];
+            if target := req.batch_results[bi] {
+                if rec := facts.recover(expr_pool, idx, &doc.text, env, target) {
+                    ef_out[i] = rec;
+                    resolved[i] = true;
+                }
+            }
+        }
+    }
+    for i in 0..list.count {
+        if !resolved[i] || ef_out[i].shape == NO_SHAPE {
+            return false;
+        }
+        if i > 0 {
+            vec.extend[u8](label_out, b", ") or (_err) { return false; };
+        }
+        lsp := lbl_spans[i];
+        if lsp.end > lsp.start {
+            vec.extend[u8](label_out, lbl_text[lsp.start..lsp.end]) or (_err) { return false; };
+        } else {
+            render_in := SearchInput {
+                pool = expr_pool,
+                facts = [],
+                integers = wrappers.NO_INTEGERS,
+                place_overlaps = [0; 8],
+                evidence = [],
+                query = b"",
+                tables = t,
+                path = &doc.canonical_path,
+                imports = direct_imps,
+                names = imp_bytes,
+            };
+            if !render_type(&render_in, expr_pool.nodes[@cast(usize, ef_out[i].shape)], label_out, 0) {
+                vec.extend[u8](label_out, b"Expression") or (_err) { return false; };
+            }
+        }
+    }
+    return true;
+}
+
+// Keep the matching slots for one expression while its popup is open.
+fun collect(
+    cache: &!Candidates,
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    reg: &rootindex.RootIndex,
+    reuse_local: bool,
+    hit: lookup.TargetHit,
+    query: &Slice[u8],
+    disable_bloom: bool,
+    logical_paths_only: bool,
+    t: Tables
+) -> ?bool {
+    seen_ids := set.new[usize]();
+    with arena scratch(32 * 1024) {
+        expr_pool := pools.new_pool()<scratch>;
+        empty_ef := ide_match.ExprFacts {
+            shape = NO_SHAPE,
+            borrow_forms = BorrowForms.Neither,
+            flags = 0,
+            ownership = OwnershipKind.Unknown,
+        };
+        ef_arr := [empty_ef; 8];
+        arg_count: usize = 1;
+        if cache.arg_list is None && cache.recovered is None && hit.kind == lookup.TargetKind.Expr {
+            et := idx.expr_types[hit.id];
+            ef_arr[0] = ide_match.ExprFacts {
+                shape = pools.copy_from_ide(&!expr_pool, idx, et.type_shape, 0),
+                borrow_forms = et.borrow_forms,
+                flags = et.expr_flags,
+                ownership = et.ownership,
+            };
+        } else if cache.arg_list is None && cache.recovered is None {
+            def := idx.defs[hit.id];
+            dshape := lookup.def_shape_of(idx, hit.id);
+            ef_arr[0] = ide_match.ExprFacts {
+                shape = pools.copy_from_ide(&!expr_pool, idx, dshape, 0),
+                borrow_forms = BorrowForms.Neither,
+                flags = 0,
+                ownership = def.ownership,
+            };
+        }
+        // Extract current file headers (including private helpers for buckets 0–1!).
+        if !reuse_local && cache.recovered is None {
+            doc_syms := vec.new[headers.HeaderSymbol]()<scratch>;
+            fresh := syntax.extract_headers(&doc.text, &!doc_syms, t, true)<heap>;
+            Drop.drop(mem.replace[headers.FileHeaderData](&!cache.local, fresh));
+        }
+        doc_hdrs := &cache.local;
+        // Build overlay & source roots for the active document.
+        ov_bytes := vec.new[u8]()<scratch>;
+        ov_entries := vec.new[OverlaySpan]()<scratch>;
+        diagnostics.overlay_entries(store, &!ov_bytes, &!ov_entries, false);
+        project := &cache.project;
+        imp_bytes := vec.new[u8]()<scratch>;
+        direct_imps := vec.new[DirectImport]()<scratch>;
+        roots := vfs.roots_of(store, &doc.source_root, project);
+        overlay := SourceOverlay {
+            bytes = &ov_bytes,
+            entries = &ov_entries,
+        };
+        collect_direct_imports(doc, doc_hdrs, store, &overlay, roots, t, &!imp_bytes, &!direct_imps);
+        if !reuse_local || cache.arg_list is Some {
+            with arena import_arena(1024) {
+                targets := vec.new[traits.ImportTarget]()<import_arena>;
+                imported_targets(&doc.canonical_path, reg, &imp_bytes, &direct_imps, &!targets);
+                rootindex.expand_alias_imports(reg, &!targets, roots, &overlay, store, t)!;
+                env := traits.ResolveEnv {
+                    self_path = &doc.canonical_path, self_headers = doc_hdrs, imports = &targets, tables = t,
+                };
+                if list := cache.arg_list {
+                    arg_count = list.count;
+                    if !resolve_arg_list(
+                        doc,
+                        idx,
+                        store,
+                        &env,
+                        &direct_imps,
+                        &imp_bytes,
+                        list,
+                        &!expr_pool,
+                        &!ef_arr[0..list.count],
+                        &!cache.label,
+                        t
+                    ) {
+                        return none;
+                    }
+                } else if target := cache.recovered {
+                    ef_arr[0] = facts.recover(&!expr_pool, idx, &doc.text, &env, target)?;
+                }
+                if !reuse_local {
+                    pools.clear_pool(&!cache.local_pool);
+                    vec.clear[u32](&!cache.local_shapes);
+                    resolve_shapes.parameters(&env, &!cache.local_pool, &!cache.local_shapes, none)!;
+                }
+            }
+        }
+        for i in 0..arg_count {
+            if ef_arr[i].shape == NO_SHAPE { return none; }
+        }
+        // Collect traits implemented by the expressions' underlying types.
+        evidence := vec.new[ide_match.Evidence]()<scratch>;
+        collect_traits_for_expr(&expr_pool, reg, t.names.copy_bound, &!evidence);
+        query_blooms := vec.new[pools.Bloom]()<scratch>;
+        for i in 0..arg_count {
+            is_copy := ef_arr[i].ownership == OwnershipKind.Copy;
+            build_query_blooms(&expr_pool, ef_arr[i], is_copy, &!query_blooms);
+        }
+        overlaps := [u8; _] { 0; 8 };
+        if list := cache.arg_list {
+            if list.count > 1 {
+                overlaps = argprobe.place_overlaps(&doc.text, list);
+            }
+        }
+        input := SearchInput {
+            pool = &expr_pool,
+            facts = ef_arr[0..arg_count],
+            integers = wrappers.operands(&expr_pool, ef_arr[0..arg_count], t),
+            place_overlaps = overlaps,
+            evidence = &evidence,
+            query,
+            tables = t,
+            path = &doc.canonical_path,
+            imports = &direct_imps,
+            names = &imp_bytes,
+        };
+        if cache.recovered is Some {
+            vec.clear[u8](&!cache.label);
+            if !render_type(&input, expr_pool.nodes[@cast(usize, ef_arr[0].shape)], &!cache.label, 0) {
+                vfs.set_bytes(&!cache.label, b"Expression");
+            }
+        }
+        occupied := occupied_names(idx, doc_hdrs, t)<scratch>;
+        // Cycle rejection: fast reverse-dep BFS for files that already transitively import the active file.
+        importers_of_doc := rootindex.importers_fast(reg, &doc.canonical_path)<scratch> or (_err) {
+            return none;
+        };
+        doc_is_std_file := vec.len[u8](&store.toolchain_lib) > 0 && paths.under(
+            &doc.canonical_path,
+            &store.toolchain_lib
+        );
+        fast_ws_ok := !doc_is_std_file && vec.len[u8](&doc.source_root) > 0;
+        text_pool := &!cache.text;
+        rows := &!cache.rows;
+        vec.clear[u8](text_pool);
+        vec.clear[CandidateRow](rows);
+        imp_place := actions.import_place(&doc.text, idx);
+        cache.import_pos = pos.offset_to_pos(&doc.text, &doc.line_starts, imp_place, store.encoding);
+        needs_blank_after_imp := imp_place >= doc.text.len || !bytes.starts_with[u8](
+            doc.text[imp_place..doc.text.len],
+            b"import "
+        );
+        scan_file_candidates(
+            doc_hdrs,
+            &cache.local_pool,
+            &cache.local_shapes,
+            0,
+            &doc.text,
+            &doc.line_starts,
+            store.encoding,
+            true,
+            true,
+            true,
+            false,
+            b"",
+            b"",
+            if logical_paths_only {
+                b""
+            } else {
+                &doc.canonical_path
+            },
+            b"",
+            b"",
+            &input,
+            &!seen_ids,
+            text_pool,
+            rows
+        );
+        // 2. Other modules in `reg` (buckets 2–7), honoring Invariants I, II, III.
+        is_indexing := !vec.is_empty[usize](&reg.std_dir_starts) || !vec.is_empty[usize](&reg.lib_dir_starts) || !vec.is_empty[
+            usize
+        ](&reg.dir_starts);
+        files: &Slice[rootindex.RootFile] = &reg.files;
+        summaries: &Slice[pools.FileSummary] = &reg.summaries;
+        logical_buf := vec.new[u8]()<scratch>;
+        alias_buf := vec.new[u8]()<scratch>;
+        imp_free_buf := vec.new[u8]()<scratch>;
+        imp_trait_buf := vec.new[u8]()<scratch>;
+        t_al := vec.new[u8]()<scratch>;
+        for fi in 0..files.len {
+            f := &files[fi];
+            if !f.alive {
+                continue;
+            }
+            if f.stale || f.stale_resolved || !f.deps_verified {
+                is_indexing = true;
+                continue;
+            }
+            // Bloom fast-reject (Invariant I: OR across alternative keys, AND within each key + fallback flag).
+            if !disable_bloom && fi < summaries.len {
+                if !pools.may_match(summaries[fi], &query_blooms, true) {
+                    continue;
+                }
+            }
+            if bytes.same[u8](&f.path, &doc.canonical_path) {
+                continue;
+            }
+            is_std := f.domain == rootindex.Domain.Std || (
+                vec.len[u8](&store.toolchain_lib) > 0 && paths.under(&f.path, &store.toolchain_lib)
+            );
+            ib: &Slice[u8] = &imp_bytes;
+            di_free := find_direct_import(&direct_imps, ib, &f.path, false);
+            di_any := find_direct_import(&direct_imps, ib, &f.path, true);
+            is_imp_mod := di_free is Some;
+            is_imp_trait := di_any is Some;
+            // Non-imported files must be importable from caller's environment and cycle-free!
+            if !logical_import_if_valid(
+                doc,
+                store,
+                project,
+                roots,
+                &overlay,
+                &f.path,
+                is_std,
+                fast_ws_ok,
+                t,
+                &!logical_buf
+            ) {
+                if !is_imp_mod && !is_imp_trait {
+                    continue;
+                }
+            }
+            if !is_imp_mod && !is_imp_trait && fi < importers_of_doc.len && importers_of_doc[fi] {
+                continue;
+            }
+            // Determine qualifier and auto-import lines.
+            vec.clear[u8](&!alias_buf);
+            vec.clear[u8](&!imp_free_buf);
+            vec.clear[u8](&!imp_trait_buf);
+            if di := di_free {
+                im := direct_imps[di];
+                vec.extend[u8](&!alias_buf, ib[im.alias_start..im.alias_start + im.alias_len]) or (_err) {
+                    continue;
+                };
+            } else {
+                choose_alias(&occupied, &logical_buf, false, idx, doc_hdrs, t, &!alias_buf);
+                import_line(&!imp_free_buf, &alias_buf, &logical_buf, needs_blank_after_imp);
+            }
+            if !is_imp_trait {
+                choose_alias(&occupied, &logical_buf, true, idx, doc_hdrs, t, &!t_al);
+                import_line(&!imp_trait_buf, &t_al, &logical_buf, needs_blank_after_imp);
+            }
+            shown_src := if logical_paths_only {
+                f.path[paths.relative_start(&store.toolchain_lib)..f.path.len]
+            } else {
+                &f.path
+            };
+            // Compute source line/col lazily only if this file actually has >= 1 matching candidate.
+            before_rows := rows.len;
+            scan_file_candidates(
+                &f.headers,
+                &f.pool,
+                &f.param_shapes,
+                fi,
+                b"",
+                [],
+                store.encoding,
+                false,
+                is_imp_mod,
+                is_imp_trait,
+                is_std,
+                &alias_buf,
+                &logical_buf,
+                shown_src,
+                &imp_free_buf,
+                &imp_trait_buf,
+                &input,
+                &!seen_ids,
+                text_pool,
+                rows
+            );
+            // Patch exact line/character for matched rows from `f.symbols` (already in negotiated encoding!).
+            if rows.len > before_rows {
+                rsyms: &Slice[rootindex.RootSymbol] = &f.symbols;
+                for ri in before_rows..rows.len {
+                    si := @cast(usize, rows[ri].symbol);
+                    if si < rsyms.len {
+                        rows[ri].src_line = rsyms[si].line;
+                        rows[ri].src_char = rsyms[si].character;
+                    }
+                }
+            }
+        }
+        return is_indexing;
+    }
+}

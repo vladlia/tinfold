@@ -1,0 +1,292 @@
+// A program passes requests on to processes, and their output back. A check of the head
+// refuses a request before its body is sent, and sees the body once it is there.
+import bytes "std/bytes"
+import file "std/file"
+import http "std/http"
+import io "std/io"
+import loop "std/net/loop"
+import mem "std/mem"
+import net "std/net"
+import process "std/process"
+import thread "std/thread"
+import vec "std/vec"
+
+const SIZE: usize = 300000;
+
+type Job struct {
+    ticket: http.Ticket;
+    input: loop.Conn;
+    output: loop.Conn;
+    sent: usize;
+    ended: bool;
+    status: ?u8;
+}
+
+type Running struct {
+    job: ?Job;
+    child: ?Child;
+    watch: ?loop.Watch;
+}
+
+impl Drop for Running {
+    fun drop(self: Self) {
+        let Running{job: _, child, watch: _} = self;
+        if left := child {
+            process.stop(&left);
+            _exit := process.reap(left);
+        }
+    }
+}
+
+fun start_cat(h: &!http.Http, t: http.Ticket, run: &!Running) {
+    no_args: [
+        &Slice[u8];
+        0
+    ] = [];
+    no_env: [
+        process.EnvVar;
+        0
+    ] = [];
+    cmd := process.Command {
+        program = b"/bin/cat",
+        args = no_args[..],
+        cwd = none,
+        env = no_env[..],
+        stdin = process.Stdio.Pipe,
+        stdout = process.Stdio.Pipe,
+        stderr = process.Stdio.Null,
+    };
+    l := http.own_loop(h);
+    child := loop.start(l, &cmd, &!run.watch)!;
+    input := loop.adopt(l, file.release(process.take_stdin(&!child)!), loop.AdoptMode.Write)!;
+    output := loop.adopt(l, file.release(process.take_stdout(&!child)!), loop.AdoptMode.Read)!;
+    if before := mem.replace[?Child](&!run.child, child) {
+        _exit := process.reap(before);
+    }
+    run.job = Job {
+        ticket = t,
+        input,
+        output,
+        sent = 0,
+        ended = false,
+        status = none,
+    };
+    send_more(h, run);
+}
+
+fun send_more(h: &!http.Http, run: &!Running) {
+    job := run.job or {
+        return;
+    };
+    if job.sent < SIZE {
+        job.sent = http.pass_body(h, job.ticket, job.input, job.sent)!;
+        if job.sent == SIZE {
+            loop.finish(http.own_loop(h), job.input);
+        }
+        run.job = job;
+    }
+}
+
+fun is_same(a: loop.Conn, b: loop.Conn) -> bool {
+    return a.slot == b.slot && a.gen == b.gen;
+}
+
+fun note(h: &!http.Http, run: &!Running, ev: loop.Event) {
+    job := run.job or {
+        return;
+    };
+    match ev {
+        loop.Event.Room(c) -> {
+            if is_same(c, job.input) {
+                send_more(h, run);
+            }
+            return;
+        }
+        loop.Event.Received(got) -> {
+            _kept := http.add_received(h, job.ticket, got, 0);
+        }
+        loop.Event.Ended(c) -> {
+            job.ended = job.ended || is_same(c, job.output);
+        }
+        loop.Event.Closed(c) -> {
+            job.ended = job.ended || is_same(c.conn, job.output);
+        }
+        loop.Event.Exited(_w) -> {
+            if child := take_child(&!run.child) {
+                if process.reap(child) is Status(code) {
+                    job.status = code;
+                }
+            }
+        }
+        _ -> {}
+    }
+    run.job = job;
+    if job.ended && job.status == 0 {
+        header: [
+            http.Header;
+            1
+        ] = [
+            http.Header {
+                name = b"X-From",
+                value = b"cat",
+            }
+        ];
+        _sent := http.answer_with(h, job.ticket, http.Status.Ok, header[..]);
+        run.job = none;
+    }
+}
+
+fun take_child(from: &!?Child) -> ?Child {
+    return mem.replace[?Child](from, none);
+}
+
+fun print_path(h: &http.Http, t: http.Ticket) {
+    space := http.header_space();
+    head := http.later_head(h, t, &!space[..]) or {
+        return;
+    };
+    io.write_stdout(head.path)!;
+    io.write_stdout(b"\n")!;
+}
+
+fun program(seat: loop.Seat[http.Site[u8]]) -> usize {
+    site := http.site[u8](&seat);
+    h := http.join[u8](seat)!;
+    defer http.close_thread(h);
+    run := Running {
+        job = none,
+        child = none,
+        watch = none,
+    };
+    for !http.is_done(&h) {
+        http.wait(&!h)!;
+        for true {
+            ev := http.next(&!h, site.router) or {
+                break;
+            };
+            match ev {
+                http.Event.Later(l) -> {
+                    print_path(&h, l.ticket);
+                    start_cat(&!h, l.ticket, &!run);
+                }
+                http.Event.Own(own) -> {
+                    note(&!h, &!run, own);
+                }
+                _ -> {}
+            }
+        }
+    }
+    return 0;
+}
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv, router} = args;
+    nothing: u8 = 0;
+    http.serve_with[u8](srv, router, &nothing, program) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+// Reads until the server closes.
+fun read_all(c: &net.TcpStream) -> VecBuffer[u8] {
+    out := vec.with_cap[u8](SIZE * 2)<heap>!;
+    for true {
+        got := net.read(c, &!out) or (_e) {
+            break;
+        };
+        if got == 0 {
+            break;
+        }
+    }
+    return out;
+}
+
+fun print_head(data: &Slice[u8]) -> usize {
+    for i in 0..data.len {
+        if data[i] != b'\r' {
+            io.write_stdout(data[i..(i + 1)])!;
+        }
+        if i >= 3 && data[i] == b'\n' && data[i - 2] == b'\n' {
+            return i + 1;
+        }
+    }
+    return data.len;
+}
+
+fun byte_at(i: usize) -> u8 {
+    return @cast(u8, i % 251);
+}
+
+fun pass_on(port: usize) {
+    c := net.connect(b"127.0.0.1", port)!;
+    defer net.close_stream(c);
+    head := b"POST /pass/on HTTP/1.1\r\nHost: x\r\nKey: open\r\nConnection: close\r\nContent-Length: 300000\r\n\r\n";
+    net.write_all(&c, head)!;
+    body := vec.with_cap[u8](SIZE)<heap>!;
+    for i in 0..SIZE {
+        push_within_cap(&!body, byte_at(i));
+    }
+    net.write_all(&c, &body)!;
+    got := read_all(&c);
+    at := print_head(&got);
+    same := got.len - at == SIZE;
+    for i in at..got.len {
+        same = same && got[i] == byte_at(i - at);
+    }
+    if same {
+        io.println("the whole body came back")!;
+    }
+}
+
+fun show_refusal(port: usize, request: &Slice[u8]) {
+    c := net.connect(b"127.0.0.1", port)!;
+    defer net.close_stream(c);
+    net.write_all(&c, request)!;
+    answer := read_all(&c);
+    at := print_head(&answer);
+    io.write_stdout(answer[at..])!;
+    io.write_stdout(b"\n")!;
+}
+
+fun main() {
+    r := http.router_new();
+    http.use_first(&!r) |req| {
+        key := http.req_header(req, b"Key") or b"";
+        if key.len == 4 && !bytes.same[u8](req.body, b"no") {
+            return none;
+        }
+        return http.Status.Unauthorized;
+    }!;
+    http.post(&!r, b"/pass/on") |_req, res| {
+        http.res_later(res, 0);
+    }!;
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.max_requests = 3;
+    cfg.own_connections = 2;
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    running := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv,
+            router = &r,
+        },
+        run_server
+    )!;
+    show_refusal(port, b"POST /pass/on HTTP/1.1\r\nHost: x\r\nContent-Length: 300000\r\n\r\n");
+    show_refusal(port, b"POST /pass/on HTTP/1.1\r\nHost: x\r\nKey: open\r\nContent-Length: 2\r\n\r\nno");
+    pass_on(port);
+    if thread.join_scoped(running)! {
+        io.println("server ended")!;
+    }
+}

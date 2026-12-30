@@ -1,0 +1,421 @@
+import atomic "std/atomic"
+import bytes "std/bytes"
+import io "std/io"
+import net "std/net/loop"
+import stdnet "std/net"
+import thread "std/thread"
+import vec "std/vec"
+
+fun put_bool(ok: bool) {
+    if ok {
+        io.write_stdout(b"1\n") or (_e) {
+            return;
+        };
+    } else {
+        io.write_stdout(b"0\n") or (_e) {
+            return;
+        };
+    }
+}
+
+type FairApp struct {
+    first_seen: &Atomic[bool];
+}
+
+fun serve_fair(seat: net.Seat[FairApp]) -> usize {
+    app := net.seat_app[FairApp](&seat);
+    defer atomic.store[bool](app.first_seen, true);
+    l := net.join[FairApp](seat) or (_e) {
+        return 1;
+    };
+    defer net.close(l);
+    stopped := false;
+    open_conns: usize = 0;
+    first_bytes: usize = 0;
+    first_slot: ?net.Conn = none;
+    for !stopped || open_conns > 0 {
+        net.wait(&!l) or (_e) {
+            return 1;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Opened(c) -> {
+                    open_conns = open_conns + 1;
+                    if first_slot is None {
+                        first_slot = c;
+                    }
+                }
+                net.Event.Received(r) -> {
+                    is_first := false;
+                    if fc := first_slot {
+                        is_first = fc.slot == r.conn.slot && fc.gen == r.conn.gen;
+                    }
+                    if is_first {
+                        first_bytes = first_bytes + r.len;
+                        if first_bytes >= 16384 {
+                            atomic.store[bool](app.first_seen, true);
+                        }
+                    } else {
+                        net.send(&!l, r.conn, net.received(&l, r)) or (_e) {
+                            net.abort(&!l, r.conn);
+                            continue;
+                        };
+                        net.finish(&!l, r.conn);
+                    }
+                }
+                net.Event.Ended(c) -> {
+                    net.finish(&!l, c);
+                }
+                net.Event.Closed(_cl) -> {
+                    if open_conns > 0 {
+                        open_conns = open_conns - 1;
+                    }
+                }
+                net.Event.Stop -> {
+                    stopped = true;
+                }
+                _ -> {}
+            }
+        }
+    }
+    return 0;
+}
+
+type FairSrvArg struct {
+    listener: TcpListener;
+    first_seen: &Atomic[bool];
+}
+
+fun run_fair_srv(arg: FairSrvArg) -> bool {
+    let FairSrvArg{listener, first_seen} = arg;
+    on := net.ServeOn {
+        threads = 1,
+        clients = 2,
+        accepts = 2,
+        loop = net.Config {
+            connections = 2,
+            receive = 16384,
+            send = 4096,
+        },
+    };
+    app := FairApp {
+        first_seen,
+    };
+    net.serve_on[FairApp](listener, on, &app, serve_fair) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+type BlastArg struct {
+    stream: TcpStream;
+    stop: &Atomic[bool];
+}
+
+fun run_blaster(arg: BlastArg) -> bool {
+    let BlastArg{stream, stop} = arg;
+    defer stdnet.close_stream(stream);
+    chunk := vec.with_cap[u8](16384) or (_e) {
+        return false;
+    };
+    for _i in 0..16384 {
+        vec.push[u8](&!chunk, b'A') or (_e) {
+            return false;
+        };
+    }
+    for !atomic.load[bool](stop) {
+        stdnet.write_all(&stream, &chunk) or (_e) {
+            return true;
+        };
+    }
+    return true;
+}
+
+fun ping_second_client(port: usize) -> bool {
+    c2 := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        return false;
+    };
+    defer stdnet.close_stream(c2);
+    stdnet.write_all(&c2, b"PING") or (_e) {
+        return false;
+    };
+    out := vec.with_cap[u8](16) or (_e) {
+        return false;
+    };
+    for true {
+        n := stdnet.read(&c2, &!out) or (_e) {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+    }
+    return bytes.same[u8](&out, b"PING");
+}
+
+// Low-index lazy client continuously saturates the 16 KiB receive buffer; second client must still echo.
+fun test_lazy_read_fairness() -> bool {
+    listener := stdnet.listen(b"127.0.0.1", 0) or (_e) {
+        return false;
+    };
+    port := stdnet.local_port(&listener) or (_e) {
+        stdnet.close_listener(listener);
+        return false;
+    };
+    first_seen := atomic.new[bool](false);
+    stop := atomic.new[bool](false);
+    scope := thread.scope();
+    defer thread.join_all(scope);
+    srv_sh := thread.spawn_in(
+        &!scope,
+        FairSrvArg {
+            listener,
+            first_seen = &first_seen,
+        },
+        run_fair_srv
+    ) or (_e) {
+        return false;
+    };
+    c1 := stdnet.connect(b"127.0.0.1", port) or (_e) {
+        _s := thread.join_scoped(srv_sh) or (_p) {
+            return false;
+        };
+        return false;
+    };
+    blast_sh := thread.spawn_in(
+        &!scope,
+        BlastArg {
+            stream = c1,
+            stop = &stop,
+        },
+        run_blaster
+    ) or (_e) {
+        _s := thread.join_scoped(srv_sh) or (_p) {
+            return false;
+        };
+        return false;
+    };
+    for !atomic.load[bool](&first_seen) {}
+    ok := ping_second_client(port);
+    atomic.store[bool](&stop, true);
+    _b := thread.join_scoped(blast_sh) or (_p) {
+        _s := thread.join_scoped(srv_sh) or (_p2) {
+            return false;
+        };
+        return false;
+    };
+    srv_ok := thread.join_scoped(srv_sh) or (_p) {
+        return false;
+    };
+    return ok && srv_ok;
+}
+
+type RoomApp struct {
+    blocked: &Atomic[bool];
+    saw_room: &Atomic[bool];
+}
+
+fun serve_room(seat: net.Seat[RoomApp]) -> usize {
+    app := net.seat_app[RoomApp](&seat);
+    l := net.join[RoomApp](seat) or (_e) {
+        return 1;
+    };
+    defer net.close(l);
+    buf := vec.with_cap[u8](65536) or (_e) {
+        return 1;
+    };
+    for _i in 0..65536 {
+        vec.push[u8](&!buf, b'Z') or (_e) {
+            return 1;
+        };
+    }
+    stopped := false;
+    open_conns: usize = 0;
+    waiting_room := false;
+    target_conn: ?net.Conn = none;
+    for !stopped || open_conns > 0 {
+        net.wait(&!l) or (_e) {
+            return 1;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Opened(c) -> {
+                    open_conns = open_conns + 1;
+                    target_conn = c;
+                }
+                net.Event.Received(r) -> {
+                    if !waiting_room && !atomic.load[bool](app.blocked) {
+                        for true {
+                            sent := net.send_some(&!l, r.conn, &buf) or (_e) {
+                                net.abort(&!l, r.conn);
+                                break;
+                            };
+                            if sent < buf.len {
+                                waiting_room = true;
+                                atomic.store[bool](app.blocked, true);
+                                break;
+                            }
+                        }
+                    }
+                }
+                net.Event.Room(c) -> {
+                    if waiting_room {
+                        waiting_room = false;
+                        atomic.store[bool](app.saw_room, true);
+                        net.finish(&!l, c);
+                    }
+                }
+                net.Event.Ended(c) -> {
+                    if !waiting_room {
+                        net.finish(&!l, c);
+                    }
+                }
+                net.Event.Closed(_cl) -> {
+                    if open_conns > 0 {
+                        open_conns = open_conns - 1;
+                    }
+                    if _tc := target_conn {
+                        target_conn = none;
+                    }
+                }
+                net.Event.Stop -> {
+                    stopped = true;
+                }
+                _ -> {}
+            }
+        }
+    }
+    return 0;
+}
+
+type RoomSrvArg struct {
+    listener: TcpListener;
+    blocked: &Atomic[bool];
+    saw_room: &Atomic[bool];
+}
+
+fun run_room_srv(arg: RoomSrvArg) -> bool {
+    let RoomSrvArg{listener, blocked, saw_room} = arg;
+    on := net.ServeOn {
+        threads = 1,
+        clients = 1,
+        accepts = 1,
+        loop = net.Config {
+            connections = 1,
+            receive = 16384,
+            send = 4096,
+        },
+    };
+    app := RoomApp {
+        blocked,
+        saw_room,
+    };
+    net.serve_on[RoomApp](listener, on, &app, serve_room) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun send_if_room(l: &!net.Loop, conn: net.Conn, chunk: &Slice[u8]) {
+    net.send(l, conn, chunk) or (_e) {
+        return;
+    };
+}
+
+fun run_room_client(port: usize, blocked: &Atomic[bool], saw_room: &Atomic[bool]) -> bool {
+    l := net.open(
+        net.Config {
+            connections = 1,
+            receive = 65536,
+            send = 65536,
+        }
+    ) or (_e) {
+        return false;
+    };
+    defer net.close(l);
+    conn := net.connect(&!l, b"127.0.0.1", port) or (_e) {
+        return false;
+    };
+    chunk := vec.with_cap[u8](16384) or (_e) {
+        return false;
+    };
+    for _i in 0..16384 {
+        vec.push[u8](&!chunk, b'B') or (_e) {
+            return false;
+        };
+    }
+    closed := false;
+    draining := false;
+    for !closed && !atomic.load[bool](saw_room) {
+        if atomic.load[bool](blocked) {
+            draining = true;
+        }
+        // Keep the server's recv buffer continuously readable even after send_some hits EAGAIN.
+        send_if_room(&!l, conn, &chunk);
+        if !draining {
+            net.pause(&!l, conn);
+        } else {
+            net.resume(&!l, conn);
+        }
+        net.poll(&!l) or (_e) {
+            return false;
+        };
+        for true {
+            ev := net.next(&!l) or {
+                break;
+            };
+            match ev {
+                net.Event.Ended(c) -> {
+                    net.abort(&!l, c);
+                }
+                net.Event.Closed(_cl) -> {
+                    closed = true;
+                }
+                _ -> {}
+            }
+        }
+    }
+    return atomic.load[bool](blocked) && atomic.load[bool](saw_room);
+}
+
+// Keeps reading saturated until the server hits EAGAIN on send_some, then drains until Room fires.
+fun test_lazy_send_some_room() -> bool {
+    listener := stdnet.listen(b"127.0.0.1", 0) or (_e) {
+        return false;
+    };
+    port := stdnet.local_port(&listener) or (_e) {
+        stdnet.close_listener(listener);
+        return false;
+    };
+    blocked := atomic.new[bool](false);
+    saw_room := atomic.new[bool](false);
+    scope := thread.scope();
+    defer thread.join_all(scope);
+    srv_sh := thread.spawn_in(
+        &!scope,
+        RoomSrvArg {
+            listener,
+            blocked = &blocked,
+            saw_room = &saw_room,
+        },
+        run_room_srv
+    ) or (_e) {
+        return false;
+    };
+    ok := run_room_client(port, &blocked, &saw_room);
+    srv_ok := thread.join_scoped(srv_sh) or (_p) {
+        return false;
+    };
+    return ok && srv_ok;
+}
+
+fun main() {
+    put_bool(test_lazy_read_fairness());
+    put_bool(test_lazy_send_some_room());
+}

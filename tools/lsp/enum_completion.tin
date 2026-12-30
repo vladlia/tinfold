@@ -1,0 +1,782 @@
+import aliases "unsigned_aliases"
+// Enum member completion. Classify the pattern head before interpreting a dot.
+import alts "enum_alternatives"
+import bytes "std/bytes"
+import fmt "std/fmt"
+import json "std/json"
+import vec "std/vec"
+import ide "ide/index"
+import ctx "context"
+import scan "context_scan"
+import dot "dot_completion"
+import cctx "completion_ctx"
+import pos "pos"
+import tables "tables"
+import vfs "vfs"
+
+type Site struct {
+    start: usize;
+    head: usize;
+    end: usize;
+    dotted: bool;
+    pattern: bool;
+    is_test: bool;
+    grouped: bool;
+    alternative: bool;
+    first: usize;
+    borrowed: bool;
+    brace: usize;
+    suffix: u8;
+}
+
+fun skip_ws(text: &Slice[u8], start: usize) -> usize {
+    i := start;
+    for i < text.len && scan.is_space(text[i]) {
+        i = i + 1;
+    }
+    return i;
+}
+
+fun member_owner(ix: &IdeIndex, fid: usize, text: &Slice[u8], end: usize, depth: usize) -> ?usize {
+    e := scan.skip_brackets_back(text, end);
+    s := scan.ident_start(text, e);
+    if s == e {
+        return none;
+    }
+    target := fid;
+    if s > 0 && text[s - 1] == b'.' {
+        a := scan.ident_start(text, s - 1);
+        target = cctx.resolve_import_file(ix, fid, text[a..s - 1])?;
+    }
+    defs: &Slice[DefInfo] = &ix.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id != target || (!d.is_pub && target != fid) || !bytes.same[u8](ide.str_of(ix, d.name), text[s..e]) {
+            continue;
+        }
+        if d.kind is Enum | Error {
+            return i;
+        }
+        if d.kind == DefKind.TypeAlias && depth < 16 {
+            // Resolve a direct alias in its declaring file. Incomplete edits can introduce cycles.
+            sig := ide.str_of(ix, d.signature);
+            eq := bytes.find_byte(sig, b'=')?;
+            rhs := sig[skip_ws(sig, eq + 1)..];
+            stop := bytes.find_byte(rhs, b';') or rhs.len;
+            if stop == 0 || !dot.is_ident_byte(rhs[0]) {
+                return none;
+            }
+            return member_owner(ix, target, rhs, stop, depth + 1);
+        }
+    }
+    return none;
+}
+
+pub fun resolve_enum(ix: &IdeIndex, fid: usize, text: &Slice[u8], end: usize) -> ?usize {
+    owner := member_owner(ix, fid, text, end, 0)?;
+    if ix.defs[owner].kind == DefKind.Enum {
+        return owner;
+    }
+    return none;
+}
+
+fun borrowed_target(text: &Slice[u8], start: usize) -> bool {
+    before := scan.skip_spaces_back(text, start);
+    if before > 0 && text[before - 1] == b'!' {
+        before = before - 1;
+    }
+    return before > 0 && text[before - 1] == b'&';
+}
+
+fun make_site(text: &Slice[u8], start: usize, end: usize) -> Site {
+    dotted := start > 0 && text[start - 1] == b'.';
+    head := start;
+    if dotted {
+        head = scan.ident_start(text, scan.skip_brackets_back(text, start - 1));
+        if head > 0 && text[head - 1] == b'.' {
+            head = scan.ident_start(text, head - 1);
+        }
+    }
+    first := alts.first(text, head);
+    before := scan.skip_spaces_back(text, first);
+    grouped := before > 0 && text[before - 1] == b'(' && scan.prev_word_is(text, before - 1, b"is");
+    info := ctx.classify(text, first);
+    is_test := grouped || (info.kind == scan.CtxKind.MatchArm && info.brace_pos == 0);
+    next := skip_ws(text, end);
+    suffix: u8 = 0;
+    if next < text.len {
+        suffix = text[next];
+    }
+    return Site {
+        start,
+        head,
+        end,
+        dotted,
+        pattern = is_test || info.kind == scan.CtxKind.MatchArm,
+        is_test,
+        grouped,
+        first,
+        alternative = first != head,
+        borrowed = borrowed_target(text, info.target_start),
+        brace = info.brace_pos,
+        suffix,
+    };
+}
+
+// A guard never covers an arm. Ignore identifiers in field lists and arm bodies.
+fun covered(text: &Slice[u8], site: Site, name: &Slice[u8]) -> bool {
+    if site.alternative && alts.used(text, site.head, name) {
+        return true;
+    }
+    if !site.pattern || site.is_test || site.brace >= site.head {
+        return false;
+    }
+    i := site.brace + 1;
+    st := scan.init_scan(site.head);
+    depth: usize = 0;
+    found := false;
+    body := false;
+    for i < site.head {
+        if n := scan.step_comment_or_lit(text, i, site.head, &!st) {
+            i = n;
+            continue;
+        }
+        if n := scan.start_comment_or_lit(text, i, site.head, &!st) {
+            i = n;
+            continue;
+        }
+        b := text[i];
+        i = i + 1;
+        if b is b'(' | b'[' | b'{' {
+            depth = depth + 1;
+            continue;
+        }
+        if depth > 0 {
+            if b is b')' | b']' | b'}' {
+                depth = depth - 1;
+            }
+            if depth == 0 && b == b'}' {
+                body = false;
+            }
+            continue;
+        }
+        if b is b',' | b';' {
+            body = false;
+            continue;
+        }
+        if body {
+            continue;
+        }
+        if b == b'-' && i < site.head && text[i] == b'>' {
+            if found {
+                return true;
+            }
+            body = true;
+        }
+        if !dot.is_ident_byte(b) {
+            continue;
+        }
+        s := i - 1;
+        for i < site.head && dot.is_ident_byte(text[i]) {
+            i = i + 1;
+        }
+        token := text[s..i];
+        if bytes.same[u8](token, b"if") || bytes.same[u8](token, b"comptime") {
+            found = false;
+            body = true;
+        } else if bytes.same[u8](token, name) || bytes.same[u8](token, b"_") {
+            found = true;
+        }
+    }
+    return found;
+}
+
+pub fun payload_mark(sig: &Slice[u8]) -> u8 {
+    for i in 0..sig.len {
+        if sig[i] is b':' | b'{' {
+            return sig[i];
+        }
+        if sig[i] == b'=' {
+            break;
+        }
+    }
+    return 0;
+}
+
+fun append(out: &!VecBuffer[u8], s: &Slice[u8]) {
+    vec.extend[u8](out, s) or (_err) {
+        return;
+    };
+}
+
+fun fields(ix: &IdeIndex, vid: usize, pattern: bool, snippets: bool, out: &!VecBuffer[u8]) {
+    defs: &Slice[DefInfo] = &ix.defs;
+    count: usize = 0;
+    append(out, b" { ");
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.kind != DefKind.Field {
+            continue;
+        }
+        p := d.parent or {
+            continue;
+        };
+        if p != vid {
+            continue;
+        }
+        if count > 0 {
+            append(out, b", ");
+        }
+        append(out, ide.str_of(ix, d.name));
+        count = count + 1;
+        if !pattern && snippets {
+            append(out, b" = $");
+            fmt.push_pad_dec(out, count, 0);
+        }
+    }
+    append(out, b" }");
+}
+
+pub fun edit_item(
+    w: &!JsonWriter,
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    dedup: &!dot.Dedup,
+    label: &Slice[u8],
+    detail: &Slice[u8],
+    insert: &Slice[u8],
+    start: usize,
+    end: usize,
+    kind: i64
+) -> void ! JsonErr {
+    if dot.seen_or_add(dedup, label) {
+        return;
+    }
+    json.begin_obj(w)?;
+    json.field_str(w, b"label", label)?;
+    json.field_i64(w, b"kind", kind)?;
+    json.field_str(w, b"detail", detail)?;
+    if store.snippets {
+        json.field_i64(w, b"insertTextFormat", 2)?;
+    }
+    json.field_key(w, b"textEdit")?;
+    json.begin_obj(w)?;
+    json.field_key(w, b"range")?;
+    pos.write_lsp_range(
+        w,
+        pos.offset_to_pos(&doc.text, &doc.line_starts, start, store.encoding),
+        pos.offset_to_pos(&doc.text, &doc.line_starts, end, store.encoding)
+    )?;
+    json.field_str(w, b"newText", insert)?;
+    json.end_obj(w)?;
+    json.end_obj(w)?;
+}
+
+fun variant(
+    ix: &IdeIndex,
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    vid: usize,
+    site: Site,
+    bare: bool,
+    whole: bool,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> void ! JsonErr {
+    defs: &Slice[DefInfo] = &ix.defs;
+    d := defs[vid];
+    parent := d.parent or {
+        return;
+    };
+    sig := ide.str_of(ix, d.signature);
+    name := ide.str_of(ix, d.name);
+    text: &Slice[u8] = &doc.text;
+    if !bytes.starts_with[u8](name, text[site.start..site.end]) {
+        return;
+    }
+    mark := payload_mark(sig);
+    inline := mark == b'{';
+    if bare && inline {
+        return;
+    }
+    if whole && (!inline || !site.pattern || site.is_test || site.alternative) {
+        return;
+    }
+    with arena scratch(512) {
+        buf := vec.new[u8]()<scratch>;
+        if !site.dotted && !bare {
+            if d.file_id != 0 {
+                if imp := module_prefix(ix, 0, d.file_id) {
+                    append(&!buf, ide.str_of(ix, imp));
+                    append(&!buf, b".");
+                }
+            }
+            append(&!buf, ide.str_of(ix, defs[parent].name));
+            append(&!buf, b".");
+        }
+        append(&!buf, name);
+        label_end := buf.len;
+        existing := site.suffix == b'(' || (site.suffix == b'{' && !site.is_test);
+        if whole {
+            if existing {
+                return;
+            }
+            label := vec.new[u8]()<scratch>;
+            append(&!label, &buf);
+            append(&!label, b"(val)");
+            append(
+                &!buf,
+                if store.snippets {
+                    b"(${1:val})"
+                } else {
+                    b"(val)"
+                }
+            );
+            if !(site.suffix is b'-' | b'|') {
+                append(
+                    &!buf,
+                    if store.snippets {
+                        b" -> { $0 }"
+                    } else {
+                        b" -> { }"
+                    }
+                );
+            }
+            edit_item(w, doc, store, dedup, &label, sig, &buf, site.start, site.end, 20)?;
+            return;
+        }
+        if site.alternative {
+            if !alts.project(ix, text, site.head, vid, site.borrowed || site.is_test, &!buf) {
+                return;
+            }
+            if inline && site.is_test && !site.grouped && buf.len > label_end {
+                wrap := vec.new[u8]()<scratch>;
+                append(&!wrap, b"(");
+                append(&!wrap, text[site.first..site.start]);
+                append(&!wrap, &buf);
+                append(&!wrap, b")");
+                edit_item(w, doc, store, dedup, name, sig, &wrap, site.first, site.end, 20)?;
+                return;
+            }
+        }
+        if site.is_test && inline && !site.grouped && !site.alternative && !existing {
+            edit_item(w, doc, store, dedup, &buf, sig, &buf, site.start, site.end, 20)?;
+            wrap := vec.new[u8]()<scratch>;
+            append(&!wrap, b"(");
+            append(&!wrap, text[site.head..site.start]);
+            append(&!wrap, &buf);
+            fields(ix, vid, true, false, &!wrap);
+            append(&!wrap, b")");
+            edit_item(w, doc, store, dedup, &wrap, sig, &wrap, site.head, site.end, 20)?;
+            return;
+        }
+        if !existing && !site.alternative {
+            if inline {
+                fields(ix, vid, site.pattern, store.snippets, &!buf);
+            }
+            if mark == b':' {
+                if !store.snippets {
+                    append(&!buf, b"(val)");
+                } else if site.pattern {
+                    append(&!buf, b"(${1:val})");
+                } else {
+                    append(&!buf, b"($1)");
+                }
+            }
+        }
+        if site.pattern && !site.is_test && !existing && !(site.suffix is b'-' | b'|') {
+            append(
+                &!buf,
+                if store.snippets {
+                    b" -> { $0 }"
+                } else {
+                    b" -> { }"
+                }
+            );
+        }
+        label: &Slice[u8] = &buf;
+        edit_item(w, doc, store, dedup, label[0..label_end], sig, &buf, site.start, site.end, 20)?;
+    }
+}
+
+// Incomplete is-patterns may recover before the checker visits the scrutinee.
+fun local_enum(ix: &IdeIndex, fid: usize, text: &Slice[u8], s: usize, e: usize) -> ?usize {
+    if s >= e || e > text.len {
+        return none;
+    }
+    scopes: &Slice[ScopeLocal] = &ix.scopes;
+    defs: &Slice[DefInfo] = &ix.defs;
+    i := scopes.len;
+    for i > 0 {
+        i = i - 1;
+        sc := scopes[i];
+        if sc.file_id != fid || sc.scope_start > s || sc.scope_end < e {
+            continue;
+        }
+        d := defs[sc.def_id];
+        if !bytes.same[u8](ide.str_of(ix, d.name), text[s..e]) {
+            continue;
+        }
+        sig := ide.str_of(ix, d.signature);
+        return resolve_enum(ix, fid, sig, sig.len);
+    }
+    return none;
+}
+
+pub fun emit(
+    ix: &IdeIndex,
+    fid: usize,
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    start: usize,
+    end: usize,
+    info: scan.CtxInfo,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> bool ! JsonErr {
+    text: &Slice[u8] = &doc.text;
+    if !(start > 0 && text[start - 1] == b'.') && info.kind != scan.CtxKind.MatchArm {
+        return false;
+    }
+    site := make_site(text, start, end);
+    target: ?usize = none;
+    if site.dotted {
+        target = member_owner(ix, fid, text, start - 1, 0);
+    } else {
+        target = cctx.find_scrutinee_type_def(ix, fid, info.target_start, info.target_end);
+        if _found := target {} else {
+            target = local_enum(ix, fid, text, info.target_start, info.target_end);
+        }
+    }
+    eid := target or {
+        return false;
+    };
+    defs: &Slice[DefInfo] = &ix.defs;
+    if site.dotted && eid < defs.len && defs[eid].kind == DefKind.Error {
+        dot.emit_type_members(ix, eid, fid, true, text[start..end], dedup, w)?;
+        return true;
+    }
+    if eid >= defs.len || defs[eid].kind != DefKind.Enum {
+        return false;
+    }
+    for i in 0..defs.len {
+        d := defs[i];
+        p := d.parent or {
+            continue;
+        };
+        if p != eid {
+            continue;
+        }
+        if d.kind == DefKind.ImplFun && site.dotted && !site.pattern {
+            dot.write_item(w, dedup, ide.str_of(ix, d.name), 2, ide.str_of(ix, d.signature), b"", text[start..end])?;
+        }
+        if d.kind != DefKind.EnumVariant || covered(text, site, ide.str_of(ix, d.name)) {
+            continue;
+        }
+        variant(ix, doc, store, i, site, false, false, dedup, w)?;
+        variant(ix, doc, store, i, site, false, true, dedup, w)?;
+        if !site.dotted && !site.is_test {
+            variant(ix, doc, store, i, site, true, false, dedup, w)?;
+        }
+    }
+    if !site.dotted && !site.is_test && !site.alternative {
+        dot.write_item(w, dedup, b"_", 14, b"wildcard arm", b"", text[start..end])?;
+        dot.write_item(w, dedup, b"comptime", 14, b"keyword", b"", text[start..end])?;
+    }
+    return true;
+}
+
+pub fun resolve_variant(ix: &IdeIndex, fid: usize, text: &Slice[u8], start: usize, end: usize) -> ?usize {
+    if start == 0 || text[start - 1] != b'.' {
+        return none;
+    }
+    eid := resolve_enum(ix, fid, text, start - 1)?;
+    defs: &Slice[DefInfo] = &ix.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.kind != DefKind.EnumVariant {
+            continue;
+        }
+        p := d.parent or {
+            continue;
+        };
+        if p == eid && bytes.same[u8](ide.str_of(ix, d.name), text[start..end]) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun emit_fields(
+    ix: &IdeIndex,
+    fid: usize,
+    text: &Slice[u8],
+    info: scan.CtxInfo,
+    start: usize,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> bool ! JsonErr {
+    vid := resolve_variant(ix, fid, text, info.target_start, info.target_end) or {
+        return false;
+    };
+    site := make_site(text, info.target_start, info.target_end);
+    if site.pattern {
+        for i in info.brace_pos + 1..start {
+            if text[i] == b'.' && i + 1 < start && text[i + 1] == b'.' {
+                return true;
+            }
+        }
+        if site.borrowed || may_omit(ix, vid, text, info.brace_pos + 1, start) {
+            dot.write_item(w, dedup, b"..", 14, b"omit remaining fields", b"", prefix)?;
+        }
+    }
+    dot.emit_type_members(ix, vid, fid, false, prefix, dedup, w)?;
+    return true;
+}
+
+fun field_mentioned(text: &Slice[u8], start: usize, end: usize, name: &Slice[u8]) -> bool {
+    i := start;
+    for i < end {
+        for i < end && scan.is_space(text[i]) {
+            i = i + 1;
+        }
+        s := i;
+        for i < end && dot.is_ident_byte(text[i]) {
+            i = i + 1;
+        }
+        if bytes.same[u8](text[s..i], name) {
+            return true;
+        }
+        for i < end && text[i] != b',' {
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fun may_omit(ix: &IdeIndex, vid: usize, text: &Slice[u8], start: usize, end: usize) -> bool {
+    defs: &Slice[DefInfo] = &ix.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.kind != DefKind.Field || d.ownership != OwnershipKind.Linear {
+            continue;
+        }
+        p := d.parent or {
+            continue;
+        };
+        if p == vid && !field_mentioned(text, start, end, ide.str_of(ix, d.name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun field_type(ix: &IdeIndex, vid: usize, name: &Slice[u8]) -> ?usize {
+    defs: &Slice[DefInfo] = &ix.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.kind != DefKind.Field {
+            continue;
+        }
+        p := d.parent or {
+            continue;
+        };
+        if p != vid || !bytes.same[u8](ide.str_of(ix, d.name), name) {
+            continue;
+        }
+        ty := ide.str_of(ix, alts.type_span(ix, d)?);
+        return resolve_enum(ix, d.file_id, ty, ty.len);
+    }
+    return none;
+}
+
+fun expected_enum(ix: &IdeIndex, fid: usize, text: &Slice[u8], info: scan.CtxInfo, start: usize) -> ?usize {
+    if info.kind != scan.CtxKind.ExprValue || info.target_start == 0 {
+        return none;
+    }
+    eq := scan.skip_spaces_back(text, start);
+    if eq == 0 || text[eq - 1] != b'=' {
+        return none;
+    }
+    end := scan.skip_spaces_back(text, eq - 1);
+    vid := resolve_variant(ix, fid, text, info.target_start, info.target_end)?;
+    return field_type(ix, vid, text[scan.ident_start(text, end)..end]);
+}
+
+// A field declared in another module needs the alias visible at the use site.
+fun module_prefix(ix: &IdeIndex, fid: usize, target: usize) -> ?Span {
+    defs: &Slice[DefInfo] = &ix.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id != fid || d.kind != DefKind.Import {
+            continue;
+        }
+        imported := d.target_file or {
+            continue;
+        };
+        if imported == target {
+            return d.name;
+        }
+    }
+    return none;
+}
+
+pub fun emit_expected(
+    ix: &IdeIndex,
+    fid: usize,
+    text: &Slice[u8],
+    info: scan.CtxInfo,
+    start: usize,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> void ! JsonErr {
+    eid := expected_enum(ix, fid, text, info, start) or {
+        return;
+    };
+    defs: &Slice[DefInfo] = &ix.defs;
+    target := defs[eid].file_id;
+    with arena scratch(256) {
+        label := vec.new[u8]()<scratch>;
+        for i in 0..defs.len {
+            d := defs[i];
+            if d.kind != DefKind.EnumVariant {
+                continue;
+            }
+            p := d.parent or {
+                continue;
+            };
+            if p != eid {
+                continue;
+            }
+            vec.clear[u8](&!label);
+            if target != fid {
+                imp := module_prefix(ix, fid, target) or {
+                    return;
+                };
+                append(&!label, ide.str_of(ix, imp));
+                append(&!label, b".");
+            }
+            append(&!label, ide.str_of(ix, defs[eid].name));
+            append(&!label, b".");
+            append(&!label, ide.str_of(ix, d.name));
+            dot.write_item(w, dedup, &label, 20, ide.str_of(ix, d.signature), b"", prefix)?;
+        }
+    }
+}
+
+fun unsigned(t: Tables, name: &Slice[u8]) -> bool {
+    for i in 0..t.prims.len {
+        p := t.prims[i];
+        if bytes.same[u8](name, p.name) {
+            return p.kind is U8 | U16 | U32 | U64 | Usize;
+        }
+    }
+    return false;
+}
+
+fun allows_typed_tag(text: &Slice[u8], start: usize) -> bool {
+    for i in start..text.len {
+        if text[i] == b':' {
+            return true;
+        }
+        if text[i] == b'{' && i > start && i > skip_ws(text, start) {
+            before := scan.skip_spaces_back(text, i);
+            if before > 0 && text[before - 1] != b']' {
+                return true;
+            }
+        }
+        if text[i] == b'}' {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fun has_variant_kind(ix: &IdeIndex, eid: usize, unit: bool) -> bool {
+    defs: &Slice[DefInfo] = &ix.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.kind != DefKind.EnumVariant {
+            continue;
+        }
+        p := d.parent or {
+            continue;
+        };
+        if p == eid && (payload_mark(ide.str_of(ix, d.signature)) == 0) == unit {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun emit_repr(
+    ix: ?&IdeIndex,
+    fid: usize,
+    text: &Slice[u8],
+    start: usize,
+    t: Tables,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> bool ! JsonErr {
+    before := scan.skip_spaces_back(text, start);
+    target := fid;
+    if before > 0 && text[before - 1] == b'.' {
+        s := scan.ident_start(text, before - 1);
+        idx := ix or {
+            return false;
+        };
+        target = cctx.resolve_import_file(idx, fid, text[s..before - 1]) or {
+            return false;
+        };
+        before = scan.skip_spaces_back(text, s);
+    }
+    if before == 0 || text[before - 1] != b'[' {
+        return false;
+    }
+    is_enum := scan.prev_word_is(text, before - 1, b"enum");
+    if !is_enum && !aliases.bit_header(t, text, before - 1) {
+        return false;
+    }
+    return emit_unsigned(ix, fid, target, t, is_enum && allows_typed_tag(text, start), prefix, dedup, w);
+}
+
+pub fun emit_unsigned(
+    ix: ?&IdeIndex,
+    fid: usize,
+    target: usize,
+    t: Tables,
+    typed: bool,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter
+) -> bool ! JsonErr {
+    if fid == target {
+        for i in 0..t.prims.len {
+            p := t.prims[i];
+            if unsigned(t, p.name) {
+                dot.write_item(w, dedup, p.name, 25, b"unsigned integer", b"", prefix)?;
+            }
+        }
+    }
+    idx := ix or {
+        return true;
+    };
+    ids := aliases.collect(ix);
+    defs: &Slice[DefInfo] = &idx.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id != target || (target != fid && !d.is_pub) {
+            continue;
+        }
+        if (d.kind == DefKind.Enum && typed && !has_variant_kind(idx, i, false)) || (
+            d.kind == DefKind.TypeAlias && (aliases.resolve(t, ix, &ids, target, ide.str_of(idx, d.name)) or TypeKind.Void) is U8 | U16 | U32 | U64 | Usize
+        ) {
+            dot.write_item(w, dedup, ide.str_of(idx, d.name), 13, ide.str_of(idx, d.signature), b"", prefix)?;
+        }
+    }
+    return true;
+}

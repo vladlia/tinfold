@@ -1,0 +1,468 @@
+import chunked "std/chunked"
+import vec "std/vec"
+import bytes "std/bytes"
+// Function and implementation declarations and the parser entry point.
+import asttype "syntax/asttype"
+import diag "diagnostics/diagnostic"
+import parsecursor "syntax/cursor"
+import scratch "syntax/scratch"
+import parsetype "syntax/types"
+import parsestorage "syntax/storage"
+import parsebody "syntax/body"
+import parsedecl "syntax/declarations"
+import assembly "syntax/assembly"
+import featurearm "syntax/feature_arm"
+import namepath "syntax/namepath"
+
+pub fun is_fun_tag(kind: TokenKind) -> bool {
+    return featurearm.is_fun_tag(kind);
+}
+
+// Why an `asm` block may not open this function's body, or `none`.
+fun asm_place(tags: FunTags, is_method: bool, tparams_len: usize) -> ?DiagCode {
+    if is_method {
+        return DiagCode.AsmMethod;
+    }
+    if tparams_len > 0 {
+        return DiagCode.AsmGeneric;
+    }
+    if !tags.is_internal {
+        return DiagCode.AsmNotInternal;
+    }
+    return none;
+}
+
+fun parse_fun_decl(
+    p: &!Parser,
+    sc: &!ParseScratch,
+    is_pub: bool,
+    tags: FunTags,
+    out: &!VecBuffer[FunDecl],
+    is_method: bool
+) -> void ! Fail {
+    _kw := parsecursor.expect(p, TokenKind.KwFun)?;
+    kind := TokenKind.Ident;
+    if parsecursor.peek_kind(p) == TokenKind.KwError {
+        kind = TokenKind.KwError;
+    }
+    name := parsecursor.expect(p, kind)?;
+    bp := parsetype.parse_bounded_type_params(p)?;
+    storage_names := parsestorage.parse_parameter_names(p, TokenKind.Less, TokenKind.Greater)?;
+    params_start := p.params.len;
+    params_len := parsetype.parse_params(p, sc)?;
+    has_ret := false;
+    ret_ty := asttype.empty_type_ref();
+    return_tag: ?ReturnTag = none;
+    if parsecursor.peek_kind(p) == TokenKind.Arrow {
+        _ar := parsecursor.advance(p);
+        rb := parsestorage.parse_return_backing(p, parsetype.parse_base_type_ref(p, sc)?)?;
+        return_tag = rb.tag;
+        ret_ty = parsetype.parse_error_suffix(p, sc, rb.base)?;
+        if ref_tag := parsestorage.extract_return_tag(p, ret_ty) {
+            if _existing := return_tag {
+                return diag.fail(p.pending, diag.at(DiagCode.NamedSignature, ref_tag.span));
+            }
+            return_tag = ref_tag;
+        }
+        has_ret = true;
+    }
+    forbidden := parsestorage.forbid_bounds(is_method, bp.tparams.len, tags.is_ast);
+    argument_bound := parsestorage.value_bound(p, forbidden, false)?;
+    result_bound := parsestorage.value_bound(p, forbidden, true)?;
+    scope_bound := parsetype.parse_scope_bound(p)?;
+    exprs_base := chunked.len[Expr](p.exprs);
+    stmts_base := chunked.len[Stmt](p.stmts);
+    _open := parsecursor.expect(p, TokenKind.LBrace)?;
+    asm_start := p.asm_pieces.len;
+    body := function_body(p, sc, stmts_base, asm_place(tags, is_method, bp.tparams.len))?;
+    vec.push[FunDecl](
+        out,
+        FunDecl {
+            module_id = p.module_id,
+            is_pub,
+            is_internal = tags.is_internal,
+            is_inline = tags.is_inline,
+            is_ast = tags.is_ast,
+            is_cold = tags.is_cold,
+            internal_span = tags.internal_span,
+            name = name.span,
+            tparams_start = bp.tparams.start,
+            tparams_len = bp.tparams.len,
+            bounds_start = bp.bounds.start,
+            bounds_len = bp.bounds.len,
+            params_start,
+            params_len,
+            storage_names_start = storage_names.start,
+            storage_names_len = storage_names.len,
+            scope_bound,
+            argument_bound,
+            result_bound,
+            has_ret,
+            return_tag,
+            ret_ty,
+            exprs_base,
+            exprs_end = chunked.len[Expr](p.exprs),
+            stmts_base,
+            stmts_start = body.start,
+            blocks = diag.range(asm_start, p.asm_pieces.len),
+            stmts_len = body.len,
+        }
+    ) or (err) {
+        p.alloc_failed = true;
+        return;
+    };
+}
+
+fun parse_function(p: &!Parser, sc: &!ParseScratch, is_pub: bool, tags: FunTags) -> void ! Fail {
+    return parse_fun_decl(p, sc, is_pub, tags, p.funs, false);
+}
+
+fun parse_impl_fun_item(p: &!Parser, sc: &!ParseScratch, item_start: usize) -> void ! Fail {
+    tags := featurearm.parse_fun_tags(p)?;
+    parse_fun_decl(p, sc, true, tags, p.traits.impl_funs, true) or (err) {
+        if !p.recover {
+            return err;
+        }
+        parsecursor.record_error(p, p.pending.diag);
+        parsecursor.sync_stmt(p);
+        if p.pos == item_start {
+            k := parsecursor.peek_kind(p);
+            if !(k is RBrace | Eof) {
+                parsecursor.skip_token(p);
+            }
+        }
+        return;
+    };
+}
+
+fun parse_impl_decl(p: &!Parser, sc: &!ParseScratch) -> void ! Fail {
+    kw := parsecursor.expect(p, TokenKind.KwImpl)?;
+    bp := parsetype.parse_bounded_type_params(p)?;
+    backing := parsetype.backing_args(p)?;
+    trait_name := namepath.parse(p)?;
+    astart := p.traits.impl_assocs.len;
+    // The protocol argument names its sole associated type. Resolve its
+    // declaration span once the core modules have been loaded.
+    if parsecursor.peek_kind(p) == TokenKind.LBracket {
+        _open := parsecursor.advance(p);
+        item := parsetype.parse_type_ref(p, sc)?;
+        _close := parsecursor.expect(p, TokenKind.RBracket)?;
+        parsecursor.push_item[ImplAssocDecl](
+            p,
+            p.traits.impl_assocs,
+            ImplAssocDecl {
+                name = trait_name,
+                ty = item,
+            }
+        );
+    }
+    has_item_arg := p.traits.impl_assocs.len != astart;
+    _for := parsecursor.expect(p, TokenKind.KwFor)?;
+    target_ty := parsetype.parse_type_ref(p, sc)?;
+    _lbr := parsecursor.expect(p, TokenKind.LBrace)?;
+    fstart := p.traits.impl_funs.len;
+    for parsecursor.peek_kind(p) != TokenKind.RBrace && parsecursor.peek_kind(p) != TokenKind.Eof {
+        item_start := p.pos;
+        if parsecursor.peek_kind(p) == TokenKind.KwType {
+            _tk := parsecursor.advance(p);
+            aname := parsecursor.expect(p, TokenKind.Ident)?;
+            _eq := parsecursor.expect(p, TokenKind.Equal)?;
+            aty := parsetype.parse_type_ref(p, sc)?;
+            _s := parsecursor.expect_semi(p)?;
+            parsecursor.push_item[ImplAssocDecl](
+                p,
+                p.traits.impl_assocs,
+                ImplAssocDecl {
+                    name = aname.span,
+                    ty = aty,
+                }
+            );
+        } else {
+            parse_impl_fun_item(p, sc, item_start)?;
+        }
+    }
+    _rbr := parsecursor.expect_close(p, TokenKind.RBrace)?;
+    parsecursor.push_item[ImplDecl](
+        p,
+        p.traits.impl_decls,
+        ImplDecl {
+            backing,
+            module_id = p.module_id,
+            trait_name,
+            has_item_arg,
+            optional_protocol = OptionalProtocol.Ordinary,
+            tparams_start = bp.tparams.start,
+            tparams_len = bp.tparams.len,
+            bounds_start = bp.bounds.start,
+            bounds_len = bp.bounds.len,
+            target_ty,
+            assocs_start = astart,
+            assocs_len = p.traits.impl_assocs.len - astart,
+            funs_start = fstart,
+            funs_len = p.traits.impl_funs.len - fstart,
+            span = kw.span,
+        }
+    );
+}
+
+fun parse_const_decl(p: &!Parser, sc: &!ParseScratch, is_pub: bool) -> void ! Fail {
+    _kw := parsecursor.expect(p, TokenKind.KwConst)?;
+    name := parsecursor.expect(p, TokenKind.Ident)?;
+    _col := parsecursor.expect(p, TokenKind.Colon)?;
+    ty := parsetype.parse_type_ref(p, sc)?;
+    _eq := parsecursor.expect(p, TokenKind.Equal)?;
+    expr := parsebody.parse_expr(p, sc)?;
+    parsetype.mark_repeat(p, ty, expr);
+    _semi := parsecursor.expect_semi(p)?;
+    parsecursor.push_item[ConstDecl](
+        p,
+        p.traits.const_decls,
+        ConstDecl {
+            module_id = p.module_id,
+            is_pub,
+            name = name.span,
+            ty,
+            expr,
+        }
+    );
+}
+
+fun discard_function(p: &!Parser, sc: &!ParseScratch, is_pub: bool, tags: FunTags) -> void ! Fail {
+    discarded := vec.new[FunDecl]();
+    structs := p.structs.len;
+    fields := p.struct_fields.len;
+    parse_fun_decl(p, sc, is_pub, tags, &!discarded, false)?;
+    vec.truncate[StructDecl](p.structs, structs);
+    vec.truncate[FieldDecl](p.struct_fields, fields);
+}
+
+fun parse_feature_item(p: &!Parser, sc: &!ParseScratch, selected: bool) -> void ! Fail {
+    start := p.pos;
+    tok := parsecursor.peek(p);
+    if tok.kind == TokenKind.KwImport {
+        parsecursor.mark_format(p, start, FormatRole.Import);
+        if selected {
+            return parsedecl.parse_import_decl(p);
+        }
+        return parsedecl.skip_import_decl(p);
+    }
+    parsecursor.mark_format(p, start, FormatRole.Declaration);
+    tags := featurearm.parse_fun_tags(p)?;
+    if tags.is_test || tags.is_comptime_test {
+        return diag.fail(p.pending, diag.expected(tok, TokenKind.KwFun, Expectation.Declaration));
+    }
+    public := parsecursor.peek_kind(p) == TokenKind.KwPub;
+    if public {
+        _pub := parsecursor.advance(p);
+    }
+    if selected {
+        return parse_function(p, sc, public, tags);
+    }
+    return discard_function(p, sc, public, tags);
+}
+
+// Inactive items receive syntax diagnostics and formatting only, without
+// leaking module-level discovery flags (`has_lexeme_literal`, `has_import`, etc.).
+fun feature_arm(p: &!Parser, sc: &!ParseScratch, selected: bool) -> void ! Fail {
+    _open := parsecursor.expect(p, TokenKind.LBrace)?;
+    saved := featurearm.save_flags(p);
+    for !(parsecursor.peek_kind(p) is RBrace | Eof) {
+        start := p.pos;
+        parse_feature_item(p, sc, selected) or (err) {
+            if !selected {
+                featurearm.restore_flags(p, saved);
+            }
+            if !p.recover {
+                return err;
+            }
+            parsecursor.record_error(p, p.pending.diag);
+            featurearm.sync_arm(p);
+            if p.pos == start && !(parsecursor.peek_kind(p) is RBrace | Eof) {
+                parsecursor.skip_token(p);
+            }
+            continue;
+        };
+    }
+    if !selected {
+        featurearm.restore_flags(p, saved);
+    }
+    _close := parsecursor.expect_close(p, TokenKind.RBrace)?;
+}
+
+fun feature_declarations(p: &!Parser, sc: &!ParseScratch) -> void ! Fail {
+    _ct := parsecursor.expect(p, TokenKind.KwComptime)?;
+    _if := parsecursor.expect(p, TokenKind.KwIf)?;
+    selected := parsecursor.feature_query(p)?;
+    feature_arm(p, sc, selected)?;
+    if parsecursor.peek_kind(p) == TokenKind.KwElse {
+        _else := parsecursor.advance(p);
+        feature_arm(p, sc, !selected)?;
+    }
+}
+
+fun parse_c_layout_decl(p: &!Parser, sc: &!ParseScratch) -> void ! Fail {
+    at := parsecursor.advance(p);
+    if parsecursor.peek_kind(p) == TokenKind.AtCLayout {
+        dup := parsecursor.advance(p);
+        return diag.fail(p.pending, diag.at(DiagCode.DuplicateCLayout, dup.span));
+    }
+    is_pub := false;
+    if parsecursor.peek_kind(p) == TokenKind.KwPub {
+        _pub := parsecursor.advance(p);
+        is_pub = true;
+    }
+    if parsecursor.peek_kind(p) != TokenKind.KwType {
+        return diag.fail(p.pending, diag.at(DiagCode.CLayoutNonStruct, at.span));
+    }
+    return parsedecl.parse_c_layout_type_decl(p, sc, is_pub, at.span);
+}
+
+fun parse_tagged_fun_decl(p: &!Parser, sc: &!ParseScratch) -> void ! Fail {
+    tags := featurearm.parse_fun_tags(p)?;
+    is_pub := false;
+    if parsecursor.peek_kind(p) == TokenKind.KwPub {
+        _pub := parsecursor.advance(p);
+        is_pub = true;
+    }
+    if tags.is_test || tags.is_comptime_test {
+        return discard_function(p, sc, is_pub, tags);
+    }
+    return parse_function(p, sc, is_pub, tags);
+}
+
+fun parse_pub_decl(p: &!Parser, sc: &!ParseScratch) -> void ! Fail {
+    _pub := parsecursor.advance(p);
+    pk := parsecursor.peek_kind(p);
+    if pk == TokenKind.KwType {
+        return parsedecl.parse_type_decl(p, sc, true);
+    }
+    if pk == TokenKind.KwConst {
+        return parse_const_decl(p, sc, true);
+    }
+    if pk == TokenKind.Ident && parsecursor.is_name(p, parsecursor.peek(p), p.names.alias_word) {
+        return parsedecl.parse_alias(p, true);
+    }
+    return parse_function(p, sc, true, featurearm.empty_fun_tags());
+}
+
+// One top-level declaration, chosen by its first token.
+fun parse_declaration(p: &!Parser, sc: &!ParseScratch, tok: Token) -> void ! Fail {
+    if tok.kind == TokenKind.AtCLayout {
+        return parse_c_layout_decl(p, sc);
+    }
+    if tok.kind == TokenKind.AtTest && parsecursor.peek2_kind(p) == TokenKind.KwImport {
+        _at := parsecursor.advance(p);
+        return parsedecl.skip_import_decl(p);
+    }
+    if is_fun_tag(tok.kind) {
+        return parse_tagged_fun_decl(p, sc);
+    }
+    match tok.kind {
+        KwComptime -> {
+            return feature_declarations(p, sc);
+        }
+        KwType -> {
+            return parsedecl.parse_type_decl(p, sc, false);
+        }
+        KwConst -> {
+            return parse_const_decl(p, sc, false);
+        }
+        KwImpl -> {
+            return parse_impl_decl(p, sc);
+        }
+        KwImport -> {
+            return parsedecl.parse_import_decl(p);
+        }
+        Ident -> {
+            if parsecursor.is_name(p, tok, p.names.alias_word) {
+                return parsedecl.parse_alias(p, false);
+            }
+            if parsecursor.is_name(p, tok, p.names.enable_word) && parsecursor.peek2_kind(p) == TokenKind.AtInternals {
+                _en := parsecursor.advance(p);
+                at := parsecursor.advance(p);
+                prog := p.prog;
+                prog.internals_span = diag.range(tok.span.start, at.span.end);
+                return;
+            }
+            return parsedecl.parse_binding_decl(p, sc);
+        }
+        KwPub -> {
+            return parse_pub_decl(p, sc);
+        }
+        KwFun -> {
+            return parse_function(p, sc, false, featurearm.empty_fun_tags());
+        }
+        _ -> {
+            return diag.fail(p.pending, diag.expected(tok, TokenKind.Eof, Expectation.Declaration));
+        }
+    }
+}
+
+fun parse_top_decl(p: &!Parser, sc: &!ParseScratch, start: usize, tok: Token) -> void ! Fail {
+    parse_declaration(p, sc, tok) or (err) {
+        if !p.recover {
+            return err;
+        }
+        parsecursor.record_error(p, p.pending.diag);
+        parsecursor.sync_decl(p);
+        if p.pos == start && parsecursor.peek_kind(p) != TokenKind.Eof {
+            parsecursor.skip_token(p);
+        }
+        return;
+    };
+}
+
+pub fun parse(p: &!Parser) -> void ! Fail {
+    sc_args := vec.new[usize]();
+    sc_stmts := vec.new[Stmt]();
+    sc_arms := vec.new[MatchArm]();
+    sc_types := vec.new[TypeRef]();
+    sc_fields := vec.new[FieldInit]();
+    sc := scratch.make(&!sc_args, &!sc_stmts, &!sc_arms, &!sc_types, &!sc_fields);
+    return parse_with_scratch(p, &!sc);
+}
+
+pub fun parse_with_scratch(p: &!Parser, sc: &!ParseScratch) -> void ! Fail {
+    if parsecursor.peek_kind(p) == TokenKind.Ident && parsecursor.is_name(p, parsecursor.peek(p), p.names.module_word) {
+        _module := parsecursor.advance_as(p, FormatRole.Declaration);
+        name := parsecursor.expect(p, TokenKind.Ident)?;
+        if p.module_id != 0 {
+            return diag.fail(p.pending, diag.at(DiagCode.NamespaceEntryOnly, name.span));
+        }
+        canonical := name.span;
+        if p.source[canonical.start] == b'`' {
+            canonical = diag.range(canonical.start + 1, canonical.end - 1);
+        }
+        if bytes.same[u8](p.source[canonical.start..canonical.end], p.names.std_root) {
+            return diag.fail(p.pending, diag.at(DiagCode.NamespaceReserved, name.span));
+        }
+        program := p.prog;
+        program.namespace = canonical;
+    }
+    for parsecursor.peek_kind(p) != TokenKind.Eof {
+        start := p.pos;
+        tok := parsecursor.peek(p);
+        import_count := p.imports.len;
+        parse_top_decl(p, sc, start, tok)?;
+        role := FormatRole.Declaration;
+        if tok.kind != TokenKind.KwComptime && p.imports.len != import_count {
+            role = FormatRole.Import;
+        }
+        parsecursor.mark_format(p, start, role);
+        if p.alloc_failed {
+            return diag.fail(p.pending, diag.bare(DiagCode.Internal));
+        }
+    }
+}
+
+fun function_body(p: &!Parser, sc: &!ParseScratch, base: usize, place: ?DiagCode) -> BlockRange ! Fail {
+    if p.skip_bodies {
+        parsedecl.skip_brace_body(p);
+        return BlockRange {
+            start = base,
+            len = 0,
+        };
+    }
+    assembly.parse_blocks(p, place)?;
+    return parsebody.parse_block_rest(p, sc);
+}

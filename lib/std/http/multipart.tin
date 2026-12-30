@@ -1,0 +1,278 @@
+// Zero-copy `multipart/form-data` parser (RFC 7578 / RFC 2046) over buffered request bodies.
+// Allocates nothing; enforces explicit part-count, header-byte, and part-body limits.
+import bytes "std/bytes"
+import wire "std/http/proto"
+
+pub type MultipartErr error {
+    BadBoundary;
+    Malformed;
+    TooManyParts;
+    HeadersTooLarge;
+    PartTooLarge;
+}
+
+pub type Limits struct {
+    max_parts: usize;
+    max_part_headers: usize;
+    max_part_bytes: usize;
+}
+
+pub fun default_limits() -> Limits {
+    return Limits {
+        max_parts = 32,
+        max_part_headers = 4096,
+        max_part_bytes = 10 * 1024 * 1024,
+    };
+}
+
+// One parsed multipart field or file upload, borrowing directly from the request body.
+pub type Part struct {
+    name: &Slice[u8];
+    filename: ?&Slice[u8];
+    content_type: ?&Slice[u8];
+    data: &Slice[u8];
+}
+
+// Stateful zero-copy iterator over `body`.
+pub type Parser struct {
+    body: &Slice[u8];
+    boundary: &Slice[u8];
+    pos: usize;
+    parts_read: usize;
+    done: bool;
+    limits: Limits;
+}
+
+// Extracts and validates the `boundary=` parameter from a `Content-Type: multipart/form-data; ...` header.
+pub fun extract_boundary(content_type: &Slice[u8]) -> ?&Slice[u8] {
+    semi := bytes.find_byte(content_type, b';')?;
+    media := trim_ows(content_type[..semi]);
+    if !wire.eq_ignore_ascii_case(media, b"multipart/form-data") {
+        return none;
+    }
+    rest := content_type[semi + 1..];
+    for rest.len > 0 {
+        next_semi := bytes.find_byte(rest, b';') or rest.len;
+        param := trim_ows(rest[..next_semi]);
+        if eq := bytes.find_byte(param, b'=') {
+            k := trim_ows(param[..eq]);
+            if wire.eq_ignore_ascii_case(k, b"boundary") {
+                v := trim_ows(param[eq + 1..]);
+                if v.len >= 2 && v[0] == b'"' && v[v.len - 1] == b'"' {
+                    v = v[1..v.len - 1];
+                }
+                if v.len == 0 || v.len > 70 {
+                    return none;
+                }
+                return v;
+            }
+        }
+        if next_semi == rest.len {
+            break;
+        }
+        rest = rest[next_semi + 1..];
+    }
+    return none;
+}
+
+// Opens a zero-copy parser positioned at the first boundary of `body`.
+pub fun open(body: &Slice[u8], boundary: &Slice[u8], limits: Limits) -> Parser ! MultipartErr {
+    if boundary.len == 0 || boundary.len > 70 {
+        return MultipartErr.BadBoundary;
+    }
+    pos := find_first_boundary(body, boundary) or {
+        return MultipartErr.Malformed;
+    };
+    return Parser {
+        body,
+        boundary,
+        pos,
+        parts_read = 0,
+        done = false,
+        limits,
+    };
+}
+
+// Yields the next `Part`, or `none` when the closing `--boundary--` delimiter is reached.
+pub fun next(p: &!Parser) -> ?Part ! MultipartErr {
+    if p.done {
+        return none;
+    }
+    if p.pos >= p.body.len {
+        return MultipartErr.Malformed;
+    }
+    // Check for closing `--` after boundary.
+    if p.body.len - p.pos >= 2 && p.body[p.pos] == b'-' && p.body[p.pos + 1] == b'-' {
+        p.done = true;
+        return none;
+    }
+    if p.body.len - p.pos < 2 || p.body[p.pos] != b'\r' || p.body[p.pos + 1] != b'\n' {
+        return MultipartErr.Malformed;
+    }
+    if p.parts_read >= p.limits.max_parts {
+        return MultipartErr.TooManyParts;
+    }
+    hdr_start := p.pos + 2;
+    hdr_end_rel := find_subslice(p.body[hdr_start..], b"\r\n\r\n") or {
+        return MultipartErr.Malformed;
+    };
+    if hdr_end_rel > p.limits.max_part_headers {
+        return MultipartErr.HeadersTooLarge;
+    }
+    hdr_block := p.body[hdr_start..hdr_start + hdr_end_rel];
+    data_start := hdr_start + hdr_end_rel + 4;
+
+    meta := parse_part_headers(hdr_block)?;
+
+    // Scan for `\r\n--<boundary>`.
+    delim_pos := find_next_boundary(p.body, data_start, p.boundary) or {
+        return MultipartErr.Malformed;
+    };
+    data_len := delim_pos - data_start;
+    if data_len > p.limits.max_part_bytes {
+        return MultipartErr.PartTooLarge;
+    }
+    p.pos = delim_pos + 4 + p.boundary.len;
+    p.parts_read = p.parts_read + 1;
+    return Part {
+        name = meta.name,
+        filename = meta.filename,
+        content_type = meta.content_type,
+        data = p.body[data_start..delim_pos],
+    };
+}
+
+type PartMeta struct {
+    name: &Slice[u8];
+    filename: ?&Slice[u8];
+    content_type: ?&Slice[u8];
+}
+
+fun parse_part_headers(block: &Slice[u8]) -> PartMeta ! MultipartErr {
+    name: ?&Slice[u8] = none;
+    filename: ?&Slice[u8] = none;
+    content_type: ?&Slice[u8] = none;
+    rest := block;
+    for rest.len > 0 {
+        eol := find_subslice(rest, b"\r\n") or rest.len;
+        line := rest[..eol];
+        colon := bytes.find_byte(line, b':') or {
+            return MultipartErr.Malformed;
+        };
+        hname := trim_ows(line[..colon]);
+        hval := trim_ows(line[colon + 1..]);
+        if wire.eq_ignore_ascii_case(hname, b"Content-Disposition") {
+            name = extract_disp_param(hval, b"name");
+            filename = extract_disp_param(hval, b"filename");
+        } else if wire.eq_ignore_ascii_case(hname, b"Content-Type") {
+            content_type = hval;
+        }
+        if eol == rest.len {
+            break;
+        }
+        rest = rest[eol + 2..];
+    }
+    req_name := name or {
+        return MultipartErr.Malformed;
+    };
+    return PartMeta {
+        name = req_name,
+        filename,
+        content_type,
+    };
+}
+
+fun extract_disp_param(val: &Slice[u8], key: &Slice[u8]) -> ?&Slice[u8] {
+    rest := val;
+    for rest.len > 0 {
+        semi := find_unquoted_semi(rest);
+        part := trim_ows(rest[..semi]);
+        if eq := bytes.find_byte(part, b'=') {
+            k := trim_ows(part[..eq]);
+            if wire.eq_ignore_ascii_case(k, key) {
+                v := trim_ows(part[eq + 1..]);
+                if v.len >= 2 && v[0] == b'"' && v[v.len - 1] == b'"' {
+                    return v[1..v.len - 1];
+                }
+                return v;
+            }
+        }
+        if semi == rest.len {
+            break;
+        }
+        rest = rest[semi + 1..];
+    }
+    return none;
+}
+
+fun find_unquoted_semi(s: &Slice[u8]) -> usize {
+    in_quote := false;
+    i: usize = 0;
+    for i < s.len {
+        b := s[i];
+        if in_quote {
+            if b == b'\\' && i + 1 < s.len {
+                i = i + 2;
+                continue;
+            }
+            if b == b'"' {
+                in_quote = false;
+            }
+        } else if b == b'"' {
+            in_quote = true;
+        } else if b == b';' {
+            return i;
+        }
+        i = i + 1;
+    }
+    return s.len;
+}
+
+fun find_first_boundary(body: &Slice[u8], boundary: &Slice[u8]) -> ?usize {
+    if body.len >= 2 + boundary.len && body[0] == b'-' && body[1] == b'-' &&
+        bytes.same[u8](body[2..2 + boundary.len], boundary) {
+        return 2 + boundary.len;
+    }
+    pos := find_next_boundary(body, 0, boundary)?;
+    return pos + 4 + boundary.len;
+}
+
+fun find_next_boundary(body: &Slice[u8], from: usize, boundary: &Slice[u8]) -> ?usize {
+    need := 4 + boundary.len;
+    if body.len < need || from > body.len - need {
+        return none;
+    }
+    end := body.len - need + 1;
+    for i in from..end {
+        if body[i] == b'\r' && body[i + 1] == b'\n' && body[i + 2] == b'-' && body[i + 3] == b'-' &&
+            bytes.same[u8](body[i + 4..i + need], boundary) {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun find_subslice(hay: &Slice[u8], needle: &Slice[u8]) -> ?usize {
+    if hay.len < needle.len {
+        return none;
+    }
+    end := hay.len - needle.len + 1;
+    for i in 0..end {
+        if hay[i] == needle[0] && bytes.same[u8](hay[i..i + needle.len], needle) {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun trim_ows(s: &Slice[u8]) -> &Slice[u8] {
+    lo: usize = 0;
+    for lo < s.len && (s[lo] == b' ' || s[lo] == b'\t') {
+        lo = lo + 1;
+    }
+    hi := s.len;
+    for hi > lo && (s[hi - 1] == b' ' || s[hi - 1] == b'\t') {
+        hi = hi - 1;
+    }
+    return s[lo..hi];
+}

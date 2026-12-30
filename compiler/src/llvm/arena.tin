@@ -1,0 +1,333 @@
+// Arena allocation, boxing, copying, close, and buffer-reserve lowering
+// (docs/COMPILER.md §5, §8; docs/ARENA-HOT-PATH.md).
+import mir "mir"
+import mirbuf "mir/buffers"
+import gen "llvm/builder"
+import mem "llvm/memory"
+import alloc "llvm/allocation"
+
+fun store_slice(g: &!Gen, off: usize, at: Ref, len: Val) {
+    mem.stp(g, at, mem.addr(g, off + mir.slice_addr_offset()));
+    mem.stf(g, 8, len, off + mir.slice_len_offset());
+}
+
+fun arena_copy_state(g: &!Gen, inst: MirInst) -> Ref {
+    if (inst.callee & 1) != 0 {
+        return gen.tmp_ref(mem.ldf_ptr(g, inst.lhs_off));
+    }
+    return mem.addr(g, inst.lhs_off);
+}
+
+fun ptr_to_i64(g: &!Gen, r: Ref) -> usize {
+    n := gen.def(g);
+    gen.put(g, b"ptrtoint ptr ");
+    gen.put_ref(g, r);
+    gen.put(g, b" to i64");
+    gen.eol(g);
+    return n;
+}
+
+fun gep_bytes(g: &!Gen, base: Ref, delta: Val) -> Ref {
+    n := gen.def(g);
+    gen.put(g, b"getelementptr i8, ptr ");
+    gen.put_ref(g, base);
+    gen.put(g, b", i64 ");
+    gen.put_val(g, delta);
+    gen.eol(g);
+    return gen.tmp_ref(n);
+}
+
+// Inline single-check bump fast path (docs/ARENA-HOT-PATH.md §3.2).
+// Branches to `slow` when `next > end`; leaves `fast` open and returns the
+// allocated pointer derived from the loaded cursor for LLVM provenance safety.
+fun emit_arena_bump_fast(g: &!Gen, state: Ref, size: Val, align: usize, slow: Label) -> Ref {
+    cursor := gen.tmp_ref(mem.ldp(g, state));
+    end_ptr := gen.tmp_ref(mem.ldp(g, mem.offset(g, state, 8)));
+    cur_i := ptr_to_i64(g, cursor);
+    end_i := ptr_to_i64(g, end_ptr);
+    aligned_i := cur_i;
+    if align > 1 {
+        plus := mem.arith(g, b"add", 8, gen.v(cur_i), gen.k(align - 1));
+        masked := gen.def(g);
+        gen.put(g, b"and i64 ");
+        gen.put_tmp(g, plus);
+        gen.put(g, b", -");
+        gen.num(g, align);
+        gen.eol(g);
+        aligned_i = masked;
+    }
+    next_i := mem.arith(g, b"add", 8, gen.v(aligned_i), size);
+    fast := gen.new_inner(g);
+    gen.br_if(g, mem.icmp(g, b"ugt", 8, gen.v(next_i), gen.v(end_i)), slow, fast, true);
+    gen.start(g, fast);
+    p := cursor;
+    if align > 1 {
+        pad := mem.arith(g, b"sub", 8, gen.v(aligned_i), gen.v(cur_i));
+        p = gep_bytes(g, cursor, gen.v(pad));
+    }
+    next_ptr := gep_bytes(g, p, size);
+    mem.stp(g, next_ptr, state);
+    return p;
+}
+
+fun call_arena_copy(g: &!Gen, inst: MirInst, state: Ref, data_ref: Ref, bytes: usize) -> usize {
+    is_zero := (inst.callee & mir.arena_alloc_zero_flag()) != 0;
+    align := inst.args_len;
+    if !g.has_mem_obs && !g.profile_copies && !is_zero && (align == 1 || align == 8) {
+        copy_fn := g.rt.fn_arena_copy_1;
+        if align == 8 {
+            copy_fn = g.rt.fn_arena_copy_8;
+        }
+        p := gen.call_rt(g, b"ptr", copy_fn);
+        gen.arg_ptr(g, state, true);
+        gen.arg_ptr(g, data_ref, true);
+        gen.arg_i64(g, gen.v(bytes), false);
+        gen.end_call(g);
+        return p;
+    }
+    p := gen.call_rt(g, b"ptr", g.rt.fn_arena_copy);
+    gen.arg_ptr(g, state, true);
+    gen.arg_ptr(g, data_ref, true);
+    gen.arg_i64(g, gen.v(bytes), true);
+    gen.arg_i64(g, gen.k(align), false);
+    gen.end_call(g);
+    return p;
+}
+
+pub fun emit_arena_copy(g: &!Gen, inst: MirInst, at: usize) {
+    state := arena_copy_state(g, inst);
+    data_ref := Ref {
+        kind = RefKind.Null,
+        n = 0,
+    };
+    len_off := inst.rhs_off;
+    if (inst.callee & mir.arena_alloc_zero_flag()) == 0 {
+        data_ref = gen.tmp_ref(mem.ldf_ptr(g, inst.rhs_off + mir.slice_addr_offset()));
+        len_off = inst.rhs_off + mir.slice_len_offset();
+    }
+    len := mem.ldf(g, 8, len_off);
+    bytes := len;
+    if inst.args_start != 1 {
+        bytes = alloc.byte_size(g, len, inst.args_start);
+    }
+    if g.has_mem_obs {
+        mem.record_alloc_site(g, at);
+    }
+    p := call_arena_copy(g, inst, state, data_ref, bytes);
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    done := alloc.on_null(g, p, inst.dst_off);
+    store_slice(g, inst.dst_off + inst.imm, gen.tmp_ref(p), gen.v(len));
+    gen.start(g, done);
+}
+
+fun call_arena_box(g: &!Gen, state: Ref, src: Ref, size: usize, align: usize) -> usize {
+    p := gen.call_rt(g, b"ptr", g.rt.fn_arena_box);
+    gen.arg_ptr(g, state, true);
+    gen.arg_ptr(g, src, true);
+    gen.arg_i64(g, gen.k(size), true);
+    gen.arg_i64(g, gen.k(align), false);
+    gen.end_call(g);
+    return p;
+}
+
+pub fun emit_arena_box(g: &!Gen, inst: MirInst, at: usize) {
+    state := arena_copy_state(g, inst);
+    src := mem.addr(g, inst.rhs_off);
+    size := inst.args_start;
+    align := inst.args_len;
+    if !g.has_mem_obs && !g.profile_copies && size > 0 && size < 65536 && align >= 1 && align <= 4096 {
+        slow := gen.new_inner(g);
+        done := gen.new_inner(g);
+        p := emit_arena_bump_fast(g, state, gen.k(size), align, slow);
+        mem.copy(g, p, src, size);
+        mem.stf(g, 1, gen.k(0), inst.dst_off);
+        mem.stp(g, p, mem.addr(g, inst.dst_off + inst.imm));
+        gen.br(g, done);
+        gen.start(g, slow);
+        sp := call_arena_box(g, state, src, size, align);
+        mem.zero_frame(g, inst.dst_off, inst.dst_width);
+        slow_done := alloc.on_null(g, sp, inst.dst_off);
+        mem.stp(g, gen.tmp_ref(sp), mem.addr(g, inst.dst_off + inst.imm));
+        gen.br(g, slow_done);
+        gen.start(g, slow_done);
+        gen.br(g, done);
+        gen.start(g, done);
+        return;
+    }
+    if g.has_mem_obs {
+        mem.record_alloc_site(g, at);
+    }
+    p := call_arena_box(g, state, src, size, align);
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    done := alloc.on_null(g, p, inst.dst_off);
+    mem.stp(g, gen.tmp_ref(p), mem.addr(g, inst.dst_off + inst.imm));
+    gen.start(g, done);
+}
+
+pub fun emit_arena_event(g: &!Gen, inst: MirInst, at: usize, name: &Slice[u8]) {
+    state := mem.addr(g, inst.lhs_off);
+    mem.record_alloc_site(g, at);
+    _call := gen.call_rt(g, none, name);
+    gen.arg_ptr(g, state, false);
+    gen.end_call(g);
+}
+
+pub fun emit_arena_close_fast(g: &!Gen, inst: MirInst) {
+    chunk := mem.ldf_ptr(g, inst.lhs_off + 16);
+    close := gen.new_inner(g);
+    done := gen.new_inner(g);
+    gen.br_if(g, mem.is_null(g, chunk), done, close, false);
+    gen.start(g, close);
+    _call := gen.call_rt(g, none, g.rt.fn_arena_close);
+    gen.arg_ptr(g, mem.addr(g, inst.lhs_off), false);
+    gen.end_call(g);
+    gen.br(g, done);
+    gen.start(g, done);
+}
+
+fun buf_reserve_arena(g: &!Gen, inst: MirInst) -> Ref {
+    if (inst.callee & mir.reserve_like_flag()) != 0 {
+        owner := mem.ldf_ptr(g, inst.args_start);
+        return gen.tmp_ref(mem.ldp(g, mem.offset(g, gen.tmp_ref(owner), 24)));
+    }
+    if (inst.callee & mir.buffer_heap_flag()) != 0 {
+        return Ref {
+            kind = RefKind.Null,
+            n = 0,
+        };
+    }
+    if (inst.callee & mir.buffer_arena_ptr_flag()) != 0 {
+        return gen.tmp_ref(mem.ldf_ptr(g, inst.args_start));
+    }
+    return mem.addr(g, inst.args_start);
+}
+
+// Writes the buffer descriptor (ptr, len, cap, arena) at `payload`.
+// When `zero_len` is true (fast path without `zero_frame`), writes len = 0
+// for ordinary reserves.
+fun store_buf_fields(g: &!Gen, payload: usize, data: Ref, count: usize, arena: Ref, set_len: bool, zero_len: bool) {
+    mem.stp(g, data, mem.addr(g, payload));
+    if set_len {
+        mem.stf(g, 8, gen.v(count), payload + 8);
+    } else if zero_len {
+        mem.stf(g, 8, gen.k(0), payload + 8);
+    }
+    mem.stf(g, 8, gen.v(count), payload + 16);
+    mem.stp(g, arena, mem.addr(g, payload + 24));
+}
+
+fun call_buf_reserve_rt(
+    g: &!Gen,
+    arena: Ref,
+    bytes: usize,
+    align: usize,
+    is_alloc: bool,
+    is_raw: bool,
+    is_static_heap: bool
+) -> usize {
+    if is_static_heap {
+        heap_fn := g.rt.fn_heap_reserve;
+        if is_alloc || is_raw {
+            heap_fn = g.rt.fn_alloc;
+        }
+        p := gen.call_rt(g, b"ptr", heap_fn);
+        gen.arg_i64(g, gen.v(bytes), false);
+        gen.end_call(g);
+        return p;
+    }
+    if !g.has_mem_obs && align == 1 {
+        fn_name := g.rt.buf.fn_reserve_1;
+        if is_alloc {
+            fn_name = g.rt.buf.fn_alloc_1;
+        } else if is_raw {
+            fn_name = g.rt.buf.fn_raw_bytes_1;
+        }
+        p := gen.call_rt(g, b"ptr", fn_name);
+        gen.arg_ptr(g, arena, true);
+        gen.arg_i64(g, gen.v(bytes), false);
+        gen.end_call(g);
+        return p;
+    }
+    if !g.has_mem_obs && align == 8 && !is_raw {
+        fn_name := g.rt.buf.fn_reserve_8;
+        if is_alloc {
+            fn_name = g.rt.buf.fn_alloc_8;
+        }
+        p := gen.call_rt(g, b"ptr", fn_name);
+        gen.arg_ptr(g, arena, true);
+        gen.arg_i64(g, gen.v(bytes), false);
+        gen.end_call(g);
+        return p;
+    }
+    fn_name := g.rt.buf.fn_reserve;
+    if is_alloc {
+        fn_name = g.rt.buf.fn_alloc;
+    } else if is_raw {
+        fn_name = g.rt.buf.fn_raw_bytes;
+    }
+    p := gen.call_rt(g, b"ptr", fn_name);
+    gen.arg_ptr(g, arena, true);
+    gen.arg_i64(g, gen.v(bytes), true);
+    gen.arg_i64(g, gen.k(align), false);
+    gen.end_call(g);
+    return p;
+}
+
+fun emit_buf_reserve_inline(g: &!Gen, inst: MirInst, arena: Ref, count: usize, bytes: usize, is_raw: bool) {
+    align := inst.args_len;
+    payload := inst.dst_off + inst.imm;
+    slow := gen.new_inner(g);
+    try_bump := gen.new_inner(g);
+    done := gen.new_inner(g);
+    bm1 := mem.arith(g, b"sub", 8, gen.v(bytes), gen.k(1));
+    gen.br_if(g, mem.icmp(g, b"uge", 8, gen.v(bm1), gen.k(65535)), slow, try_bump, true);
+    gen.start(g, try_bump);
+    p := emit_arena_bump_fast(g, arena, gen.v(bytes), align, slow);
+    mem.stf(g, 1, gen.k(0), inst.dst_off);
+    store_buf_fields(g, payload, p, count, arena, is_raw, true);
+    gen.br(g, done);
+    gen.start(g, slow);
+    sp := gen.call_rt(g, b"ptr", g.rt.buf.fn_reserve_slow);
+    gen.arg_ptr(g, arena, true);
+    gen.arg_i64(g, gen.v(bytes), true);
+    gen.arg_i64(g, gen.k(align), false);
+    gen.end_call(g);
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    slow_done := alloc.on_null(g, sp, inst.dst_off);
+    store_buf_fields(g, payload, gen.tmp_ref(sp), count, arena, is_raw, false);
+    gen.br(g, slow_done);
+    gen.start(g, slow_done);
+    gen.br(g, done);
+    gen.start(g, done);
+}
+
+pub fun emit_buf_reserve(g: &!Gen, inst: MirInst, at: usize) {
+    count := mem.ldf(g, 8, inst.lhs_off);
+    bytes := alloc.byte_size(g, count, inst.rhs_off);
+    arena := buf_reserve_arena(g, inst);
+    is_alloc := (inst.callee & mir.buffer_alloc_flag()) != 0;
+    is_raw := (inst.callee & mirbuf.buffer_raw_flag()) != 0;
+    non_local := mir.reserve_like_flag() | mir.buffer_heap_flag() | mir.buffer_arena_ptr_flag();
+    is_local_arena := (inst.callee & non_local) == 0;
+    align := inst.args_len;
+    if !g.has_mem_obs && is_local_arena && !is_alloc && align >= 1 && align <= 4096 {
+        emit_buf_reserve_inline(g, inst, arena, count, bytes, is_raw);
+        return;
+    }
+    if g.has_mem_obs {
+        mem.record_alloc_site(g, at);
+    }
+    is_static_heap := (inst.callee & mir.reserve_like_flag()) == 0 && (inst.callee & mir.buffer_heap_flag()) != 0;
+    p := call_buf_reserve_rt(g, arena, bytes, align, is_alloc, is_raw, is_static_heap);
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    done := alloc.on_null(g, p, inst.dst_off);
+    store_buf_fields(g, inst.dst_off + inst.imm, gen.tmp_ref(p), count, arena, is_alloc || is_raw, false);
+    gen.start(g, done);
+}
+
+pub fun emit_buf_empty(g: &!Gen, inst: MirInst) {
+    mem.zero_frame(g, inst.dst_off, inst.dst_width);
+    if (inst.callee & mir.buffer_heap_flag()) == 0 {
+        mem.stp(g, buf_reserve_arena(g, inst), mem.addr(g, inst.dst_off + 24));
+    }
+}

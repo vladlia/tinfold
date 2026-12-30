@@ -1,0 +1,298 @@
+// `tinfold/source`: the whole text of the function, type or module named at a position.
+import _drop "std/drop"
+import bytes "std/bytes"
+import fs "std/fs"
+import json "std/json"
+import vec "std/vec"
+import decl "declaration"
+import ide "ide/index"
+import lookup "ide/lookup"
+import pos "pos"
+import sig "signature"
+import tables "tables"
+import names "names"
+import vfs "vfs"
+
+// How the answer names a file.
+pub type FileName enum {
+    // The path on this computer.
+    Path;
+    // As an import finds it, such as `std/vec.tin`.
+    Logical;
+}
+
+// What to show: a module, a declaration, or the declaration around a name.
+type Target struct {
+    file: usize;
+    name: &Slice[u8];
+    span: Span;
+    kind: DefKind;
+}
+
+fun def_target(idx: &IdeIndex, id: usize) -> ?Target {
+    defs: &Slice[DefInfo] = &idx.defs;
+    if id >= defs.len {
+        return none;
+    }
+    d := defs[id];
+    return Target {
+        file = d.target_file or d.file_id,
+        name = ide.str_of(idx, d.name),
+        span = d.name_span,
+        kind = d.kind,
+    };
+}
+
+fun with_source(idx: &IdeIndex, id: usize) -> ?Target {
+    found := def_target(idx, id)?;
+    if decl.has_source(found.kind) || found.kind == DefKind.Import {
+        return found;
+    }
+    return none;
+}
+
+// The import whose path string is at `offset`.
+fun import_on_line(text: &Slice[u8], idx: &IdeIndex, fid: usize, offset: usize) -> ?usize {
+    start := decl.line_start(text, offset);
+    if !bytes.starts_with[u8](text[start..text.len], b"import ") {
+        return none;
+    }
+    defs: &Slice[DefInfo] = &idx.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id == fid && d.kind == DefKind.Import && decl.line_start(text, d.name_span.start) == start {
+            return i;
+        }
+    }
+    return none;
+}
+
+// With `any`, also finds names that have no source of their own, such as locals and fields.
+fun target_at(text: &Slice[u8], idx: &IdeIndex, fid: usize, offset: usize, any: bool, t: Tables) -> ?Target {
+    if id := lookup.def_at(idx, fid, offset) {
+        if any {
+            return def_target(idx, id);
+        }
+        return with_source(idx, id);
+    }
+    if id := import_on_line(text, idx, fid, offset) {
+        return with_source(idx, id);
+    }
+    if local := names.local_at(text, idx, fid, offset) {
+        if !any {
+            return none;
+        }
+        return Target {
+            file = fid,
+            name = text[local.start..local.end],
+            span = local,
+            kind = DefKind.Local,
+        };
+    }
+    if id := names.declared_at(text, idx, fid, offset) {
+        return with_source(idx, id);
+    }
+    // A built-in type has no source, and the call around it is not what the reader asked for.
+    if any || names.is_built_in(text, offset, t) {
+        return none;
+    }
+    return with_source(idx, sig.enclosing_callee_def(text, offset, idx, fid)?);
+}
+
+fun file_name(path: &Slice[u8]) -> &Slice[u8] {
+    start := path.len;
+    for start > 0 && path[start - 1] != b'/' {
+        start = start - 1;
+    }
+    return path[start..path.len];
+}
+
+type Excerpt struct {
+    name: &Slice[u8];
+    start: usize;
+    end: usize;
+    cursor: usize;
+}
+
+fun declaration(text: &Slice[u8], name: &Slice[u8], span: Span) -> ?Excerpt {
+    if span.end > text.len || span.start >= span.end {
+        return none;
+    }
+    return Excerpt {
+        name,
+        start = decl.decl_start(text, span),
+        end = decl.decl_end(text, span),
+        cursor = span.start,
+    };
+}
+
+fun excerpt(text: &Slice[u8], idx: &IdeIndex, target: Target, path: &Slice[u8]) -> ?Excerpt {
+    if target.kind == DefKind.Import {
+        return Excerpt {
+            name = file_name(path),
+            start = 0,
+            end = text.len,
+            cursor = 0,
+        };
+    }
+    if decl.has_source(target.kind) {
+        return declaration(text, target.name, target.span);
+    }
+    id := names.declaration_around(text, idx, target.file, target.span.start)?;
+    defs: &Slice[DefInfo] = &idx.defs;
+    found := declaration(text, ide.str_of(idx, defs[id].name), defs[id].name_span)?;
+    found.cursor = target.span.start;
+    return found;
+}
+
+fun write_position(w: &!JsonWriter, line_key: &Slice[u8], column_key: &Slice[u8], at: pos.LspPos) -> void ! JsonErr {
+    json.field_i64(w, line_key, @cast(i64, at.line))?;
+    json.field_i64(w, column_key, @cast(i64, at.character))?;
+}
+
+fun write_excerpt(
+    text: &Slice[u8],
+    path: &Slice[u8],
+    in_same_file: bool,
+    found: Excerpt,
+    encoding: pos.PositionEncoding,
+    out: &!VecBuffer[u8],
+) -> void ! JsonErr {
+    with arena scratch(4096) {
+        starts := vec.new[usize]()<scratch>;
+        pos.build_line_starts(text, &!starts);
+        w := json.writer(out);
+        json.begin_obj(&!w)?;
+        json.field_str(&!w, b"name", found.name)?;
+        json.field_str(&!w, b"path", path)?;
+        json.field_bool(&!w, b"inSameFile", in_same_file)?;
+        write_position(&!w, b"line", b"character", pos.offset_to_pos(text, &starts, found.start, encoding))?;
+        write_position(
+            &!w,
+            b"cursorLine",
+            b"cursorCharacter",
+            pos.offset_to_pos(text, &starts, found.cursor, encoding)
+        )?;
+        json.field_str(&!w, b"code", text[found.start..found.end])?;
+        json.end_obj(&!w)?;
+    }
+}
+
+fun write_null(out: &!VecBuffer[u8]) {
+    vec.extend[u8](out, b"null") or (_err) {
+        return;
+    };
+}
+
+fun write_source(
+    text: &Slice[u8],
+    idx: &IdeIndex,
+    target: Target,
+    path: &Slice[u8],
+    in_same_file: bool,
+    encoding: pos.PositionEncoding,
+    out: &!VecBuffer[u8],
+) {
+    found := excerpt(text, idx, target, path) or {
+        write_null(out);
+        return;
+    };
+    write_excerpt(text, path, in_same_file, found, encoding, out) or (_err) {
+        return;
+    };
+}
+
+fun shown_name(idx: &IdeIndex, file: IdeFile, style: FileName) -> &Slice[u8] {
+    if style == FileName.Logical {
+        return ide.str_of(idx, file.logical_path);
+    }
+    return ide.str_of(idx, file.path);
+}
+
+// Writes `{name, path, inSameFile, line, character, cursorLine, cursorCharacter, code}` or `null` into `out`.
+pub fun handle_source(
+    doc: &vfs.OpenDoc,
+    idx: &IdeIndex,
+    store: &vfs.Vfs,
+    offset: usize,
+    any: bool,
+    style: FileName,
+    t: Tables,
+    out: &!VecBuffer[u8],
+) {
+    fid := ide.find_file_by_path(idx, &doc.canonical_path) or 0;
+    target := target_at(&doc.text, idx, fid, offset, any, t) or {
+        write_null(out);
+        return;
+    };
+    files: &Slice[IdeFile] = &idx.files;
+    if target.file >= files.len || files[target.file].hidden {
+        write_null(out);
+        return;
+    }
+    path := ide.str_of(idx, files[target.file].path);
+    shown := shown_name(idx, files[target.file], style);
+    if open_idx := vfs.find_by_path(store, path) {
+        open := vfs.doc_ref(store, open_idx);
+        write_source(&open.text, idx, target, shown, target.file == fid, store.encoding, out);
+        return;
+    }
+    with arena scratch(4096) {
+        disk := fs.read_file(path)<scratch> or (_err) {
+            write_null(out);
+            return;
+        };
+        write_source(&disk, idx, target, shown, target.file == fid, store.encoding, out);
+    }
+}
+
+// Resolves a compact source locator (`file_path`, 0-based `line`/`character`) into `EditorSource` JSON.
+pub fun handle_locator(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    file_path: &Slice[u8],
+    shown_path: &Slice[u8],
+    line: usize,
+    character: usize,
+    out: &!VecBuffer[u8],
+) {
+    in_same := bytes.same[u8](file_path, &doc.canonical_path);
+    with arena scratch(16384) {
+        text_buf := vec.new[u8]()<scratch>;
+        if in_same {
+            vec.extend[u8](&!text_buf, &doc.text) or (_err) {
+                write_null(out);
+                return;
+            };
+        } else if slot := vfs.find_by_path(store, file_path) {
+            vec.extend[u8](&!text_buf, &vfs.doc_ref(store, slot).text) or (_err) {
+                write_null(out);
+                return;
+            };
+        } else {
+            loaded := fs.read_file(file_path)<scratch> or (_err) {
+                write_null(out);
+                return;
+            };
+            vec.extend[u8](&!text_buf, &loaded) or (_err) {
+                write_null(out);
+                return;
+            };
+        }
+        text: &Slice[u8] = &text_buf;
+        starts := vec.new[usize]()<scratch>;
+        pos.build_line_starts(text, &!starts);
+        off := pos.pos_to_offset(text, &starts, line, character, store.encoding);
+        word := names.word_at(text, off) or {
+            write_null(out);
+            return;
+        };
+        found := declaration(text, text[word.start..word.end], word) or {
+            write_null(out);
+            return;
+        };
+        write_excerpt(text, shown_path, in_same, found, store.encoding, out) or (_err) {
+            return;
+        };
+    }
+}

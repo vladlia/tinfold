@@ -1,0 +1,326 @@
+// Lifetime checks for storing borrows into destinations.
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import facts "borrow/facts"
+import borrowcontext "borrow/context"
+import borrowlifetime "borrow/lifetimes"
+import borrowreturn "borrow/returns"
+import borroweffects "borrow/effects"
+
+fun src_root_slot(f: &!BorrowFn, src_r: usize, fallback: usize) -> usize {
+    if facts.is_local(src_r) {
+        return facts.reg_id(src_r);
+    }
+    if facts.is_param(src_r) {
+        p := facts.reg_id(src_r);
+        if p < f.function.params_len {
+            return borrowcontext.point_slot(f, f.program.params[f.function.params_start + p].offset);
+        }
+    }
+    return fallback;
+}
+
+fun check_arena_store_against(f: &!BorrowFn, point: BorrowPoint, dest_r: usize, source: usize, proven_mask: usize) -> void ! Fail {
+    if source >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, source);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        sr := node.val;
+        cur = node.next;
+        if !borrowlifetime.outlives_arena_dest(f, dest_r, sr, proven_mask) {
+            root := src_root_slot(f, sr, source);
+            return diag.fail(
+                f.program.pending,
+                borrowcontext.escape_diag(f, DiagCode.ArenaStoreLifetime, point, root, source)
+            );
+        }
+    }
+}
+
+pub fun check_arena_box_store(f: &!BorrowFn, point: BorrowPoint, inst: MirInst, proven_mask: usize) -> void ! Fail {
+    lhs := borrowcontext.point_slot(f, inst.lhs_off);
+    rhs := borrowcontext.point_slot(f, inst.rhs_off);
+    if inst.callee == 0 {
+        return check_arena_store_against(f, point, facts.pack_reg(RootKind.Local, lhs, 0, 0), rhs, proven_mask);
+    }
+    if lhs >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, lhs);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        dr := node.val;
+        cur = node.next;
+        if borrowlifetime.is_arena_dest_region(f, dr) {
+            check_arena_store_against(f, point, dr, rhs, proven_mask)?;
+        }
+    }
+}
+
+pub fun check_arena_slice_copy(f: &!BorrowFn, point: BorrowPoint, inst: MirInst, proven_mask: usize) -> void ! Fail {
+    if (inst.callee & mir.arena_copy_borrows_flag()) == 0 {
+        return;
+    }
+    lhs := borrowcontext.point_slot(f, inst.lhs_off);
+    rhs := borrowcontext.point_slot(f, inst.rhs_off);
+    if (inst.callee & 1) == 0 {
+        return check_copy_elements(f, point, facts.pack_reg(RootKind.Local, lhs, 0, 0), rhs, proven_mask, none);
+    }
+    if lhs >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, lhs);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        dr := node.val;
+        cur = node.next;
+        if borrowlifetime.is_arena_dest_region(f, dr) {
+            check_copy_elements(f, point, dr, rhs, proven_mask, none)?;
+        }
+    }
+}
+
+fun check_owner_arena_store(f: &!BorrowFn, point: BorrowPoint, owner: usize, source: usize, proven_mask: usize) -> void ! Fail {
+    if owner >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, owner);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        dr := node.val;
+        cur = node.next;
+        if borrowlifetime.is_arena_dest_region(f, dr) {
+            check_arena_store_against(f, point, dr, source, proven_mask)?;
+        }
+    }
+}
+
+pub fun check_store(f: &!BorrowFn, point: BorrowPoint, destination: usize, source: usize, proven_mask: usize) -> void ! Fail {
+    if !mir.stores_borrows(point.inst) {
+        return;
+    }
+    if destination >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, destination);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if borrowlifetime.is_arena_dest_region(f, r) {
+            check_arena_store_against(f, point, r, source, proven_mask)?;
+            continue;
+        }
+        if facts.is_local(r) && facts.reg_held(r) == 0 {
+            check_owner_arena_store(f, point, facts.reg_id(r), source, proven_mask)?;
+        }
+        if facts.is_param(r) && facts.reg_held(r) == 0 {
+            borrowreturn.check_out_escape(f, point, source)?;
+            return borrowreturn.check_escape(f, point, source, DiagCode.BorrowEscape, false);
+        }
+    }
+}
+
+// Checks only element borrows carried by slice `source` (not `source`'s own
+// container borrow) when `extend_within_cap` copies elements into `destination`.
+fun check_extend_elements(f: &!BorrowFn, point: BorrowPoint, source: usize) -> void ! Fail {
+    if source >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, source);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            if facts.is_local(r) {
+                root := facts.reg_id(r);
+                if borrowcontext.origin_active(f, root, source, point)? {
+                    return diag.fail(
+                        f.program.pending,
+                        borrowcontext.escape_diag(f, DiagCode.BorrowEscape, point, root, source)
+                    );
+                }
+            }
+        } else {
+            if !facts.is_local(r) {
+                continue;
+            }
+            owner := facts.reg_id(r);
+            if owner >= f.function.slots_len {
+                continue;
+            }
+            ocur := facts.row_head(f.regions.table, owner);
+            for ocur != 0 {
+                onode := facts.row_node(f.regions.table, ocur);
+                held := onode.val;
+                ocur = onode.next;
+                if facts.reg_held(held) != 0 && facts.is_local(held) {
+                    root := facts.reg_id(held);
+                    if borrowcontext.origin_active(f, root, owner, point)? {
+                        return diag.fail(
+                            f.program.pending,
+                            borrowcontext.escape_diag(f, DiagCode.BorrowEscape, point, root, owner)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fun check_copy_element(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    dest: usize,
+    region: usize,
+    source: usize,
+    proven_mask: usize,
+    relation: ?ScopeRelation
+) -> void ! Fail {
+    if kind := relation {
+        if borroweffects.scope_origin_compatible(f, kind, facts.without_held(region), dest, proven_mask)? {
+            return;
+        }
+        return diag.fail(f.program.pending, diag.at(DiagCode.NamedStorageBound, point.span));
+    }
+    if borroweffects.copy_element_outlives(f, dest, region, proven_mask)? {
+        return;
+    }
+    root := src_root_slot(f, region, source);
+    return diag.fail(f.program.pending, borrowcontext.escape_diag(f, DiagCode.ArenaStoreLifetime, point, root, source));
+}
+
+pub fun check_copy_elements(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    dest: usize,
+    source: usize,
+    proven_mask: usize,
+    relation: ?ScopeRelation
+) -> void ! Fail {
+    if source >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, source);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            check_copy_element(f, point, dest, r, source, proven_mask, relation)?;
+            continue;
+        }
+        if facts.is_param(r) {
+            if facts.param_elements_tagged(f.function.elements, facts.reg_id(r)) {
+                continue;
+            }
+            check_copy_element(f, point, dest, facts.with_elem(r), source, proven_mask, relation)?;
+            continue;
+        }
+        if !facts.is_local(r) {
+            continue;
+        }
+        owner := facts.reg_id(r);
+        ocur := facts.row_head(f.regions.table, owner);
+        for ocur != 0 {
+            onode := facts.row_node(f.regions.table, ocur);
+            held := onode.val;
+            ocur = onode.next;
+            if facts.reg_held(held) != 0 {
+                check_copy_element(f, point, dest, held, source, proven_mask, relation)?;
+            }
+        }
+    }
+}
+
+fun check_extend_arena_against(f: &!BorrowFn, point: BorrowPoint, dest_r: usize, source: usize, proven_mask: usize) -> void ! Fail {
+    if source >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, source);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        sr := node.val;
+        cur = node.next;
+        if facts.reg_held(sr) != 0 {
+            if !borrowlifetime.outlives_arena_dest(f, dest_r, sr, proven_mask) {
+                root := src_root_slot(f, sr, source);
+                return diag.fail(
+                    f.program.pending,
+                    borrowcontext.escape_diag(f, DiagCode.ArenaStoreLifetime, point, root, source)
+                );
+            }
+        } else {
+            if facts.is_param(sr) {
+                if !borrowlifetime.outlives_arena_dest(f, dest_r, sr, proven_mask) {
+                    root := src_root_slot(f, sr, source);
+                    return diag.fail(
+                        f.program.pending,
+                        borrowcontext.escape_diag(f, DiagCode.ArenaStoreLifetime, point, root, source)
+                    );
+                }
+                continue;
+            }
+            if !facts.is_local(sr) {
+                continue;
+            }
+            owner := facts.reg_id(sr);
+            if owner >= f.function.slots_len {
+                continue;
+            }
+            ocur := facts.row_head(f.regions.table, owner);
+            for ocur != 0 {
+                onode := facts.row_node(f.regions.table, ocur);
+                held := onode.val;
+                ocur = onode.next;
+                if facts.reg_held(held) != 0 && !borrowlifetime.outlives_arena_dest(f, dest_r, held, proven_mask) {
+                    root := src_root_slot(f, held, owner);
+                    return diag.fail(
+                        f.program.pending,
+                        borrowcontext.escape_diag(f, DiagCode.ArenaStoreLifetime, point, root, owner)
+                    );
+                }
+            }
+        }
+    }
+}
+
+fun check_extend_owner_arena(f: &!BorrowFn, point: BorrowPoint, owner: usize, source: usize, proven_mask: usize) -> void ! Fail {
+    if owner >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, owner);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        dr := node.val;
+        cur = node.next;
+        if borrowlifetime.is_arena_dest_region(f, dr) {
+            check_extend_arena_against(f, point, dr, source, proven_mask)?;
+        }
+    }
+}
+
+pub fun check_extend_store(f: &!BorrowFn, point: BorrowPoint, destination: usize, source: usize, proven_mask: usize) -> void ! Fail {
+    if destination >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, destination);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if borrowlifetime.is_arena_dest_region(f, r) {
+            check_extend_arena_against(f, point, r, source, proven_mask)?;
+            continue;
+        }
+        if facts.is_local(r) && facts.reg_held(r) == 0 {
+            check_extend_owner_arena(f, point, facts.reg_id(r), source, proven_mask)?;
+        }
+        if facts.is_param(r) && facts.reg_held(r) == 0 {
+            return check_extend_elements(f, point, source);
+        }
+    }
+}

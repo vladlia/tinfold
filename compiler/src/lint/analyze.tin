@@ -1,0 +1,582 @@
+// Style, hygiene, unused-binding, and cyclomatic-complexity linter (`tinfold lint`).
+import asttype "syntax/asttype"
+import chunked "std/chunked"
+import tagdocs "lint/tag_docs"
+import linthygiene "lint/hygiene"
+import ast "syntax/ast"
+import buffers "syntax/buffers"
+import bytes "std/bytes"
+import diag "diagnostics/diagnostic"
+import hash "std/hash"
+import lexer "syntax/lexer"
+import map "std/map"
+import metrics "lint/metrics"
+import uses "lint/uses"
+import use_set "lint/use_set"
+import locals "lint/locals"
+import lintimports "lint/imports"
+import lintstats "lint/stats"
+import parser "syntax/parser"
+import tables "tables"
+import _token "syntax/token"
+import vec "std/vec"
+import arenas "arena_sizes"
+
+pub fun default_config() -> LintConfig {
+    return LintConfig {
+        max_cc = 20,
+        max_lines = 80,
+        max_depth = 5,
+        max_file_lines = 500,
+        max_line_len = 120,
+        stats = false,
+    };
+}
+
+fun check_type_naming(
+    a: &LintAst,
+    enum_variants: &Slice[EnumVariantDecl],
+    error_variants: &Slice[Span],
+    errors: &Slice[ErrorDecl],
+    out: &!LintOut
+) {
+    for i in 0..a.flows.len {
+        locals.check_pascal(a.source, a.flows[i].name, out);
+    }
+    for i in 0..a.flow_rels.len {
+        locals.check_snake(a.source, a.flow_rels[i].name, out);
+    }
+    for i in 0..a.structs.len {
+        sd := a.structs[i];
+        if !sd.is_inline {
+            locals.check_pascal(a.source, sd.name, out);
+        }
+        for j in 0..sd.fields_len {
+            locals.check_snake(a.source, a.struct_fields[sd.fields_start + j].name, out);
+        }
+    }
+    for i in 0..a.enums.len {
+        ed := a.enums[i];
+        locals.check_pascal(a.source, ed.name, out);
+        for j in 0..ed.variants_len {
+            locals.check_pascal(a.source, enum_variants[ed.variants_start + j].name, out);
+        }
+    }
+    for i in 0..errors.len {
+        ed := errors[i];
+        locals.check_pascal(a.source, ed.name, out);
+        for j in 0..ed.variants_len {
+            locals.check_pascal(a.source, error_variants[ed.variants_start + j], out);
+        }
+    }
+}
+
+fun check_fun_thresholds(source: &Slice[u8], m: FunMetrics, cfg: LintConfig, out: &!LintOut) {
+    if m.cc > cfg.max_cc && !linthygiene.is_suppressed(source, m.name.start, out, out.rules.max_cc) {
+        d := diag.named(DiagCode.LintComplexity, m.name);
+        d.n = m.cc;
+        d.m = cfg.max_cc;
+        linthygiene.emit_lint(out, d);
+    }
+    if m.lines > cfg.max_lines && !linthygiene.is_suppressed(source, m.name.start, out, out.rules.max_lines) {
+        d := diag.named(DiagCode.LintFunctionLines, m.name);
+        d.n = m.lines;
+        d.m = cfg.max_lines;
+        linthygiene.emit_lint(out, d);
+    }
+    if m.depth > cfg.max_depth && !linthygiene.is_suppressed(source, m.name.start, out, out.rules.max_depth) {
+        d := diag.named(DiagCode.LintNestingDepth, m.name);
+        d.n = m.depth;
+        d.m = cfg.max_depth;
+        linthygiene.emit_lint(out, d);
+    }
+}
+
+fun lint_parse_uint(text: &Slice[u8]) -> ?usize {
+    if text.len == 0 {
+        return none;
+    }
+    val: usize = 0;
+    for i in 0..text.len {
+        b := text[i];
+        if b == b'_' {
+            continue;
+        }
+        if b < b'0' || b > b'9' {
+            return none;
+        }
+        val = val * 10 + @cast(usize, b - b'0');
+    }
+    return val;
+}
+
+fun lint_const_len(a: &LintAst, expr_id: usize) -> ?usize {
+    match chunked.at[Expr](a.exprs, expr_id) {
+        Expr.Int(sp) -> {
+            return lint_parse_uint(a.source[sp.start..sp.end]);
+        }
+        Expr.Binary(b) -> {
+            l := lint_const_len(a, b.left) or {
+                return none;
+            };
+            r := lint_const_len(a, b.right) or {
+                return none;
+            };
+            if b.op == BinOp.Add {
+                return l + r;
+            }
+            if b.op == BinOp.Mul {
+                return l * r;
+            }
+            return none;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun estimate_elem_bytes(a: &LintAst, tr: TypeRef) -> usize {
+    if tr is TypeRef.Container(ct) {
+        if ct.kind is Slice | MutSlice {
+            return 16;
+        }
+        if ct.kind == ContainerKind.Buffer {
+            return 32;
+        }
+        if ct.kind is Ref | MutRef {
+            return 8;
+        }
+        if idx := ct.inner {
+            return estimate_elem_bytes(a, a.type_refs[idx]);
+        }
+    }
+    if tr is TypeRef.Array(arr) {
+        return estimate_elem_bytes(a, a.type_refs[arr.inner]);
+    }
+    if tr is TypeRef.Opt(o) {
+        return estimate_elem_bytes(a, a.type_refs[o.inner]);
+    }
+    sp := asttype.name(tr);
+    nm := a.source[sp.start..sp.end];
+    if bytes.same[u8](nm, b"u8") || bytes.same[u8](nm, b"i8") || bytes.same[u8](nm, b"bool") {
+        return 1;
+    }
+    if bytes.same[u8](nm, b"u16") || bytes.same[u8](nm, b"i16") {
+        return 2;
+    }
+    if bytes.same[u8](nm, b"u32") || bytes.same[u8](nm, b"i32") || bytes.same[u8](nm, b"f32") || bytes.same[u8](
+        nm,
+        b"char"
+    ) {
+        return 4;
+    }
+    return 8;
+}
+
+fun check_large_array_param(a: &LintAst, p: ParamDecl, out: &!LintOut) {
+    ty := p.ty;
+    if ty is TypeRef.Result(r) {
+        ty = a.type_refs[r.ok];
+    }
+    if ty is TypeRef.Opt(o) {
+        ty = a.type_refs[o.inner];
+    }
+    if ty is TypeRef.Array(arr) {
+        check_array_size(a, p.name, arr.len_expr, arr.inner, out);
+    }
+}
+
+fun check_array_size(a: &LintAst, name: Span, count: usize, inner: usize, out: &!LintOut) {
+    cnt := lint_const_len(a, count) or {
+        return;
+    };
+    eb := estimate_elem_bytes(a, a.type_refs[inner]);
+    if cnt <= 64 / eb {
+        return;
+    }
+    if !linthygiene.is_suppressed(a.source, name.start, out, out.rules.large_array_param) {
+        linthygiene.emit_lint(out, diag.named(DiagCode.LintLargeArrayParam, name));
+    }
+}
+
+fun check_one_fun(
+    a: &LintAst,
+    f: &FunDecl,
+    cfg: LintConfig,
+    file_used: &!UseSet,
+    out_metrics: &!VecBuffer[FunMetrics],
+    out: &!LintOut
+) -> void ! Fail {
+    locals.check_snake(a.source, f.name, out);
+    m := metrics.measure_fun(a, f);
+    vec.push[FunMetrics](out_metrics, m) or (err) {
+        return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+    };
+    check_fun_thresholds(a.source, m, cfg, out);
+    with arena scratch {
+        fn_map := map.with_cap[Hashed[&Slice[u8]], bool](32) or (err) {
+            return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+        };
+        fn_used := UseSet {
+            names = &!fn_map,
+            alloc_failed = false,
+        };
+        uses.collect_block(a, f.stmts_start, f.stmts_len, &!fn_used);
+        uses.collect_fun_uses(a, f, file_used);
+        if fn_used.alloc_failed || file_used.alloc_failed {
+            return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+        }
+        for j in 0..f.params_len {
+            p := a.params[f.params_start + j];
+            locals.check_snake(a.source, p.name, out);
+            check_large_array_param(a, p, out);
+            rule := out.rules.unused_param;
+            locals.check_unused_binding(a.source, p.name, DiagCode.LintUnusedParam, rule, &!fn_map, out);
+        }
+        locals.check_block_locals(a, f.stmts_start, f.stmts_len, &!fn_map, out);
+    }
+}
+
+fun mark_alias_uses(source: &Slice[u8], aliases: &Slice[AliasDecl], u: &!UseSet) {
+    for i in 0..aliases.len {
+        use_set.mark_span(source, aliases[i].target, u);
+        use_set.mark_root_span(source, aliases[i].target, u);
+    }
+}
+
+// `@test` functions are skipped by the lint parser, so mark identifiers inside
+// them to avoid false unused-import errors on test-only imports.
+fun mark_test_body_uses(source: &Slice[u8], tokens: &Slice[Token], u: &!UseSet) {
+    i: usize = 0;
+    for i < tokens.len {
+        if tokens[i].kind != TokenKind.AtTest {
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        for i < tokens.len && tokens[i].kind != TokenKind.LBrace && tokens[i].kind != TokenKind.KwImport {
+            if tokens[i].kind == TokenKind.Ident {
+                use_set.mark_span(source, tokens[i].span, u);
+            }
+            i = i + 1;
+        }
+        if i >= tokens.len || tokens[i].kind != TokenKind.LBrace {
+            continue;
+        }
+        depth: usize = 1;
+        i = i + 1;
+        for i < tokens.len && depth > 0 {
+            if tokens[i].kind == TokenKind.LBrace {
+                depth = depth + 1;
+            } else if tokens[i].kind == TokenKind.RBrace {
+                depth = depth - 1;
+            } else if tokens[i].kind == TokenKind.Ident {
+                use_set.mark_span(source, tokens[i].span, u);
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fun collect_file_uses(
+    a: &LintAst,
+    enum_variants: &Slice[EnumVariantDecl],
+    consts: &Slice[ConstDecl],
+    aliases: &Slice[AliasDecl],
+    file_used: &!UseSet
+) -> bool {
+    uses.collect_top_type_uses(a, file_used);
+    uses.collect_const_and_enum_uses(a, consts, enum_variants, file_used);
+    mark_alias_uses(a.source, aliases, file_used);
+    mark_test_body_uses(a.source, a.tokens, file_used);
+    return !file_used.alloc_failed;
+}
+
+fun analyze_ast(
+    path: &Slice[u8],
+    a: &LintAst,
+    enum_variants: &Slice[EnumVariantDecl],
+    consts: &Slice[ConstDecl],
+    error_variants: &Slice[Span],
+    errors: &Slice[ErrorDecl],
+    imports: &Slice[ImportDecl],
+    aliases: &Slice[AliasDecl],
+    cfg: LintConfig,
+    t: Tables,
+    out: &!LintOut
+) -> void ! Fail {
+    check_type_naming(a, enum_variants, error_variants, errors, out);
+    work := a.funs.len + a.impl_funs.len;
+    with arena scratch(arenas.scaled(work, 160, 60 * 1024)) {
+        file_map := map.with_cap[Hashed[&Slice[u8]], bool](64) or (err) {
+            return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+        };
+        file_used := UseSet {
+            names = &!file_map,
+            alloc_failed = false,
+        };
+        if !collect_file_uses(a, enum_variants, consts, aliases, &!file_used) {
+            return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+        }
+        fun_metrics := vec.with_cap[FunMetrics](a.funs.len + a.impl_funs.len + 1) or (err) {
+            return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+        };
+        funs := a.funs;
+        for i in 0..funs.len {
+            check_one_fun(a, &funs[i], cfg, &!file_used, &!fun_metrics, out)?;
+        }
+        impl_funs := a.impl_funs;
+        for i in 0..impl_funs.len {
+            check_one_fun(a, &impl_funs[i], cfg, &!file_used, &!fun_metrics, out)?;
+        }
+        lintimports.check_unused_imports(path, a.source, imports, &!file_map, t, out);
+        if cfg.stats {
+            lintstats.print_stats(path, a.source, &!fun_metrics);
+        }
+    }
+}
+
+fun collect_unused_ast(
+    path: &Slice[u8],
+    a: &LintAst,
+    enum_variants: &Slice[EnumVariantDecl],
+    consts: &Slice[ConstDecl],
+    imports: &Slice[ImportDecl],
+    aliases: &Slice[AliasDecl],
+    t: Tables,
+    out_ctx: &!LintOut,
+    unused: &!VecBuffer[ImportDecl]
+) -> void ! Fail {
+    if imports.len == 0 {
+        return;
+    }
+    work := a.funs.len + a.impl_funs.len;
+    with arena scratch(arenas.scaled(work, 160, 60 * 1024)) {
+        file_map := map.with_cap[Hashed[&Slice[u8]], bool](64) or (_err) {
+            return diag.fail(out_ctx.pending, diag.bare(DiagCode.Internal));
+        };
+        file_used := UseSet {
+            names = &!file_map,
+            alloc_failed = false,
+        };
+        if !collect_file_uses(a, enum_variants, consts, aliases, &!file_used) {
+            return diag.fail(out_ctx.pending, diag.bare(DiagCode.Internal));
+        }
+        funs := a.funs;
+        for i in 0..funs.len {
+            uses.collect_fun_uses(a, &funs[i], &!file_used);
+        }
+        impl_funs := a.impl_funs;
+        for i in 0..impl_funs.len {
+            uses.collect_fun_uses(a, &impl_funs[i], &!file_used);
+        }
+        if file_used.alloc_failed {
+            return diag.fail(out_ctx.pending, diag.bare(DiagCode.Internal));
+        }
+        lintimports.collect_unused(path, a.source, imports, &!file_map, t, out_ctx, unused) or (_err) {
+            return diag.fail(out_ctx.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+}
+
+// lint-allow: max-cc
+fun lint_with_traits(
+    path: &Slice[u8],
+    source: &Slice[u8],
+    tokens: &Slice[Token],
+    traits: TraitAst,
+    cfg: LintConfig,
+    t: Tables,
+    out: &!LintOut,
+    unused_out: ?&!VecBuffer[ImportDecl]
+) -> void ! Fail {
+    with arena scratch(arenas.scaled(source.len, 24, 508 * 1024)) {
+        exprs := chunked.init[Expr](8) or (_err) {
+            return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+        };
+        stmts := chunked.init[Stmt](8) or (_err) {
+            return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+        };
+        buf := buffers.new();
+        aliases := vec.new[AliasDecl]();
+        prog_ast := ast.empty_ast();
+        pending_fields := vec.new[FieldDecl]();
+        p := Parser {
+            pending_fields = &!pending_fields,
+            flow_origins = none,
+            module_id = 0,
+            source,
+            names = t.names,
+            tokens,
+            pos = 0,
+            format_roles = none,
+            allow_struct_lit = true,
+            exprs = &!exprs,
+            expr_ranges = none,
+            arg_ids = &!buf.arg_ids,
+            field_inits = &!buf.field_inits,
+            params = &!buf.params,
+            stmts = &!stmts,
+            match_arms = &!buf.match_arms,
+            funs = &!buf.funs,
+            flows = &!buf.flows,
+            flow_rels = &!buf.flow_rels,
+            flow_indexes = &!buf.flow_indexes,
+            flow_rules = &!buf.flow_rules,
+            flow_body = &!buf.flow_body,
+            flow_cols = &!buf.flow_cols,
+            flow_args = &!buf.flow_args,
+            enum_variants = &!buf.enum_variants,
+            enums = &!buf.enums,
+            struct_fields = &!buf.struct_fields,
+            structs = &!buf.structs,
+            error_variants = &!buf.error_variants,
+            asm_pieces = &!buf.asm_pieces,
+            errors = &!buf.errors,
+            imports = &!buf.imports,
+            aliases = &!aliases,
+            fun_types = &!buf.fun_type_decls,
+            type_refs = &!buf.type_refs,
+            decl_param_names = &!buf.decl_param_names,
+            decl_param_targets = &!buf.decl_param_targets,
+            decl_param_const = &!buf.decl_param_const,
+            traits,
+            prog = &!prog_ast,
+            pending = out.pending,
+            alloc_failed = false,
+            recover = false,
+            skip_bodies = false,
+            syntax_errors = none,
+            suppress_errors = false,
+        };
+        parser.parse(&!p)?;
+        a := LintAst {
+            source,
+            tokens,
+            exprs = &exprs,
+            arg_ids = &buf.arg_ids,
+            field_inits = &buf.field_inits,
+            params = &buf.params,
+            stmts = &stmts,
+            match_arms = &buf.match_arms,
+            funs = &buf.funs,
+            impl_funs = traits.impl_funs,
+            flows = &buf.flows,
+            flow_rels = &buf.flow_rels,
+            flow_args = &buf.flow_args,
+            flow_body = &buf.flow_body,
+            enums = &buf.enums,
+            struct_fields = &buf.struct_fields,
+            structs = &buf.structs,
+            fun_type_decls = &buf.fun_type_decls,
+            type_refs = &buf.type_refs,
+        };
+        cd := traits.const_decls;
+        if dst := unused_out {
+            collect_unused_ast(path, &a, &buf.enum_variants, &cd, &buf.imports, &aliases, t, out, dst)?;
+        } else {
+            analyze_ast(
+                path,
+                &a,
+                &buf.enum_variants,
+                &cd,
+                &buf.error_variants,
+                &buf.errors,
+                &buf.imports,
+                &aliases,
+                cfg,
+                t,
+                out
+            )?;
+        }
+    }
+}
+
+fun run_lint_pass(
+    path: &Slice[u8],
+    source: &Slice[u8],
+    cfg: LintConfig,
+    t: Tables,
+    out: &!LintOut,
+    unused_out: ?&!VecBuffer[ImportDecl]
+) -> void ! Fail {
+    with arena scratch(arenas.scaled(source.len, 16, 252 * 1024)) {
+        tokens := vec.new[Token]();
+        lexer.lex(source, &!tokens, t, out.pending)?;
+        masked := vec.new[u8]();
+        linthygiene.mask_literals(source, &tokens, &!masked) or (_err) {
+            return diag.fail(out.pending, diag.bare(DiagCode.Internal));
+        };
+        tparam_bounds := vec.new[TypeParamBound]();
+        trait_assocs := vec.new[TraitAssocDecl]();
+        trait_funs := vec.new[TraitFunDecl]();
+        trait_decls := vec.new[TraitDecl]();
+        impl_assocs := vec.new[ImplAssocDecl]();
+        impl_funs := vec.new[FunDecl]();
+        impl_decls := vec.new[ImplDecl]();
+        type_aliases := vec.new[TypeAliasDecl]();
+        const_decls := vec.new[ConstDecl]();
+        traits := TraitAst {
+            tparam_bounds = &!tparam_bounds,
+            trait_assocs = &!trait_assocs,
+            trait_funs = &!trait_funs,
+            trait_decls = &!trait_decls,
+            impl_assocs = &!impl_assocs,
+            impl_funs = &!impl_funs,
+            impl_decls = &!impl_decls,
+            type_aliases = &!type_aliases,
+            const_decls = &!const_decls,
+        };
+        input := source;
+        if masked.len > 0 {
+            input = &masked;
+        }
+        if unused_out is None {
+            linthygiene.check_hygiene(input, cfg, out);
+        }
+        lint_with_traits(path, input, &tokens, traits, cfg, t, out, unused_out)?;
+        // Report warnings last so they cannot crowd errors out of the bounded buffer.
+        if unused_out is None {
+            tagdocs.check(input, &tokens, out);
+        }
+    }
+}
+
+pub fun collect_unused_imports(
+    path: &Slice[u8],
+    source: &Slice[u8],
+    t: Tables,
+    unused: &!VecBuffer[ImportDecl],
+    pending: &!Pending
+) -> void ! Fail {
+    empty_diags := vec.new[Diagnostic]();
+    out := LintOut {
+        diags = &!empty_diags,
+        pending,
+        truncated = false,
+        allow = t.names.lint_allow_prefix,
+        rules = tables.lint_rules(),
+    };
+    run_lint_pass(path, source, default_config(), t, &!out, unused)?;
+}
+
+// lint-allow: max-cc
+pub fun lint_source(
+    path: &Slice[u8],
+    source: &Slice[u8],
+    cfg: LintConfig,
+    t: Tables,
+    diags: &!VecBuffer[Diagnostic],
+    pending: &!Pending
+) -> bool ! Fail {
+    out := LintOut {
+        diags,
+        pending,
+        truncated = false,
+        allow = t.names.lint_allow_prefix,
+        rules = tables.lint_rules(),
+    };
+    run_lint_pass(path, source, cfg, t, &!out, none)?;
+    return out.truncated;
+}

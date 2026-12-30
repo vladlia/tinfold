@@ -1,0 +1,1524 @@
+// lint-allow: max-file-lines
+// Pure-Tinfold RFC 8259 JSON parser (pool-backed DOM) and streaming writer.
+enable @internals
+
+import _drop "std/drop"
+import buf "std/buf"
+import bytes "std/bytes"
+import fmt "std/fmt"
+import float "std/str/float"
+import num "std/num"
+import number "std/json/number"
+import jscan "std/json/scan"
+import utf8 "std/utf8"
+import vec "std/vec"
+
+const MAX_DEPTH: usize = 128;
+
+// The most text that a pool makes room for at first, and how many times larger one step makes it.
+const FIRST_POOL: usize = 65536;
+
+const MAX_GROWTH: usize = 8;
+
+// The most bytes of text that one escape stands for.
+const MAX_ESCAPE: usize = 4;
+
+// Why JSON can't be read or written.
+pub type JsonErr error {
+    UnexpectedEof;
+    InvalidToken;
+    InvalidEscape;
+    InvalidNumber;
+    NestingTooDeep;
+    LimitExceeded;
+    MissingField;
+    AllocFailed;
+}
+
+// How deep `default_limits` lets arrays and objects nest.
+pub const DEFAULT_MAX_DEPTH: usize = 128;
+
+// The longest string that `default_limits` allows, in bytes.
+pub const DEFAULT_MAX_STRING: usize = 1048576;
+
+// The most items that `default_limits` allows in one array or object.
+pub const DEFAULT_MAX_ITEMS: usize = 65536;
+
+// The longest input that `default_limits` allows, in bytes.
+pub const DEFAULT_MAX_BYTES: usize = 16777216;
+
+// Configurable bounds for streaming JSON decoding. Zero disables a limit.
+pub type Limits struct {
+    max_depth: usize;
+    max_string: usize;
+    max_items: usize;
+    max_bytes: usize;
+}
+
+// The limits that `decode` uses.
+pub fun default_limits() -> Limits {
+    return Limits {
+        max_depth = DEFAULT_MAX_DEPTH,
+        max_string = DEFAULT_MAX_STRING,
+        max_items = DEFAULT_MAX_ITEMS,
+        max_bytes = DEFAULT_MAX_BYTES,
+    };
+}
+
+// A validated, unmodified slice of raw JSON bytes.
+pub type Raw struct {
+    bytes: &Slice[u8];
+}
+
+// The kind of a value. A number without fraction and exponent that fits into `i64` is an
+// `Int`, any other a `Float`.
+pub type JsonKind enum[u8] {
+    Null = 0;
+    Bool = 1;
+    Int = 2;
+    Float = 3;
+    String = 4;
+    Array = 5;
+    Object = 6;
+}
+
+// Names a value in a `JsonDoc`. Use it only with the document that it came from.
+pub type JsonVal struct {
+    idx: u32;
+}
+
+// Maximum offset or length representable in compact `u32` DOM spans and indices.
+const MAX_U32: usize = 0xffffffff;
+
+// A part of `strings`, `elems` or `entries` in a `JsonDoc`.
+type Span struct {
+    start: u32;
+    len: u32;
+}
+
+type JsonNode enum {
+    Null;
+    Bool: bool;
+    Int: i64;
+    Float: f64;
+    String: Span;
+    Array: Span;
+    Object: Span;
+}
+
+type JsonEntry struct {
+    key_start: u32;
+    key_len: u32;
+    val: JsonVal;
+}
+
+@inline
+fun make_span(start: usize, len: usize) -> Span ! JsonErr {
+    if start > MAX_U32 || len > MAX_U32 - start {
+        return JsonErr.AllocFailed;
+    }
+    return Span {
+        start = @cast(u32, start),
+        len = @cast(u32, len),
+    };
+}
+
+// A parsed document, which owns all its values.
+pub type JsonDoc<s> struct {
+    nodes: VecBuffer[JsonNode]<s>;
+    strings: VecBuffer[u8]<s>;
+    entries: VecBuffer[JsonEntry]<s>;
+    elems: VecBuffer[JsonVal]<s>;
+    stage_elems: VecBuffer[JsonVal]<s>;
+    stage_entries: VecBuffer[JsonEntry]<s>;
+    stage_frames: VecBuffer[Frame]<s>;
+    root_val: JsonVal;
+}
+
+type Cursor struct {
+    pos: usize;
+    input_len: usize;
+}
+
+// Scratch buffers used once document-wide stack staging in `DomState` overflows.
+type Scratch struct {
+    elems: &!VecBuffer[JsonVal];
+    entries: &!VecBuffer[JsonEntry];
+    frames: &!VecBuffer[Frame];
+}
+
+// Writes JSON piece by piece and adds the commas. It doesn't check that the calls make a valid
+// document.
+pub type JsonWriter struct {
+    out: &!VecBuffer[u8];
+    need_comma: bool;
+    after_key: bool;
+}
+
+// --- Buffer & node helpers ---
+fun push_byte(buf: &!VecBuffer[u8], b: u8) -> void ! JsonErr {
+    vec.push[u8](buf, b) or {
+        return JsonErr.AllocFailed;
+    };
+}
+
+@inline
+fun extend_bytes(buf: &!VecBuffer[u8], data: &Slice[u8]) -> void ! JsonErr {
+    vec.extend[u8](buf, data) or {
+        return JsonErr.AllocFailed;
+    };
+}
+
+const STRUCT_MAX_GROWTH: usize = 4;
+
+// Cold proportional growth for structural DOM pools (`nodes`, `entries`, `elems`),
+// capped at `STRUCT_MAX_GROWTH` (4x) and remaining input bytes so skewed inputs stay bounded.
+@cold
+fun grow_struct_pool[T](pool: &!VecBuffer[T], needed: usize, cur: &Cursor) {
+    if pool.cap < 64 || cur.pos < 1024 || cur.pos >= cur.input_len {
+        return;
+    }
+    cap_lim := num.checked_mul[usize](pool.cap, STRUCT_MAX_GROWTH) or {
+        return;
+    };
+    rem_lim := num.checked_add[usize](needed, cur.input_len - cur.pos) or cap_lim;
+    if rem_lim < cap_lim {
+        cap_lim = rem_lim;
+    }
+    scaled := needed;
+    if needed <= MAX_U32 {
+        per_k := num.wrapping_mul[usize](needed, 1024) / cur.pos;
+        scaled = num.checked_mul[usize](cur.input_len / 1024, per_k) or cap_lim;
+    }
+    expected := num.max[usize](num.checked_add[usize](needed, needed / 4) or cap_lim, scaled);
+    wanted := num.checked_add[usize](expected, expected / 16) or cap_lim;
+    if wanted > cap_lim {
+        wanted = cap_lim;
+    }
+    if wanted > needed {
+        buf.grow(pool, wanted) or {
+            return;
+        };
+    }
+}
+
+@cold
+fun push_node_slow(doc: &!JsonDoc, cur: &Cursor, idx: usize) -> void ! JsonErr {
+    grow_struct_pool[JsonNode](&!doc.nodes, num.wrapping_add[usize](idx, 1), cur);
+    if doc.nodes.len == doc.nodes.cap {
+        vec.ensure_cap[JsonNode](&!doc.nodes, num.wrapping_add[usize](idx, 1)) or {
+            return JsonErr.AllocFailed;
+        };
+    }
+}
+
+@internal
+@inline
+fun push_node(doc: &!JsonDoc, node: JsonNode, cur: &Cursor) -> JsonVal ! JsonErr {
+    idx := doc.nodes.len;
+    if idx > MAX_U32 {
+        return JsonErr.AllocFailed;
+    }
+    if idx == doc.nodes.cap {
+        push_node_slow(doc, cur, idx)?;
+    }
+    @buf_push_unchecked(&!doc.nodes, node);
+    return JsonVal {
+        idx = @cast(u32, idx),
+    };
+}
+
+fun encode_utf8(out: &!VecBuffer[u8], cp: usize) -> void ! JsonErr {
+    utf8.push(out, cp) or {
+        return JsonErr.AllocFailed;
+    };
+}
+
+// True if any of the 64 bytes from `at` is not plain printable ASCII JSON text.
+// Without an early exit, LLVM emits `pcmpgtb`+`pcmpeqb`+`por`+`pmovmskb` on x86-64 SSE2
+// and `cmgt`+`cmeq`+`orr`+`umaxv` on arm64 NEON.
+@inline
+fun block_has_special(buf: &Slice[u8], at: usize) -> bool {
+    block := buf[at..][..64];
+    bad: u8 = 0;
+    for j in 0..64 {
+        b := block[j];
+        // `wrapping_sub(b, 0x20) >= 0x60` catches both control bytes (< 0x20) and non-ASCII (>= 0x80).
+        ctrl_or_hi: u8 = 0;
+        if num.wrapping_sub[u8](b, 0x20) >= 0x60 {
+            ctrl_or_hi = 1;
+        }
+        quote: u8 = 0;
+        if b == b'"' {
+            quote = 1;
+        }
+        slash: u8 = 0;
+        if b == b'\\' {
+            slash = 1;
+        }
+        bad = bad | ctrl_or_hi | quote | slash;
+    }
+    return bad != 0;
+}
+
+// Skips 64 bytes at a time from `start` while all of them are plain (see `scan_plain_ascii`).
+fun skip_plain_blocks(buf: &Slice[u8], start: usize, limit: usize) -> usize {
+    i := start;
+    for i + 64 <= limit {
+        if block_has_special(buf, i) {
+            return i;
+        }
+        i = i + 64;
+    }
+    return i;
+}
+
+// `scan_plain_ascii`, 8 bytes at a time, returning the first stopping index in `win` or `win.len`.
+// Checks 8-byte SWAR inline and skips 64-byte blocks after `BLOCKS_AT` bytes (unless 0).
+@inline
+fun swar_stop_mask(v: usize) -> usize {
+    hi_mask: usize = 0x8080808080808080;
+    ones: usize = 0x0101010101010101;
+    all_ones: usize = 0xffffffffffffffff;
+    ctrl_sub: usize = 0x2020202020202020;
+    quote_mask: usize = 0x2222222222222222;
+    bs_mask: usize = 0x5c5c5c5c5c5c5c5c;
+    hi := v & hi_mask;
+    ctrl := ((v | hi_mask) - ctrl_sub) ^ hi_mask;
+    q := v ^ quote_mask;
+    has_q := num.wrapping_sub[usize](q, ones) & (q ^ all_ones);
+    bs := v ^ bs_mask;
+    has_bs := num.wrapping_sub[usize](bs, ones) & (bs ^ all_ones);
+    return (hi | ctrl | has_q | has_bs) & hi_mask;
+}
+
+@inline
+fun scan_tail_bytes(buf: &Slice[u8], start: usize, limit: usize) -> usize {
+    i := start;
+    for i < limit {
+        b := buf[i];
+        if b < 0x20 || b >= 0x80 || b is b'"' | b'\\' {
+            return i;
+        }
+        i = num.wrapping_add[usize](i, 1);
+    }
+    return i;
+}
+
+@inline
+fun scan_words[const BLOCKS_AT: usize](buf: &Slice[u8], start: usize, limit: usize) -> usize {
+    i := start;
+    for limit - i >= 8 {
+        stop := swar_stop_mask(bytes.read_u64_le(buf, i));
+        if stop != 0 {
+            return num.wrapping_add[usize](i, num.ctz(stop) >> 3);
+        }
+        i = num.wrapping_add[usize](i, 8);
+        comptime if BLOCKS_AT > 0 {
+            // Most strings end before this, and blocks are slower for those.
+            if num.wrapping_sub[usize](i, start) == BLOCKS_AT {
+                return scan_words[0](buf, skip_plain_blocks(buf, i, limit), limit);
+            }
+        }
+    }
+    return scan_tail_bytes(buf, i, limit);
+}
+
+// Scans plain printable ASCII JSON string bytes (0x20..0x7f, excluding '"' and '\\').
+// Returns the index of the first stopping byte, or `limit`.
+@inline
+pub fun scan_plain_ascii(buf: &Slice[u8], start: usize, limit: usize) -> usize {
+    if start >= limit {
+        return start;
+    }
+    // On linux-x64, check the first 8 bytes via SWAR before entering SSE2 so short keys/strings
+    // avoid `scan_blocks16` setup and call overhead. On arm64, `scan_words[64]` starts directly.
+    if jscan.is_x64() != 0 {
+        end := limit;
+        if end > buf.len {
+            end = buf.len;
+        }
+        if end - start >= 8 {
+            stop := swar_stop_mask(bytes.read_u64_le(buf, start));
+            if stop != 0 {
+                return num.wrapping_add[usize](start, num.ctz(stop) >> 3);
+            }
+            next := num.wrapping_add[usize](start, 8);
+            if end - next >= 16 {
+                s := buf[next..end];
+                off := jscan.scan_blocks16(s);
+                if (off & 15) != 0 || s.len - off >= 16 {
+                    return num.wrapping_add[usize](next, off);
+                }
+                return num.wrapping_add[usize](next, scan_words[0](s, off, s.len));
+            }
+            return scan_words[0](buf, next, end);
+        }
+        return scan_tail_bytes(buf, start, end);
+    }
+    return scan_words[64](buf, start, limit);
+}
+
+// --- Parser ---
+@inline
+fun skip_ws(input: &Slice[u8], cur: &!Cursor) {
+    pos := cur.pos;
+    if pos >= input.len || input[pos] > b' ' {
+        return;
+    }
+    for pos < input.len && bytes.is_space(input[pos]) {
+        pos = pos + 1;
+    }
+    cur.pos = pos;
+}
+
+fun parse_hex4(input: &Slice[u8], cur: &!Cursor) -> usize ! JsonErr {
+    if input.len - cur.pos < 4 {
+        return JsonErr.UnexpectedEof;
+    }
+    val: usize = 0;
+    for _i in 0..4 {
+        d := num.digit_value(input[cur.pos]) or {
+            return JsonErr.InvalidEscape;
+        };
+        val = (val << 4) | @cast(usize, d);
+        cur.pos = cur.pos + 1;
+    }
+    return val;
+}
+
+fun parse_unicode_escape(input: &Slice[u8], cur: &!Cursor, out: &!VecBuffer[u8]) -> void ! JsonErr {
+    cp := parse_hex4(input, cur)?;
+    if cp is 0xdc00..=0xdfff {
+        return JsonErr.InvalidEscape;
+    }
+    if cp is 0xd800..=0xdbff {
+        if input.len - cur.pos < 2 || input[cur.pos] != b'\\' || input[cur.pos + 1] != b'u' {
+            return JsonErr.InvalidEscape;
+        }
+        cur.pos = cur.pos + 2;
+        low := parse_hex4(input, cur)?;
+        if !(low is 0xdc00..=0xdfff) {
+            return JsonErr.InvalidEscape;
+        }
+        scalar: usize = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        encode_utf8(out, scalar)?;
+        return;
+    }
+    encode_utf8(out, cp)?;
+}
+
+fun parse_escape(input: &Slice[u8], cur: &!Cursor, out: &!VecBuffer[u8]) -> void ! JsonErr {
+    if cur.pos >= input.len {
+        return JsonErr.UnexpectedEof;
+    }
+    esc := input[cur.pos];
+    cur.pos = cur.pos + 1;
+    match esc {
+        b'"' | b'\\' | b'/' -> {
+            return push_byte(out, esc);
+        }
+        b'b' -> {
+            return push_byte(out, 0x08);
+        }
+        b'f' -> {
+            return push_byte(out, 0x0c);
+        }
+        b'n' -> {
+            return push_byte(out, b'\n');
+        }
+        b'r' -> {
+            return push_byte(out, b'\r');
+        }
+        b't' -> {
+            return push_byte(out, b'\t');
+        }
+        b'u' -> {
+            return parse_unicode_escape(input, cur, out);
+        }
+        _ -> {
+            return JsonErr.InvalidEscape;
+        }
+    }
+}
+
+// The size for a full `pool` that needs `needed` bytes for the text in `input` before `pos`: what
+// it will hold if the rest of `input` is like that part.
+fun text_size(pool: &VecBuffer[u8], needed: usize, input: &Slice[u8], pos: usize) -> usize {
+    if pool.cap == 0 {
+        est := input.len / 2;
+        if est > FIRST_POOL {
+            return FIRST_POOL;
+        }
+        return est;
+    }
+    expected := input.len / 1024 * (needed * 1024 / pos);
+    // Text that stops early must not take the room of the values after it.
+    if expected > pool.cap * MAX_GROWTH {
+        return pool.cap * MAX_GROWTH;
+    }
+    return expected + expected / 16;
+}
+
+// Makes room in a full `pool` for `run` bytes, which end at `pos`, and for text that can follow.
+// Doubling would leave two copies in memory near the end. If there is no room for that much,
+// `vec.extend` takes a smaller step.
+@cold
+fun grow_text(pool: &!VecBuffer[u8], run: usize, input: &Slice[u8], pos: usize) {
+    needed := pool.len + run;
+    wanted := num.max[usize](text_size(pool, needed, input, pos), needed + needed / 4);
+    // Text is never longer than its JSON.
+    limit := needed + (input.len - pos);
+    if wanted > limit {
+        wanted = limit;
+    }
+    buf.grow(pool, wanted) or {
+        return;
+    };
+}
+
+// Appends the text of `input` from `start` to `end`.
+@inline
+fun add_text(out: &!VecBuffer[u8], input: &Slice[u8], start: usize, end: usize) -> void ! JsonErr {
+    run := end - start;
+    if out.len > MAX_U32 || run > MAX_U32 - out.len {
+        return JsonErr.AllocFailed;
+    }
+    if out.cap - out.len < run {
+        grow_text(out, run, input, end);
+    }
+    return extend_bytes(out, input[start..end]);
+}
+
+// Outlined slow path for strings that are >24 bytes, hit escapes/UTF-8, or run low on pool room.
+fun parse_raw_string_slow(input: &Slice[u8], cur: &!Cursor, out: &!VecBuffer[u8], start: usize) -> Span ! JsonErr {
+    for cur.pos < input.len {
+        run_start := cur.pos;
+        cur.pos = scan_plain_ascii(input, run_start, input.len);
+        if cur.pos > run_start {
+            add_text(out, input, run_start, cur.pos)?;
+        }
+        if cur.pos >= input.len {
+            break;
+        }
+        b := input[cur.pos];
+        if b == b'"' {
+            cur.pos = num.wrapping_add[usize](cur.pos, 1);
+            return make_span(start, num.wrapping_sub[usize](out.len, start));
+        }
+        if b == b'\\' {
+            cur.pos = num.wrapping_add[usize](cur.pos, 1);
+            if out.len > MAX_U32 || MAX_ESCAPE > MAX_U32 - out.len {
+                return JsonErr.AllocFailed;
+            }
+            if out.cap - out.len < MAX_ESCAPE {
+                grow_text(out, MAX_ESCAPE, input, cur.pos);
+            }
+            parse_escape(input, cur, out)?;
+        } else if b < 0x20 {
+            return JsonErr.InvalidToken;
+        } else {
+            w := utf8.sequence_width(input, cur.pos);
+            if w == 0 {
+                return JsonErr.InvalidToken;
+            }
+            add_text(out, input, cur.pos, cur.pos + w)?;
+            cur.pos = cur.pos + w;
+        }
+    }
+    return JsonErr.UnexpectedEof;
+}
+
+@internal
+@inline
+fun finish_short_str(
+    input: &Slice[u8],
+    cur: &!Cursor,
+    out: &!VecBuffer[u8],
+    win: &Slice[u8],
+    src: &Slice[u8],
+    pos: usize,
+    start: usize,
+    k: usize
+) -> Span ! JsonErr {
+    if k > 0 {
+        @buf_extend_unchecked(out, src);
+        @buf_truncate_slots(out, num.wrapping_add[usize](start, k));
+    }
+    if win[k] == b'"' {
+        cur.pos = num.wrapping_add[usize](pos, num.wrapping_add[usize](k, 1));
+        return Span {
+            start = @cast(u32, start),
+            len = @cast(u32, k),
+        };
+    }
+    cur.pos = num.wrapping_add[usize](pos, k);
+    return parse_raw_string_slow(input, cur, out, start);
+}
+
+@internal
+@inline
+fun parse_raw_string(input: &Slice[u8], cur: &!Cursor, out: &!VecBuffer[u8]) -> Span ! JsonErr {
+    pos := cur.pos;
+    len := input.len;
+    if pos >= len {
+        return JsonErr.UnexpectedEof;
+    }
+    if input[pos] != b'"' {
+        return JsonErr.InvalidToken;
+    }
+    pos = num.wrapping_add[usize](pos, 1);
+    start := out.len;
+    // Fast 3-word SWAR scan with fixed-width 8/16/24-byte copy + truncate so short strings
+    // avoid table loops, `memcpy` calls, and per-byte `out.cap` reloads. Proves capacity and u32 bounds.
+    rem_in := num.wrapping_sub[usize](len, pos);
+    rem_cap := num.wrapping_sub[usize](out.cap, start);
+    if rem_in >= 24 && start <= MAX_U32 - 24 && rem_cap >= 24 {
+        win := input[pos..num.wrapping_add[usize](pos, 24)];
+        s0 := swar_stop_mask(bytes.read_u64_le(win, 0));
+        if s0 != 0 {
+            k := num.ctz(s0) >> 3;
+            return finish_short_str(input, cur, out, win, win[..8], pos, start, k);
+        }
+        s1 := swar_stop_mask(bytes.read_u64_le(win, 8));
+        if s1 != 0 {
+            k := num.wrapping_add[usize](8, num.ctz(s1) >> 3);
+            return finish_short_str(input, cur, out, win, win[..16], pos, start, k);
+        }
+        s2 := swar_stop_mask(bytes.read_u64_le(win, 16));
+        if s2 != 0 {
+            k := num.wrapping_add[usize](16, num.ctz(s2) >> 3);
+            return finish_short_str(input, cur, out, win, win[..24], pos, start, k);
+        }
+        @buf_extend_unchecked(out, win);
+        cur.pos = num.wrapping_add[usize](pos, 24);
+        return parse_raw_string_slow(input, cur, out, start);
+    }
+    cur.pos = pos;
+    return parse_raw_string_slow(input, cur, out, start);
+}
+
+@cold
+fun parse_number_slow(input: &Slice[u8], cur: &!Cursor, doc: &!JsonDoc) -> JsonVal ! JsonErr {
+    n := number.scan_slow(input, cur.pos) or {
+        return JsonErr.InvalidNumber;
+    };
+    cur.pos = n.end;
+    if value := number.to_i64(&n) {
+        return push_node(doc, JsonNode.Int(value), cur);
+    }
+    value := number.to_f64(&n, input) or {
+        return JsonErr.InvalidNumber;
+    };
+    return push_node(doc, JsonNode.Float(value), cur);
+}
+
+// Fast inline parser reusing `number.scan_short` and `float.nearest`.
+@inline
+fun parse_number(input: &Slice[u8], cur: &!Cursor, doc: &!JsonDoc) -> JsonVal ! JsonErr {
+    fallback := false;
+    s := number.scan_short(input, cur.pos, &!fallback) or {
+        if fallback {
+            return parse_number_slow(input, cur, doc);
+        }
+        return JsonErr.InvalidNumber;
+    };
+    if s.is_float {
+        v := float.nearest(s.mantissa, s.exp10) or {
+            return parse_number_slow(input, cur, doc);
+        };
+        if s.negative {
+            v = -v;
+        }
+        cur.pos = s.end;
+        return push_node(doc, JsonNode.Float(v), cur);
+    }
+    val := @cast(i64, s.mantissa);
+    if s.negative {
+        val = -val;
+    }
+    cur.pos = s.end;
+    return push_node(doc, JsonNode.Int(val), cur);
+}
+
+type Frame struct {
+    is_obj: bool;
+    base: u32;
+    key_start: u32;
+    key_len: u32;
+}
+
+@inline
+fun read_u32_le(src: &Slice[u8], off: usize) -> u32 {
+    b := src[off..][..4];
+    return @cast(u32, b[0]) | (@cast(u32, b[1]) << 8) | (@cast(u32, b[2]) << 16) | (@cast(u32, b[3]) << 24);
+}
+
+@inline
+fun match_lit4(input: &Slice[u8], pos: usize, want: u32) -> void ! JsonErr {
+    if input.len - pos < 4 {
+        return JsonErr.UnexpectedEof;
+    }
+    if read_u32_le(input, pos) != want {
+        return JsonErr.InvalidToken;
+    }
+}
+
+@cold
+fun push_staged_slow[T: Copy](
+    sc_buf: &!VecBuffer[T],
+    small: &[
+        T;
+        16
+    ],
+    top: &!usize,
+    spilled: &!bool,
+    item: T
+) -> void ! JsonErr {
+    if !*spilled {
+        vec.extend[T](sc_buf, small[..16]) or {
+            return JsonErr.AllocFailed;
+        };
+        *spilled = true;
+    }
+    vec.push[T](sc_buf, item) or {
+        return JsonErr.AllocFailed;
+    };
+    *top = sc_buf.len;
+}
+
+@inline
+fun push_staged[T: Copy](
+    sc_buf: &!VecBuffer[T],
+    small: &![
+        T;
+        16
+    ],
+    top: &!usize,
+    spilled: &!bool,
+    item: T
+) -> void ! JsonErr {
+    if !*spilled && *top < 16 {
+        small[*top] = item;
+        *top = num.wrapping_add[usize](*top, 1);
+        return;
+    }
+    return push_staged_slow[T](sc_buf, small, top, spilled, item);
+}
+
+fun flush_pool[T: Copy](pool: &!VecBuffer[T], src: &Slice[T], cur: &Cursor) -> Span ! JsonErr {
+    start := vec.len[T](pool);
+    span := make_span(start, src.len)?;
+    if pool.cap - start < src.len {
+        grow_struct_pool[T](pool, start + src.len, cur);
+    }
+    vec.extend[T](pool, src) or {
+        return JsonErr.AllocFailed;
+    };
+    return span;
+}
+
+@inline
+fun flush_staged[T: Copy](
+    pool: &!VecBuffer[T],
+    sc_buf: &!VecBuffer[T],
+    small: &[
+        T;
+        16
+    ],
+    base: usize,
+    top: &!usize,
+    spilled: bool,
+    cur: &Cursor
+) -> Span ! JsonErr {
+    end := *top;
+    *top = base;
+    if !spilled {
+        return flush_pool[T](pool, small[base..end], cur);
+    }
+    span := flush_pool[T](pool, sc_buf[base..end], cur)?;
+    vec.truncate[T](sc_buf, base);
+    return span;
+}
+
+@inline
+fun parse_scalar(input: &Slice[u8], b: u8, cur: &!Cursor, doc: &!JsonDoc) -> JsonVal ! JsonErr {
+    if b == b'"' {
+        sp := parse_raw_string(input, cur, &!doc.strings)?;
+        return push_node(doc, JsonNode.String(sp), cur);
+    }
+    if b == b't' {
+        match_lit4(input, cur.pos, 0x65757274)?;
+        cur.pos = num.wrapping_add[usize](cur.pos, 4);
+        return push_node(doc, JsonNode.Bool(true), cur);
+    }
+    if b == b'f' {
+        if input.len - cur.pos < 5 {
+            return JsonErr.UnexpectedEof;
+        }
+        if read_u32_le(input, cur.pos) != 0x736c6166 || input[num.wrapping_add[usize](cur.pos, 4)] != b'e' {
+            return JsonErr.InvalidToken;
+        }
+        cur.pos = num.wrapping_add[usize](cur.pos, 5);
+        return push_node(doc, JsonNode.Bool(false), cur);
+    }
+    if b == b'n' {
+        match_lit4(input, cur.pos, 0x6c6c756e)?;
+        cur.pos = num.wrapping_add[usize](cur.pos, 4);
+        return push_node(doc, JsonNode.Null, cur);
+    }
+    if b == b'-' || num.wrapping_sub[u8](b, b'0') < 10 {
+        return parse_number(input, cur, doc);
+    }
+    return JsonErr.InvalidToken;
+}
+
+type DomState struct {
+    small_frames: [
+        Frame;
+        8
+    ];
+    small_elems: [
+        JsonVal;
+        16
+    ];
+    small_entries: [
+        JsonEntry;
+        16
+    ];
+    frames_spilled: bool;
+    elems_spilled: bool;
+    entries_spilled: bool;
+    elems_top: usize;
+    entries_top: usize;
+    depth: usize;
+    need_key: bool;
+}
+
+@inline
+fun init_dom_state() -> DomState {
+    return DomState {
+        small_frames = [
+            zero_frame();
+            8
+        ],
+        small_elems = [
+            JsonVal {
+                idx = 0,
+            };
+            16
+        ],
+        small_entries = [
+            zero_entry();
+            16
+        ],
+        frames_spilled = false,
+        elems_spilled = false,
+        entries_spilled = false,
+        elems_top = 0,
+        entries_top = 0,
+        depth = 0,
+        need_key = false,
+    };
+}
+
+@cold
+fun push_frame_slow(sc_frames: &!VecBuffer[Frame], st: &!DomState, frame: Frame) -> void ! JsonErr {
+    if !st.frames_spilled {
+        vec.extend[Frame](sc_frames, st.small_frames[..8]) or {
+            return JsonErr.AllocFailed;
+        };
+        st.frames_spilled = true;
+    }
+    vec.push[Frame](sc_frames, frame) or {
+        return JsonErr.AllocFailed;
+    };
+}
+
+@inline
+fun push_frame(sc_frames: &!VecBuffer[Frame], st: &!DomState, frame: Frame) -> void ! JsonErr {
+    if !st.frames_spilled && st.depth < 8 {
+        st.small_frames[st.depth] = frame;
+        return;
+    }
+    return push_frame_slow(sc_frames, st, frame);
+}
+
+@inline
+fun peek_frame(sc_frames: &VecBuffer[Frame], st: &DomState, idx: usize) -> Frame {
+    if !st.frames_spilled {
+        return st.small_frames[idx];
+    }
+    return sc_frames[idx];
+}
+
+@inline
+fun set_frame_key(sc_frames: &!VecBuffer[Frame], st: &!DomState, idx: usize, key: Span) {
+    if !st.frames_spilled {
+        st.small_frames[idx].key_start = key.start;
+        st.small_frames[idx].key_len = key.len;
+        return;
+    }
+    sc_frames[idx].key_start = key.start;
+    sc_frames[idx].key_len = key.len;
+}
+
+@inline
+fun read_obj_key(input: &Slice[u8], cur: &!Cursor, doc: &!JsonDoc) -> Span ! JsonErr {
+    skip_ws(input, cur);
+    key := parse_raw_string(input, cur, &!doc.strings)?;
+    skip_ws(input, cur);
+    if cur.pos >= input.len {
+        return JsonErr.UnexpectedEof;
+    }
+    if input[cur.pos] != b':' {
+        return JsonErr.InvalidToken;
+    }
+    cur.pos = num.wrapping_add[usize](cur.pos, 1);
+    return key;
+}
+
+@inline
+fun try_empty_container(input: &Slice[u8], cur: &!Cursor, doc: &!JsonDoc, is_obj: bool) -> ?JsonVal ! JsonErr {
+    close_b: u8 = if is_obj {
+        b'}'
+    } else {
+        b']'
+    };
+    cur.pos = num.wrapping_add[usize](cur.pos, 1);
+    skip_ws(input, cur);
+    if cur.pos >= input.len || input[cur.pos] != close_b {
+        return none;
+    }
+    cur.pos = num.wrapping_add[usize](cur.pos, 1);
+    empty := Span {
+        start = 0,
+        len = 0,
+    };
+    node := if is_obj {
+        JsonNode.Object(empty)
+    } else {
+        JsonNode.Array(empty)
+    };
+    return push_node(doc, node, cur)?;
+}
+
+@inline
+fun close_container(doc: &!JsonDoc, sc: &!Scratch, st: &!DomState, f: Frame, cur: &Cursor) -> JsonVal ! JsonErr {
+    if f.is_obj {
+        span := flush_staged[JsonEntry](
+            &!doc.entries,
+            sc.entries,
+            &st.small_entries,
+            @cast(usize, f.base),
+            &!st.entries_top,
+            st.entries_spilled,
+            cur
+        )?;
+        return push_node(doc, JsonNode.Object(span), cur);
+    }
+    span := flush_staged[JsonVal](
+        &!doc.elems,
+        sc.elems,
+        &st.small_elems,
+        @cast(usize, f.base),
+        &!st.elems_top,
+        st.elems_spilled,
+        cur
+    )?;
+    return push_node(doc, JsonNode.Array(span), cur);
+}
+
+@inline
+fun next_value(input: &Slice[u8], cur: &!Cursor, doc: &!JsonDoc, sc: &!Scratch, st: &!DomState) -> ?JsonVal ! JsonErr {
+    skip_ws(input, cur);
+    if cur.pos >= input.len {
+        return JsonErr.UnexpectedEof;
+    }
+    b := input[cur.pos];
+    if !(b is b'{' | b'[') {
+        return parse_scalar(input, b, cur, doc)?;
+    }
+    if st.depth >= MAX_DEPTH {
+        return JsonErr.NestingTooDeep;
+    }
+    is_obj := b == b'{';
+    if empty_val := try_empty_container(input, cur, doc, is_obj)? {
+        return empty_val;
+    }
+    base := if is_obj {
+        st.entries_top
+    } else {
+        st.elems_top
+    };
+    frame := Frame {
+        is_obj,
+        base = @cast(u32, base),
+        key_start = 0,
+        key_len = 0,
+    };
+    push_frame(sc.frames, st, frame)?;
+    st.depth = num.wrapping_add[usize](st.depth, 1);
+    st.need_key = is_obj;
+    return none;
+}
+
+@inline
+fun zero_frame() -> Frame {
+    return Frame {
+        is_obj = false,
+        base = 0,
+        key_start = 0,
+        key_len = 0,
+    };
+}
+
+@inline
+fun zero_entry() -> JsonEntry {
+    return JsonEntry {
+        key_start = 0,
+        key_len = 0,
+        val = JsonVal {
+            idx = 0,
+        },
+    };
+}
+
+// Consumes ',' (returns true) or the matching closing delimiter (returns false).
+@inline
+fun parse_sep(input: &Slice[u8], cur: &!Cursor, is_obj: bool) -> bool ! JsonErr {
+    skip_ws(input, cur);
+    if cur.pos >= input.len {
+        return JsonErr.UnexpectedEof;
+    }
+    sep := input[cur.pos];
+    if sep == b',' {
+        cur.pos = num.wrapping_add[usize](cur.pos, 1);
+        return true;
+    }
+    close_b: u8 = if is_obj {
+        b'}'
+    } else {
+        b']'
+    };
+    if sep != close_b {
+        return JsonErr.InvalidToken;
+    }
+    cur.pos = num.wrapping_add[usize](cur.pos, 1);
+    return false;
+}
+
+// Iterative DOM parser using compact document-wide stack staging before spilling to `sc`.
+fun parse_root(input: &Slice[u8], cur: &!Cursor, doc: &!JsonDoc, sc: &!Scratch) -> JsonVal ! JsonErr {
+    st := init_dom_state();
+    for true {
+        if st.need_key {
+            key := read_obj_key(input, cur, doc)?;
+            set_frame_key(sc.frames, &!st, num.wrapping_sub[usize](st.depth, 1), key);
+            st.need_key = false;
+        }
+        val := next_value(input, cur, doc, sc, &!st)? or {
+            continue;
+        };
+        // Attach `val` to enclosing containers, closing any completed ones iteratively.
+        for true {
+            if st.depth == 0 {
+                return val;
+            }
+            top_idx := num.wrapping_sub[usize](st.depth, 1);
+            f := peek_frame(sc.frames, &st, top_idx);
+            if f.is_obj {
+                entry := JsonEntry {
+                    key_start = f.key_start,
+                    key_len = f.key_len,
+                    val,
+                };
+                push_staged[JsonEntry](sc.entries, &!st.small_entries, &!st.entries_top, &!st.entries_spilled, entry)?;
+            } else {
+                push_staged[JsonVal](sc.elems, &!st.small_elems, &!st.elems_top, &!st.elems_spilled, val)?;
+            }
+            if parse_sep(input, cur, f.is_obj)? {
+                st.need_key = f.is_obj;
+                break;
+            }
+            st.depth = top_idx;
+            if st.frames_spilled {
+                vec.truncate[Frame](sc.frames, top_idx);
+            }
+            val = close_container(doc, sc, &!st, f, cur)?;
+        }
+    }
+    return JsonErr.UnexpectedEof;
+}
+
+// Creates an empty `JsonDoc` bound to `<out>` for reuse with `parse_into` and `clear`.
+pub fun new_doc() -> JsonDoc<out> {
+    return JsonDoc {
+        nodes = vec.new[JsonNode]()<out>,
+        strings = vec.new[u8]()<out>,
+        entries = vec.new[JsonEntry]()<out>,
+        elems = vec.new[JsonVal]()<out>,
+        stage_elems = vec.new[JsonVal]()<out>,
+        stage_entries = vec.new[JsonEntry]()<out>,
+        stage_frames = vec.new[Frame]()<out>,
+        root_val = JsonVal {
+            idx = 0,
+        },
+    };
+}
+
+// Empties `doc` in O(1) while retaining all backing pool capacities for reuse.
+pub fun clear<s>(doc: &!JsonDoc<s>) {
+    vec.clear[JsonNode](&!doc.nodes);
+    vec.clear[u8](&!doc.strings);
+    vec.clear[JsonEntry](&!doc.entries);
+    vec.clear[JsonVal](&!doc.elems);
+    vec.clear[JsonVal](&!doc.stage_elems);
+    vec.clear[JsonEntry](&!doc.stage_entries);
+    vec.clear[Frame](&!doc.stage_frames);
+    doc.root_val = JsonVal {
+        idx = 0,
+    };
+}
+
+// Parses `input` into a reusable `doc`, clearing `doc` at entry and on error while
+// preserving its backing pool capacities for zero-allocation steady-state parsing.
+//
+// - **Errors:** `JsonErr` if `input` isn't valid JSON, nests deeper than 128 levels, or
+//   doesn't fit into memory.
+pub fun parse_into<s>(input: &Slice[u8], doc: &!JsonDoc<s>) -> void ! JsonErr {
+    clear(doc);
+    cur := Cursor {
+        pos = 0,
+        input_len = input.len,
+    };
+    skip_ws(input, &!cur);
+    // Cap speculative pool reservations by byte cost so large skewed or malformed inputs don't over-allocate.
+    if cur.pos < input.len && input.len >= 256 {
+        root_b := input[cur.pos];
+        struct_est := input.len;
+        if struct_est > 65536 {
+            struct_est = 65536;
+        }
+        if root_b == b'{' {
+            vec.reserve[JsonNode](&!doc.nodes, struct_est / 16) or {
+                return JsonErr.AllocFailed;
+            };
+            vec.reserve[JsonEntry](&!doc.entries, struct_est / 32) or {
+                return JsonErr.AllocFailed;
+            };
+            vec.reserve[JsonVal](&!doc.elems, struct_est / 64) or {
+                return JsonErr.AllocFailed;
+            };
+        } else if root_b == b'[' {
+            vec.reserve[JsonNode](&!doc.nodes, struct_est / 16) or {
+                return JsonErr.AllocFailed;
+            };
+            vec.reserve[JsonVal](&!doc.elems, struct_est / 16) or {
+                return JsonErr.AllocFailed;
+            };
+        }
+    }
+    sc := Scratch {
+        elems = &!doc.stage_elems,
+        entries = &!doc.stage_entries,
+        frames = &!doc.stage_frames,
+    };
+    doc.root_val = parse_root(input, &!cur, doc, &!sc) or (err) {
+        clear(doc);
+        return err;
+    };
+    skip_ws(input, &!cur);
+    if cur.pos != input.len {
+        clear(doc);
+        return JsonErr.InvalidToken;
+    }
+}
+
+// Parses a whole document into the caller's arena.
+//
+// - **Errors:** `JsonErr` if `input` isn't valid JSON, nests deeper than 128 levels, or
+//   doesn't fit into memory.
+//
+// ```tinfold
+// doc := json.parse(text)?;
+// port := json.object_get(&doc, json.root(&doc), b"port")!;
+// number := json.as_i64(&doc, port);
+// ```
+pub fun parse(input: &Slice[u8]) -> JsonDoc<out> ! JsonErr {
+    doc := new_doc()<out>;
+    parse_into(input, &!doc)?;
+    return doc;
+}
+
+// --- DOM accessors ---
+@inline
+fun node_at(doc: &JsonDoc, val: JsonVal) -> JsonNode {
+    nodes: &Slice[JsonNode] = &doc.nodes;
+    return nodes[@cast(usize, val.idx)];
+}
+
+// The outermost value of the document.
+pub fun root(doc: &JsonDoc) -> JsonVal {
+    return doc.root_val;
+}
+
+// The kind of a value.
+pub fun kind(doc: &JsonDoc, val: JsonVal) -> JsonKind {
+    match node_at(doc, val) {
+        JsonNode.Null -> {
+            return JsonKind.Null;
+        }
+        JsonNode.Bool(_) -> {
+            return JsonKind.Bool;
+        }
+        JsonNode.Int(_) -> {
+            return JsonKind.Int;
+        }
+        JsonNode.Float(_) -> {
+            return JsonKind.Float;
+        }
+        JsonNode.String(_) -> {
+            return JsonKind.String;
+        }
+        JsonNode.Array(_) -> {
+            return JsonKind.Array;
+        }
+        JsonNode.Object(_) -> {
+            return JsonKind.Object;
+        }
+    }
+}
+
+// The value of a `Bool`, or `none` for another kind.
+@inline
+pub fun as_bool(doc: &JsonDoc, val: JsonVal) -> ?bool {
+    if node_at(doc, val) is JsonNode.Bool(value) {
+        return value;
+    }
+    return none;
+}
+
+// The value of an `Int`, or `none` for another kind.
+@inline
+pub fun as_i64(doc: &JsonDoc, val: JsonVal) -> ?i64 {
+    if node_at(doc, val) is JsonNode.Int(value) {
+        return value;
+    }
+    return none;
+}
+
+// The value of a `Float` or an `Int`, or `none` for another kind.
+@inline
+pub fun as_f64(doc: &JsonDoc, val: JsonVal) -> ?f64 {
+    node := node_at(doc, val);
+    if node is JsonNode.Float(value) {
+        return value;
+    }
+    if node is JsonNode.Int(value) {
+        return @cast(f64, value);
+    }
+    return none;
+}
+
+// The unescaped bytes of a `String`, or `none` for another kind.
+@inline
+pub fun as_str<owner>(doc: &<owner>JsonDoc, val: JsonVal) -> ?&<owner>Slice[u8] {
+    if node_at(doc, val) is JsonNode.String(span) {
+        s: &Slice[u8] = &doc.strings;
+        start := @cast(usize, span.start);
+        len := @cast(usize, span.len);
+        return s[start..start + len];
+    }
+    return none;
+}
+
+// The length of an array, or 0 for another kind.
+@inline
+pub fun array_len(doc: &JsonDoc, val: JsonVal) -> usize {
+    if node_at(doc, val) is JsonNode.Array(span) {
+        return @cast(usize, span.len);
+    }
+    return 0;
+}
+
+@inline
+fun array_span(doc: &JsonDoc, val: JsonVal) -> ?Span {
+    if node_at(doc, val) is JsonNode.Array(span) {
+        return span;
+    }
+    return none;
+}
+
+// Element `index` of an array, or `none` if there is none.
+@inline
+pub fun array_get(doc: &JsonDoc, val: JsonVal, index: usize) -> ?JsonVal {
+    span := array_span(doc, val)?;
+    if index < @cast(usize, span.len) {
+        elems: &Slice[JsonVal] = &doc.elems;
+        return elems[@cast(usize, span.start) + index];
+    }
+    return none;
+}
+
+// How many entries an object has, or 0 for another kind. Repeated keys count each time.
+@inline
+pub fun object_len(doc: &JsonDoc, val: JsonVal) -> usize {
+    if node_at(doc, val) is JsonNode.Object(span) {
+        return @cast(usize, span.len);
+    }
+    return 0;
+}
+
+@inline
+fun object_span(doc: &JsonDoc, val: JsonVal) -> ?Span {
+    if node_at(doc, val) is JsonNode.Object(span) {
+        return span;
+    }
+    return none;
+}
+
+// The value for `key`, or `none`. If the key is repeated, the last one counts. Searches all
+// entries.
+@inline
+pub fun object_get(doc: &JsonDoc, obj: JsonVal, key: &Slice[u8]) -> ?JsonVal {
+    span := object_span(doc, obj)?;
+    entries: &Slice[JsonEntry] = &doc.entries;
+    strings: &Slice[u8] = &doc.strings;
+    start := @cast(usize, span.start);
+    n := @cast(usize, span.len);
+    obj_entries := entries[start..start + n];
+    klen := key.len;
+    i := n;
+    if klen == 0 {
+        for i > 0 {
+            i = num.wrapping_sub[usize](i, 1);
+            e := obj_entries[i];
+            if e.key_len == 0 {
+                return e.val;
+            }
+        }
+        return none;
+    }
+    k0 := key[0];
+    for i > 0 {
+        i = num.wrapping_sub[usize](i, 1);
+        e := obj_entries[i];
+        if @cast(usize, e.key_len) == klen {
+            ks := @cast(usize, e.key_start);
+            if strings[ks] == k0 && bytes.same[u8](strings[ks..ks + klen], key) {
+                return e.val;
+            }
+        }
+    }
+    return none;
+}
+
+// The key of entry `index` in the order of the input.
+pub fun object_key<owner>(doc: &<owner>JsonDoc, obj: JsonVal, index: usize) -> ?&<owner>Slice[u8] {
+    span := object_span(doc, obj)?;
+    if index < @cast(usize, span.len) {
+        entries: &Slice[JsonEntry] = &doc.entries;
+        strings: &Slice[u8] = &doc.strings;
+        e := entries[@cast(usize, span.start) + index];
+        ks := @cast(usize, e.key_start);
+        kl := @cast(usize, e.key_len);
+        return strings[ks..ks + kl];
+    }
+    return none;
+}
+
+// The value of entry `index` in the order of the input.
+pub fun object_val(doc: &JsonDoc, obj: JsonVal, index: usize) -> ?JsonVal {
+    span := object_span(doc, obj)?;
+    if index < @cast(usize, span.len) {
+        entries: &Slice[JsonEntry] = &doc.entries;
+        return entries[@cast(usize, span.start) + index].val;
+    }
+    return none;
+}
+
+// --- Streaming writer ---
+// Creates a writer that appends to `out`.
+//
+// ```tinfold
+// w := json.writer(&!out);
+// json.begin_obj(&!w)?;
+// json.field_str(&!w, b"name", b"Ada")?;
+// json.field_i64(&!w, b"age", 36)?;
+// json.end_obj(&!w)?;
+// ```
+pub fun writer(out: &!VecBuffer[u8]) -> JsonWriter {
+    return JsonWriter {
+        out,
+        need_comma = false,
+        after_key = false,
+    };
+}
+
+fun before_val(w: &!JsonWriter) -> void ! JsonErr {
+    if w.after_key {
+        w.after_key = false;
+        return;
+    }
+    if w.need_comma {
+        push_byte(w.out, b',')?;
+    }
+}
+
+fun hex_lower(nibble: u8) -> u8 {
+    if nibble < 10 {
+        return b'0' + nibble;
+    }
+    return b'a' + (nibble - 10);
+}
+
+fun write_escaped_byte(out: &!VecBuffer[u8], b: u8) -> void ! JsonErr {
+    if b == b'"' {
+        return extend_bytes(out, b"\\\"");
+    }
+    if b == b'\\' {
+        return extend_bytes(out, b"\\\\");
+    }
+    if b == 0x08 {
+        return extend_bytes(out, b"\\b");
+    }
+    if b == 0x0c {
+        return extend_bytes(out, b"\\f");
+    }
+    if b == b'\n' {
+        return extend_bytes(out, b"\\n");
+    }
+    if b == b'\r' {
+        return extend_bytes(out, b"\\r");
+    }
+    if b == b'\t' {
+        return extend_bytes(out, b"\\t");
+    }
+    if b < 0x20 {
+        extend_bytes(out, b"\\u00")?;
+        push_byte(out, hex_lower((b >> 4) & 0x0f))?;
+        return push_byte(out, hex_lower(b & 0x0f));
+    }
+    return push_byte(out, b);
+}
+
+fun write_escaped_str(out: &!VecBuffer[u8], val: &Slice[u8]) -> void ! JsonErr {
+    push_byte(out, b'"')?;
+    i: usize = 0;
+    for i < val.len {
+        run_start := i;
+        for i < val.len {
+            b := val[i];
+            if b < 0x20 || b is b'"' | b'\\' {
+                break;
+            }
+            i = i + 1;
+        }
+        if i > run_start {
+            extend_bytes(out, val[run_start..i])?;
+        }
+        if i < val.len {
+            write_escaped_byte(out, val[i])?;
+            i = i + 1;
+        }
+    }
+    return push_byte(out, b'"');
+}
+
+// Starts an object. End it with `end_obj`.
+pub fun begin_obj(w: &!JsonWriter) -> void ! JsonErr {
+    before_val(w)?;
+    push_byte(w.out, b'{')?;
+    w.need_comma = false;
+}
+
+// Ends an object.
+pub fun end_obj(w: &!JsonWriter) -> void ! JsonErr {
+    push_byte(w.out, b'}')?;
+    w.need_comma = true;
+    w.after_key = false;
+}
+
+// Starts an array. End it with `end_array`.
+pub fun begin_array(w: &!JsonWriter) -> void ! JsonErr {
+    before_val(w)?;
+    push_byte(w.out, b'[')?;
+    w.need_comma = false;
+}
+
+// Ends an array.
+pub fun end_array(w: &!JsonWriter) -> void ! JsonErr {
+    push_byte(w.out, b']')?;
+    w.need_comma = true;
+    w.after_key = false;
+}
+
+// Writes a key. The next call writes its value.
+pub fun field_key(w: &!JsonWriter, key: &Slice[u8]) -> void ! JsonErr {
+    if w.need_comma {
+        push_byte(w.out, b',')?;
+    }
+    write_escaped_str(w.out, key)?;
+    push_byte(w.out, b':')?;
+    w.need_comma = false;
+    w.after_key = true;
+}
+
+// Writes a string and escapes it. `val` must be UTF-8, which isn't checked.
+pub fun write_str(w: &!JsonWriter, val: &Slice[u8]) -> void ! JsonErr {
+    before_val(w)?;
+    write_escaped_str(w.out, val)?;
+    w.need_comma = true;
+}
+
+// Writes an integer.
+pub fun write_i64(w: &!JsonWriter, val: i64) -> void ! JsonErr {
+    before_val(w)?;
+    fmt.push_i64(w.out, val) or {
+        return JsonErr.AllocFailed;
+    };
+    w.need_comma = true;
+}
+
+// Writes `true` or `false`.
+pub fun write_bool(w: &!JsonWriter, val: bool) -> void ! JsonErr {
+    before_val(w)?;
+    if val {
+        extend_bytes(w.out, b"true")?;
+    } else {
+        extend_bytes(w.out, b"false")?;
+    }
+    w.need_comma = true;
+}
+
+// Writes `null`.
+pub fun write_null(w: &!JsonWriter) -> void ! JsonErr {
+    before_val(w)?;
+    extend_bytes(w.out, b"null")?;
+    w.need_comma = true;
+}
+
+// Writes a key and a string.
+pub fun field_str(w: &!JsonWriter, key: &Slice[u8], val: &Slice[u8]) -> void ! JsonErr {
+    field_key(w, key)?;
+    write_str(w, val)?;
+}
+
+// Writes a key and an integer.
+pub fun field_i64(w: &!JsonWriter, key: &Slice[u8], val: i64) -> void ! JsonErr {
+    field_key(w, key)?;
+    write_i64(w, val)?;
+}
+
+// Writes a key and a boolean.
+pub fun field_bool(w: &!JsonWriter, key: &Slice[u8], val: bool) -> void ! JsonErr {
+    field_key(w, key)?;
+    write_bool(w, val)?;
+}
+
+// Writes a key and `null`.
+pub fun field_null(w: &!JsonWriter, key: &Slice[u8]) -> void ! JsonErr {
+    field_key(w, key)?;
+    write_null(w)?;
+}

@@ -1,0 +1,388 @@
+import checkcache "check/cache"
+import scoped_fields "check/scoped_fields"
+import meta_info "check/meta_info"
+import identity "check/identity"
+// Callable values, closure parameters and arena selection.
+import argbounds "check/argument_bound"
+import checkemit "check/emit"
+import _lowering "check/lowering"
+import bytes "std/bytes"
+import callscope "check/callscope"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import vec "std/vec"
+import ctype "check/properties"
+import checkslots "check/slots"
+import avail "check/availability"
+import checklookup "check/lookup"
+import closures "check/closure"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import placeemit "check/place_emit"
+import coerce "check/coerce"
+
+pub fun reserve_call_args(c: &!Checker, count: usize) -> usize ! Fail {
+    start := c.out_call_args.len;
+    if c.no_emit {
+        return start;
+    }
+    empty := MirPlace {
+        offset = 0,
+        width = 0,
+        is_ptr = false,
+    };
+    vec.fill[MirPlace](c.out_call_args, empty, count) or {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    return start;
+}
+
+pub fun current_arena(c: &!Checker, allow_heap: bool, span: Span) -> ArenaDest ! Fail {
+    if c.in_heap_scope {
+        if !allow_heap {
+            return diag.fail(c.pending, diag.at(DiagCode.HeapBorrowDest, span));
+        }
+        return callscope.heap_dest();
+    }
+    if local := c.local_arena {
+        return ArenaDest {
+            place = local,
+            indirect = false,
+            is_heap = false,
+        };
+    }
+    if out := c.entry_arena {
+        return ArenaDest {
+            place = out,
+            indirect = true,
+            is_heap = false,
+        };
+    }
+    place := placeemit.alloc_ptr_slot(c);
+    inst := checkslots.bare_inst(MirOp.MainArena, 0, 0);
+    inst.dst_off = place.offset;
+    inst.dst_width = place.width;
+    _arena := checkslots.emit_inst(c, inst);
+    return ArenaDest {
+        place,
+        indirect = true,
+        is_heap = false,
+    };
+}
+
+pub fun arena_argument(c: &!Checker, dest: ArenaDest) -> MirPlace {
+    if dest.is_heap {
+        ptr := placeemit.alloc_ptr_slot(c);
+        placeemit.emit_word(c, ptr.offset, 0);
+        return ptr;
+    }
+    if dest.indirect {
+        return dest.place;
+    }
+    ptr := placeemit.alloc_ptr_slot(c);
+    placeemit.emit_addr_of(c, ptr.offset, dest.place.offset, false);
+    return ptr;
+}
+
+pub fun result_arena_for_call(c: &!Checker, dest: ?Span, allow_heap: bool, span: Span) -> ArenaDest ! Fail {
+    if name := dest {
+        return callscope.named_destination(c, name, allow_heap);
+    }
+    return current_arena(c, allow_heap, span);
+}
+
+pub fun vector_call(c: &!Checker, sig: FunSig) -> usize {
+    if sig.storage != ReturnStorage.Out {
+        return 0;
+    }
+    if !checkcache.is_mod(c.cache.mod_vec, sig.module_id) && !checkcache.is_mod(c.cache.mod_buf, sig.module_id) {
+        return 0;
+    }
+    if bytes.same[u8](checkslots.span_text(c, sig.name), c.t.names.vector_alloc) {
+        return mir.vector_alloc_call();
+    }
+    return 0;
+}
+
+// Materializes function `fidx` as a function pointer value.
+pub fun fun_value(c: &!Checker, fidx: usize, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    sig := c.sigs[fidx];
+    if argbounds.argument(c, fidx) != 0 {
+        return diag.fail(c.pending, diag.at(DiagCode.IndexArgument, span));
+    }
+    if sig.storage == ReturnStorage.Out || sig.elements.static_params != 0 {
+        return diag.fail(c.pending, diag.at(DiagCode.OutIndirect, span));
+    }
+    sig.addr_taken = true;
+    c.sigs[fidx] = sig;
+    ty := typeintern.intern_fun_range(c, sig.params_start, sig.params_len, sig.ret_ty);
+    if owner := closures.static_closure(c, fidx, ty, expected)? {
+        return coerce.wrap_if_needed(c, owner, expected, span);
+    }
+    dst := checkslots.alloc_slot(c, ty);
+    closures.emit_fun_addr(c, dst.offset, fidx, 0);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        expected,
+        span
+    );
+}
+
+// A bare name that is not a local: a function of the current module as a value.
+pub fun lower_named_fun_value(c: &!Checker, name: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    if _gidx := checklookup.find_unqualified_fun(c, SymKind.GenericFun, name) {
+        if c.funs[_gidx].is_ast {
+            return diag.fail(c.pending, diag.at(DiagCode.AstIndirect, name));
+        }
+        return diag.fail(c.pending, diag.named(DiagCode.GenericValue, name));
+    }
+    fidx := checklookup.find_unqualified_fun(c, SymKind.Fun, name) or {
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, name));
+    };
+    return fun_value(c, fidx, expected, name);
+}
+
+// `alias.member` where `alias` imports a module: an exported function as a value.
+pub fun lower_module_fun_value(c: &!Checker, owner: usize, qualifier: Span, f: FieldExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    if _gidx := checklookup.find_generic_fun(c, owner, f.field) {
+        if c.funs[_gidx].is_ast {
+            return diag.fail(c.pending, diag.at(DiagCode.AstIndirect, f.field));
+        }
+        return diag.fail(c.pending, diag.named(DiagCode.GenericValue, f.field));
+    }
+    fidx := checklookup.find_fun(c, owner, f.field) or {
+        if cid := checklookup.find_sym(c, SymKind.Const, owner, checkslots.span_text(c, f.field)) {
+            return diag.fail(
+                c.pending,
+                diag.with_sec(
+                    checkdiag.pair(DiagCode.PrivateMember, f.field, qualifier, f.field),
+                    c.traits.const_decls[cid].name
+                )
+            );
+        }
+        return diag.fail(c.pending, checkdiag.pair(DiagCode.UnknownMember, f.field, qualifier, f.field));
+    };
+    if !c.sigs[fidx].is_pub {
+        return diag.fail(
+            c.pending,
+            diag.with_sec(checkdiag.pair(DiagCode.PrivateMember, f.field, qualifier, f.field), c.sigs[fidx].name)
+        );
+    }
+    return fun_value(c, fidx, expected, f.field);
+}
+
+// Copies the callable object `object` points to into a heap block:
+// `fun<heap>(...) ! AllocErr`.
+pub fun heap_copy(c: &!Checker, object: TypedPlace, expected: ?TypeId, span: Span) -> TypedPlace ! Fail {
+    heap_ty := closures.flavored(c, object.ty, FunFlavor.Heap)?;
+    res_ty := typeintern.intern_result(c, heap_ty, closures.alloc_err_type());
+    dst := checkslots.alloc_slot(c, res_ty);
+    c.cur_span = span;
+    copy := checkslots.dst_inst(MirOp.ClosureHeap, dst.offset, dst.width, object.place.offset);
+    copy.imm = c.result_defs[res_ty.id].payload_offset;
+    _copy := checkslots.emit_inst(c, copy);
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty = res_ty,
+        },
+        expected,
+        span
+    );
+}
+
+// `closure.heap(f)`: the `fun<heap>` copy of closure `f`.
+pub fun lower_closure_heap_call[L: Lowering](c: &!Checker, qc: QualCallExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    if qc.args_len != 1 {
+        return diag.fail(c.pending, checkdiag.counted(DiagCode.ArityCall, qc.span, qc.member, 1, qc.args_len));
+    }
+    hint: ?TypeId = none;
+    if target := closures.closure_target(c, expected) {
+        if target.kind == TypeKind.FunHeap {
+            hint = closures.flavored(c, target, FunFlavor.Ref)?;
+        }
+    }
+    arg_id := c.arg_ids[qc.args_start];
+    arg := Lowering.expression[L](c, arg_id, hint)?;
+    if arg.ty.kind == TypeKind.Fun {
+        arg = closures.plain_as_closure(c, arg)?;
+    }
+    if object := closures.owner_object(c, arg)? {
+        arg = object;
+    }
+    if arg.ty.kind != TypeKind.FunRef {
+        found := arg.ty;
+        want := hint or {
+            d := checkdiag.typed(c, DiagCode.BuiltinArg, qc.span, found);
+            d.a = qc.member;
+            d.u = checkdiag.text_span(c, b"a closure");
+            return diag.fail(c.pending, d);
+        };
+        return diag.fail(c.pending, checkdiag.mismatch(c, coerce.expr_span(c, arg_id), want, found));
+    }
+    return heap_copy(c, arg, expected, qc.span);
+}
+
+fun closure_param_type[L: Lowering](c: &!Checker, ce: ClosureExpr, index: usize, target: ?TypeId) -> TypeId ! Fail {
+    pd := c.params[ce.params_start + index];
+    if !pd.inferred {
+        return Lowering.value_type[L](c, pd.ty);
+    }
+    ft := closures.closure_shape(c, ce, target)?;
+    return c.sig_params[ft.params_start + index];
+}
+
+pub fun closure_params[L: Lowering](c: &!Checker, ce: ClosureExpr, target: ?TypeId) -> usize ! Fail {
+    ptys := vec.with_cap[TypeId](ce.params_len) or (alloc_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    for i in 0..ce.params_len {
+        pty := closure_param_type[L](c, ce, i, target)?;
+        vec.push[TypeId](&!ptys, pty) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    pstart := c.sig_params.len;
+    for j in 0..ptys.len {
+        checkslots.grow_push[TypeId](c, c.sig_params, ptys[j]);
+    }
+    return pstart;
+}
+
+pub fun rollback_closure_retry(
+    c: &!Checker,
+    sigs_len: usize,
+    funs_len: usize,
+    insts_len: usize,
+    spans_len: usize,
+    args_len: usize,
+    params_len: usize,
+    slots_len: usize,
+    sig_params_len: usize
+) {
+    for c.sigs.len > sigs_len {
+        _x := vec.pop[FunSig](c.sigs);
+    }
+    for c.out_funs.len > funs_len {
+        _x := vec.pop[MirFun](c.out_funs);
+    }
+    for c.out_insts.len > insts_len {
+        _x := vec.pop[MirCell](c.out_insts);
+    }
+    for c.out_spans.len > spans_len {
+        _x := vec.pop[Span](c.out_spans);
+    }
+    for c.out_call_args.len > args_len {
+        _x := vec.pop[MirPlace](c.out_call_args);
+    }
+    for c.out_params.len > params_len {
+        _x := vec.pop[MirPlace](c.out_params);
+    }
+    for c.out_slots.len > slots_len {
+        _x := vec.pop[SlotCell](c.out_slots);
+    }
+    for c.sig_params.len > sig_params_len {
+        _x := vec.pop[TypeId](c.sig_params);
+    }
+}
+
+pub fun bind_closure_param(c: &!Checker, decl: &FunDecl, sig: FunSig, index: usize) -> MirPlace ! Fail {
+    pdecl := c.params[decl.params_start + index];
+    pty := c.sig_params[sig.params_start + index];
+    if existing := callscope.find_local_binding(c, pdecl.name) {
+        return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, pdecl.name, c.locals[existing].name));
+    }
+    place := checkslots.alloc_slot(c, pty);
+    if place.width > 0 && ctype.is_linear(c, pty) {
+        last := c.fn_slot_count - 1;
+        slot := mir.unpack_slot(c.fn_slots[last]);
+        slot.owns_storage = true;
+        checkemit.set_slot(c, last, slot);
+    }
+    checklookup.push_local(c, avail.live_slot(pdecl.name, pty, place));
+    return place;
+}
+
+// A resolved nullary or unary trait call with the implicit arena argument.
+pub fun emit_protocol_call(c: &!Checker, sig_idx: usize, arg: ?MirPlace, span: Span) -> TypedPlace ! Fail {
+    sig := c.sigs[sig_idx];
+    target := current_arena(c, true, span)?;
+    arena := arena_argument(c, target);
+    call_args_start := c.out_call_args.len;
+    if !c.no_emit {
+        if place := arg {
+            checkslots.grow_push[MirPlace](c, c.out_call_args, place);
+        }
+        checkslots.grow_push[MirPlace](c, c.out_call_args, arena);
+    }
+    dst := checkslots.alloc_slot(c, sig.ret_ty);
+    scope_kind := mir.call_scope_kind(target.is_heap);
+    c.cur_span = span;
+    _idx := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Call,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = 0,
+            rhs_off = 0,
+            imm = scope_kind,
+            callee = sig_idx,
+            args_start = call_args_start,
+            args_len = c.out_call_args.len - call_args_start,
+        }
+    );
+    return TypedPlace {
+        place = dst,
+        ty = sig.ret_ty,
+    };
+}
+
+pub fun emit_resolved[L: Lowering](
+    c: &!Checker,
+    fidx: usize,
+    sig: FunSig,
+    call_args_start: usize,
+    positional_len: usize,
+    arena: ArenaDest,
+    span: Span
+) -> TypedPlace ! Fail {
+    dst := checkslots.alloc_slot(c, sig.ret_ty);
+    scope_kind := mir.call_scope_kind(arena.is_heap);
+    c.cur_span = span;
+    _idx := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Call,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = 0,
+            rhs_off = vector_call(c, sig),
+            imm = scope_kind,
+            callee = fidx,
+            args_start = call_args_start,
+            args_len = positional_len + 1,
+        }
+    );
+    if sig.storage == ReturnStorage.Out {
+        result_off := dst.offset;
+        if sig.ret_ty.kind == TypeKind.Result {
+            result_off = result_off + c.result_defs[sig.ret_ty.id].payload_offset;
+        }
+        identity.record(c, result_off, 0, identity.allocator(arena.is_heap, arena.place.offset), span);
+    }
+    if meta_info.diverges(c, sig) {
+        c.returned = true;
+    }
+    return TypedPlace {
+        place = dst,
+        ty = scoped_fields.result[L](c, fidx, sig, arena)?,
+    };
+}

@@ -1,0 +1,225 @@
+// Reusable invalidation scratch buffers, function scan, and arena-exit free checks.
+import bitset "std/bitset"
+import borrowcontext "borrow/context"
+import borroweffects "borrow/effects"
+import bslots "borrow/slots"
+import diag "diagnostics/diagnostic"
+import facts "borrow/facts"
+import flow "borrow/flow"
+import mir "mir"
+import origins "borrow/candidates"
+import queue "std/queue"
+import vec "std/vec"
+
+// Reusable buffers hoisted outside `check_functions` to avoid per-function arena churn.
+pub type InvalidationScratch<s> struct {
+    live: VecBuffer[usize]<s>;
+    cand_slots: VecBuffer[usize]<s>;
+    call_live: VecBuffer[usize]<s>;
+    freed_slots: VecBuffer[usize]<s>;
+    origin_mask_off: VecBuffer[u32]<s>;
+    origin_word_lo: VecBuffer[u32]<s>;
+    origin_word_hi: VecBuffer[u32]<s>;
+    origin_masks: VecBuffer[usize]<s>;
+}
+
+pub fun new_scratch() -> InvalidationScratch<out> {
+    return InvalidationScratch {
+        live = vec.new[usize]()<out>,
+        cand_slots = vec.new[usize]()<out>,
+        call_live = vec.new[usize]()<out>,
+        freed_slots = vec.new[usize]()<out>,
+        origin_mask_off = vec.new[u32]()<out>,
+        origin_word_lo = vec.new[u32]()<out>,
+        origin_word_hi = vec.new[u32]()<out>,
+        origin_masks = vec.new[usize]()<out>,
+    };
+}
+
+pub type FnInvalScan struct {
+    has_inval: bool;
+    has_arena_close: bool;
+    has_heap_free: bool;
+}
+
+pub fun scan_fn_invals(f: &!BorrowFn) -> FnInvalScan {
+    res := FnInvalScan {
+        has_inval = false,
+        has_arena_close = false,
+        has_heap_free = false,
+    };
+    mf := &f.function;
+    for pc in 0..mf.insts_len {
+        cell := f.program.insts[mf.insts_start + pc];
+        if cell.op == MirOp.ArenaClose {
+            res.has_arena_close = true;
+            res.has_inval = true;
+            continue;
+        }
+        if cell.op == MirOp.HeapFree {
+            res.has_heap_free = true;
+            res.has_inval = true;
+            continue;
+        }
+        if cell.op is Call | CallIndirect {
+            res.has_inval = true;
+            continue;
+        }
+        if !res.has_inval && bslots.may_locally_invalidate(cell.op) {
+            if _eff := borroweffects.local_invalidation(f, mir.unpack(cell)) {
+                res.has_inval = true;
+            }
+        }
+    }
+    return res;
+}
+
+pub fun mark_freed_slots(f: &!BorrowFn, freed: &!Slice[usize]) {
+    for pc in 0..f.function.insts_len {
+        cell := f.program.insts[f.function.insts_start + pc];
+        if cell.op == MirOp.HeapFree {
+            slot := borrowcontext.point_slot(f, @cast(usize, cell.lhs_off));
+            if slot < f.function.slots_len {
+                bitset.set(freed, 0, slot);
+            }
+        }
+    }
+}
+
+fun slot_intersects_arena(f: &!BorrowFn, slot: usize, effect: &Invalidated) -> bool {
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        r := facts.row_val(f.regions.table, cur);
+        cur = facts.row_next(f.regions.table, cur);
+        if facts.reg_held(r) == 0 && borroweffects.intersects(r, effect) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun arena_exit_diag(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    effect: &Invalidated,
+    slot: usize,
+    free_span: Span,
+    text: &!VecBuffer[u8]
+) -> Diagnostic {
+    d := diag.at(DiagCode.BorrowInvalidated, point.span);
+    d.a = borrowcontext.slot_name(f, effect.root, point.span);
+    start := text.len;
+    borrowcontext.push_operation(f, effect.kind, point, text);
+    d.t = diag.range(start, text.len);
+    d.b = free_span;
+    borrow_span := f.regions.spans[slot];
+    if borrow_span.end > borrow_span.start {
+        return diag.with_sec(d, borrow_span);
+    }
+    return d;
+}
+
+pub fun check_arena_exit_frees(
+    f: &!BorrowFn,
+    point: &BorrowPoint,
+    effect: &Invalidated,
+    freed: &Slice[usize],
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    with arena scratch {
+        seen := vec.new[u8]();
+        pending := queue.empty[usize]();
+        for word in 0..freed.len {
+            bits := freed[word];
+            for bits != 0 {
+                slot := word * 64 + bitset.ctz(bits);
+                bits = bits & (bits - 1);
+                if !slot_intersects_arena(f, slot, effect) {
+                    continue;
+                }
+                free_span := flow.later_free(f.program, f.function, point.pc, slot, &!seen, &!pending) or (_e) {
+                    return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+                };
+                if free_span.end > free_span.start && borrowcontext.reaches_origin_pc(
+                    f,
+                    effect.root,
+                    none,
+                    slot,
+                    point.pc
+                )? {
+                    return diag.fail(f.program.pending, arena_exit_diag(f, point, effect, slot, free_span, text));
+                }
+            }
+        }
+    }
+}
+
+pub fun has_scoped_handle(f: &!BorrowFn) -> bool {
+    mf := &f.function;
+    for i in 0..mf.slots_len {
+        if bslots.is_scoped_handle(f.program.slots[mf.slots_start + i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun is_pointer_invalidation(inst: MirInst, effect: &Invalidated) -> bool {
+    if effect.kind is HeapFree | HeapGrow | Pop {
+        return true;
+    }
+    if (effect.kind is ReplaceOptional | ReplaceEnum) && inst.op != MirOp.Copy {
+        return true;
+    }
+    return inst.op == MirOp.LoadPtr && (
+        inst.callee == mir.load_slot_move() || mir.is_owner_replacement_load(inst.callee)
+    );
+}
+
+pub fun prepare_candidates(f: &!BorrowFn, sc: &!InvalidationScratch, words: usize, origin_len: usize) -> bool ! Fail {
+    bslots.reset[usize](&!sc.cand_slots, words, 0) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+    bslots.reset[u32](&!sc.origin_mask_off, origin_len, 0) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+    bslots.grow[u32](&!sc.origin_word_lo, origin_len, 0) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+    bslots.grow[u32](&!sc.origin_word_hi, origin_len, 0) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+    cand_buf := &!sc.cand_slots;
+    mask_off_buf := &!sc.origin_mask_off;
+    word_lo_buf := &!sc.origin_word_lo;
+    word_hi_buf := &!sc.origin_word_hi;
+    return origins.mark(
+        f,
+        words,
+        &!cand_buf[0..words],
+        &!mask_off_buf[0..origin_len],
+        &!word_lo_buf[0..origin_len],
+        &!word_hi_buf[0..origin_len],
+        &!sc.origin_masks
+    ) or (_e) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+pub fun view_candidates(sc: &InvalidationScratch, words: usize, ns: usize, np: usize) -> BorrowCandidates {
+    origin_len := ns + np;
+    cand_slice := &sc.cand_slots;
+    mask_off_slice := &sc.origin_mask_off;
+    word_lo_slice := &sc.origin_word_lo;
+    word_hi_slice := &sc.origin_word_hi;
+    masks_slice := &sc.origin_masks;
+    return BorrowCandidates {
+        slots = cand_slice[0..words],
+        mask_off = mask_off_slice[0..origin_len],
+        word_lo = word_lo_slice[0..origin_len],
+        word_hi = word_hi_slice[0..origin_len],
+        masks = masks_slice[0..masks_slice.len],
+        slots_len = ns,
+        params_len = np,
+    };
+}

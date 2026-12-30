@@ -1,0 +1,158 @@
+// Bounded arenas charge payload bytes, not interpreter heap size classes.
+// Keep the active chunk in an unused arena word so a tip can grow in place.
+import _memory "interp/memory"
+import env "std/env"
+import _target "tables/target"
+import heap "interp/heap"
+import mem "interp/memory"
+import mir "mir"
+import num "std/num"
+
+const ACTIVE: usize = 8;
+
+const USED: usize = 48;
+
+const QUANTUM: usize = 4096;
+
+const LARGE: usize = 65536;
+
+// Each bounded chunk starts with the previous chunk, capacity and bump offset.
+const CAPACITY: usize = 8;
+
+const CURSOR: usize = 16;
+
+const HEADER: usize = 24;
+
+// The seed lacks @sys_page_size. Use the page sizes of the two supported hosts.
+pub fun page_size() -> usize {
+    if env.host_target() == @cast(usize, Target.MacosArm64) {
+        return 16384;
+    }
+    return 4096;
+}
+
+fun limited(m: &Mem, arena: usize) -> bool {
+    return mem.load(m, arena + mir.arena_limited_offset(), 8) != 0;
+}
+
+// Programs that can set a process budget need chunk accounting from the start.
+fun chunked(m: &Mem, arena: usize) -> bool {
+    return m.heap.track_chunks || limited(m, arena);
+}
+
+fun refill(m: &!Mem, arena: usize, budget: usize, bytes: usize, prev: usize) -> ?usize {
+    size := mem.load(m, arena + mir.arena_size_offset(), 8);
+    if size > budget {
+        size = budget;
+    }
+    if size < bytes {
+        size = bytes;
+    }
+    if size >= (1 << 62) {
+        return none;
+    }
+    capacity := num.align_up[usize](size, QUANTUM);
+    chunk := heap.arena_chunk(m, capacity, HEADER, mem.load(m, arena, 8))?;
+    mem.store(m, chunk, 8, prev);
+    mem.store(m, chunk + CAPACITY, 8, capacity);
+    mem.store(m, arena + ACTIVE, 8, chunk);
+    return chunk;
+}
+
+fun fits(m: &Mem, chunk: usize, pos: usize, bytes: usize) -> bool {
+    capacity := mem.load(m, chunk + CAPACITY, 8);
+    return pos <= capacity && bytes <= capacity - pos;
+}
+
+pub fun alloc(m: &!Mem, arena: usize, bytes: usize, align: usize, reserve: bool) -> ?usize {
+    if arena == 0 {
+        return heap.alloc(m, bytes, 0);
+    }
+    if bytes == 0 {
+        return mem.make(mem.rodata(), 0);
+    }
+    if !chunked(m, arena) {
+        if mem.load(m, arena + mir.arena_size_offset(), 8) > m.heap.limit {
+            return none;
+        }
+        return heap.alloc(m, bytes, mem.load(m, arena, 8));
+    }
+    limit: usize = 0xffffffffffffffff;
+    if limited(m, arena) {
+        limit = mem.load(m, arena + mir.arena_limit_offset(), 8);
+    }
+    used := mem.load(m, arena + USED, 8);
+    if bytes > limit - used {
+        return none;
+    }
+    chunk := mem.load(m, arena + ACTIVE, 8);
+    cursor: usize = 0;
+    if chunk != 0 {
+        cursor = mem.load(m, chunk + CURSOR, 8);
+    }
+    pos := num.align_up[usize](cursor, align);
+    dedicated := reserve && bytes >= LARGE && cursor % page_size() != 0;
+    if chunk == 0 || dedicated || !fits(m, chunk, pos, bytes) {
+        chunk = refill(m, arena, limit - used, bytes, chunk)?;
+        pos = 0;
+    }
+    mem.store(m, chunk + CURSOR, 8, pos + bytes);
+    mem.store(m, arena + USED, 8, used + bytes);
+    return chunk + HEADER + pos;
+}
+
+pub fun grow(m: &!Mem, arena: usize, old: usize, reserved: usize, bytes: usize, align: usize) -> ?usize {
+    if arena != 0 && reserved > 0 && bytes > reserved && chunked(m, arena) {
+        chunk := mem.load(m, arena + ACTIVE, 8);
+        if chunk == 0 {
+            return alloc(m, arena, bytes, align, true);
+        }
+        cursor := mem.load(m, chunk + CURSOR, 8);
+        extra := bytes - reserved;
+        if old + reserved == chunk + HEADER + cursor && fits(m, chunk, cursor, extra) {
+            used := mem.load(m, arena + USED, 8);
+            if limited(m, arena) && extra > mem.load(m, arena + mir.arena_limit_offset(), 8) - used {
+                return none;
+            }
+            mem.store(m, arena + USED, 8, used + extra);
+            mem.store(m, chunk + CURSOR, 8, cursor + extra);
+            return old;
+        }
+    }
+    return alloc(m, arena, bytes, align, true);
+}
+
+// Only dedicated large buffers return their chunks. Dropping one restores
+// the previous cursor without refunding the arena's cumulative byte charge.
+pub fun release(m: &!Mem, arena: usize, ptr: usize, reserved: usize, moved: bool) {
+    if arena == 0 {
+        heap.release(m, ptr);
+        return;
+    }
+    if !chunked(m, arena) {
+        if moved {
+            heap.outgrow(m, mem.load(m, arena, 8), ptr);
+        }
+        return;
+    }
+    if reserved < LARGE {
+        return;
+    }
+    link := arena + ACTIVE;
+    // Match the bounded search in the runtime’s arena_buffer_chunk.
+    for _i in 0..reserved / 64 {
+        chunk := mem.load(m, link, 8);
+        if chunk == 0 {
+            return;
+        }
+        if chunk + HEADER == ptr {
+            if mem.load(m, chunk + CURSOR, 8) == reserved {
+                prev := mem.load(m, chunk, 8);
+                mem.store(m, link, 8, prev);
+                heap.outgrow(m, mem.load(m, arena, 8), chunk);
+            }
+            return;
+        }
+        link = chunk;
+    }
+}

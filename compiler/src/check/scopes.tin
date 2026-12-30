@@ -1,0 +1,233 @@
+import vec "std/vec"
+import chunked "std/chunked"
+import compatible "check/compatibility"
+import slots "check/slots"
+import ctype "check/properties"
+import lookup "check/lookup"
+import _callscope "check/callscope"
+import typeintern "check/intern"
+import mir "mir"
+
+pub fun allocation(dest: ArenaDest) -> Backing {
+    if dest.is_heap {
+        return Backing.Heap;
+    }
+    if dest.indirect {
+        return Backing.Parameter;
+    }
+    return Backing.Arena;
+}
+
+pub fun with_scope(c: &!Checker, ty: TypeId, scope: Backing) -> TypeId {
+    match ty.kind {
+        PayloadEnum -> {
+            if scope is Mixed | Parameter {
+                return TypeId {
+                    kind = TypeKind.PayloadEnum,
+                    id = compatible.enum_base(c, ty),
+                };
+            }
+            return ty;
+        }
+        Struct -> {
+            if scope is Mixed | Parameter {
+                return TypeId {
+                    kind = TypeKind.Struct,
+                    id = compatible.base(c, ty),
+                };
+            }
+            return ty;
+        }
+        Buffer -> {
+            return typeintern.scoped_buffer(c, c.buffers[ty.id], scope);
+        }
+        Array -> {
+            def := c.array_defs[ty.id];
+            return typeintern.intern_array(c, with_scope(c, def.elem, scope), def.len);
+        }
+        Optional -> {
+            return typeintern.intern_optional(c, with_scope(c, c.optionals[ty.id], scope));
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            return typeintern.intern_result(c, with_scope(c, r.ok, scope), r.err);
+        }
+        _ -> {
+            return ty;
+        }
+    }
+}
+
+pub fun join(c: &!Checker, a: TypeId, b: TypeId) -> TypeId {
+    if mir.same_type(a, b) || a.kind != b.kind {
+        return a;
+    }
+    match a.kind {
+        Ref -> {
+            return typeintern.intern_ref(c, join(c, c.refs[a.id], c.refs[b.id]));
+        }
+        MutRef -> {
+            return typeintern.intern_mut_ref(c, join(c, c.mut_refs[a.id], c.mut_refs[b.id]));
+        }
+        Optional -> {
+            return typeintern.intern_optional(c, join(c, c.optionals[a.id], c.optionals[b.id]));
+        }
+        Result -> {
+            x := c.result_defs[a.id];
+            return typeintern.intern_result(c, join(c, x.ok, c.result_defs[b.id].ok), x.err);
+        }
+        Struct -> {
+            return TypeId {
+                kind = TypeKind.Struct,
+                id = compatible.base(c, a),
+            };
+        }
+        _ -> {
+            return with_scope(c, a, Backing.Mixed);
+        }
+    }
+}
+
+fun root(c: &!Checker, id: usize) -> ?Span {
+    match chunked.at[Expr](c.exprs, id) {
+        Var(name) -> {
+            return name;
+        }
+        Field(f) -> {
+            return root(c, f.target);
+        }
+        Index(ix) -> {
+            return root(c, ix.target);
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun index_target(c: &!Checker, id: usize, stmt: usize) -> void ! Fail {
+    if name := root(c, id) {
+        lookup.add_sym(c, SymKind.Writable, c.fn_scope, name, stmt)?;
+    }
+}
+
+// Index potential writes once per body. A mutable loan can replace the
+// owner just as a direct assignment can. The exit cleanup must cover both.
+pub fun index_writes(c: &!Checker, f: &FunDecl) -> void ! Fail {
+    for i in f.stmts_base..f.stmts_start + f.stmts_len {
+        match chunked.at[Stmt](c.stmts, i) {
+            Assign(a) -> {
+                lookup.add_sym(c, SymKind.Writable, c.fn_scope, a.name, i)?;
+            }
+            FieldAssign(a) -> {
+                lookup.add_sym(c, SymKind.Writable, c.fn_scope, a.target, i)?;
+            }
+            PlaceAssign(a) -> {
+                index_target(c, a.target, i)?;
+            }
+            MultiAssign(a) -> {
+                for j in 0..a.targets.len {
+                    index_target(c, c.arg_ids[a.targets.start + j], i)?;
+                }
+            }
+            _ -> {}
+        }
+    }
+    for i in f.exprs_base..f.exprs_end {
+        match chunked.at[Expr](c.exprs, i) {
+            BorrowMut(name) -> {
+                lookup.add_sym(c, SymKind.Writable, c.fn_scope, name, i)?;
+            }
+            PlaceBorrow(pb) -> {
+                if pb.is_mut && root(c, pb.target) is Some(name) {
+                    lookup.add_sym(c, SymKind.Writable, c.fn_scope, name, i)?;
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+pub fun slot_type(c: &!Checker, slot: LocalSlot) -> TypeId {
+    if ctype.is_move_only(c, slot.ty) {
+        if _write := lookup.find_sym(c, SymKind.Writable, c.fn_scope, slots.span_text(c, slot.name)) {
+            return with_scope(c, slot.ty, Backing.Mixed);
+        }
+    }
+    return slot.ty;
+}
+
+// Collect concrete parameter types only when a call refines its signature.
+pub fun record(c: &!Checker, types: &!VecBuffer[TypeId], start: usize, i: usize, ty: TypeId) {
+    declared := c.sig_params[start + i];
+    if mir.same_type(declared, ty) || !compatible.same_shape(c, declared, ty) {
+        if types.len > 0 {
+            slots.grow_push[TypeId](c, types, declared);
+        }
+        return;
+    }
+    for types.len < i {
+        slots.grow_push[TypeId](c, types, c.sig_params[start + types.len]);
+    }
+    slots.grow_push[TypeId](c, types, ty);
+}
+
+// A repeated variable constrained by a container or function signature
+// keeps that signature's abstract scope. Distinct concrete operands join.
+pub fun unify(c: &!Checker, a: TypeId, b: TypeId) -> TypeId {
+    if mir.same_type(a, b) {
+        return a;
+    }
+    erased := with_scope(c, a, Backing.Parameter);
+    if mir.same_type(erased, b) {
+        return b;
+    }
+    if mir.same_type(with_scope(c, b, Backing.Parameter), a) {
+        return a;
+    }
+    if a.kind == TypeKind.Ref {
+        return typeintern.intern_ref(c, unify(c, c.refs[a.id], c.refs[b.id]));
+    }
+    if a.kind == TypeKind.MutRef {
+        return typeintern.intern_mut_ref(c, unify(c, c.mut_refs[a.id], c.mut_refs[b.id]));
+    }
+    return join(c, a, b);
+}
+
+pub fun widen_elements(c: &!Checker, elems: &Slice[TypeId]) -> VecBuffer[TypeId]<out> {
+    result := vec.new[TypeId]()<out>;
+    for i in 0..elems.len {
+        ty := with_scope(c, elems[i], Backing.Mixed);
+        if !mir.same_type(ty, elems[i]) || result.len > 0 {
+            for result.len < i {
+                slots.grow_push[TypeId](c, &!result, elems[result.len]);
+            }
+            slots.grow_push[TypeId](c, &!result, ty);
+        }
+    }
+    return result;
+}
+
+// A writable argument can be replaced through the loan. Keep the
+// joined owner type after calls whose parameter permits either backing.
+pub fun after_call(c: &!Checker, sig: FunSig, start: usize, actual: &Slice[TypeId]) {
+    if sig.ast_args is Some {
+        return;
+    }
+    for i in 0..actual.len {
+        formal := c.sig_params[sig.params_start + i];
+        if formal.kind != TypeKind.MutRef || actual[i].kind != TypeKind.MutRef {
+            continue;
+        }
+        inner := c.mut_refs[formal.id];
+        if !mir.same_type(formal, actual[i]) && mir.same_type(with_scope(c, inner, Backing.Mixed), inner) {
+            if chunked.at[Expr](c.exprs, c.arg_ids[start + i]) is BorrowMut(name) {
+                if idx := lookup.find_local(c, name) {
+                    local := c.locals[idx];
+                    local.ty = with_scope(c, local.ty, Backing.Mixed);
+                    c.locals[idx] = local;
+                }
+            }
+        }
+    }
+}

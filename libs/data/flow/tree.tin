@@ -1,0 +1,488 @@
+// Ordered set backed by two relocatable pools. Internal slots store a
+// child's minimum and cardinality, supporting both prefix seeks and rank.
+import b "data/flow/blocks"
+import batch "data/flow/batch"
+import sorted "data/flow/sorted"
+import _iter "std/iter"
+
+const NONE: u32 = 4294967295;
+
+pub type Tree[R: Copy]<s> struct {
+    priv leaves: b.Pool[R]<s>;
+    priv branches: b.Pool[FlowLink[R]]<s>;
+    priv root: u32;
+    priv height: usize;
+    priv count: usize;
+}
+
+pub fun new[R: Copy]() -> Tree[R]<out> {
+    return Tree[R] {
+        leaves = b.new[R]()<out>,
+        branches = b.new[FlowLink[R]]()<out>,
+        root = NONE,
+        height = 0,
+        count = 0,
+    };
+}
+
+pub fun clear[R: Copy]<s>(t: &!Tree[R]<s>) {
+    b.clear(&!t.leaves);
+    b.clear(&!t.branches);
+    t.height = 0;
+    t.count = 0;
+    t.root = NONE;
+}
+
+pub fun len[R: Copy](t: &Tree[R]) -> usize {
+    return t.count;
+}
+
+// All non-root nodes have at least 8 entries. With L leaves and I
+// internal nodes, there are L + I - 1 links and at least 8(I - 1) + 2
+// children. Reserve for the worst shape, including a new root.
+pub fun reserve_total[R: Copy]<s>(t: &!Tree[R]<s>, count: usize) -> void ! AllocErr {
+    if count == 0 {
+        return;
+    }
+    leaves := count / 8;
+    if leaves == 0 {
+        leaves = 1;
+    }
+    if leaves > 4294967295 {
+        return AllocErr.OutOfMemory;
+    }
+    b.reserve(&!t.leaves, leaves)?;
+    if count > 16 {
+        b.reserve(&!t.branches, 1 + (leaves - 2) / 7)?;
+    }
+}
+
+pub fun reserve[R: Copy]<s>(t: &!Tree[R]<s>, additional: usize) -> void ! AllocErr {
+    if additional == 0 {
+        return;
+    }
+    if additional > 34359738367 - t.count {
+        return AllocErr.OutOfMemory;
+    }
+    reserve_total(t, t.count + additional)?;
+}
+
+// Prefer a sequential pool copy to replaying dense batches. Count
+// recycled slots too, since copying a sparse high-water pool is costly.
+pub fun bulk[R: Copy](t: &Tree[R], changes: usize) -> bool {
+    return changes > 0 && changes > (b.used(&t.leaves) + b.used(&t.branches)) / 4;
+}
+
+// Recycled slots are part of the pool image. Reserve by initialized node
+// count instead of the number of live rows before infallible publication.
+pub fun prepare_copy[R: Copy]<s>(dest: &!Tree[R]<s>, source: &Tree[R]) -> void ! AllocErr {
+    b.reserve(&!dest.leaves, b.copy_capacity(&dest.leaves, &source.leaves))?;
+    b.reserve(&!dest.branches, b.copy_capacity(&dest.branches, &source.branches))?;
+}
+
+pub fun copy_into[R: Copy]<s>(dest: &!Tree[R]<s>, source: &Tree[R]) {
+    b.copy_into(&!dest.leaves, &source.leaves);
+    b.copy_into(&!dest.branches, &source.branches);
+    dest.root = source.root;
+    dest.height = source.height;
+    dest.count = source.count;
+}
+
+pub type Cursor[R: Copy] struct {
+    priv leaves: &Slice[b.Node[R]];
+    priv leaf: u32;
+    priv offset: usize;
+}
+
+// Descend to a child and convert global rank to rank within it.
+// An insertion at the end descends into the last child.
+fun child[R: Copy](n: &b.Node[FlowLink[R]], rank: &!usize) -> usize {
+    i: usize = 0;
+    for i + 1 < n.len && *rank >= n.items[i].count {
+        *rank = *rank - n.items[i].count;
+        i = i + 1;
+    }
+    return i;
+}
+
+pub fun cursor[R: Copy](t: &Tree[R], rank: usize) -> Cursor[R] {
+    if rank >= t.count {
+        return Cursor[R] {
+            leaves = &t.leaves.nodes,
+            leaf = NONE,
+            offset = 0,
+        };
+    }
+    id := t.root;
+    for depth in 1..t.height {
+        n := b.view(&t.branches, id);
+        i := child(n, &!rank);
+        id = n.items[i].id;
+    }
+    return Cursor[R] {
+        leaves = &t.leaves.nodes,
+        leaf = id,
+        offset = rank,
+    };
+}
+
+pub fun next[R: Copy](it: &!Cursor[R]) -> ?R {
+    if it.leaf == NONE {
+        return none;
+    }
+    leaves := it.leaves;
+    n := &leaves[@cast(usize, it.leaf)];
+    row := n.items[it.offset];
+    it.offset = it.offset + 1;
+    if it.offset == n.len {
+        it.leaf = n.next;
+        it.offset = 0;
+    }
+    return row;
+}
+
+impl[R: Copy] Iter for Cursor[R] {
+    type Item = R;
+    fun next(it: &!Self) -> ?R {
+        return next(it);
+    }
+}
+
+pub fun get[R: Copy](t: &Tree[R], rank: usize) -> R {
+    if rank >= t.count {
+        @panic("flow tree rank out of bounds");
+    }
+    id := t.root;
+    for depth in 1..t.height {
+        n := b.view(&t.branches, id);
+        i := child(n, &!rank);
+        id = n.items[i].id;
+    }
+    leaf := b.view(&t.leaves, id);
+    return leaf.items[rank];
+}
+
+// Join loops only keep offsets across calls into the delta buffers.
+// The snapshot is immutable for the whole probe. Each read reborrows
+// the tree, so a position never stores an address into a movable pool.
+pub type ProbePosition struct {
+    priv leaf: u32;
+    priv offset: usize;
+    priv rank: usize;
+}
+
+pub fun partition[R: Copy](t: &Tree[R], pred: &fun(R) -> bool) -> usize {
+    return seek(t, pred).rank;
+}
+
+// If the entire leaf precedes the bound its successor starts the run.
+@inline
+pub fun seek[R: Copy](t: &Tree[R], pred: &fun(R) -> bool) -> ProbePosition {
+    id := t.root;
+    lo: usize = 0;
+    rank: usize = 0;
+    if t.count > 0 {
+        for depth in 1..t.height {
+            n := b.view(&t.branches, id);
+            i: usize = 0;
+            for i + 1 < n.len && pred(n.items[i + 1].min) {
+                rank = rank + n.items[i].count;
+                i = i + 1;
+            }
+            id = n.items[i].id;
+        }
+        leaf := b.view(&t.leaves, id);
+        hi := leaf.len;
+        for lo < hi {
+            mid := lo + (hi - lo) / 2;
+            if pred(leaf.items[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        rank = rank + lo;
+        if lo == leaf.len {
+            lo = 0;
+            id = leaf.next;
+        }
+    }
+    return ProbePosition {
+        leaf = id,
+        offset = lo,
+        rank,
+    };
+}
+
+pub fun read_position[R: Copy](t: &Tree[R], pos: &!ProbePosition) -> ?R {
+    it := Cursor[R] {
+        leaves = &t.leaves.nodes,
+        leaf = pos.leaf,
+        offset = pos.offset,
+    };
+    row := next(&!it)?;
+    pos.leaf = it.leaf;
+    pos.offset = it.offset;
+    return row;
+}
+
+fun link[R: Copy](t: &Tree[R], id: u32, height: usize) -> FlowLink[R] {
+    return batch.link(&t.leaves, &t.branches, id, height);
+}
+
+// Replace an index with exactly count strictly increasing rows. On failure
+// its contents remain intact. Only append_sorted and end_sorted may access
+// the tree until end_sorted restores the root and height.
+pub fun start_sorted[R: Copy]<s>(t: &!Tree[R]<s>, count: usize) -> void ! AllocErr {
+    batch.reserve(&!t.leaves, &!t.branches, count)?;
+    clear(t);
+    t.height = count;
+}
+
+pub fun append_sorted[R: Copy]<s>(t: &!Tree[R]<s>, row: R) {
+    t.root = batch.append(&!t.leaves, t.root, t.height, row);
+    t.height = t.height - 1;
+    t.count = t.count + 1;
+}
+
+pub fun end_sorted[R: Copy]<s>(t: &!Tree[R]<s>) {
+    if t.height != 0 {
+        @panic("missing rows for sorted tree");
+    }
+    t.root = batch.build(&t.leaves, &!t.branches, &!t.height);
+}
+
+fun put[R: Copy](t: &!Tree[R], id: u32, height: usize, rank: usize, row: R) -> u32 {
+    if height == 1 {
+        leaf := b.edit(&!t.leaves, id);
+        b.add(leaf, rank, row);
+        if leaf.len <= 16 {
+            return NONE;
+        }
+        overflow := b.read(&t.leaves, id);
+        return b.store(&!t.leaves, id, overflow);
+    }
+    parent := b.view(&t.branches, id);
+    i := child(parent, &!rank);
+    sub := parent.items[i].id;
+    split := put(t, sub, height - 1, rank, row);
+    if split == NONE {
+        node := b.edit(&!t.branches, id);
+        items := &!node.items;
+        e := &!items[i];
+        e.count = e.count + 1;
+        if rank == 0 {
+            e.min = row;
+        }
+        return NONE;
+    }
+    n := b.read(&t.branches, id);
+    b.set(&!n, i, link(t, sub, height - 1));
+    b.add(&!n, i + 1, link(t, split, height - 1));
+    return b.store(&!t.branches, id, n);
+}
+
+// Update a map value without changing its key.
+pub fun replace[R: Copy]<s>(t: &!Tree[R]<s>, rank: usize, row: R) {
+    if rank >= t.count {
+        @panic("flow tree rank out of bounds");
+    }
+    id := t.root;
+    for depth in 1..t.height {
+        n := b.edit(&!t.branches, id);
+        i := child(n, &!rank);
+        items := &!n.items;
+        e := &!items[i];
+        if rank == 0 {
+            e.min = row;
+        }
+        id = e.id;
+    }
+    b.set(b.edit(&!t.leaves, id), rank, row);
+}
+
+fun erase[R: Copy](t: &!Tree[R], id: u32, height: usize, rank: usize) -> bool {
+    if height == 1 {
+        leaf := b.edit(&!t.leaves, id);
+        b.erase(leaf, rank);
+        return leaf.len < 8;
+    }
+    parent := b.view(&t.branches, id);
+    i := child(parent, &!rank);
+    sub := parent.items[i].id;
+    // A normal deletion changes only the path counts. The separator
+    // changes only when the removed row was the subtree minimum.
+    if !erase(t, sub, height - 1, rank) {
+        node := b.edit(&!t.branches, id);
+        items := &!node.items;
+        e := &!items[i];
+        e.count = e.count - 1;
+        if rank == 0 {
+            if height == 2 {
+                e.min = b.view(&t.leaves, sub).items[0];
+            } else {
+                e.min = b.view(&t.branches, sub).items[0].min;
+            }
+        }
+        return false;
+    }
+    n := b.read(&t.branches, id);
+    if i > 0 {
+        i = i - 1;
+    }
+    a := n.items[i].id;
+    z := n.items[i + 1].id;
+    merged := false;
+    if height == 2 {
+        merged = b.balance(&!t.leaves, a, z);
+    } else {
+        merged = b.balance(&!t.branches, a, z);
+    }
+    b.set(&!n, i, link(t, a, height - 1));
+    if merged {
+        b.erase(&!n, i + 1);
+    } else {
+        b.set(&!n, i + 1, link(t, z, height - 1));
+    }
+    b.write(&!t.branches, id, n);
+    return n.len < 8;
+}
+
+pub fun remove_at[R: Copy]<s>(t: &!Tree[R]<s>, rank: usize) {
+    if rank >= t.count {
+        @panic("flow tree rank out of bounds");
+    }
+    if t.count == 1 {
+        clear(t);
+        return;
+    }
+    small := erase(t, t.root, t.height, rank);
+    t.count = t.count - 1;
+    if small && t.height > 1 {
+        root := b.view(&t.branches, t.root);
+        if root.len == 1 {
+            only := root.items[0].id;
+            b.release(&!t.branches, t.root);
+            t.root = only;
+            t.height = t.height - 1;
+        }
+    }
+}
+
+pub fun lower_bound_by[R: Copy](t: &Tree[R], row: R, order: &fun(R, R) -> i8) -> usize {
+    return partition(t, |x| order(x, row) < 0);
+}
+
+// Exact lookups descend once. Use the rightmost child whose minimum
+// is <= row, so a match always belongs to that leaf, even at a separator.
+type Position struct {
+    rank: usize;
+    leaf: u32;
+    slot: usize;
+    found: bool;
+}
+
+fun locate[R: Copy](t: &Tree[R], row: R, order: &fun(R, R) -> i8) -> Position {
+    pos := Position {
+        rank = 0,
+        leaf = t.root,
+        slot = 0,
+        found = false,
+    };
+    if t.count == 0 {
+        return pos;
+    }
+    for depth in 1..t.height {
+        n := b.view(&t.branches, pos.leaf);
+        i: usize = 0;
+        for i + 1 < n.len && order(n.items[i + 1].min, row) <= 0 {
+            pos.rank = pos.rank + n.items[i].count;
+            i = i + 1;
+        }
+        pos.leaf = n.items[i].id;
+    }
+    leaf := b.view(&t.leaves, pos.leaf);
+    hi := leaf.len;
+    for pos.slot < hi {
+        mid := pos.slot + (hi - pos.slot) / 2;
+        cmp := order(leaf.items[mid], row);
+        if cmp == 0 {
+            pos.found = true;
+            pos.slot = mid;
+            break;
+        }
+        if cmp < 0 {
+            pos.slot = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    pos.rank = pos.rank + pos.slot;
+    return pos;
+}
+
+pub fun contains_by[R: Copy](t: &Tree[R], row: R, order: &fun(R, R) -> i8) -> bool {
+    p := locate(t, row, order);
+    return p.found;
+}
+
+pub fun insert_by[R: Copy]<s>(t: &!Tree[R]<s>, row: R, order: &fun(R, R) -> i8) -> bool ! AllocErr {
+    p := locate(t, row, order);
+    if p.found {
+        return false;
+    }
+    reserve_total(t, t.count + 1)?;
+    if t.count == 0 {
+        t.root = b.allocate(&!t.leaves, b.single(row));
+        t.height = 1;
+    } else {
+        split := put(t, t.root, t.height, p.rank, row);
+        if split != NONE {
+            root := b.single[FlowLink[R]](link(t, t.root, t.height));
+            b.add(&!root, 1, link(t, split, t.height));
+            t.root = b.allocate(&!t.branches, root);
+            t.height = t.height + 1;
+        }
+    }
+    t.count = t.count + 1;
+    return true;
+}
+
+pub fun remove_by[R: Copy]<s>(t: &!Tree[R]<s>, row: R, order: &fun(R, R) -> i8) -> bool {
+    p := locate(t, row, order);
+    if !p.found {
+        return false;
+    }
+    remove_at(t, p.rank);
+    return true;
+}
+
+pub fun contains[R: Copy](t: &Tree[R], row: R) -> bool {
+    return contains_by(t, row, |a, z| sorted.cmp(a, z));
+}
+
+pub fun insert[R: Copy]<s>(t: &!Tree[R]<s>, row: R) -> bool ! AllocErr {
+    return insert_by(t, row, |a, z| sorted.cmp(a, z));
+}
+
+pub fun remove[R: Copy]<s>(t: &!Tree[R]<s>, row: R) -> bool {
+    return remove_by(t, row, |a, z| sorted.cmp(a, z));
+}
+
+pub fun find_by[R: Copy](t: &Tree[R], row: R, order: &fun(R, R) -> i8) -> ?R {
+    p := locate(t, row, order);
+    if p.found {
+        leaf := b.view(&t.leaves, p.leaf);
+        return leaf.items[p.slot];
+    }
+    return none;
+}
+
+pub fun replace_by[R: Copy]<s>(t: &!Tree[R]<s>, row: R, order: &fun(R, R) -> i8) -> bool {
+    p := locate(t, row, order);
+    if !p.found {
+        return false;
+    }
+    replace(t, p.rank, row);
+    return true;
+}

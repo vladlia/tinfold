@@ -1,0 +1,188 @@
+// Commit evaluated values using the same ownership rules for single and parallel assignment.
+import _lowering "check/lowering"
+import avail "check/availability"
+import checkdiag "check/diagnostics"
+import chunked "std/chunked"
+import struct_contracts "check/struct_contracts"
+import scopes "check/scopes"
+import ownership "check/ownership"
+import ctype "check/properties"
+import coverage "check/drop_coverage"
+import mir "mir"
+import diag "diagnostics/diagnostic"
+import checkemit "check/emit"
+import checkslots "check/slots"
+import placeemit "check/place_emit"
+
+pub fun store_local[L: Lowering](c: &!Checker, idx: usize, val: TypedPlace, span: Span) -> void ! Fail {
+    slot := c.locals[idx];
+    if body := c.deferred {
+        if idx < body.outer_locals && slot.avail != avail.LIVE {
+            return diag.fail(c.pending, checkdiag.defer_init_outer(slot, span));
+        }
+    }
+    if slot.declared_stmt != 0 {
+        if chunked.at[Stmt](c.stmts, slot.declared_stmt - 1) is Stmt.Local(ls) {
+            struct_contracts.check_local_contract(c, ls.ty, val.place.offset, val.ty, span)?;
+        }
+    }
+    if flag := slot.drop_flag {
+        return replace_drop_local[L](c, idx, slot, val, flag, span);
+    }
+    if avail.is_live(&slot) && ctype.is_linear(c, slot.ty) {
+        return diag.fail(c.pending, diag.named(DiagCode.AssignDropsLive, span));
+    }
+    slot.ty = val.ty;
+    slot.avail = avail.LIVE;
+    slot.moved_fields = 0;
+    slot.moved_at = diag.none_span();
+    slot.init_at = span;
+    slot.is_arena = false;
+    slot.fallback_linear = none;
+    c.locals[idx] = slot;
+    replacement := ctype.payload_replacement(c, slot.ty);
+    c.cur_span = span;
+    _cp := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Copy,
+            bin_op = BinOp.Add,
+            dst_off = slot.place.offset,
+            dst_width = slot.place.width,
+            lhs_off = val.place.offset,
+            rhs_off = 0,
+            imm = 0,
+            callee = replacement,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+}
+
+fun replace_drop_local[L: Lowering](
+    c: &!Checker,
+    idx: usize,
+    slot: LocalSlot,
+    val: TypedPlace,
+    flag: MirPlace,
+    span: Span
+) -> void ! Fail {
+    previous := checkslots.alloc_slot(c, slot.ty);
+    if pending := Lowering.prepare[L](
+        c,
+        TypedPlace {
+            place = previous,
+            ty = scopes.slot_type(c, slot),
+        },
+        span,
+        false
+    )? {
+        branch := checkslots.dst_inst(MirOp.BranchFalse, 0, 0, flag.offset);
+        skip := checkslots.emit_inst(c, branch);
+        placeemit.emit_copy(c, previous.offset, slot.place);
+        fact := checkslots.bare_inst(MirOp.BorrowMove, 0, 0);
+        fact.lhs_off = slot.place.offset;
+        _move := checkslots.emit_inst(c, fact);
+        install_replacement(c, slot.place, val.place, flag);
+        ownership.emit_drop(c, pending);
+        jump := checkslots.emit_inst(c, checkslots.jump_inst(0));
+        checkemit.patch_target(c, skip, branch);
+        install_replacement(c, slot.place, val.place, flag);
+        checkemit.patch_target(c, jump, checkslots.jump_inst(0));
+    } else {
+        install_replacement(c, slot.place, val.place, flag);
+    }
+    slot.ty = val.ty;
+    slot.avail = avail.LIVE;
+    slot.moved_fields = 0;
+    slot.moved_at = diag.none_span();
+    slot.init_at = span;
+    slot.fallback_linear = none;
+    c.locals[idx] = slot;
+}
+
+fun install_replacement(c: &!Checker, dst: MirPlace, value: MirPlace, flag: MirPlace) {
+    if dst.offset != value.offset {
+        placeemit.emit_copy(c, dst.offset, value);
+    }
+    ownership.set_drop_flag(c, flag, true);
+}
+
+pub fun store_place[L: Lowering](c: &!Checker, pa: PlaceAddr, val: TypedPlace, span: Span) -> void ! Fail {
+    if ctype.is_move_only(c, pa.ty) {
+        prev := checkslots.alloc_slot(c, pa.ty);
+        pending := Lowering.prepare[L](
+            c,
+            TypedPlace {
+                place = prev,
+                ty = pa.ty,
+            },
+            span,
+            false
+        )?;
+        has_pending := false;
+        if _p := pending {
+            has_pending = true;
+        }
+        if !has_pending && !(c.no_emit && coverage.covers[L](c, pa.ty)) {
+            return diag.fail(c.pending, diag.named(DiagCode.AssignFieldDropsLive, span));
+        }
+        c.cur_span = span;
+        if pa.in_frame {
+            placeemit.emit_copy(
+                c,
+                prev.offset,
+                MirPlace {
+                    offset = pa.off,
+                    width = val.place.width,
+                    is_ptr = val.place.is_ptr,
+                }
+            );
+            ownership.emit_borrow_move(c, pa.off, span);
+            placeemit.emit_copy(c, pa.off, val.place);
+        } else {
+            _ld := checkslots.emit_inst(
+                c,
+                MirInst {
+                    op = MirOp.LoadPtr,
+                    bin_op = BinOp.Add,
+                    dst_off = prev.offset,
+                    dst_width = prev.width,
+                    lhs_off = pa.off,
+                    rhs_off = 0,
+                    imm = 0,
+                    callee = mir.load_replaced_owner(),
+                    args_start = 0,
+                    args_len = 0,
+                }
+            );
+            rep := ctype.payload_replacement(c, pa.ty);
+            placeemit.emit_store_ptr(c, pa.off, val.place, pa.ty, 0, rep);
+        }
+        if cleanup := pending {
+            ownership.emit_drop(c, cleanup);
+        }
+        return;
+    }
+    rep := ctype.payload_replacement(c, pa.ty);
+    c.cur_span = span;
+    if pa.in_frame {
+        _cp := checkslots.emit_inst(
+            c,
+            MirInst {
+                op = MirOp.Copy,
+                bin_op = BinOp.Add,
+                dst_off = pa.off,
+                dst_width = val.place.width,
+                lhs_off = val.place.offset,
+                rhs_off = 0,
+                imm = 0,
+                callee = rep,
+                args_start = 0,
+                args_len = 0,
+            }
+        );
+    } else {
+        placeemit.emit_store_ptr(c, pa.off, val.place, pa.ty, 0, rep);
+    }
+}

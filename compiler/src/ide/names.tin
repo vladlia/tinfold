@@ -1,0 +1,424 @@
+// What a name means in the scope it is in, whether or not the program uses the code around it.
+// The checker decides what a declaration's name means. The locals in scope are kept here.
+import bytes "std/bytes"
+import hash "std/hash"
+import map "std/map"
+import vec "std/vec"
+import _state "check/state"
+import lookup "check/lookup"
+import slots "check/slots"
+import ide "ide/index"
+import _span "span"
+import _symbols "symbols"
+
+// A field and a local can share one name, as in `Pair { left }`, so each has its own mark.
+const PLAIN: u8 = 1;
+
+const MEMBER: u8 = 2;
+
+pub type Declared struct {
+    kind: SymKind;
+    index: usize;
+}
+
+pub type LocalName struct {
+    // Where it is declared.
+    name: Span;
+    // The struct that it holds or refers to, if its declaration says so.
+    owner: ?usize;
+}
+
+pub type NameScope struct {
+    c: &!Checker;
+    // The locals, parameters and storage names in scope, the innermost last.
+    locals: &!VecBuffer[LocalName];
+    // What the other names mean, so that each spelling is looked up once.
+    globals: &!Map[Hashed[&Slice[u8]], ?Declared];
+    // The marks of the names that have a use in the index, by offset.
+    seen: &!VecBuffer[u8];
+    // Interned records share layout, but navigation follows the local annotation.
+    record_refs: &!Map[usize, usize];
+}
+
+const DECLARATIONS: [
+    SymKind;
+    11
+] = [
+    SymKind.Fun,
+    SymKind.GenericFun,
+    SymKind.Struct,
+    SymKind.StructTemplate,
+    SymKind.Enum,
+    SymKind.EnumTemplate,
+    SymKind.PayloadEnum,
+    SymKind.PayloadEnumTemplate,
+    SymKind.Error,
+    SymKind.Trait,
+    SymKind.TypeAlias
+];
+
+// Marks the uses that the checker recorded.
+pub fun mark_known(n: &!NameScope) {
+    if idx := n.c.ide {
+        refs: &Slice[RefEntry] = &idx.refs;
+        defs: &Slice[DefInfo] = &idx.defs;
+        for i in 0..refs.len {
+            at := refs[i].use_span.start;
+            mark := PLAIN;
+            if defs[refs[i].def_id].kind == DefKind.Field {
+                mark = MEMBER;
+                if defs[refs[i].def_id].parent is Some(p) && defs[p].name.start == defs[p].name.end {
+                    _old := map.insert[usize, usize](n.record_refs, at, i) or (_err) {
+                        return;
+                    };
+                }
+            }
+            n.seen[at] = n.seen[at] | mark;
+        }
+    }
+}
+
+fun record(n: &!NameScope, name: Span, target: Span, mark: u8) {
+    if name.end > n.seen.len || n.seen[name.start] & mark != 0 {
+        return;
+    }
+    n.seen[name.start] = n.seen[name.start] | mark;
+    if idx := n.c.ide {
+        fid := ide.file_for_offset(idx, target.start);
+        def_id := ide.find_def_by_name_span(idx, fid, ide.to_local_span(idx, fid, target)) or {
+            return;
+        };
+        ide.add_ref(
+            idx,
+            RefEntry {
+                file_id = 0,
+                use_span = name,
+                def_id,
+            }
+        );
+    }
+}
+
+fun find_local(n: &!NameScope, text: &Slice[u8], first: usize) -> ?LocalName {
+    i := n.locals.len;
+    for i > first {
+        i = i - 1;
+        if bytes.same[u8](text, slots.span_text(n.c, n.locals[i].name)) {
+            return n.locals[i];
+        }
+    }
+    return none;
+}
+
+pub fun is_local(n: &!NameScope, name: Span) -> bool {
+    return find_local(n, slots.span_text(n.c, name), 0) is Some;
+}
+
+fun push(n: &!NameScope, name: Span, owner: ?usize) {
+    vec.push[LocalName](
+        n.locals,
+        LocalName {
+            name,
+            owner,
+        }
+    ) or (_err) {
+        return;
+    };
+}
+
+// The struct that the local called `name` holds or refers to.
+pub fun owner_of(n: &!NameScope, name: Span) -> ?usize {
+    local := find_local(n, slots.span_text(n.c, name), 0)?;
+    return local.owner;
+}
+
+// The struct that a type called `name` in a file of `module` means.
+pub fun struct_called(n: &!NameScope, name: Span, module: usize) -> ?usize {
+    if module == 0 && is_local(n, name) {
+        // A type parameter.
+        return none;
+    }
+    saved := n.c.current_mod;
+    n.c.current_mod = module;
+    found := look_up(n.c, slots.span_text(n.c, name));
+    n.c.current_mod = saved;
+    d := found?;
+    if d.kind is Struct | StructTemplate {
+        return d.index;
+    }
+    return none;
+}
+
+// Brings a name into scope. Its uses need a declaration in the index, which the checker
+// leaves out of a generic function that nothing uses.
+pub fun declare(n: &!NameScope, name: Span, kind: DefKind, owner: ?usize) {
+    push(n, name, owner);
+    text := slots.span_text(n.c, name);
+    if idx := n.c.ide {
+        if ide.find_def_by_name_span(idx, 0, name) is Some {
+            return;
+        }
+        nothing := Span {
+            start = 0,
+            end = 0,
+        };
+        _id := ide.add_def(
+            idx,
+            DefInfo {
+                kind,
+                file_id = 0,
+                name_span = name,
+                decl_span = name,
+                name = ide.push_str(idx, text),
+                signature = nothing,
+                doc = nothing,
+                parent = none,
+                target_file = none,
+                is_pub = false,
+                is_priv = false,
+                ownership = OwnershipKind.Unknown,
+            }
+        );
+    }
+}
+
+// Brings the name of a pattern into scope. The alternatives of one pattern bind the same names.
+pub fun bind(n: &!NameScope, name: Span, first: usize) {
+    if known := find_local(n, slots.span_text(n.c, name), first) {
+        record(n, name, known.name, PLAIN);
+        return;
+    }
+    declare(n, name, DefKind.Local, none);
+}
+
+// Hides the declarations with the name of a type parameter, which the index doesn't have.
+pub fun shadow(n: &!NameScope, name: Span) {
+    push(n, name, none);
+}
+
+pub fun leave(n: &!NameScope, count: usize) {
+    for n.locals.len > count {
+        _name := vec.pop[LocalName](n.locals);
+    }
+}
+
+fun name_of(c: &!Checker, d: Declared) -> ?Span {
+    match d.kind {
+        Fun -> {
+            return c.sigs[d.index].name;
+        }
+        GenericFun -> {
+            return c.funs[d.index].name;
+        }
+        Struct | StructTemplate -> {
+            return c.struct_decls[d.index].name;
+        }
+        Enum | EnumTemplate | PayloadEnum | PayloadEnumTemplate -> {
+            return c.enum_decls[d.index].name;
+        }
+        Error -> {
+            // The errors that the language declares come first.
+            if d.index < c.t.errors.len {
+                return none;
+            }
+            return c.error_decls[d.index - c.t.errors.len].name;
+        }
+        Trait -> {
+            return c.traits.trait_decls[d.index].name;
+        }
+        TypeAlias -> {
+            return c.traits.type_aliases[d.index].name;
+        }
+        Const -> {
+            return c.traits.const_decls[d.index].name;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun look_up(c: &!Checker, text: &Slice[u8]) -> ?Declared {
+    if index := lookup.find_const(c, text) {
+        return Declared {
+            kind = SymKind.Const,
+            index,
+        };
+    }
+    for i in 0..DECLARATIONS.len {
+        if index := lookup.find_nominal(c, DECLARATIONS[i], text) {
+            return Declared {
+                kind = DECLARATIONS[i],
+                index,
+            };
+        }
+    }
+    return none;
+}
+
+fun global(n: &!NameScope, name: Span) -> ?Declared {
+    key := hash.of_bytes(n.c.source[name.start..name.end]);
+    if known := map.get[Hashed[&Slice[u8]], ?Declared](n.globals, key) {
+        return known;
+    }
+    found := look_up(n.c, key.value);
+    _old := map.insert[Hashed[&Slice[u8]], ?Declared](n.globals, key, found) or (_err) {
+        return found;
+    };
+    return found;
+}
+
+// Where the last part of a dotted name starts, or the start of a plain name.
+fun leaf_start(source: &Slice[u8], name: Span) -> usize {
+    i := name.end;
+    for i > name.start && source[i - 1] != b'.' {
+        i = i - 1;
+    }
+    for i < name.end && !bytes.is_ident_continue(source[i]) && source[i] != b'`' {
+        i = i + 1;
+    }
+    return i;
+}
+
+fun owner_end(source: &Slice[u8], name: Span, leaf: usize) -> usize {
+    i := leaf;
+    for i > name.start && !bytes.is_ident_continue(source[i - 1]) && source[i - 1] != b'`' {
+        i = i - 1;
+    }
+    return i;
+}
+
+pub fun storage_tag(n: &!NameScope, tag: ?Span) {
+    if name := tag {
+        _decl := path(n, name);
+    }
+}
+
+// Records what each part of a name such as `x`, `Type`, `module.name` or `Type.Variant` means.
+// Returns the declaration that the whole name means.
+pub fun path(n: &!NameScope, name: Span) -> ?Declared {
+    if name.end <= name.start || name.end > n.seen.len {
+        return none;
+    }
+    source := n.c.source;
+    leaf := Span {
+        start = leaf_start(source, name),
+        end = name.end,
+    };
+    owner := Span {
+        start = name.start,
+        end = owner_end(source, name, leaf.start),
+    };
+    if owner.end == owner.start {
+        if local := find_local(n, slots.span_text(n.c, leaf), 0) {
+            record(n, leaf, local.name, PLAIN);
+            return none;
+        }
+    }
+    if found := global(n, name) {
+        if target := name_of(n.c, found) {
+            record(n, leaf, target, PLAIN);
+        }
+        _module := path(n, owner);
+        return found;
+    }
+    if owner.end > owner.start {
+        found := path(n, owner)?;
+        member(n, found, leaf);
+        return none;
+    }
+    if i := lookup.find_import_idx(n.c, slots.span_text(n.c, leaf)) {
+        record(n, leaf, n.c.imports[i].alias, PLAIN);
+    }
+    return none;
+}
+
+// Records a variant of an enum or error, or a function of a trait.
+pub fun member(n: &!NameScope, owner: Declared, name: Span) {
+    c := n.c;
+    text := slots.span_text(c, name);
+    match owner.kind {
+        Enum | EnumTemplate | PayloadEnum | PayloadEnumTemplate -> {
+            if variant := variant_of(c, owner, text) {
+                record(n, name, variant.name, PLAIN);
+            }
+        }
+        Error -> {
+            if owner.index < c.t.errors.len {
+                return;
+            }
+            decl := c.error_decls[owner.index - c.t.errors.len];
+            for i in decl.variants_start..decl.variants_start + decl.variants_len {
+                if bytes.same[u8](text, slots.span_text(c, c.error_variants[i])) {
+                    record(n, name, c.error_variants[i], PLAIN);
+                }
+            }
+        }
+        Trait -> {
+            decl := c.traits.trait_decls[owner.index];
+            for i in decl.funs_start..decl.funs_start + decl.funs_len {
+                if bytes.same[u8](text, slots.span_text(c, c.traits.trait_funs[i].name)) {
+                    record(n, name, c.traits.trait_funs[i].name, PLAIN);
+                }
+            }
+        }
+        _ -> {}
+    }
+}
+
+fun variant_of(c: &!Checker, owner: Declared, text: &Slice[u8]) -> ?EnumVariantDecl {
+    decl := c.enum_decls[owner.index];
+    for i in decl.variants_start..decl.variants_start + decl.variants_len {
+        if bytes.same[u8](text, slots.span_text(c, c.enum_variants[i].name)) {
+            return c.enum_variants[i];
+        }
+    }
+    return none;
+}
+
+// The struct whose fields `owner { ... }` or `owner.variant { ... }` names.
+pub fun struct_of(c: &!Checker, owner: Declared, variant: Span) -> ?StructDecl {
+    if owner.kind is Struct | StructTemplate {
+        return c.struct_decls[owner.index];
+    }
+    if owner.kind is PayloadEnum | PayloadEnumTemplate {
+        found := variant_of(c, owner, slots.span_text(c, variant))?;
+        if found.payload is VariantPayload.Inline(id) {
+            return c.struct_decls[id];
+        }
+    }
+    return none;
+}
+
+// Whether the index knows which field `name` is.
+pub fun is_known_field(n: &!NameScope, name: Span) -> bool {
+    if name.end > n.seen.len {
+        return true;
+    }
+    return n.seen[name.start] & MEMBER != 0 && !map.contains[usize, usize](n.record_refs, name.start);
+}
+
+pub fun field(n: &!NameScope, owner: StructDecl, name: Span) {
+    if found := field_of(n.c, owner, name) {
+        if owner.anonymous && n.c.ide is Some(idx) {
+            if at := map.get[usize, usize](n.record_refs, name.start) {
+                local := ide.to_local_span(idx, owner.module_id, found.name);
+                if id := ide.find_def_by_name_span(idx, owner.module_id, local) {
+                    idx.refs[at].def_id = id;
+                    return;
+                }
+            }
+        }
+        record(n, name, found.name, MEMBER);
+    }
+}
+
+pub fun field_of(c: &!Checker, owner: StructDecl, name: Span) -> ?FieldDecl {
+    text := slots.span_text(c, name);
+    for i in owner.fields_start..owner.fields_start + owner.fields_len {
+        if bytes.same[u8](text, slots.span_text(c, c.struct_fields[i].name)) {
+            return c.struct_fields[i];
+        }
+    }
+    return none;
+}

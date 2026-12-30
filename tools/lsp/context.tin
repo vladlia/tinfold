@@ -1,0 +1,318 @@
+// High-level cursor-context classification and struct-literal initialized-field scanner.
+import _drop "std/drop"
+import vec "std/vec"
+import dot "dot_completion"
+import scan "context_scan"
+
+fun is_type_prefix_byte(st: &scan.ScanState) -> bool {
+    if st.last_byte is b'&' | b'?' {
+        return true;
+    }
+    return st.last_prev_byte == b'&' && st.last_byte == b'!';
+}
+
+// A storage-qualified borrow such as `&<static>` still expects the type.
+fun after_borrow_tag(text: &Slice[u8], limit: usize) -> bool {
+    end := scan.skip_spaces_back(text, limit);
+    if end == 0 || text[end - 1] != b'>' {
+        return false;
+    }
+    start := scan.skip_spaces_back(text, end - 1);
+    for start > 0 && dot.is_ident_byte(text[start - 1]) {
+        start = start - 1;
+    }
+    start = scan.skip_spaces_back(text, start);
+    return start >= 2 && text[start - 1] == b'<' && text[start - 2] == b'&';
+}
+
+fun is_type_position(st: &scan.ScanState, frames: &Slice[scan.BraceFrame]) -> bool {
+    if st.last_byte == b':' {
+        // In [key: value] and Map[K, V] { key: value } a colon starts an expression.
+        if st.in_generic_params || st.in_closure_params {
+            return true;
+        }
+        if frames.len == 0 {
+            return st.bracket_depth == 0;
+        }
+        top := frames[frames.len - 1];
+        if st.bracket_depth > top.bracket_base {
+            return false;
+        }
+        return top.kind != scan.FrameKind.StructLit || top.struct_in_value || top.sub_depth > 0;
+    }
+    if st.last_prev_byte == b'-' && st.last_byte == b'>' {
+        return frames.len == 0 || frames[frames.len - 1].kind != scan.FrameKind.Match;
+    }
+    if st.bracket_depth > 0 && st.bracket_is_type && st.last_byte is b'[' | b',' {
+        return true;
+    }
+    if st.type_paren_depth > 0 && (st.last_byte is b'(' | b',' || is_type_prefix_byte(st)) {
+        return true;
+    }
+    if !is_type_prefix_byte(st) {
+        return false;
+    }
+    if st.in_type_sig || st.after_arrow_sig || st.bracket_is_type {
+        return true;
+    }
+    if frames.len > 0 && frames[frames.len - 1].kind == scan.FrameKind.TypeDecl {
+        return true;
+    }
+    return st.last_tok_kind == 2 && st.last_prev_byte == b':';
+}
+
+fun compute_loop_and_trait(frames: &Slice[scan.BraceFrame], info: &!scan.CtxInfo) {
+    hit_fn := false;
+    i := frames.len;
+    for i > 0 {
+        i = i - 1;
+        fk := frames[i].kind;
+        if !hit_fn {
+            if fk == scan.FrameKind.For {
+                info.in_loop = true;
+            }
+            if fk is Fun | Closure {
+                hit_fn = true;
+            }
+        }
+        if fk is Trait | Impl {
+            info.in_trait_or_impl = true;
+        }
+    }
+}
+
+fun classify_from_top_frame(top: scan.BraceFrame, st: &scan.ScanState, info: &!scan.CtxInfo) {
+    if top.kind == scan.FrameKind.StructLit {
+        info.target_start = top.target_start;
+        info.target_end = top.target_end;
+        info.qual_start = top.qual_start;
+        info.qual_end = top.qual_end;
+        info.brace_pos = top.brace_pos;
+        info.kind = scan.CtxKind.ExprValue;
+        if !top.struct_in_value && top.sub_depth == 0 {
+            info.kind = scan.CtxKind.StructLitField;
+        }
+        return;
+    }
+    if top.kind is Trait | Impl {
+        info.kind = scan.CtxKind.TraitOrImplBody;
+        info.target_start = top.target_start;
+        info.target_end = top.target_end;
+        info.brace_pos = top.brace_pos;
+        return;
+    }
+    if top.kind == scan.FrameKind.Match {
+        if !top.match_in_body && top.sub_depth == 0 {
+            info.kind = scan.CtxKind.MatchArm;
+            info.target_start = top.target_start;
+            info.target_end = top.target_end;
+            info.brace_pos = top.brace_pos;
+            return;
+        }
+        info.kind = scan.CtxKind.ExprValue;
+        return;
+    }
+    if top.kind == scan.FrameKind.TypeDecl {
+        if top.is_struct_decl {
+            info.kind = scan.CtxKind.StructDeclField;
+        } else {
+            info.kind = scan.CtxKind.DeclName;
+        }
+        return;
+    }
+    at_stmt := st.paren_depth == 0 && st.bracket_depth == 0 && st.last_byte is 0 | b'{' | b'}' | b';';
+    if at_stmt {
+        info.kind = scan.CtxKind.Statement;
+    } else {
+        info.kind = scan.CtxKind.ExprValue;
+    }
+}
+
+fun classify_decl_head(st: &scan.ScanState, frames: &Slice[scan.BraceFrame]) -> ?scan.CtxKind {
+    if st.expect_decl_name {
+        return scan.CtxKind.DeclName;
+    }
+    if st.after_pub {
+        return scan.CtxKind.AfterPub;
+    }
+    if st.in_type_decl && st.type_decl_has_name && frames.len == 0 {
+        return scan.CtxKind.AfterTypeName;
+    }
+    if st.in_fun_head && st.paren_depth == 1 && st.type_paren_depth == 0 && st.last_byte is b'(' | b',' {
+        return scan.CtxKind.DeclName;
+    }
+    return none;
+}
+
+fun finalize_context(text: &Slice[u8], limit: usize, st: &scan.ScanState, frames: &Slice[scan.BraceFrame]) -> scan.CtxInfo {
+    if st.in_line_comment || st.block_comment_depth > 0 || st.in_string || st.in_byte {
+        return scan.empty_info(scan.CtxKind.InCommentOrString);
+    }
+    info := scan.empty_info(scan.CtxKind.Statement);
+    info.after_comptime = st.after_comptime;
+    compute_loop_and_trait(frames, &!info);
+    if st.open_angle < limit {
+        info.kind = scan.CtxKind.StorageTag;
+        return info;
+    }
+    if st.last_byte == b'!' && st.last_prev_byte != b'&' && st.after_arrow_sig {
+        info.kind = scan.CtxKind.ErrorType;
+        return info;
+    }
+    if st.in_generic_params && st.last_byte is b'[' | b',' {
+        info.kind = scan.CtxKind.TypePosition;
+        info.in_generic_params = true;
+        return info;
+    }
+    if is_type_position(st, frames) || (st.last_byte == b'>' && after_borrow_tag(text, limit)) {
+        info.kind = scan.CtxKind.TypePosition;
+        info.in_bracket_args = st.bracket_depth > 0 && !st.in_generic_params;
+        return info;
+    }
+    if dk := classify_decl_head(st, frames) {
+        info.kind = dk;
+        return info;
+    }
+    if frames.len == 0 {
+        if st.in_const_init {
+            info.kind = scan.CtxKind.ExprValue;
+            return info;
+        }
+        info.kind = scan.CtxKind.TopLevel;
+        return info;
+    }
+    if st.in_is_pat && st.is_expect_pat {
+        info.kind = scan.CtxKind.MatchArm;
+        info.target_start = st.is_expr_start;
+        info.target_end = st.is_expr_end;
+        return info;
+    }
+    classify_from_top_frame(frames[frames.len - 1], st, &!info);
+    return info;
+}
+
+// Classifies the completion context at `ident_start` in `text`.
+pub fun classify(text: &Slice[u8], ident_start: usize) -> scan.CtxInfo {
+    limit := ident_start;
+    if limit > text.len {
+        limit = text.len;
+    }
+    st := scan.init_scan(limit);
+    with arena scan_arena(8192) {
+        frames := vec.new[scan.BraceFrame]()<scan_arena>;
+        i: usize = 0;
+        for i < limit {
+            if next := scan.step_comment_or_lit(text, i, limit, &!st) {
+                i = next;
+                continue;
+            }
+            if next := scan.start_comment_or_lit(text, i, limit, &!st) {
+                i = next;
+                continue;
+            }
+            b := text[i];
+            if b == b'\n' {
+                st.open_angle = limit + 1;
+                i = i + 1;
+                continue;
+            }
+            if scan.is_space(b) {
+                i = i + 1;
+                continue;
+            }
+            if dot.is_ident_byte(b) {
+                s := i;
+                for i < limit && dot.is_ident_byte(text[i]) {
+                    i = i + 1;
+                }
+                scan.handle_ident_token(text, s, i, &!st, &!frames);
+                continue;
+            }
+            scan.handle_punct_byte(text, i, limit, &!st, &!frames);
+            i = i + 1;
+        }
+        return finalize_context(text, limit, &st, &frames);
+    }
+    return scan.empty_info(scan.CtxKind.Statement);
+}
+
+fun check_field_init_ident(text: &Slice[u8], s: usize, e: usize, limit: usize, dedup: &!dot.Dedup) {
+    j := e;
+    for j < limit && scan.is_space(text[j]) {
+        j = j + 1;
+    }
+    is_assign := j < limit && text[j] == b'=' && (j + 1 >= limit || text[j + 1] != b'=');
+    if is_assign || (j < limit && text[j] is b',' | b'}') {
+        _seen := dot.seen_or_add(dedup, text[s..e]);
+    }
+}
+
+fun is_open_delim(b: u8) -> bool {
+    return b is b'{' | b'(' | b'[';
+}
+
+fun is_close_delim(b: u8) -> bool {
+    return b is b'}' | b')' | b']';
+}
+
+// Marks all field names already initialized (`field = ...` or shorthand `field,`)
+// at depth 0 on either side of the edited token as seen in `dedup`.
+pub fun mark_initialized_fields(text: &Slice[u8], brace_pos: usize, cursor: usize, dedup: &!dot.Dedup,) {
+    limit := text.len;
+    if brace_pos + 1 >= limit {
+        return;
+    }
+    st := scan.init_scan(limit);
+    i := brace_pos + 1;
+    depth: usize = 0;
+    in_value := false;
+    for i < limit {
+        if next := scan.step_comment_or_lit(text, i, limit, &!st) {
+            i = next;
+            continue;
+        }
+        if next := scan.start_comment_or_lit(text, i, limit, &!st) {
+            i = next;
+            continue;
+        }
+        b := text[i];
+        if depth == 0 && b is b'}' | b';' {
+            break;
+        }
+        if is_open_delim(b) {
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        }
+        if is_close_delim(b) && depth > 0 {
+            depth = depth - 1;
+            i = i + 1;
+            continue;
+        }
+        if depth == 0 && b == b'=' {
+            if i + 1 < limit && text[i + 1] == b'=' {
+                i = i + 2;
+                continue;
+            }
+            in_value = true;
+            i = i + 1;
+            continue;
+        }
+        if depth == 0 && b == b',' {
+            in_value = false;
+            i = i + 1;
+            continue;
+        }
+        if depth == 0 && !in_value && dot.is_ident_byte(b) {
+            s := i;
+            for i < limit && dot.is_ident_byte(text[i]) {
+                i = i + 1;
+            }
+            if s != cursor {
+                check_field_init_ident(text, s, i, limit, dedup);
+            }
+            continue;
+        }
+        i = i + 1;
+    }
+}

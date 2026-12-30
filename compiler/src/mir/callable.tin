@@ -1,0 +1,453 @@
+// Tracks slots holding constant code pointers, callable object pointers,
+// and parameter origins through copies, header loads, and tag-bit masking.
+import facts "borrow/facts"
+import mir "mir"
+import vec "std/vec"
+
+pub type BoundPair struct {
+    p0: usize;
+    fn0: usize;
+    p1: usize;
+    fn1: usize;
+}
+
+pub fun no_val() -> usize {
+    return 0xffffffffffffffff;
+}
+
+fun writes_slot(inst: MirInst) -> bool {
+    if inst.dst_width == 0 {
+        return false;
+    }
+    return !(inst.op is StorePtr | SliceStore | Jump | BranchFalse | Return);
+}
+
+fun full_slot(slots: &Slice[SlotCell], mf: MirFun, s: usize, off: usize, width: usize) -> bool {
+    sl := mir.unpack_slot(slots[mf.slots_start + s]);
+    return sl.offset == off && sl.width == width;
+}
+
+fun fill_no_val(buf: &!Slice[usize]) {
+    nv := no_val();
+    for s in 0..buf.len {
+        buf[s] = nv;
+    }
+}
+
+fun is_single_full_slot(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    off: usize
+) -> usize {
+    s := facts.slot_of(slots, mf, off);
+    if s >= mf.slots_len || writes[s] != 1 || escaped[s] != 0 || !full_slot(slots, mf, s, off, 8) {
+        return no_val();
+    }
+    return s;
+}
+
+// Counts parameter entry definitions, instruction writes, and AddrOf escapes per slot.
+// Returns true when the function contains a candidate callable-object header write.
+fun scan_slot_writes(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    writes: &!Slice[usize],
+    escaped: &!Slice[u8]
+) -> bool {
+    has_hdr := false;
+    for p in 0..mf.params_len {
+        ps := facts.slot_of(slots, mf, params[mf.params_start + p].offset);
+        if ps < mf.slots_len {
+            writes[ps] = writes[ps] + 1;
+        }
+    }
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.op == MirOp.FunAddr && inst.dst_width == 8 && (inst.imm & mir.closure_code_mask()) == 0 {
+            has_hdr = true;
+        }
+        if inst.op == MirOp.AddrOf {
+            s := facts.slot_of(slots, mf, inst.lhs_off);
+            if s < mf.slots_len {
+                escaped[s] = 1;
+            }
+        }
+        if !writes_slot(inst) {
+            continue;
+        }
+        ds := facts.slot_of(slots, mf, inst.dst_off);
+        if ds < mf.slots_len {
+            writes[ds] = writes[ds] + 1;
+        }
+    }
+    return has_hdr;
+}
+
+fun bump_hdr_write(slots: &Slice[SlotCell], mf: MirFun, off: usize, width: usize, hdr_writes: &!Slice[usize]) {
+    s := facts.slot_of(slots, mf, off);
+    if s >= mf.slots_len {
+        return;
+    }
+    sl := mir.unpack_slot(slots[mf.slots_start + s]);
+    if off < sl.offset + 8 && off + width > sl.offset {
+        hdr_writes[s] = hdr_writes[s] + 1;
+    }
+}
+
+fun known_fn_addr(inst: MirInst, funs: &Slice[MirFun], orig_n: usize) -> bool {
+    return inst.op == MirOp.FunAddr && inst.imm == 0 && inst.callee < orig_n && funs[inst.callee].addr_taken;
+}
+
+fun known_static_obj(inst: MirInst, funs: &Slice[MirFun], orig_n: usize) -> bool {
+    return inst.op == MirOp.FunAddr && inst.imm == mir.fun_static_object() && inst.callee < orig_n && funs[
+        inst.callee
+    ].addr_taken;
+}
+
+fun known_header_addr(inst: MirInst, funs: &Slice[MirFun], orig_n: usize) -> bool {
+    return inst.op == MirOp.FunAddr && (inst.imm & mir.closure_code_mask()) == 0 && inst.callee < orig_n && funs[
+        inst.callee
+    ].addr_taken;
+}
+
+fun record_header_escapes(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    hdr_writes: &!Slice[usize],
+    mut_escaped: &!Slice[u8]
+) {
+    for p in 0..mf.params_len {
+        pp := params[mf.params_start + p];
+        bump_hdr_write(slots, mf, pp.offset, pp.width, hdr_writes);
+    }
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.op == MirOp.AddrOf {
+            s := facts.slot_of(slots, mf, inst.lhs_off);
+            if s < mf.slots_len {
+                sl := mir.unpack_slot(slots[mf.slots_start + s]);
+                if inst.imm != 0 || inst.lhs_off != sl.offset {
+                    mut_escaped[s] = 1;
+                }
+            }
+        }
+        if writes_slot(inst) {
+            bump_hdr_write(slots, mf, inst.dst_off, inst.dst_width, hdr_writes);
+        }
+    }
+}
+
+// Records callable object slots whose header word (offset 0..8) has exactly
+// one `FunAddr` write and no mutable or partial-offset `AddrOf` escape.
+fun scan_object_headers(
+    funs: &Slice[MirFun],
+    orig_n: usize,
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    hdr_fn: &!Slice[usize]
+) {
+    fill_no_val(hdr_fn);
+    with arena scratch {
+        hdr_writes := vec.alloc[usize](mf.slots_len) or {
+            return;
+        };
+        mut_escaped := vec.alloc[u8](mf.slots_len) or {
+            return;
+        };
+        record_header_escapes(mf, slots, params, insts, &!hdr_writes, &!mut_escaped);
+        for pc in 0..mf.insts_len {
+            inst := mir.unpack(insts[mf.insts_start + pc]);
+            if inst.dst_width != 8 || !known_header_addr(inst, funs, orig_n) {
+                continue;
+            }
+            ds := facts.slot_of(slots, mf, inst.dst_off);
+            if ds >= mf.slots_len {
+                continue;
+            }
+            sl := mir.unpack_slot(slots[mf.slots_start + ds]);
+            if inst.dst_off == sl.offset && hdr_writes[ds] == 1 && mut_escaped[ds] == 0 {
+                hdr_fn[ds] = inst.callee;
+            }
+        }
+    }
+}
+
+fun scan_masks(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &Slice[MirCell],
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    is_mask: &!Slice[u8]
+) {
+    mask := mir.closure_code_mask();
+    nv := no_val();
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.op != MirOp.StoreConst || inst.dst_width != 8 || inst.imm != mask {
+            continue;
+        }
+        ds := is_single_full_slot(mf, slots, writes, escaped, inst.dst_off);
+        if ds != nv {
+            is_mask[ds] = 1;
+        }
+    }
+}
+
+fun bitand_src_slot(mf: MirFun, slots: &Slice[SlotCell], inst: MirInst, is_mask: &Slice[u8]) -> usize {
+    ls := facts.slot_of(slots, mf, inst.lhs_off);
+    rs := facts.slot_of(slots, mf, inst.rhs_off);
+    if rs < mf.slots_len && is_mask[rs] != 0 && ls < mf.slots_len && full_slot(slots, mf, ls, inst.lhs_off, 8) {
+        return ls;
+    }
+    if ls < mf.slots_len && is_mask[ls] != 0 && rs < mf.slots_len && full_slot(slots, mf, rs, inst.rhs_off, 8) {
+        return rs;
+    }
+    return no_val();
+}
+
+fun propagate_copy(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    inst: MirInst,
+    ds: usize,
+    fn_val: &!Slice[usize],
+    obj_val: &!Slice[usize]
+) -> bool {
+    nv := no_val();
+    ss := facts.slot_of(slots, mf, inst.lhs_off);
+    if ss >= mf.slots_len || !full_slot(slots, mf, ss, inst.lhs_off, 8) {
+        return false;
+    }
+    if fn_val[ss] != nv {
+        fn_val[ds] = fn_val[ss];
+        return true;
+    }
+    if obj_val[ss] != nv {
+        obj_val[ds] = obj_val[ss];
+        return true;
+    }
+    return false;
+}
+
+fun propagate_inst(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    inst: MirInst,
+    ds: usize,
+    is_mask: &Slice[u8],
+    fn_val: &!Slice[usize],
+    obj_val: &!Slice[usize]
+) -> bool {
+    nv := no_val();
+    if inst.op == MirOp.Copy {
+        return propagate_copy(mf, slots, inst, ds, fn_val, obj_val);
+    }
+    if inst.op == MirOp.LoadPtr && inst.imm == 0 && inst.callee == 0 {
+        ps := facts.slot_of(slots, mf, inst.lhs_off);
+        if ps < mf.slots_len && full_slot(slots, mf, ps, inst.lhs_off, 8) && obj_val[ps] != nv {
+            fn_val[ds] = obj_val[ps];
+            return true;
+        }
+        return false;
+    }
+    if inst.op == MirOp.Binary && inst.bin_op == BinOp.BitAnd {
+        ss := bitand_src_slot(mf, slots, inst, is_mask);
+        if ss != nv && fn_val[ss] != nv {
+            fn_val[ds] = fn_val[ss];
+            return true;
+        }
+    }
+    return false;
+}
+
+fun propagate_callables(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &Slice[MirCell],
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    is_mask: &Slice[u8],
+    fn_val: &!Slice[usize],
+    obj_val: &!Slice[usize]
+) {
+    nv := no_val();
+    for _iter in 0..8 {
+        changed := false;
+        for pc in 0..mf.insts_len {
+            inst := mir.unpack(insts[mf.insts_start + pc]);
+            if inst.dst_width != 8 {
+                continue;
+            }
+            ds := is_single_full_slot(mf, slots, writes, escaped, inst.dst_off);
+            if ds == nv || fn_val[ds] != nv || obj_val[ds] != nv {
+                continue;
+            }
+            if propagate_inst(mf, slots, inst, ds, is_mask, fn_val, obj_val) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+// Marks each slot with the code-pointer or callable-object parameter index it derives from.
+pub fun map_param_origins(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    origin: &!Slice[usize],
+    obj_origin: &!Slice[usize]
+) {
+    fill_no_val(origin);
+    fill_no_val(obj_origin);
+    with arena scratch {
+        writes := vec.alloc[usize](mf.slots_len) or {
+            return;
+        };
+        escaped := vec.alloc[u8](mf.slots_len) or {
+            return;
+        };
+        is_mask := vec.alloc[u8](mf.slots_len) or {
+            return;
+        };
+        _has_hdr := scan_slot_writes(mf, slots, params, insts, &!writes, &!escaped);
+        scan_masks(mf, slots, insts, &writes, &escaped, &!is_mask);
+        for p in 0..mf.params_len {
+            if p >= 32 {
+                break;
+            }
+            pp := params[mf.params_start + p];
+            if pp.width != 8 {
+                continue;
+            }
+            ps := facts.slot_of(slots, mf, pp.offset);
+            if ps < mf.slots_len && writes[ps] == 1 && escaped[ps] == 0 {
+                if pp.is_ptr {
+                    obj_origin[ps] = p;
+                } else {
+                    origin[ps] = p;
+                }
+            }
+        }
+        propagate_callables(mf, slots, insts, &writes, &escaped, &is_mask, origin, obj_origin);
+    }
+}
+
+fun seed_param(
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    p: usize,
+    target: usize,
+    const_fn: &!Slice[usize],
+    const_obj: &!Slice[usize]
+) {
+    if p >= mf.params_len {
+        return;
+    }
+    pp := params[mf.params_start + p];
+    s := facts.slot_of(slots, mf, pp.offset);
+    if s >= mf.slots_len || writes[s] != 1 || escaped[s] != 0 {
+        return;
+    }
+    if pp.is_ptr {
+        const_obj[s] = target;
+    } else {
+        const_fn[s] = target;
+    }
+}
+
+fun seed_direct_callables(
+    funs: &Slice[MirFun],
+    orig_n: usize,
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    insts: &Slice[MirCell],
+    writes: &Slice[usize],
+    escaped: &Slice[u8],
+    hdr_fn: &Slice[usize],
+    const_fn: &!Slice[usize],
+    const_obj: &!Slice[usize]
+) {
+    nv := no_val();
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if inst.dst_width != 8 {
+            continue;
+        }
+        ds := is_single_full_slot(mf, slots, writes, escaped, inst.dst_off);
+        if ds == nv {
+            continue;
+        }
+        if const_fn[ds] == nv && known_fn_addr(inst, funs, orig_n) {
+            const_fn[ds] = inst.callee;
+        }
+        if const_obj[ds] == nv && known_static_obj(inst, funs, orig_n) {
+            const_obj[ds] = inst.callee;
+        }
+        if inst.op == MirOp.AddrOf && inst.imm == 0 && const_obj[ds] == nv && hdr_fn.len > 0 {
+            os := facts.slot_of(slots, mf, inst.lhs_off);
+            if os < hdr_fn.len && hdr_fn[os] != nv {
+                if inst.lhs_off == mir.unpack_slot(slots[mf.slots_start + os]).offset {
+                    const_obj[ds] = hdr_fn[os];
+                }
+            }
+        }
+    }
+}
+
+// Tracks slots holding a known `addr_taken` function index (raw code pointer in
+// `const_fn`, callable object pointer in `const_obj`).
+pub fun compute_const_callables(
+    funs: &Slice[MirFun],
+    orig_n: usize,
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    bound: BoundPair,
+    const_fn: &!Slice[usize],
+    const_obj: &!Slice[usize]
+) {
+    fill_no_val(const_fn);
+    fill_no_val(const_obj);
+    with arena scratch {
+        writes := vec.alloc[usize](mf.slots_len) or {
+            return;
+        };
+        escaped := vec.alloc[u8](mf.slots_len) or {
+            return;
+        };
+        is_mask := vec.alloc[u8](mf.slots_len) or {
+            return;
+        };
+        has_hdr := scan_slot_writes(mf, slots, params, insts, &!writes, &!escaped);
+        scan_masks(mf, slots, insts, &writes, &escaped, &!is_mask);
+        seed_param(mf, slots, params, &writes, &escaped, bound.p0, bound.fn0, const_fn, const_obj);
+        seed_param(mf, slots, params, &writes, &escaped, bound.p1, bound.fn1, const_fn, const_obj);
+        if has_hdr {
+            hdr_fn := vec.alloc[usize](mf.slots_len) or {
+                return;
+            };
+            scan_object_headers(funs, orig_n, mf, slots, params, insts, &!hdr_fn);
+            seed_direct_callables(funs, orig_n, mf, slots, insts, &writes, &escaped, &hdr_fn, const_fn, const_obj);
+        } else {
+            seed_direct_callables(funs, orig_n, mf, slots, insts, &writes, &escaped, [], const_fn, const_obj);
+        }
+        propagate_callables(mf, slots, insts, &writes, &escaped, &is_mask, const_fn, const_obj);
+    }
+}

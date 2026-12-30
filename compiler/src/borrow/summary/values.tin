@@ -1,0 +1,658 @@
+// Propagation of borrow origins through MIR values.
+import bslots "borrow/slots"
+import facts "borrow/facts"
+import capregions "borrow/capture_regions"
+import loads "borrow/loads"
+import backing "borrow/backing"
+import origins "borrow/regions"
+import mir "mir"
+
+pub fun init_regions(program: &!BorrowProgram, mf: &!MirFun, regions: &!FnRegions, offsets: &Slice[u32]) {
+    facts.row_clear_all(regions.table, mf.slots_len);
+    for i in 0..mf.slots_len {
+        regions.spans[i] = Span {
+            start = 0,
+            end = 0,
+        };
+    }
+    for i in 0..mf.params_len {
+        param := program.params[mf.params_start + i];
+        if param.width == 0 {
+            continue;
+        }
+        slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, param.offset);
+        if slot >= mf.slots_len {
+            continue;
+        }
+        cell := program.slots[mf.slots_start + slot];
+        if !bslots.has_borrow(cell) {
+            continue;
+        }
+        origin := facts.pack_reg(RootKind.Param, i, 0, 0);
+        if bslots.is_mut_borrow(cell) {
+            origin = facts.with_excl(origin);
+        }
+        owns := bslots.owns_storage(cell);
+        tagged := facts.param_elements_tagged(mf.elements, i);
+        if !owns || !tagged {
+            // Owned parameters do not borrow their backing allocation.
+            if owns {
+                origin = facts.with_held(origin);
+            }
+            _added := facts.set_add(regions.table, slot, origin);
+        }
+        if tagged {
+            is_static := ((mf.elements.static_params >> i) & 1) != 0;
+            element := facts.element_scope_region(
+                ElementScope {
+                    is_static,
+                    param = i,
+                }
+            );
+            _added := facts.set_add(regions.table, slot, element);
+        }
+    }
+}
+
+fun transfer_copy(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    dst: usize,
+    src: usize,
+    span: Span
+) -> bool {
+    if src >= mf.slots_len || dst >= mf.slots_len {
+        return false;
+    }
+    // Nothing narrower than a pointer carries a borrow.
+    if inst.dst_width < 8 {
+        return false;
+    }
+    stored := origins.stored_field(program.slots, mf, inst, dst);
+    rel := inst.lhs_off - mir.unpack_slot(program.slots[mf.slots_start + src]).offset;
+    leading := origins.copies_leading_field(program.slots, mf, inst, src);
+    if rel > 0 || (leading && inst.dst_width == 8) {
+        return loads.copy_field(
+            program.slots,
+            mf,
+            regions.table,
+            regions.spans,
+            dst,
+            src,
+            rel,
+            inst,
+            stored,
+            false,
+            span
+        );
+    }
+    into := mir.unpack_slot(program.slots[mf.slots_start + dst]);
+    if stored != 0 || leading || (into.fields != 0 && inst.dst_width < into.width) {
+        added := origins.store_field(
+            program.slots,
+            mf,
+            regions.table,
+            dst,
+            src,
+            stored,
+            inst.dst_off - into.offset,
+            leading
+        );
+        origins.copy_span(regions.spans, dst, src, span);
+        return added;
+    }
+    changed := origins.union_regs(program.slots, mf, regions.table, dst, src);
+    origins.copy_span(regions.spans, dst, src, span);
+    return changed;
+}
+
+// Extracts regions held inside `*src` for `@mem_replace`: a local owner's
+// held regions are unwrapped, while a parameter's regions stay `held` so
+// moving a value between fields of the same parameter never forms a self-borrow.
+fun extract_replaced_regions(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    dst: usize,
+    src: usize,
+    span: Span
+) -> bool {
+    if dst >= mf.slots_len || src >= mf.slots_len || !bslots.has_borrow(slots[mf.slots_start + dst]) {
+        return false;
+    }
+    text := loads.loads_view(slots, mf, dst);
+    changed := false;
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_kind(r) == 1 {
+            held := facts.with_held(r);
+            if facts.reg_held(r) == 0 {
+                held = facts.with_pointee(held);
+            }
+            if text {
+                held = facts.with_text(held);
+            }
+            if facts.set_add(regions.table, dst, held) {
+                changed = true;
+            }
+            continue;
+        }
+        if facts.reg_held(r) != 0 {
+            if facts.set_add(regions.table, dst, facts.without_held(r)) {
+                changed = true;
+            }
+            continue;
+        }
+        owner := facts.reg_id(r);
+        if facts.reg_kind(r) != 0 || owner >= mf.slots_len {
+            continue;
+        }
+        orem := facts.row_len(regions.table, owner);
+        ocur := facts.row_head(regions.table, owner);
+        for orem > 0 {
+            orem = orem - 1;
+            onode := facts.row_node(regions.table, ocur);
+            held := onode.val;
+            ocur = onode.next;
+            if facts.reg_held(held) != 0 {
+                if facts.set_add(regions.table, dst, origins.unwrap_held(held)) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    origins.copy_span(regions.spans, dst, src, span);
+    return changed;
+}
+
+// Extracting an element preserves the borrows stored inside it. A local
+// holder's allocation is separate from the referents held by its elements.
+fun extract_element_regions(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    dst: usize,
+    src: usize,
+    static_element: bool
+) -> bool {
+    if dst >= mf.slots_len || src >= mf.slots_len || !bslots.has_borrow(slots[mf.slots_start + dst]) {
+        return false;
+    }
+    text := loads.loads_view(slots, mf, dst);
+    changed := false;
+    rem := facts.row_len(regs, src);
+    cur := facts.row_head(regs, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if static_element && r == facts.static_region() {
+            if facts.set_add(regs, dst, r) {
+                changed = true;
+            }
+            continue;
+        }
+        if facts.reg_kind(r) == 1 && facts.reg_held(r) == 0 {
+            element := capregions.read_through(mf, r);
+            if text {
+                element = facts.with_text(element);
+            }
+            if facts.set_add(regs, dst, element) {
+                changed = true;
+            }
+            continue;
+        }
+        if facts.reg_held(r) != 0 {
+            if facts.set_add(regs, dst, origins.unwrap_held(r)) {
+                changed = true;
+            }
+        } else {
+            owner := facts.reg_id(r);
+            if facts.reg_kind(r) != 0 || owner >= mf.slots_len {
+                continue;
+            }
+            orem := facts.row_len(regs, owner);
+            ocur := facts.row_head(regs, owner);
+            for orem > 0 {
+                orem = orem - 1;
+                onode := facts.row_node(regs, ocur);
+                held := onode.val;
+                ocur = onode.next;
+                if facts.reg_held(held) != 0 {
+                    if facts.set_add(regs, dst, origins.unwrap_held(held)) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+pub fun transfer_elements(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    dst: usize,
+    src: usize,
+    mode: usize,
+    span: Span
+) -> bool {
+    changed := false;
+    if mode == 1 {
+        changed = origins.union_regs(program.slots, mf, regions.table, dst, src);
+    } else {
+        changed = extract_element_regions(
+            program.slots,
+            mf,
+            regions.table,
+            dst,
+            src,
+            mode == mir.static_slice_element()
+        );
+    }
+    origins.copy_span(regions.spans, dst, src, span);
+    return changed;
+}
+
+pub fun collect_return(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst
+) -> bool {
+    if inst.dst_width == 0 {
+        return false;
+    }
+    slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.lhs_off);
+    if slot >= mf.slots_len {
+        return false;
+    }
+    changed := false;
+    cur := facts.row_head(regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(regions.table, cur);
+        origin := node.val;
+        cur = node.next;
+        if mf.storage == ReturnStorage.Out && facts.reg_held(origin) == 0 {
+            continue;
+        }
+        if !facts.is_local(origin) && facts.set_add(sums.rets, fi, origin) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+fun mark_slot_excl(slots: &Slice[SlotCell], mf: &!MirFun, regions: &!FnRegions, dst: usize) -> bool {
+    if dst >= mf.slots_len || !bslots.is_mut_borrow(slots[mf.slots_start + dst]) {
+        return false;
+    }
+    changed := false;
+    rem := facts.row_len(regions.table, dst);
+    cur := facts.row_head(regions.table, dst);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) == 0 && facts.reg_excl(r) == 0 {
+            if facts.set_add(regions.table, dst, facts.with_excl(r)) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+fun transfer_borrow_op(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    dst: usize,
+    src: usize,
+    span: Span
+) -> bool {
+    depth: usize = 0;
+    if inst.op == MirOp.MutexValue {
+        depth = 1;
+    }
+    changed := origins.borrow_from(regions.table, regions.spans, dst, src, depth, span);
+    if inst.op == MirOp.MutexValue && dst < mf.slots_len {
+        rem := facts.row_len(regions.table, dst);
+        cur := facts.row_head(regions.table, dst);
+        for rem > 0 {
+            rem = rem - 1;
+            node := facts.row_node(regions.table, cur);
+            r := node.val;
+            cur = node.next;
+            nr := facts.with_unwrap(facts.without_held(r));
+            if facts.set_add(regions.table, dst, nr) {
+                changed = true;
+            }
+        }
+    }
+    if inst.op != MirOp.ArenaCopy && mark_slot_excl(program.slots, mf, regions, dst) {
+        changed = true;
+    }
+    return changed;
+}
+
+@inline
+fun is_mutex_value_transfer(op: MirOp) -> bool {
+    return op is MutexNew | MutexLock | MutexValue | MutexIntoInner;
+}
+
+fun transfer_reserve_like(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    dst: usize,
+    owner: usize,
+    span: Span
+) -> bool {
+    if dst >= mf.slots_len || owner >= mf.slots_len {
+        return false;
+    }
+    changed := false;
+    rem := facts.row_len(regions.table, owner);
+    cur := facts.row_head(regions.table, owner);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if backing.is_backing_region(slots, mf, r) {
+            if facts.set_add(regions.table, dst, facts.without_held(r)) {
+                changed = true;
+            }
+        } else if facts.is_param(r) && facts.reg_held(r) == 0 {
+            if facts.set_add(regions.table, dst, facts.with_held(r)) {
+                changed = true;
+            }
+        }
+    }
+    origins.copy_span(regions.spans, dst, owner, span);
+    return changed;
+}
+
+fun transfer_buf_alloc(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    dst: usize,
+    span: Span
+) -> bool {
+    if (inst.callee & 4) != 0 {
+        return false;
+    }
+    arena := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.args_start);
+    if (inst.callee & mir.reserve_like_flag()) != 0 {
+        return transfer_reserve_like(program.slots, mf, regions, dst, arena, span);
+    }
+    return origins.borrow_from(regions.table, regions.spans, dst, arena, 1, span);
+}
+
+fun transfer_arena_box(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    dst: usize,
+    src: usize,
+    span: Span
+) -> bool {
+    changed := origins.borrow_from(regions.table, regions.spans, dst, src, 1, span);
+    rhs := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.rhs_off);
+    if origins.union_held_regs(program.slots, mf, regions.table, dst, rhs) {
+        changed = true;
+    }
+    return changed;
+}
+
+fun transfer_slice_copy(
+    program: &!BorrowProgram,
+    offsets: &Slice[u32],
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    dst: usize,
+    lhs: usize,
+    span: Span
+) -> bool {
+    changed := origins.borrow_from(regions.table, regions.spans, dst, lhs, 1, span);
+    if dst >= mf.slots_len || (inst.callee & mir.arena_copy_borrows_flag()) == 0 {
+        return changed;
+    }
+    src := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.rhs_off);
+    if src >= mf.slots_len {
+        return changed;
+    }
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 || facts.is_param(r) {
+            if facts.is_param(r) && facts.reg_held(r) == 0 {
+                r = facts.with_elem(r);
+            }
+            if facts.set_add(regions.table, dst, facts.with_held(r)) {
+                changed = true;
+            }
+        } else {
+            if !facts.is_local(r) || facts.reg_id(r) >= mf.slots_len {
+                continue;
+            }
+            if union_held_regs_only(mf, regions, dst, facts.reg_id(r)) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+fun union_held_regs_only(mf: &!MirFun, regions: &!FnRegions, dst: usize, owner: usize) -> bool {
+    if owner >= mf.slots_len {
+        return false;
+    }
+    changed := false;
+    rem := facts.row_len(regions.table, owner);
+    cur := facts.row_head(regions.table, owner);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 && facts.set_add(regions.table, dst, r) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+fun transfer_pointer_load(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    inst: MirInst,
+    dst: usize,
+    src: usize,
+    span: Span
+) -> bool {
+    text := loads.loads_view(program.slots, mf, dst);
+    if inst.callee == mir.load_borrowed_field() {
+        return loads.load_borrowed_field(mf, regions, dst, src, inst.imm, inst.dst_width, text, span);
+    }
+    if inst.callee == mir.load_slice_descriptor() {
+        return loads.load_descriptor(regions, dst, src, text, span);
+    }
+    if inst.callee == mir.load_replaced() || inst.callee == mir.load_slot_move() || mir.is_owner_replacement_load(
+        inst.callee
+    ) {
+        return extract_replaced_regions(program.slots, mf, regions, dst, src, span);
+    }
+    return loads.copy_field(program.slots, mf, regions.table, regions.spans, dst, src, inst.imm, inst, 0, text, span);
+}
+
+// `closure.heap(f)` copies the callable object to the heap, so the result
+// drops the frame-slot root of `f`'s callable object while keeping the
+// regions of `f`'s captured borrows.
+fun transfer_closure_heap(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    dst: usize,
+    src: usize,
+    span: Span
+) -> bool {
+    if dst >= mf.slots_len || src >= mf.slots_len {
+        return false;
+    }
+    if !bslots.has_borrow(program.slots[mf.slots_start + dst]) {
+        return false;
+    }
+    changed := false;
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            if facts.set_add(regions.table, dst, facts.without_held(r)) {
+                changed = true;
+            }
+            continue;
+        }
+        if facts.is_param(r) {
+            if facts.set_add(regions.table, dst, r) {
+                changed = true;
+            }
+        }
+    }
+    origins.copy_span(regions.spans, dst, src, span);
+    return changed;
+}
+
+fun is_shared_bytes_subslice(inst: MirInst) -> bool {
+    return inst.op == MirOp.SubSlice && inst.args_start != 0;
+}
+
+fun transfer_value_inner(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    offsets: &Slice[u32],
+    inst: MirInst,
+    dst: usize,
+    span: Span
+) -> bool {
+    if is_shared_bytes_subslice(inst) {
+        return origins.shared_bytes_regions(program.slots, offsets, mf, regions.table, regions.spans, inst, dst, span);
+    }
+    if inst.op is StoreSlice | StoreStaticSlice || inst.op == MirOp.StoreStaticPtr || inst.op == MirOp.MetaPublish || inst.op == MirOp.MainArena {
+        if dst >= mf.slots_len {
+            return false;
+        }
+        origin := facts.static_region();
+        if inst.op == MirOp.MainArena {
+            origin = facts.pack_reg(RootKind.Thread, 0, 0, 0);
+        }
+        return facts.set_add(regions.table, dst, origin);
+    }
+    src := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.lhs_off);
+    if inst.op == MirOp.Copy {
+        return transfer_copy(program, mf, regions, inst, dst, src, span);
+    }
+    if inst.op == MirOp.AddrOf {
+        return origins.address_regions(program.slots, mf, regions, dst, src, inst, span);
+    }
+    if inst.op is BufReserve | BufEmpty {
+        return transfer_buf_alloc(program, offsets, mf, regions, inst, dst, span);
+    }
+    if inst.op == MirOp.ArenaBox {
+        return transfer_arena_box(program, offsets, mf, regions, inst, dst, src, span);
+    }
+    if inst.op == MirOp.BufferAsSlice {
+        owned := inst.callee == mir.view_of_owner();
+        return origins.buffer_slice_regions(program.slots, mf, regions.table, regions.spans, dst, src, owned, span);
+    }
+    if inst.op == MirOp.ArenaCopy {
+        return transfer_slice_copy(program, offsets, mf, regions, inst, dst, src, span);
+    }
+    if inst.op is SliceElemAddr | MutexValue {
+        return transfer_borrow_op(program, mf, regions, inst, dst, src, span);
+    }
+    if inst.op == MirOp.LoadPtr {
+        return transfer_pointer_load(program, mf, regions, inst, dst, src, span);
+    }
+    if inst.op == MirOp.PtrOffset {
+        if inst.callee == mir.ptr_inline_payload() {
+            return origins.project_optional(regions, dst, src, span);
+        }
+        return loads.copy_field(
+            program.slots,
+            mf,
+            regions.table,
+            regions.spans,
+            dst,
+            src,
+            inst.imm,
+            inst,
+            0,
+            false,
+            span
+        );
+    }
+    if inst.op == MirOp.SliceIndex {
+        return transfer_elements(program, mf, regions, dst, src, inst.imm, span);
+    }
+    if inst.op == MirOp.ClosureHeap {
+        return transfer_closure_heap(program, mf, regions, dst, src, span);
+    }
+    changed := origins.union_regs(program.slots, mf, regions.table, dst, src);
+    origins.copy_span(regions.spans, dst, src, span);
+    return changed;
+}
+
+pub fun transfer_value(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    offsets: &Slice[u32],
+    inst: MirInst,
+    span: Span
+) -> bool {
+    dst := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, inst.dst_off);
+    changed := transfer_value_inner(program, mf, regions, offsets, inst, dst, span);
+    if inst.op != MirOp.Copy && origins.forget_fields(program.slots, mf, regions.table, dst) {
+        changed = true;
+    }
+    return changed;
+}
+
+@inline
+pub fun is_value_transfer(op: MirOp) -> bool {
+    return op is Copy | StoreSlice | StoreStaticSlice | StoreStaticPtr | MetaPublish | MainArena | AddrOf | ArenaCopy | ArenaBox | BufReserve | BufEmpty | BufferAsSlice | SliceElemAddr | PtrOffset | LoadPtr | SliceIndex | SubSlice | WrapSome | UnwrapSome | ClosureHeap || is_mutex_value_transfer(
+        op
+    );
+}

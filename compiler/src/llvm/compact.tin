@@ -1,0 +1,498 @@
+// Compact LLVM IR analysis:
+// 1. Read-only aggregate parameter aliasing (`%sK` -> `%aK`, skipping `alloca` + `memcpy`).
+// 2. Single-def scalar constant & SSA forwarding (skipping `alloca` + `store` + `load`).
+import alias "llvm/param_alias"
+import t "llvm/text"
+import gen "llvm/builder"
+import calls "llvm/calls"
+import mem "llvm/memory"
+import mir "mir"
+
+type ScanState struct {
+    def_kind: &!Slice[u8];
+    def_bb: &!Slice[usize];
+    def_pc: &!Slice[usize];
+    const_val: &!Slice[usize];
+    bad: &!Slice[u8];
+}
+
+pub fun slot_elided(g: &Gen, s: usize) -> bool {
+    return (s < g.param_alias.len && g.param_alias[s] != 0) || (s < g.const_ok.len && g.const_ok[s] != 0);
+}
+
+pub fun param_aliased(g: &Gen, off: usize) -> bool {
+    s := mem.slot_of(g, off);
+    return s < g.param_alias.len && g.param_alias[s] != 0;
+}
+
+pub fun load_to_frame(g: &!Gen, dst_off: usize, src: Ref, width: usize) {
+    if t.is_scalar(width) {
+        mem.stf(g, width, gen.v(mem.ld(g, width, src)), dst_off);
+        return;
+    }
+    mem.copy(g, mem.addr(g, dst_off), src, width);
+}
+
+pub fun store_from_frame(g: &!Gen, dst: Ref, src_off: usize, width: usize) {
+    if t.is_scalar(width) {
+        mem.st(g, width, mem.ldf_val(g, width, src_off), dst);
+        return;
+    }
+    mem.copy(g, dst, mem.addr(g, src_off), width);
+}
+
+fun bad_off(g: &Gen, off: usize, bad: &!Slice[u8]) {
+    if g.slots_len == 0 {
+        return;
+    }
+    s := mem.slot_of(g, off);
+    if s < bad.len {
+        bad[s] = 1;
+    }
+}
+
+fun bad_inst(g: &Gen, inst: MirInst, bad: &!Slice[u8]) {
+    bad_off(g, inst.dst_off, bad);
+    bad_off(g, inst.lhs_off, bad);
+    bad_off(g, inst.rhs_off, bad);
+    if inst.op is SubSlice | SliceStore | AtomicCas {
+        bad_off(g, inst.callee, bad);
+    }
+    if inst.op is BufReserve | BufEmpty && (inst.callee & 4) == 0 {
+        bad_off(g, inst.args_start, bad);
+    }
+    if (inst.op is ThreadSpawn | ThreadSpawnIn) && mir.thread_has_stack(inst.callee) {
+        bad_off(g, mir.thread_stack_off(inst.callee), bad);
+    }
+    if inst.op == MirOp.ThreadSpawnIn {
+        bad_off(g, inst.imm >> 8, bad);
+    }
+    if inst.op is Call | CallIndirect | Sys {
+        for i in 0..inst.args_len {
+            if inst.args_start + i < g.call_args.len {
+                bad_off(g, g.call_args[inst.args_start + i].offset, bad);
+            }
+        }
+    }
+}
+
+fun has_local_unwind(g: &Gen, f: MirFun, pc: usize, inst: MirInst) -> bool {
+    if g.in_panic_enter && (inst.op is Call | CallIndirect) {
+        return true;
+    }
+    if pc + 1 >= f.insts_len {
+        return false;
+    }
+    nxt := g.insts[f.insts_start + pc + 1];
+    return nxt.op == MirOp.UnwindCheck && nxt.callee == 1;
+}
+
+fun step_bb(g: &Gen, f: MirFun, pc: usize, inst: MirInst, bb: usize) -> usize {
+    if has_local_unwind(g, f, pc, inst) {
+        return bb + 1;
+    }
+    return bb;
+}
+
+fun check_use(g: &Gen, off: usize, width: usize, bb: usize, pc: usize, st: &!ScanState) {
+    if g.slots_len == 0 {
+        return;
+    }
+    s := mem.slot_of(g, off);
+    slot := mir.unpack_slot(g.slots[g.slots_start + s]);
+    k := st.def_kind[s];
+    if slot.offset != off || slot.width != width || k == 0 || k == mem.POINTER_PARAM || k == mem.PTR_SSA {
+        st.bad[s] = 1;
+        return;
+    }
+    if k == mem.SCALAR_PARAM || (st.def_bb[s] == 1 && pc > st.def_pc[s]) {
+        return;
+    }
+    if st.def_bb[s] != bb || pc <= st.def_pc[s] {
+        st.bad[s] = 1;
+    }
+}
+
+fun record_def(g: &Gen, off: usize, width: usize, want_ptr: bool, kind: u8, bb: usize, pc: usize, st: &!ScanState) {
+    if g.slots_len == 0 {
+        return;
+    }
+    s := mem.slot_of(g, off);
+    slot := mir.unpack_slot(g.slots[g.slots_start + s]);
+    if slot.offset != off || slot.width != width || slot.is_ptr != want_ptr || st.def_kind[s] != 0 {
+        st.bad[s] = 1;
+        return;
+    }
+    st.def_kind[s] = kind;
+    st.def_bb[s] = bb;
+    st.def_pc[s] = pc;
+}
+
+fun record_ssa(g: &Gen, off: usize, width: usize, bb: usize, pc: usize, st: &!ScanState) {
+    record_def(g, off, width, false, 2, bb, pc, st);
+}
+
+fun record_ptr_ssa(g: &Gen, off: usize, bb: usize, pc: usize, st: &!ScanState) {
+    record_def(g, off, 8, true, mem.PTR_SSA, bb, pc, st);
+}
+
+fun scan_binary(g: &Gen, f: MirFun, inst: MirInst, bb: usize, pc: usize, st: &!ScanState) -> usize {
+    w := gen.word_width(inst.dst_width);
+    next_bb := step_bb(g, f, pc, inst, bb);
+    if inst.callee == 2 || inst.bin_op == BinOp.MulHigh || ((inst.bin_op is Shl | Shr) && w < 8) {
+        bad_off(g, inst.dst_off, st.bad);
+        bad_off(g, inst.lhs_off, st.bad);
+        bad_off(g, inst.rhs_off, st.bad);
+        return next_bb;
+    }
+    check_use(g, inst.lhs_off, w, bb, pc, st);
+    if !(inst.bin_op is Ctz | Clz) {
+        check_use(g, inst.rhs_off, w, bb, pc, st);
+    }
+    record_ssa(g, inst.dst_off, w, next_bb, pc, st);
+    return next_bb;
+}
+
+fun check_pointer(g: &Gen, off: usize, bb: usize, pc: usize, st: &!ScanState) {
+    if g.slots_len == 0 {
+        return;
+    }
+    s := mem.slot_of(g, off);
+    slot := mir.unpack_slot(g.slots[g.slots_start + s]);
+    if slot.offset != off || slot.width != 8 {
+        st.bad[s] = 1;
+        return;
+    }
+    k := st.def_kind[s];
+    if k == mem.POINTER_PARAM || (k == mem.PTR_SSA && (st.def_bb[s] == 1 || st.def_bb[s] == bb) && pc > st.def_pc[s]) {
+        return;
+    }
+    st.bad[s] = 1;
+}
+
+fun scan_call(g: &Gen, f: MirFun, inst: MirInst, bb: usize, pc: usize, st: &!ScanState) -> usize {
+    for i in 0..inst.args_len {
+        a := g.call_args[inst.args_start + i];
+        if a.is_ptr {
+            check_pointer(g, a.offset, bb, pc, st);
+        } else if t.is_scalar(a.width) {
+            check_use(g, a.offset, a.width, bb, pc, st);
+        } else {
+            bad_off(g, a.offset, st.bad);
+        }
+    }
+    next_bb := step_bb(g, f, pc, inst, bb);
+    cf := g.funs[inst.callee];
+    if cf.ret_is_ptr && !calls.split_result(g, cf) {
+        record_ptr_ssa(g, inst.dst_off, next_bb, pc, st);
+    } else if cf.ret_width > 0 && !cf.ret_is_ptr && t.is_scalar(cf.ret_width) && !calls.split_result(g, cf) {
+        record_ssa(g, inst.dst_off, cf.ret_width, next_bb, pc, st);
+    } else {
+        bad_off(g, inst.dst_off, st.bad);
+    }
+    return next_bb;
+}
+
+fun scan_ptr_cast(g: &Gen, f: MirFun, inst: MirInst, bb: usize, pc: usize, st: &!ScanState) -> usize {
+    if inst.op == MirOp.LoadPtr {
+        check_pointer(g, inst.lhs_off, bb, pc, st);
+        if inst.dst_width > 0 && t.is_scalar(inst.dst_width) {
+            record_ssa(g, inst.dst_off, inst.dst_width, bb, pc, st);
+        } else {
+            bad_off(g, inst.dst_off, st.bad);
+        }
+        return bb;
+    }
+    if inst.op == MirOp.StorePtr {
+        check_pointer(g, inst.dst_off, bb, pc, st);
+        if inst.dst_width > 0 && t.is_scalar(inst.dst_width) {
+            check_use(g, inst.lhs_off, inst.dst_width, bb, pc, st);
+        } else {
+            bad_off(g, inst.lhs_off, st.bad);
+        }
+        return bb;
+    }
+    next_bb := step_bb(g, f, pc, inst, bb);
+    if (inst.callee & 12) != 0 {
+        bad_off(g, inst.lhs_off, st.bad);
+        bad_off(g, inst.dst_off, st.bad);
+        return next_bb;
+    }
+    if inst.imm != 0 {
+        check_use(g, inst.lhs_off, gen.word_width(inst.rhs_off), bb, pc, st);
+    } else {
+        bad_off(g, inst.lhs_off, st.bad);
+    }
+    record_ssa(g, inst.dst_off, gen.word_width(inst.dst_width), next_bb, pc, st);
+    return next_bb;
+}
+
+fun scan_slice(g: &Gen, f: MirFun, inst: MirInst, bb: usize, pc: usize, st: &!ScanState) -> usize {
+    bad_off(g, inst.lhs_off, st.bad);
+    check_use(g, inst.rhs_off, 8, bb, pc, st);
+    if inst.op == MirOp.SubSlice {
+        bad_off(g, inst.dst_off, st.bad);
+        check_use(g, inst.callee, 8, bb, pc, st);
+    }
+    next_bb := step_bb(g, f, pc, inst, bb);
+    if inst.op == MirOp.SubSlice {
+        return next_bb;
+    }
+    if inst.op == MirOp.SliceIndex {
+        if t.is_scalar(inst.dst_width) {
+            record_ssa(g, inst.dst_off, inst.dst_width, next_bb, pc, st);
+        } else {
+            bad_off(g, inst.dst_off, st.bad);
+        }
+    } else if inst.op == MirOp.SliceStore {
+        if t.is_scalar(inst.dst_width) {
+            check_use(g, inst.callee, inst.dst_width, bb, pc, st);
+        } else {
+            bad_off(g, inst.callee, st.bad);
+        }
+    } else if inst.imm != 0 {
+        record_ptr_ssa(g, inst.dst_off, next_bb, pc, st);
+    } else {
+        bad_off(g, inst.dst_off, st.bad);
+    }
+    return next_bb;
+}
+
+fun scan_copy(g: &Gen, inst: MirInst, bb: usize, pc: usize, st: &!ScanState) {
+    if inst.dst_width == 8 && g.slots_len > 0 {
+        ds := mem.slot_of(g, inst.dst_off);
+        ss := mem.slot_of(g, inst.lhs_off);
+        dslot := mir.unpack_slot(g.slots[g.slots_start + ds]);
+        sslot := mir.unpack_slot(g.slots[g.slots_start + ss]);
+        if dslot.is_ptr && sslot.is_ptr && dslot.offset == inst.dst_off && sslot.offset == inst.lhs_off {
+            check_pointer(g, inst.lhs_off, bb, pc, st);
+            record_ptr_ssa(g, inst.dst_off, bb, pc, st);
+            return;
+        }
+    }
+    if t.is_scalar(inst.dst_width) {
+        check_use(g, inst.lhs_off, inst.dst_width, bb, pc, st);
+        record_ssa(g, inst.dst_off, inst.dst_width, bb, pc, st);
+    } else {
+        bad_off(g, inst.dst_off, st.bad);
+        bad_off(g, inst.lhs_off, st.bad);
+    }
+}
+
+fun scan_scalar_op(g: &Gen, f: MirFun, inst: MirInst, bb: usize, pc: usize, st: &!ScanState) {
+    match inst.op {
+        StoreConst -> {
+            if inst.dst_width > 0 {
+                w := gen.word_width(inst.dst_width);
+                s := mem.slot_of(g, inst.dst_off);
+                slot := mir.unpack_slot(g.slots[f.slots_start + s]);
+                if slot.offset != inst.dst_off || slot.width != w || slot.is_ptr || st.def_kind[s] != 0 {
+                    st.bad[s] = 1;
+                } else {
+                    st.def_kind[s] = 1;
+                    st.def_bb[s] = bb;
+                    st.def_pc[s] = pc;
+                    st.const_val[s] = inst.imm;
+                }
+            }
+        }
+        Cmp -> {
+            if inst.callee == 2 {
+                bad_off(g, inst.dst_off, st.bad);
+                bad_off(g, inst.lhs_off, st.bad);
+                bad_off(g, inst.rhs_off, st.bad);
+            } else {
+                w := gen.word_width(inst.dst_width);
+                check_use(g, inst.lhs_off, w, bb, pc, st);
+                check_use(g, inst.rhs_off, w, bb, pc, st);
+                record_ssa(g, inst.dst_off, 1, bb, pc, st);
+            }
+        }
+        Not -> {
+            check_use(g, inst.lhs_off, 1, bb, pc, st);
+            record_ssa(g, inst.dst_off, 1, bb, pc, st);
+        }
+        IsSome -> {
+            bad_off(g, inst.lhs_off, st.bad);
+            record_ssa(g, inst.dst_off, 1, bb, pc, st);
+        }
+        SliceLen -> {
+            bad_off(g, inst.lhs_off, st.bad);
+            record_ssa(g, inst.dst_off, 8, bb, pc, st);
+        }
+        Copy -> {
+            scan_copy(g, inst, bb, pc, st);
+        }
+        _ -> {}
+    }
+}
+
+fun scan_return(g: &Gen, f: MirFun, inst: MirInst, bb: usize, pc: usize, st: &!ScanState) -> usize {
+    if f.ret_is_ptr && !calls.split_result(g, f) && inst.dst_width > 0 {
+        check_pointer(g, inst.lhs_off, bb, pc, st);
+        return bb + 1;
+    }
+    scalar_ret := f.ret_width > 0 && !f.ret_is_ptr && t.is_scalar(f.ret_width);
+    if scalar_ret && !calls.split_result(g, f) && !g.share_scalar_return && inst.dst_width > 0 {
+        check_use(g, inst.lhs_off, f.ret_width, bb, pc, st);
+    } else {
+        bad_off(g, inst.lhs_off, st.bad);
+    }
+    return bb + 1;
+}
+
+fun splits_flow(op: MirOp) -> bool {
+    return op is CallIndirect | PanicEnter | PanicLeave | Panic | UnwindLeave | UnwindCheck;
+}
+
+fun scan_inst(g: &Gen, f: MirFun, inst: MirInst, bb: usize, pc: usize, st: &!ScanState) -> usize {
+    match inst.op {
+        BorrowReturn | BorrowMove | BorrowEnd | ProvenEq | ProvenOutlives -> {
+            return bb;
+        }
+        StoreConst | Cmp | Not | IsSome | SliceLen | Copy -> {
+            scan_scalar_op(g, f, inst, bb, pc, st);
+            return bb;
+        }
+        Binary -> {
+            return scan_binary(g, f, inst, bb, pc, st);
+        }
+        Call -> {
+            return scan_call(g, f, inst, bb, pc, st);
+        }
+        AddrOf -> {
+            bad_off(g, inst.lhs_off, st.bad);
+            record_ptr_ssa(g, inst.dst_off, bb, pc, st);
+            return bb;
+        }
+        PtrOffset -> {
+            check_pointer(g, inst.lhs_off, bb, pc, st);
+            record_ptr_ssa(g, inst.dst_off, bb, pc, st);
+            return bb;
+        }
+        LoadPtr | StorePtr | Cast -> {
+            return scan_ptr_cast(g, f, inst, bb, pc, st);
+        }
+        SliceIndex | SliceStore | SliceElemAddr | SubSlice -> {
+            return scan_slice(g, f, inst, bb, pc, st);
+        }
+        BranchFalse -> {
+            check_use(g, inst.lhs_off, 1, bb, pc, st);
+            return bb + 1;
+        }
+        Jump -> {
+            if inst.imm != pc + 1 {
+                return bb + 1;
+            }
+            return bb;
+        }
+        Return -> {
+            return scan_return(g, f, inst, bb, pc, st);
+        }
+        _ -> {
+            bad_inst(g, inst, st.bad);
+            if has_local_unwind(g, f, pc, inst) || splits_flow(inst.op) {
+                return bb + 1;
+            }
+            return bb;
+        }
+    }
+}
+
+fun closes_block(inst: MirInst, pc: usize) -> bool {
+    return (inst.op == MirOp.Jump && inst.imm != pc + 1) || (inst.op is Return | Panic | UnwindLeave);
+}
+
+fun scan_params(g: &Gen, f: MirFun, st: &!ScanState) {
+    for i in 0..f.params_len {
+        p := g.params[f.params_start + i];
+        s := mem.slot_of(g, p.offset);
+        slot := mir.unpack_slot(g.slots[f.slots_start + s]);
+        exact := slot.offset == p.offset && slot.width == p.width && !slot.owns_storage;
+        if p.is_ptr && exact && p.width == 8 {
+            st.bad[s] = 0;
+            st.def_kind[s] = mem.POINTER_PARAM;
+            st.const_val[s] = i;
+        } else if !p.is_ptr && exact && t.is_scalar(p.width) && !slot.is_ptr {
+            st.bad[s] = 0;
+            st.def_kind[s] = mem.SCALAR_PARAM;
+            st.const_val[s] = i;
+        } else {
+            st.bad[s] = 1;
+        }
+    }
+}
+
+// Populates `const_ok[0..f.slots_len]` (1=constant, 2=scalar SSA, 3=pointer param,
+// 4=scalar param, 5=pointer SSA) and `const_val[0..f.slots_len]` for promotable slots.
+fun scan_const_slots(
+    g: &Gen,
+    f: MirFun,
+    targets: &Slice[u8],
+    skip: &Slice[u8],
+    const_ok: &!Slice[u8],
+    const_val: &!Slice[usize],
+    scratch: CompactScratch
+) {
+    for i in 0..f.slots_len {
+        const_ok[i] = 0;
+        const_val[i] = 0;
+    }
+    if f.slots_len == 0 || scratch.bad.len < f.slots_len {
+        return;
+    }
+    bad := scratch.bad;
+    def_kind := scratch.def_kind;
+    def_bb := scratch.def_bb;
+    def_pc := scratch.def_pc;
+    for i in 0..f.slots_len {
+        s := mir.unpack_slot(g.slots[f.slots_start + i]);
+        bad[i] = 0;
+        if !t.is_scalar(s.width) || s.owns_storage || (s.is_ptr && s.width != 8) {
+            bad[i] = 1;
+        }
+        def_kind[i] = 0;
+        def_bb[i] = 0;
+        def_pc[i] = 0;
+    }
+    st := ScanState {
+        def_kind,
+        def_bb,
+        def_pc,
+        const_val,
+        bad,
+    };
+    scan_params(g, f, &!st);
+    bb: usize = 1;
+    open := true;
+    for pc in 0..f.insts_len {
+        if skip[pc] != 0 || (!open && targets[pc] == 0) {
+            continue;
+        }
+        if targets[pc] != 0 {
+            if targets[pc] == 1 || !open {
+                bb = bb + 1;
+            }
+            open = true;
+        }
+        inst := mir.unpack(g.insts[f.insts_start + pc]);
+        bb = scan_inst(g, f, inst, bb, pc, &!st);
+        if closes_block(inst, pc) {
+            open = false;
+        }
+    }
+    for i in 0..f.slots_len {
+        if bad[i] == 0 && def_kind[i] != 0 {
+            const_ok[i] = def_kind[i];
+        }
+    }
+}
+
+pub fun scan_fun(g: &!Gen, f: MirFun, targets: &Slice[u8], skip: &Slice[u8]) {
+    if g.param_alias.len >= f.slots_len {
+        alias.scan_readonly_params(g, f, g.param_alias);
+    }
+    if g.const_ok.len >= f.slots_len {
+        scan_const_slots(g, f, targets, skip, g.const_ok, g.const_val, g.compact);
+    }
+}

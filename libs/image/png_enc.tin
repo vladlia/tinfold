@@ -1,0 +1,456 @@
+// Streaming fixed-Huffman LZ77 PNG IDAT encoder (Sub filter, bounded 176 KiB scratch, stored fallback).
+import _drop "std/drop"
+import adler32 "std/adler32"
+import bytes "std/bytes"
+import crc32 "std/crc32"
+import it "image/types"
+import math "std/math"
+import meta "std/meta"
+import num "std/num"
+import vec "std/vec"
+
+pub type ImageErr = it.ImageErr;
+
+pub type Image = it.Image;
+
+const HASH_SIZE: usize = 4096;
+const HASH_MASK: usize = 4095;
+const OUT_BUF_CAP: usize = 4096;
+const HIST_MAX: usize = 32768;
+const BLK_MAX: usize = 65535;
+const MAX_PROBE_STEP: usize = 16;
+
+fun rev_bits(code: u32, nbits: usize) -> u32 {
+    out: u32 = 0;
+    c := code;
+    for _i in 0..nbits {
+        out = (out << 1) | (c & 1);
+        c = c >> 1;
+    }
+    return out;
+}
+
+fun build_fixed_lit_pack() -> &<static>Slice[u32] {
+    tbl := [u32; _] { 0; 286 };
+    for s in 0..144 { tbl[s] = rev_bits(@cast(u32, 48 + s), 8) | (8 << 16); }
+    for s in 144..256 { tbl[s] = rev_bits(@cast(u32, 400 + (s - 144)), 9) | (9 << 16); }
+    for s in 256..280 { tbl[s] = rev_bits(@cast(u32, s - 256), 7) | (7 << 16); }
+    for s in 280..286 { tbl[s] = rev_bits(@cast(u32, 192 + (s - 280)), 8) | (8 << 16); }
+    return meta.publish_slice[u32](tbl[0..286]);
+}
+
+fun build_dist_rev() -> &<static>Slice[u8] {
+    tbl := [u8; _] { 0; 30 };
+    for d in 0..30 { tbl[d] = @cast(u8, rev_bits(@cast(u32, d), 5)); }
+    return meta.publish_slice[u8](tbl[0..30]);
+}
+
+const LIT_PACK: &<static>Slice[u32] = build_fixed_lit_pack();
+const DIST_REV: &<static>Slice[u8] = build_dist_rev();
+
+const LEN_BASE: &<static>Slice[u16] = meta.publish_slice[u16]([
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+]);
+const LEN_EXTRA: &<static>Slice[u8] = meta.publish_slice[u8]([
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]);
+
+fun build_len_idx() -> &<static>Slice[u8] {
+    tbl := [u8; _] { 0; 259 };
+    for l in 3..258 {
+        idx: usize = 0;
+        for idx < 27 && @cast(usize, LEN_BASE[idx + 1]) <= l {
+            idx = idx + 1;
+        }
+        tbl[l] = @cast(u8, idx);
+    }
+    tbl[258] = 28;
+    return meta.publish_slice[u8](tbl[0..259]);
+}
+
+const LEN_IDX: &<static>Slice[u8] = build_len_idx();
+
+const DIST_BASE: &<static>Slice[u16] = meta.publish_slice[u16]([
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]);
+const DIST_EXTRA: &<static>Slice[u8] = meta.publish_slice[u8]([
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]);
+
+type BitOut struct {
+    bits: u64;
+    nbits: usize;
+    obuf: [u8; 4096];
+    olen: usize;
+}
+
+fun flush_obuf(bw: &!BitOut, out: &!VecBuffer[u8]) -> void ! ImageErr {
+    if bw.olen > 0 {
+        vec.extend[u8](out, bw.obuf[0..bw.olen]) or (_e) { return ImageErr.OutOfMemory; };
+        bw.olen = 0;
+    }
+}
+
+@inline
+fun flush32(bw: &!BitOut, out: &!VecBuffer[u8], bits: &!u64, nbits: &!usize) -> void ! ImageErr {
+    if *nbits >= 32 {
+        if bw.olen + 4 > OUT_BUF_CAP { flush_obuf(bw, out)?; }
+        ot := &!bw.obuf[bw.olen..];
+        ob := &!ot[..4];
+        b := *bits;
+        ob[3] = @cast(u8, (b >> 24) & 0xff);
+        ob[2] = @cast(u8, (b >> 16) & 0xff);
+        ob[1] = @cast(u8, (b >> 8) & 0xff);
+        ob[0] = @cast(u8, b & 0xff);
+        bw.olen = num.wrapping_add[usize](bw.olen, 4);
+        *bits = b >> 32;
+        *nbits = num.wrapping_sub[usize](*nbits, 32);
+    }
+}
+
+fun flush_whole_bytes(bw: &!BitOut, out: &!VecBuffer[u8]) -> void ! ImageErr {
+    if bw.olen + 8 > OUT_BUF_CAP { flush_obuf(bw, out)?; }
+    for bw.nbits >= 8 {
+        bw.obuf[bw.olen] = @cast(u8, bw.bits & 0xff);
+        bw.olen = num.wrapping_add[usize](bw.olen, 1);
+        bw.bits = bw.bits >> 8;
+        bw.nbits = num.wrapping_sub[usize](bw.nbits, 8);
+    }
+    flush_obuf(bw, out)?;
+}
+
+@inline
+fun read_u32_le(data: &Slice[u8], pos: usize) -> u32 {
+    b := data[pos..][..4];
+    v := @cast(u32, b[3]);
+    return (@cast(u32, b[0]) | (@cast(u32, b[1]) << 8) | (@cast(u32, b[2]) << 16) | (v << 24));
+}
+
+@inline
+fun hash_u32(v: u32) -> usize {
+    return @cast(usize, num.wrapping_mul[u32](v, 0x1e35a7bd) >> 20) & HASH_MASK;
+}
+
+@inline
+fun match_len_fast(win: &Slice[u8], ref: usize, pos: usize, max_l: usize) -> usize {
+    mlen: usize = 4;
+    for mlen + 8 <= max_l {
+        diff := bytes.read_word_le(win, num.wrapping_add[usize](ref, mlen))
+            ^ bytes.read_word_le(win, num.wrapping_add[usize](pos, mlen));
+        if diff != 0 {
+            return num.wrapping_add[usize](mlen, num.ctz(diff) >> 3);
+        }
+        mlen = num.wrapping_add[usize](mlen, 8);
+    }
+    for mlen < max_l
+        && win[num.wrapping_add[usize](ref, mlen)] == win[num.wrapping_add[usize](pos, mlen)]
+    {
+        mlen = num.wrapping_add[usize](mlen, 1);
+    }
+    return mlen;
+}
+
+@inline
+fun emit_match_local(
+    bw: &!BitOut, out: &!VecBuffer[u8], bits: &!u64, nbits: &!usize, mlen: usize, dist: usize
+) -> void ! ImageErr {
+    lidx := @cast(usize, LEN_IDX[mlen]);
+    lp := LIT_PACK[num.wrapping_add[usize](257, lidx)];
+    b := *bits | (@cast(u64, lp & 0xffff) << @cast(u64, *nbits));
+    nb := num.wrapping_add[usize](*nbits, @cast(usize, lp >> 16));
+    lex := @cast(usize, LEN_EXTRA[lidx]);
+    if lex > 0 {
+        b = b | (@cast(u64, mlen - @cast(usize, LEN_BASE[lidx])) << @cast(u64, nb));
+        nb = num.wrapping_add[usize](nb, lex);
+    }
+    *bits = b; *nbits = nb;
+    flush32(bw, out, bits, nbits)?;
+    didx: usize = 0;
+    if dist <= 4 {
+        didx = dist - 1;
+    } else {
+        d1 := dist - 1;
+        msb := 63 - num.clz(d1);
+        didx = (msb << 1) + ((d1 >> (msb - 1)) & 1);
+    }
+    b = *bits | (@cast(u64, DIST_REV[didx]) << @cast(u64, *nbits));
+    nb = num.wrapping_add[usize](*nbits, 5);
+    dex := @cast(usize, DIST_EXTRA[didx]);
+    if dex > 0 {
+        b = b | (@cast(u64, dist - @cast(usize, DIST_BASE[didx])) << @cast(u64, nb));
+        nb = num.wrapping_add[usize](nb, dex);
+    }
+    *bits = b; *nbits = nb;
+    flush32(bw, out, bits, nbits)?;
+}
+
+@inline
+fun emit_lit_run(
+    src: &Slice[u8], start: usize, end_lit: usize, bw: &!BitOut,
+    out: &!VecBuffer[u8], bits: &!u64, nbits: &!usize
+) -> void ! ImageErr {
+    p := start;
+    b := *bits;
+    nb := *nbits;
+    pack := LIT_PACK;
+    for p + 2 <= end_lit {
+        sp := src[p..][..2];
+        p0 := pack[@cast(usize, sp[0])];
+        b = b | (@cast(u64, p0 & 0xffff) << @cast(u64, nb));
+        nb = num.wrapping_add[usize](nb, @cast(usize, p0 >> 16));
+        p1 := pack[@cast(usize, sp[1])];
+        b = b | (@cast(u64, p1 & 0xffff) << @cast(u64, nb));
+        nb = num.wrapping_add[usize](nb, @cast(usize, p1 >> 16));
+        if nb >= 32 {
+            if bw.olen + 4 > OUT_BUF_CAP { flush_obuf(bw, out)?; }
+            ot := &!bw.obuf[bw.olen..];
+            ob := &!ot[..4];
+            ob[3] = @cast(u8, (b >> 24) & 0xff);
+            ob[2] = @cast(u8, (b >> 16) & 0xff);
+            ob[1] = @cast(u8, (b >> 8) & 0xff);
+            ob[0] = @cast(u8, b & 0xff);
+            bw.olen = num.wrapping_add[usize](bw.olen, 4);
+            b = b >> 32;
+            nb = num.wrapping_sub[usize](nb, 32);
+        }
+        p = num.wrapping_add[usize](p, 2);
+    }
+    if p < end_lit {
+        p0 := pack[@cast(usize, src[p])];
+        b = b | (@cast(u64, p0 & 0xffff) << @cast(u64, nb));
+        nb = num.wrapping_add[usize](nb, @cast(usize, p0 >> 16));
+        if nb >= 32 {
+            if bw.olen + 4 > OUT_BUF_CAP { flush_obuf(bw, out)?; }
+            ot := &!bw.obuf[bw.olen..];
+            ob := &!ot[..4];
+            ob[3] = @cast(u8, (b >> 24) & 0xff);
+            ob[2] = @cast(u8, (b >> 16) & 0xff);
+            ob[1] = @cast(u8, (b >> 8) & 0xff);
+            ob[0] = @cast(u8, b & 0xff);
+            bw.olen = num.wrapping_add[usize](bw.olen, 4);
+            b = b >> 32;
+            nb = num.wrapping_sub[usize](nb, 32);
+        }
+    }
+    *bits = b;
+    *nbits = nb;
+}
+
+fun compress_fixed_block(
+    win: &Slice[u8],
+    start: usize,
+    end: usize,
+    is_final: bool,
+    ht: &![u32; 4096],
+    bw: &!BitOut,
+    cblk: &!VecBuffer[u8]
+) -> void ! ImageErr {
+    hdr: u64 = if is_final { 3 } else { 2 };
+    bits := bw.bits | (hdr << @cast(u64, bw.nbits));
+    nbits := num.wrapping_add[usize](bw.nbits, 3);
+    pos := start;
+    miss: usize = 0;
+    for pos + 4 <= end {
+        cur := read_u32_le(win, pos);
+        h := hash_u32(cur);
+        cand := @cast(usize, ht[h]);
+        ht[h] = @cast(u32, num.wrapping_add[usize](pos, 1));
+        if cand > 0 {
+            ref := num.wrapping_sub[usize](cand, 1);
+            dist := num.wrapping_sub[usize](pos, ref);
+            if dist >= 1 && dist <= HIST_MAX && read_u32_le(win, ref) == cur {
+                max_l := math.min[usize](258, num.wrapping_sub[usize](end, pos));
+                mlen := match_len_fast(win, ref, pos, max_l);
+                emit_match_local(bw, cblk, &!bits, &!nbits, mlen, dist)?;
+                pos = num.wrapping_add[usize](pos, mlen);
+                miss = 0;
+                continue;
+            }
+        }
+        step: usize = num.wrapping_add[usize](1, miss >> 4);
+        if step > MAX_PROBE_STEP { step = MAX_PROBE_STEP; }
+        if pos + step > end { step = num.wrapping_sub[usize](end, pos); }
+        miss = num.wrapping_add[usize](miss, step);
+        end_lit := num.wrapping_add[usize](pos, step);
+        emit_lit_run(win, pos, end_lit, bw, cblk, &!bits, &!nbits)?;
+        pos = end_lit;
+    }
+    if pos < end {
+        emit_lit_run(win, pos, end, bw, cblk, &!bits, &!nbits)?;
+    }
+    // End-of-block symbol 256 (7 zero bits).
+    nbits = num.wrapping_add[usize](nbits, 7);
+    bw.bits = bits;
+    bw.nbits = nbits;
+    flush_whole_bytes(bw, cblk)?;
+}
+
+type RowCursor struct {
+    y: usize;
+    in_row: usize;
+    a0: u8;
+    a1: u8;
+    a2: u8;
+    a3: u8;
+}
+
+fun fill_sub_chunk(img: &Image, cur: &!RowCursor, dst: &!Slice[u8], max_bytes: usize) -> usize {
+    row_bytes := img.width << 2;
+    pix := &img.pixels[..];
+    written: usize = 0;
+    for cur.y < img.height && written < max_bytes {
+        if cur.in_row == 0 {
+            dst[written] = 1; // Sub filter
+            written = num.wrapping_add[usize](written, 1);
+            cur.a0 = 0; cur.a1 = 0; cur.a2 = 0; cur.a3 = 0;
+            cur.in_row = 1;
+            continue;
+        }
+        x := num.wrapping_sub[usize](cur.in_row, 1);
+        src_row := num.wrapping_mul[usize](cur.y, row_bytes);
+        avail_px := (row_bytes - x) >> 2;
+        room_px := (max_bytes - written) >> 2;
+        if room_px == 0 { break; }
+        take_px := math.min[usize](avail_px, room_px);
+        a0 := cur.a0; a1 := cur.a1; a2 := cur.a2; a3 := cur.a3;
+        for _k in 0..take_px {
+            sp := pix[num.wrapping_add[usize](src_row, x)..][..4];
+            s3 := sp[3]; s2 := sp[2]; s1 := sp[1]; s0 := sp[0];
+            dt := &!dst[written..]; db := &!dt[..4];
+            db[3] = num.wrapping_sub[u8](s3, a3);
+            db[2] = num.wrapping_sub[u8](s2, a2);
+            db[1] = num.wrapping_sub[u8](s1, a1);
+            db[0] = num.wrapping_sub[u8](s0, a0);
+            a0 = s0; a1 = s1; a2 = s2; a3 = s3;
+            x = num.wrapping_add[usize](x, 4);
+            written = num.wrapping_add[usize](written, 4);
+        }
+        cur.a0 = a0; cur.a1 = a1; cur.a2 = a2; cur.a3 = a3;
+        if x == row_bytes {
+            cur.y = num.wrapping_add[usize](cur.y, 1);
+            cur.in_row = 0;
+        } else {
+            cur.in_row = num.wrapping_add[usize](x, 1);
+        }
+    }
+    return written;
+}
+
+fun emit_stored_block(
+    bw: &!BitOut,
+    saved_bits: u64,
+    saved_nbits: usize,
+    is_final: bool,
+    blk: &Slice[u8],
+    out: &!VecBuffer[u8],
+    ch: &!crc32.Hasher
+) -> void ! ImageErr {
+    hdr: u64 = if is_final { 1 } else { 0 };
+    b := saved_bits | (hdr << @cast(u64, saved_nbits));
+    nb := num.wrapping_add[usize](saved_nbits, 3);
+    pad := [u8; _] { 0; 8 };
+    pn: usize = 0;
+    for nb > 0 {
+        pad[pn] = @cast(u8, b & 0xff);
+        pn = num.wrapping_add[usize](pn, 1);
+        b = b >> 8;
+        nb = if nb >= 8 { nb - 8 } else { 0 };
+    }
+    bw.bits = 0;
+    bw.nbits = 0;
+    bw.olen = 0;
+    vec.extend[u8](out, pad[0..pn]) or (_e) { return ImageErr.OutOfMemory; };
+    crc32.update(ch, pad[0..pn]);
+    blen := blk.len;
+    nlen := blen ^ 0xffff;
+    shdr := [u8; 4] {
+        @cast(u8, blen & 0xff), @cast(u8, (blen >> 8) & 0xff),
+        @cast(u8, nlen & 0xff), @cast(u8, (nlen >> 8) & 0xff),
+    };
+    vec.extend[u8](out, shdr[..]) or (_e) { return ImageErr.OutOfMemory; };
+    crc32.update(ch, shdr[..]);
+    vec.extend[u8](out, blk) or (_e) { return ImageErr.OutOfMemory; };
+    crc32.update(ch, blk);
+}
+
+fun slide_window(win: &!Slice[u8], ht: &![u32; 4096], total: usize) -> usize {
+    keep := math.min[usize](HIST_MAX, total);
+    slide := num.wrapping_sub[usize](total, keep);
+    if slide > 0 {
+        i: usize = 0;
+        for i + 8 <= keep {
+            bytes.write_word_le(win, i, bytes.read_word_le(win, num.wrapping_add[usize](slide, i)));
+            i = num.wrapping_add[usize](i, 8);
+        }
+        for i < keep {
+            win[i] = win[num.wrapping_add[usize](slide, i)];
+            i = num.wrapping_add[usize](i, 1);
+        }
+        s32 := @cast(u32, slide);
+        for j in 0..HASH_SIZE {
+            v := ht[j];
+            ht[j] = if v > s32 { num.wrapping_sub[u32](v, s32) } else { 0 };
+        }
+    }
+    return keep;
+}
+
+// Streams a compressed zlib IDAT chunk directly into `out` using bounded (~176 KiB) scratch memory.
+pub fun write_compressed_idat(img: &Image, out: &!VecBuffer[u8]) -> void ! ImageErr {
+    idat_len_pos := out.len;
+    it.push_be32(out, 0)?;
+    ch := crc32.new();
+    vec.extend[u8](out, b"IDAT") or (_e) { return ImageErr.OutOfMemory; };
+    crc32.update(&!ch, b"IDAT");
+    zhdr := [u8; 2] { 0x78, 0x01 };
+    vec.extend[u8](out, zhdr[..]) or (_e) { return ImageErr.OutOfMemory; };
+    crc32.update(&!ch, zhdr[..]);
+    idat_start := out.len - 2;
+    ah := adler32.new();
+    cur := RowCursor { y = 0, in_row = 0, a0 = 0, a1 = 0, a2 = 0, a3 = 0 };
+    with arena scratch {
+        win := vec.raw_bytes(HIST_MAX + BLK_MAX) or (_e) { return ImageErr.OutOfMemory; };
+        cblk := vec.with_cap[u8](BLK_MAX + 64) or (_e) { return ImageErr.OutOfMemory; };
+        ht := [u32; _] { 0; 4096 };
+        bw := BitOut { bits = 0, nbits = 0, obuf = [u8; _] { 0; 4096 }, olen = 0 };
+        hist: usize = 0;
+        for cur.y < img.height {
+            got := fill_sub_chunk(img, &!cur, &!win[hist..hist + BLK_MAX], BLK_MAX);
+            is_final := cur.y >= img.height;
+            adler32.update(&!ah, win[hist..hist + got]);
+            saved_bits := bw.bits;
+            saved_nbits := bw.nbits;
+            vec.clear[u8](&!cblk);
+            compress_fixed_block(win[..], hist, hist + got, is_final, &!ht, &!bw, &!cblk)?;
+            if cblk.len <= got + 5 {
+                vec.extend[u8](out, cblk[..]) or (_e) { return ImageErr.OutOfMemory; };
+                crc32.update(&!ch, cblk[..]);
+            } else {
+                emit_stored_block(&!bw, saved_bits, saved_nbits, is_final, win[hist..hist + got], out, &!ch)?;
+            }
+            if !is_final { hist = slide_window(&!win[..], &!ht, hist + got); }
+        }
+        if bw.nbits > 0 {
+            last_b := [u8; 1] { @cast(u8, bw.bits & 0xff) };
+            vec.extend[u8](out, last_b[..]) or (_e) { return ImageErr.OutOfMemory; };
+            crc32.update(&!ch, last_b[..]);
+        }
+    }
+    adler := adler32.finish(ah);
+    abuf := [u8; 4] {
+        @cast(u8, (adler >> 24) & 0xff), @cast(u8, (adler >> 16) & 0xff),
+        @cast(u8, (adler >> 8) & 0xff), @cast(u8, adler & 0xff),
+    };
+    vec.extend[u8](out, abuf[..]) or (_e) { return ImageErr.OutOfMemory; };
+    crc32.update(&!ch, abuf[..]);
+    idat_len := out.len - idat_start;
+    out[idat_len_pos] = @cast(u8, (idat_len >> 24) & 0xff);
+    out[idat_len_pos + 1] = @cast(u8, (idat_len >> 16) & 0xff);
+    out[idat_len_pos + 2] = @cast(u8, (idat_len >> 8) & 0xff);
+    out[idat_len_pos + 3] = @cast(u8, idat_len & 0xff);
+    it.push_be32(out, crc32.finish(ch))?;
+}

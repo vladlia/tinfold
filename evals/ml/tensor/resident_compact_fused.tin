@@ -1,0 +1,143 @@
+import r "ml/tensor/resident"
+import p "ml/tensor/packed"
+import t "ml/tensor"
+import cfg "ml/tensor/config"
+import vec "std/vec"
+
+fun filled(rows: usize, cols: usize, value: f32) -> r.Matrix {
+    data := vec.alloc[f32](rows * cols)!;
+    for i in 0..data.len { data[i] = value; }
+    return r.upload(&data, rows, cols)!;
+}
+
+// Two BF16 terms make accumulation order immaterial while leaving
+// nonrepresentable products at the projection and rotation boundaries.
+fun weight(depth: usize, cols: usize, offset: usize, word: u16, panels: bool) -> r.BFloat {
+    data := vec.alloc[u16](depth * cols)!;
+    for j in 0..cols {
+        data[j * depth + (j + offset) % depth] = word;
+        // Span distant K fragments without repeating the input's seven-value pattern.
+        data[j * depth + (j + offset + 131) % depth] = 0x3e95;
+    }
+    packed := p.projection_bf16(&data, cols, depth)!;
+    if panels { return r.upload_block_bf16(&packed, 1, true)!; }
+    return r.upload_bf16(&packed)!;
+}
+
+fun layer(panels: bool, mixed: bool, gate: u16, hidden: usize, capacity: usize) -> r.DecoderBlock {
+    return r.DecoderBlock {
+        q = weight(256, 256, 0, 0x3f81, panels),
+        k = weight(256, 128, 5, 0x3f39, panels),
+        v = weight(256, 128, 9, 0x3f55, panels),
+        o = weight(256, 256, 2, 0x3f93, panels),
+        gate = weight(256, hidden, 1, gate, panels || mixed),
+        up = weight(256, hidden, 3, 0x3f77, panels),
+        down = weight(hidden, 256, 252, 0x3f91, panels),
+        input_gain = filled(1, 256, 1.0),
+        post_gain = filled(1, 256, 1.0),
+        keys = r.zeros_bf16_cache(capacity, 128)!,
+        values = r.zeros_bf16_cache(capacity, 128)!,
+    };
+}
+
+fun run(rows: usize, hidden: usize, panels: bool, mixed: bool, result: &!Slice[f32]) {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    capacity := rows + 7;
+    vec.push(&!layers, layer(panels, mixed, 0x3f43, hidden, capacity))!;
+    input := vec.alloc[f32](rows * 256)!;
+    for i in 0..input.len {
+        input[i] = 1.0;
+        if i % 7 < 3 { input[i] = -2.5; }
+    }
+    x := r.upload(&input, rows, 256)!;
+    co := filled(rows, 32, 0.625);
+    si := filled(rows, 32, 0.75);
+    r.blocks_bf16(&!layers, &!x, &co, &si, 3, rows, 4, 2, 3.0)!;
+    r.read_rows_into(&x, 0, rows, result, 0)!;
+    block := &layers[0];
+    r.read_rows_into(&block.keys, 0, capacity, result, rows * 256)!;
+    r.read_rows_into(&block.values, 0, capacity, result, rows * 256 + capacity * 128)!;
+    for cache in 0..2 {
+        for row in 0..capacity {
+            written := false;
+            for col in 0..128 {
+                if result[rows * 256 + (cache * capacity + row) * 128 + col] != 0.0 {
+                    written = true;
+                }
+            }
+            if written != (row >= 3 && row < 3 + rows) {
+                @panic("compact projection wrote the wrong cache rows");
+            }
+        }
+    }
+}
+
+fun prefix(block: &r.DecoderBlock, out: &!Slice[f32]) {
+    r.read_rows_into(&block.keys, 0, 128, out, 0)!;
+    r.read_rows_into(&block.values, 0, 128, out, 128 * 128)!;
+}
+
+fun reject() {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!layers, layer(false, false, 0x3f43, 512, 640))!;
+    seed := filled(128, 256, 1.0);
+    cos := filled(128, 32, 1.0);
+    sin := r.zeros(128, 32)!;
+    r.blocks_bf16(&!layers, &!seed, &cos, &sin, 0, 128, 4, 2, 3.0)!;
+    before := vec.alloc[f32](2 * 128 * 128)!;
+    prefix(&layers[0], &!before);
+    layers[0].gate = weight(256, 512, 1, 0xc380, false);
+    x := filled(512, 256, 1.0);
+    co := filled(512, 32, 1.0);
+    si := r.zeros(512, 32)!;
+    r.blocks_bf16(&!layers, &!x, &co, &si, 128, 512, 4, 2, 3.0) or (err) {
+        if err != t.TensorErr.BackendUnavailable { @panic("wrong gate failure"); }
+        out := vec.alloc[f32](512 * 256)!;
+        r.download(&x, &!out)!;
+        for v in &out {
+            if v != 1.0 { @panic("rejected compact projection published residual"); }
+        }
+        after := vec.alloc[f32](before.len)!;
+        prefix(&layers[0], &!after);
+        for i in 0..before.len {
+            if before[i] == 0.0 || before[i] != after[i] { @panic("invalid committed KV prefix"); }
+        }
+        layers[0].gate = weight(256, 512, 1, 0x3f43, false);
+        r.blocks_bf16(&!layers, &!x, &co, &si, 128, 512, 4, 2, 3.0)!;
+        return;
+    };
+    @panic("accepted invalid compact gate");
+}
+
+fun compare(rows: usize, hidden: usize, mixed: bool) {
+    capacity := rows + 7;
+    expected := vec.alloc[f32](rows * 256 + 2 * capacity * 128)!;
+    actual := vec.alloc[f32](expected.len)!;
+    run(rows, hidden, true, false, &!expected);
+    run(rows, hidden, false, mixed, &!actual);
+    for i in 0..actual.len {
+        if actual[i] != expected[i] { @panic("compact fusion changed BF16 rounding"); }
+    }
+}
+
+fun main() {
+    cfg.configure([t.Backend.Auto], [], t.Backend.Gpu, cfg.Trace.Off) or (err) { return; };
+    // Full and half tiles, then a panel gate with a linear up projection.
+    compare(256, 512, false);
+    compare(160, 512, false);
+    // Three 32-row tiles by eight 64-column tiles fall below the paired
+    // grid minimum. The separate projections must round identically.
+    compare(96, 512, false);
+    compare(256, 512, true);
+    // Both QKV and residual grids now have at least 256 full tiles.
+    // Budget for separate BF16 projections. The paired path reuses
+    // expired norm storage for attention and may fit a SiLU table.
+    compare(2048, 256, false);
+    old := cfg.budget();
+    cfg.set_budget(cfg.Memory {
+        decoded = old.decoded, staging = 2048 * 256 * 12 + 4, resident = old.resident,
+    })!;
+    compare(2048, 256, false);
+    cfg.set_budget(old)!;
+    reject();
+}

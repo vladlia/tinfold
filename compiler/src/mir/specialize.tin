@@ -1,0 +1,600 @@
+// Interprocedural constant function-pointer specialization and whole-program
+// single-target indirect call devirtualization on checked MIR.
+//
+// Runs after `mir/proven.tin` and before check elision, buffer proofs,
+// reachability pruning, and call-graph analysis.
+import facts "borrow/facts"
+import mir "mir"
+import vec "std/vec"
+import cells "mir/cells"
+import callable "mir/callable"
+
+pub type SpecKey struct {
+    orig: usize;
+    p0: usize;
+    fn0: usize;
+    p1: usize;
+    fn1: usize;
+    fun_idx: usize;
+}
+
+pub type IndirectTargets struct {
+    count: usize;
+    fn0: usize;
+    fn1: usize;
+}
+
+type ParamEdge struct {
+    caller: usize;
+    caller_param: usize;
+    callee: usize;
+    callee_param: usize;
+}
+
+// Finds up to 2 matching `addr_taken` functions for a `CallIndirect`.
+// `count == 3` means 3 or more candidates matched.
+pub fun find_indirect_targets(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    caller: MirFun,
+    inst: MirInst,
+    call_args: &Slice[MirPlace]
+) -> IndirectTargets {
+    res := IndirectTargets {
+        count = 0,
+        fn0 = 0,
+        fn1 = 0,
+    };
+    for c in 0..funs.len {
+        if !funs[c].addr_taken {
+            continue;
+        }
+        if !sig_matches(funs[c], params, slots, caller, inst, call_args) {
+            continue;
+        }
+        if res.count == 0 {
+            res.fn0 = c;
+            res.count = 1;
+        } else {
+            if res.count == 1 {
+                res.fn1 = c;
+                res.count = 2;
+            } else {
+                res.count = 3;
+                return res;
+            }
+        }
+    }
+    return res;
+}
+
+fun max_clones() -> usize {
+    return 64;
+}
+
+fun mask_has(mask: usize, bit: usize) -> bool {
+    return bit < 32 && ((mask >> bit) & 1) != 0;
+}
+
+fun slot_is_ptr(slots: &Slice[SlotCell], mf: MirFun, off: usize, width: usize) -> bool {
+    if width != 8 || mf.slots_len == 0 {
+        return false;
+    }
+    s := facts.slot_at(slots, mf.slots_start, mf.slots_len, off);
+    if s >= mf.slots_len {
+        return false;
+    }
+    cell := slots[mf.slots_start + s];
+    return cells.slot_is_ptr(cell) && cells.slot_offset(cell) == off;
+}
+
+// Checks whether `callee` has the exact ABI signature expected by `CallIndirect`.
+pub fun sig_matches(
+    callee: MirFun,
+    params: &Slice[MirPlace],
+    slots: &Slice[SlotCell],
+    caller: MirFun,
+    inst: MirInst,
+    call_args: &Slice[MirPlace]
+) -> bool {
+    if !callee.addr_taken || inst.args_len == 0 {
+        return false;
+    }
+    ret_ptr := slot_is_ptr(slots, caller, inst.dst_off, inst.dst_width);
+    if callee.ret_width != inst.dst_width || callee.ret_is_ptr != ret_ptr {
+        return false;
+    }
+    pi: usize = 0;
+    ai: usize = 0;
+    if !callee.has_env {
+        ai = 1;
+    }
+    for true {
+        for pi < callee.params_len && params[callee.params_start + pi].width == 0 {
+            pi = pi + 1;
+        }
+        for ai < inst.args_len && call_args[inst.args_start + ai].width == 0 {
+            ai = ai + 1;
+        }
+        if pi >= callee.params_len || ai >= inst.args_len {
+            return pi >= callee.params_len && ai >= inst.args_len;
+        }
+        p := params[callee.params_start + pi];
+        a := call_args[inst.args_start + ai];
+        if p.width != a.width || p.is_ptr != a.is_ptr {
+            return false;
+        }
+        pi = pi + 1;
+        ai = ai + 1;
+    }
+    return false;
+}
+
+fun has_any_call(mf: MirFun, insts: &Slice[MirCell], orig_n: usize) -> bool {
+    for pc in 0..mf.insts_len {
+        cell := insts[mf.insts_start + pc];
+        if cell.op == MirOp.CallIndirect || (
+            cell.op == MirOp.Call && @cast(usize, cell.callee) < orig_n && cell.args_len > 0
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun has_specializable_call(mf: MirFun, insts: &Slice[MirCell], orig_n: usize, fn_masks: &Slice[usize]) -> bool {
+    for pc in 0..mf.insts_len {
+        cell := insts[mf.insts_start + pc];
+        if cell.op == MirOp.CallIndirect {
+            return true;
+        }
+        if cell.op == MirOp.Call && @cast(usize, cell.callee) < orig_n && fn_masks[@cast(usize, cell.callee)] != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun slot_param_origin(s: usize, origin: &Slice[usize], obj_origin: &Slice[usize]) -> usize {
+    if s >= origin.len {
+        return 32;
+    }
+    if origin[s] < 32 {
+        return origin[s];
+    }
+    return obj_origin[s];
+}
+
+// Scans one function once to compute its direct indirect-call parameter mask
+// and record forwarding edges to callees for fixed-point propagation.
+fun collect_fn_param_info(
+    fi: usize,
+    mf: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    orig_n: usize,
+    origin: &!Slice[usize],
+    obj_origin: &!Slice[usize],
+    edges: &!VecBuffer[ParamEdge]
+) -> usize ! AllocErr {
+    if mf.params_len == 0 || mf.slots_len == 0 || mf.insts_len == 0 || !has_any_call(mf, insts, orig_n) {
+        return 0;
+    }
+    callable.map_param_origins(mf, slots, params, insts, origin, obj_origin);
+    mask: usize = 0;
+    for pc in 0..mf.insts_len {
+        cell := insts[mf.insts_start + pc];
+        if cell.op == MirOp.CallIndirect {
+            s := facts.slot_at(slots, mf.slots_start, mf.slots_len, @cast(usize, cell.lhs_off));
+            if s < mf.slots_len && origin[s] < 32 {
+                mask = mask | (1 << origin[s]);
+            }
+            continue;
+        }
+        callee := @cast(usize, cell.callee);
+        if cell.op != MirOp.Call || callee >= orig_n {
+            continue;
+        }
+        args_start := @cast(usize, cell.args_start);
+        args_len := @cast(usize, cell.args_len);
+        for k in 0..args_len {
+            if k >= 32 {
+                break;
+            }
+            s := facts.slot_at(slots, mf.slots_start, mf.slots_len, call_args[args_start + k].offset);
+            p := slot_param_origin(s, origin[0..origin.len], obj_origin[0..obj_origin.len]);
+            if p < 32 {
+                vec.push[ParamEdge](
+                    edges,
+                    ParamEdge {
+                        caller = fi,
+                        caller_param = p,
+                        callee,
+                        callee_param = k,
+                    }
+                )?;
+            }
+        }
+    }
+    return mask;
+}
+
+fun compute_fn_param_masks(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    orig_n: usize,
+    max_slots: usize,
+    fn_masks: &!Slice[usize]
+) -> void ! AllocErr {
+    with arena edge_arena {
+        edges := vec.new[ParamEdge]()<edge_arena>;
+        origin := vec.alloc[usize](max_slots)?;
+        obj_origin := vec.alloc[usize](max_slots)?;
+        for fi in 0..orig_n {
+            mf := funs[fi];
+            if mf.slots_len == 0 {
+                continue;
+            }
+            fn_masks[fi] = collect_fn_param_info(
+                fi,
+                mf,
+                slots,
+                params,
+                insts,
+                call_args,
+                orig_n,
+                &!origin[0..mf.slots_len],
+                &!obj_origin[0..mf.slots_len],
+                &!edges
+            )?;
+        }
+        for _iter in 0..16 {
+            changed := false;
+            for i in 0..edges.len {
+                e := edges[i];
+                if !mask_has(fn_masks[e.callee], e.callee_param) {
+                    continue;
+                }
+                bit: usize = 1 << e.caller_param;
+                if (fn_masks[e.caller] & bit) == 0 {
+                    fn_masks[e.caller] = fn_masks[e.caller] | bit;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+}
+
+fun find_spec_clone(clones: &Slice[SpecKey], key: SpecKey) -> ?usize {
+    for i in 0..clones.len {
+        c := clones[i];
+        if c.orig == key.orig && c.p0 == key.p0 && c.fn0 == key.fn0 && c.p1 == key.p1 && c.fn1 == key.fn1 {
+            return c.fun_idx;
+        }
+    }
+    return none;
+}
+
+fun get_or_clone(
+    key: SpecKey,
+    funs: &!VecBuffer[MirFun],
+    insts: &!VecBuffer[MirCell],
+    spans: &!VecBuffer[Span],
+    fun_names: &!VecBuffer[Span],
+    clones: &!VecBuffer[SpecKey],
+    fn_keys: &!VecBuffer[SpecKey]
+) -> ?usize ! AllocErr {
+    if existing := find_spec_clone(&clones, key) {
+        return existing;
+    }
+    if clones.len >= max_clones() {
+        return none;
+    }
+    src := funs[key.orig];
+    new_start := insts.len;
+    for pc in 0..src.insts_len {
+        vec.push[MirCell](insts, insts[src.insts_start + pc])?;
+        vec.push[Span](spans, spans[src.insts_start + pc])?;
+    }
+    clone := src;
+    clone.insts_start = new_start;
+    clone.addr_taken = false;
+    new_idx := funs.len;
+    entry := SpecKey {
+        orig = key.orig,
+        p0 = key.p0,
+        fn0 = key.fn0,
+        p1 = key.p1,
+        fn1 = key.fn1,
+        fun_idx = new_idx,
+    };
+    vec.push[MirFun](funs, clone)?;
+    vec.push[Span](fun_names, fun_names[key.orig])?;
+    vec.push[SpecKey](fn_keys, entry)?;
+    vec.push[SpecKey](clones, entry)?;
+    return new_idx;
+}
+
+fun build_call_key(
+    mf: MirFun,
+    callee: MirFun,
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    call_args: &Slice[MirPlace],
+    inst: MirInst,
+    cmask: usize,
+    const_fn: &Slice[usize],
+    const_obj: &Slice[usize]
+) -> ?SpecKey {
+    nv := callable.no_val();
+    p0 := nv;
+    fn0 := nv;
+    p1 := nv;
+    fn1 := nv;
+    for k in 0..inst.args_len {
+        if !mask_has(cmask, k) || k >= callee.params_len {
+            continue;
+        }
+        s := facts.slot_of(slots, mf, call_args[inst.args_start + k].offset);
+        if s >= mf.slots_len {
+            continue;
+        }
+        target := const_fn[s];
+        if params[callee.params_start + k].is_ptr {
+            target = const_obj[s];
+        }
+        if target == nv {
+            continue;
+        }
+        if p0 == nv {
+            p0 = k;
+            fn0 = target;
+        } else {
+            if p1 == nv {
+                p1 = k;
+                fn1 = target;
+            }
+        }
+    }
+    if p0 == nv {
+        return none;
+    }
+    return SpecKey {
+        orig = inst.callee,
+        p0,
+        fn0,
+        p1,
+        fn1,
+        fun_idx = 0,
+    };
+}
+
+fun process_fun(
+    fi: usize,
+    orig_n: usize,
+    fn_masks: &Slice[usize],
+    funs: &!VecBuffer[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!VecBuffer[MirCell],
+    call_args: &Slice[MirPlace],
+    spans: &!VecBuffer[Span],
+    fun_names: &!VecBuffer[Span],
+    clones: &!VecBuffer[SpecKey],
+    fn_keys: &!VecBuffer[SpecKey],
+    const_fn: &!Slice[usize],
+    const_obj: &!Slice[usize]
+) -> void ! AllocErr {
+    mf := funs[fi];
+    if mf.slots_len == 0 || mf.insts_len == 0 || !has_specializable_call(mf, &insts, orig_n, fn_masks) {
+        return;
+    }
+    k := fn_keys[fi];
+    bound := BoundPair {
+        p0 = k.p0,
+        fn0 = k.fn0,
+        p1 = k.p1,
+        fn1 = k.fn1,
+    };
+    callable.compute_const_callables(&funs, orig_n, mf, slots, params, &insts, bound, const_fn, const_obj);
+    nv := callable.no_val();
+    for pc in 0..mf.insts_len {
+        at := mf.insts_start + pc;
+        cell := insts[at];
+        if cell.op == MirOp.CallIndirect {
+            inst := mir.unpack(cell);
+            s := facts.slot_at(slots, mf.slots_start, mf.slots_len, inst.lhs_off);
+            if s < mf.slots_len && const_fn[s] != nv {
+                c := const_fn[s];
+                if c < funs.len && sig_matches(funs[c], params, slots, mf, inst, call_args) {
+                    cells.call_directly(&!insts[at], c, !funs[c].has_env && inst.args_len > 0);
+                }
+            }
+            continue;
+        }
+        callee := @cast(usize, cell.callee);
+        if cell.op != MirOp.Call || callee >= orig_n || fn_masks[callee] == 0 {
+            continue;
+        }
+        inst := mir.unpack(cell);
+        if key := build_call_key(
+            mf,
+            funs[callee],
+            slots,
+            params,
+            call_args,
+            inst,
+            fn_masks[callee],
+            const_fn[0..const_fn.len],
+            const_obj[0..const_obj.len]
+        ) {
+            if target := get_or_clone(key, funs, insts, spans, fun_names, clones, fn_keys)? {
+                cells.set_callee(&!insts[at], target);
+            }
+        }
+    }
+}
+
+fun find_indirect_in(
+    funs: &Slice[MirFun],
+    addr_funs: &Slice[u32],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    caller: MirFun,
+    inst: MirInst,
+    call_args: &Slice[MirPlace]
+) -> IndirectTargets {
+    res := IndirectTargets {
+        count = 0,
+        fn0 = 0,
+        fn1 = 0,
+    };
+    for i in 0..addr_funs.len {
+        c := @cast(usize, addr_funs[i]);
+        if !sig_matches(funs[c], params, slots, caller, inst, call_args) {
+            continue;
+        }
+        if res.count == 0 {
+            res.fn0 = c;
+            res.count = 1;
+        } else if res.count == 1 {
+            res.fn1 = c;
+            res.count = 2;
+        } else {
+            res.count = 3;
+            return res;
+        }
+    }
+    return res;
+}
+
+// Rewrites any remaining `CallIndirect` with exactly one matching `addr_taken`
+// function in the whole program into a direct `Call`.
+fun devirt_single_target(
+    funs: &Slice[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!VecBuffer[MirCell],
+    call_args: &Slice[MirPlace]
+) -> void ! AllocErr {
+    addr_funs := vec.new[u32]();
+    for c in 0..funs.len {
+        if funs[c].addr_taken {
+            vec.push[u32](&!addr_funs, @cast(u32, c))?;
+        }
+    }
+    for fi in 0..funs.len {
+        mf := funs[fi];
+        for pc in 0..mf.insts_len {
+            at := mf.insts_start + pc;
+            if insts[at].op != MirOp.CallIndirect {
+                continue;
+            }
+            inst := mir.unpack(insts[at]);
+            targets := find_indirect_in(funs, &addr_funs, slots, params, mf, inst, call_args);
+            if targets.count == 1 {
+                cells.call_directly(&!insts[at], targets.fn0, !funs[targets.fn0].has_env && inst.args_len > 0);
+            }
+        }
+    }
+}
+
+fun has_any_indirect(insts: &Slice[MirCell]) -> bool {
+    for i in 0..insts.len {
+        if insts[i].op == MirOp.CallIndirect {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun run_specialize(
+    funs: &!VecBuffer[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!VecBuffer[MirCell],
+    call_args: &Slice[MirPlace],
+    spans: &!VecBuffer[Span],
+    fun_names: &!VecBuffer[Span]
+) -> void ! AllocErr {
+    orig_n := funs.len;
+    max_slots: usize = 1;
+    for fi in 0..orig_n {
+        if funs[fi].slots_len > max_slots {
+            max_slots = funs[fi].slots_len;
+        }
+    }
+    with arena scratch {
+        fn_masks := vec.alloc[usize](orig_n)?;
+        compute_fn_param_masks(&funs, slots, params, &insts, call_args, orig_n, max_slots, &!fn_masks)?;
+        clones := vec.new[SpecKey]();
+        fn_keys := vec.with_cap[SpecKey](orig_n + 16)?;
+        nv := callable.no_val();
+        for fi in 0..orig_n {
+            vec.push[SpecKey](
+                &!fn_keys,
+                SpecKey {
+                    orig = fi,
+                    p0 = nv,
+                    fn0 = nv,
+                    p1 = nv,
+                    fn1 = nv,
+                    fun_idx = fi,
+                }
+            )?;
+        }
+        const_fn := vec.alloc[usize](max_slots)?;
+        const_obj := vec.alloc[usize](max_slots)?;
+        fi: usize = 0;
+        for fi < funs.len {
+            sl := funs[fi].slots_len;
+            if sl > 0 {
+                process_fun(
+                    fi,
+                    orig_n,
+                    &fn_masks,
+                    funs,
+                    slots,
+                    params,
+                    insts,
+                    call_args,
+                    spans,
+                    fun_names,
+                    &!clones,
+                    &!fn_keys,
+                    &!const_fn[0..sl],
+                    &!const_obj[0..sl]
+                )?;
+            }
+            fi = fi + 1;
+        }
+        devirt_single_target(&funs, slots, params, insts, call_args)?;
+    }
+}
+
+pub fun specialize(
+    funs: &!VecBuffer[MirFun],
+    slots: &Slice[SlotCell],
+    params: &Slice[MirPlace],
+    insts: &!VecBuffer[MirCell],
+    call_args: &Slice[MirPlace],
+    spans: &!VecBuffer[Span],
+    fun_names: &!VecBuffer[Span]
+) -> bool {
+    if !has_any_indirect(&insts) {
+        return true;
+    }
+    run_specialize(funs, slots, params, insts, call_args, spans, fun_names) or {
+        return false;
+    };
+    return true;
+}

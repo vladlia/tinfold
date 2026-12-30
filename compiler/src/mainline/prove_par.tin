@@ -1,0 +1,212 @@
+// Parallel Stage-1+ proof runner over immutable prepared `ProofTables`.
+// Workers dynamically claim live functions via `Atomic[usize]`, prove checks in
+// worker-local scratch arenas, and return heap-owned sparse lists of proven PCs
+// that are merged sequentially on the caller thread.
+import atomic "std/atomic"
+import check "mir/prove/check"
+import fnprove "mir/prove/fn_prove"
+import mir "mir"
+import par "mainline/par"
+import _proof "mir/prove/proof"
+import search "mir/prove/search"
+import tables "mir/prove/tables"
+import thread "std/thread"
+import vec "std/vec"
+
+type ProveCtx struct {
+    pt: ProofTables;
+    work_funs: &Slice[usize];
+    cursor: &Atomic[usize];
+    max_insts: usize;
+}
+
+type ProveOut struct {
+    pcs: VecBuffer[usize]<heap>;
+    counts: ProofCounts;
+    oom: bool;
+}
+
+type ProveAcc struct {
+    proven: &!Slice[bool];
+    counts: ProofCounts;
+    oom: bool;
+}
+
+type ProveMerge struct {}
+
+impl ParMerge for ProveMerge {
+    type Out = ProveOut;
+    type Acc = ProveAcc;
+    fun merge(acc: &!ProveAcc, out: &ProveOut) {
+        if out.oom {
+            acc.oom = true;
+            return;
+        }
+        acc.counts.checks = acc.counts.checks + out.counts.checks;
+        acc.counts.proven = acc.counts.proven + out.counts.proven;
+        acc.counts.rejected = acc.counts.rejected + out.counts.rejected;
+        for i in 0..out.pcs.len {
+            acc.proven[out.pcs[i]] = true;
+        }
+    }
+}
+
+fun prove_one_fn(p: &!ProofSearch, r: &!ProofRun, fi: usize, pcs: &!VecBuffer[usize], counts: &!ProofCounts) -> bool {
+    fb := tables.fn_bounds(&p.tables, fi);
+    base := @cast(usize, fb.insts_start);
+    len := @cast(usize, fb.insts_len);
+    for pc in 0..len {
+        cell := p.tables.insts[base + pc];
+        if !fnprove.is_check_op(cell.op) {
+            continue;
+        }
+        inst := mir.unpack(cell);
+        if !fnprove.can_fail(inst) {
+            continue;
+        }
+        counts.checks = counts.checks + 1;
+        match fnprove.prove_check(p, r, &fb, pc, inst) {
+            Proved -> {
+                vec.push[usize](pcs, base + pc) or (_e) {
+                    return false;
+                };
+                counts.proven = counts.proven + 1;
+            }
+            Rejected -> {
+                counts.rejected = counts.rejected + 1;
+            }
+            NotFound -> {}
+        }
+    }
+    return true;
+}
+
+fun prove_worker_in(
+    ctx: ProveCtx,
+    pcs: &!VecBuffer[usize],
+    counts: &!ProofCounts
+) -> void ! AllocErr {
+    with arena scratch {
+        memo := vec.alloc[ProofMemo](search.memo_size())?;
+        memo_head := vec.alloc[u16](ctx.max_insts + 1)?;
+        steps := vec.alloc[ProofStep](search.proof_size())?;
+        ways := vec.alloc[ProofWay](search.proof_size())?;
+        claims := vec.alloc[ProofClaim](search.memo_size())?;
+        needed := vec.alloc[u16](search.memo_size())?;
+        is_needed := vec.alloc[bool](search.memo_size())?;
+        c := ProofChecker {
+            needed = &!needed,
+            needed_len = 0,
+            is_needed = &!is_needed,
+        };
+        p := ProofSearch {
+            tables = ctx.pt,
+            proof = Proof {
+                steps = &!steps,
+                steps_len = 0,
+                ways = &!ways,
+                ways_len = 0,
+                claims = &!claims,
+                claims_len = 0,
+            },
+            memo = &!memo,
+            memo_len = 0,
+            steps = 0,
+        };
+        r := ProofRun {
+            c = &!c,
+            mh = &!memo_head,
+        };
+        for true {
+            idx := atomic.add(ctx.cursor, 1);
+            if idx >= ctx.work_funs.len {
+                break;
+            }
+            if !prove_one_fn(&!p, &!r, ctx.work_funs[idx], pcs, counts) {
+                return AllocErr.OutOfMemory;
+            }
+        }
+    }
+}
+
+fun prove_worker(ctx: ProveCtx) -> ProveOut {
+    pcs := vec.new[usize]()<heap>;
+    counts := ProofCounts {
+        checks = 0,
+        proven = 0,
+        rejected = 0,
+    };
+    oom := false;
+    prove_worker_in(ctx, &!pcs, &!counts) or (_e) {
+        return ProveOut {
+            pcs,
+            counts,
+            oom = true,
+        };
+    };
+    return ProveOut {
+        pcs,
+        counts,
+        oom,
+    };
+}
+
+fun has_check(pt: &ProofTables, fi: usize) -> bool {
+    mf := pt.funs[fi];
+    for at in mf.insts_start..mf.insts_start + mf.insts_len {
+        if fnprove.is_check_op(pt.insts[at].op) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun prove_all(
+    pt: ProofTables,
+    live: &Slice[usize],
+    jobs: usize,
+    max_insts: usize,
+    proven: &!Slice[bool]
+) -> ProofCounts ! AllocErr {
+    with arena work_arena {
+        work_funs := vec.new[usize]();
+        for fi in 0..pt.funs.len {
+            if live[fi] != 0 && has_check(&pt, fi) {
+                vec.push[usize](&!work_funs, fi)?;
+            }
+        }
+        workers := par.worker_count(jobs, work_funs.len, 16);
+        if workers == 0 {
+            return ProofCounts {
+                checks = 0,
+                proven = 0,
+                rejected = 0,
+            };
+        }
+        cursor := atomic.new[usize](0);
+        acc := ProveAcc {
+            proven,
+            counts = ProofCounts {
+                checks = 0,
+                proven = 0,
+                rejected = 0,
+            },
+            oom = false,
+        };
+        ctx := ProveCtx {
+            pt,
+            work_funs = &work_funs,
+            cursor = &cursor,
+            max_insts,
+        };
+        s := thread.scope();
+        defer thread.join_all(s);
+        if !par.run_in[ProveCtx, ProveMerge](&!s, workers, ctx, prove_worker, &!acc) {
+            return AllocErr.OutOfMemory;
+        }
+        if acc.oom {
+            return AllocErr.OutOfMemory;
+        }
+        return acc.counts;
+    }
+}

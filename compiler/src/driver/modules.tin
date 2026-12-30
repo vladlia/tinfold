@@ -1,0 +1,496 @@
+// Module resolution, source loading, and import cycle diagnostics.
+import flows "driver/flows"
+import tensorparse "syntax/tensor_expand"
+import tensorwords "tables/tensor"
+import bytes "std/bytes"
+import vec "std/vec"
+import arenas "arena_sizes"
+import diag "diagnostics/diagnostic"
+import hash "std/hash"
+import map "std/map"
+import symbols "symbols"
+import lexer "syntax/lexer"
+import cursor "syntax/cursor"
+import scratch "syntax/scratch"
+import parser "syntax/parser"
+import fs "std/fs"
+import ast "syntax/ast"
+import rootpaths "driver/paths"
+import report "driver/report"
+import importrules "driver/import_rules"
+import _module_model "driver/module_model"
+
+pub fun find_loaded(ps: &Slice[u8], mods: &Slice[LoadedMod], rel: &Slice[u8], orig: ModuleOrigin) -> ?usize where result < mods.len {
+    h := hash.fnv1a(rel);
+    for i in 0..mods.len {
+        entry := mods[i];
+        if entry.origin == orig && entry.hash == h {
+            if bytes.same[u8](ps[entry.path.start..entry.path.end], rel) {
+                return i;
+            }
+        }
+    }
+    return none;
+}
+
+pub fun remember(
+    paths: &!VecBuffer[u8],
+    loaded: &!VecBuffer[LoadedMod],
+    relative: &Slice[u8],
+    origin: ModuleOrigin,
+    lib_id: usize,
+    is_compiler: bool
+) -> void ! AllocErr {
+    start := paths.len;
+    vec.extend[u8](paths, relative)?;
+    item := LoadedMod {
+        hash = hash.fnv1a(relative),
+        path = diag.range(start, paths.len),
+        origin,
+        lib_id,
+        is_compiler,
+    };
+    return vec.push[LoadedMod](loaded, item);
+}
+
+// What cycle detection reads and writes.
+pub type Graph struct {
+    imports: &Slice[ImportDecl];
+    // Each module's imports are contiguous: they're parsed together.
+    first: &Slice[usize];
+    count: &Slice[usize];
+    stack: &!Slice[usize];
+    on_stack: &!Slice[bool];
+    done: &!Slice[bool];
+    depth: usize;
+}
+
+// Depth-first search from module `m` at stack depth `depth` for an import
+// that leads back onto the stack.
+fun find_cycle(g: &!Graph, m: usize, depth: usize) -> ?usize {
+    g.stack[depth] = m;
+    g.on_stack[m] = true;
+    for i in g.first[m]..g.first[m] + g.count[m] {
+        imp := g.imports[i];
+        if g.on_stack[imp.target_mod] {
+            g.depth = depth;
+            return i;
+        }
+        if !g.done[imp.target_mod] {
+            if found := find_cycle(g, imp.target_mod, depth + 1) {
+                return found;
+            }
+        }
+    }
+    g.on_stack[m] = false;
+    g.done[m] = true;
+    return none;
+}
+
+fun push_module_path(arena: &!VecBuffer[u8], paths: &Slice[u8], files: &Slice[SourceFile], m: usize) {
+    path := files[m].path;
+    vec.extend[u8](arena, paths[path.start..path.end]) or (err) {
+        return;
+    };
+}
+
+// The stack depth at which the cycle closed by `closing` starts and ends.
+fun cycle_bounds(g: &!Graph, closing: usize) -> Span {
+    target := g.imports[closing].target_mod;
+    first: usize = 0;
+    for s in 0..g.depth + 1 {
+        if g.stack[s] == target {
+            first = s;
+        }
+    }
+    return diag.range(first, g.depth);
+}
+
+// `t` holds one "a imports b" note per edge, `u` the module that repeats.
+fun cycle_diagnostic(g: &!Graph, closing: usize, arena: &!VecBuffer[u8], paths: &Slice[u8], files: &Slice[SourceFile]) -> Diagnostic {
+    bounds := cycle_bounds(g, closing);
+    target := g.imports[closing].target_mod;
+    d := diag.at(DiagCode.ImportCycle, g.imports[closing].path);
+    start := arena.len;
+    for s in bounds.start..bounds.end + 1 {
+        if s > bounds.start {
+            vec.push[u8](arena, b'\n') or (err) {
+                return d;
+            };
+        }
+        push_module_path(arena, paths, files, g.stack[s]);
+        vec.extend[u8](arena, b" imports ") or (err) {
+            return d;
+        };
+        next := target;
+        if s < bounds.end {
+            next = g.stack[s + 1];
+        }
+        push_module_path(arena, paths, files, next);
+    }
+    d.t = diag.range(start, arena.len);
+    ustart := arena.len;
+    push_module_path(arena, paths, files, target);
+    d.u = diag.range(ustart, arena.len);
+    return d;
+}
+
+pub fun check_cycles(
+    imports: &Slice[ImportDecl],
+    module_count: usize,
+    arena: &!VecBuffer[u8],
+    paths: &Slice[u8],
+    files: &Slice[SourceFile],
+    pending: &!Pending
+) -> void ! Fail {
+    stack := vec.alloc[usize](module_count + 1) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    done := vec.alloc[bool](module_count + 1) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    on_stack := vec.alloc[bool](module_count + 1) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    first := vec.alloc[usize](module_count + 1) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    count := vec.alloc[usize](module_count + 1) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    for i in 0..imports.len {
+        m := imports[i].module_id;
+        if count[m] == 0 {
+            first[m] = i;
+        }
+        count[m] = count[m] + 1;
+    }
+    g := Graph {
+        imports,
+        first = &first,
+        count = &count,
+        stack = &!stack,
+        on_stack = &!on_stack,
+        done = &!done,
+        depth = 0,
+    };
+    if closing := find_cycle(&!g, 0, 0) {
+        return diag.fail(pending, cycle_diagnostic(&!g, closing, arena, paths, files));
+    }
+}
+
+pub fun add_core_import(source: &!VecBuffer[u8], imports: &!VecBuffer[ImportDecl], path: &Slice[u8]) -> void ! AllocErr {
+    return implicit_import(source, imports, 0, path);
+}
+
+// Append alongside this module's explicit imports so the cycle graph stays contiguous.
+// An empty alias loads the declarations without introducing a source-level name.
+fun implicit_import(source: &!VecBuffer[u8], imports: &!VecBuffer[ImportDecl], module_id: usize, path: &Slice[u8]) -> void ! AllocErr {
+    start := source.len;
+    vec.extend[u8](source, path)?;
+    vec.push[ImportDecl](
+        imports,
+        ImportDecl {
+            module_id,
+            alias = diag.range(start, start),
+            path = diag.range(start, source.len),
+            target_mod = 0,
+            added = true,
+        }
+    )?;
+}
+
+fun parse_source_with_scratch(
+    template: &!Parser,
+    source: &Slice[u8],
+    all: &!VecBuffer[u8],
+    id: usize,
+    offset: usize,
+    output: &!ProgramAst,
+    sc: &!ParseScratch,
+    t: Tables
+) -> void ! Fail {
+    with arena parse_arena(arenas.scaled(source.len, 16, 252 * 1024)) {
+        tok_cap := source.len / 4;
+        if tok_cap < 64 {
+            tok_cap = 64;
+        }
+        tokens := vec.with_cap[Token](tok_cap) or (err) {
+            return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+        };
+        has_tensor := lexer.lex_at_checked(source, offset, &!tokens, &t, template.pending)?;
+        p := cursor.retarget(template, id, &all, &tokens, output, template.recover);
+        generated := vec.new[u8]();
+        result := vec.new[Token]();
+        tensorparse.expand_if_needed(&!p, t, has_tensor, &!generated, &!result)?;
+        if generated.len > 0 {
+            vec.extend[u8](all, &generated) or (err) {
+                return Fail.Failed;
+            };
+            if origins := template.flow_origins {
+                vec.push[FlowOrigin](
+                    origins,
+                    FlowOrigin {
+                        mismatch = none,
+                        offset = all.len,
+                        source = diag.range(all.len, all.len),
+                        expression = false,
+                    }
+                ) or (err) {
+                    return Fail.Failed;
+                };
+            }
+            flows.bind(template, id, all, tensorwords.qualifier(), tensorwords.module_path()) or (err) {
+                return Fail.Failed;
+            };
+            flows.bind(template, id, all, tensorwords.panels(), tensorwords.panel_path()) or (err) {
+                return Fail.Failed;
+            };
+            p.source = &all;
+            p.tokens = &result;
+        }
+        parser.parse_with_scratch(&!p, sc)?;
+    }
+}
+
+pub fun parse_source(
+    template: &!Parser,
+    source: &Slice[u8],
+    all: &!VecBuffer[u8],
+    id: usize,
+    offset: usize,
+    output: &!ProgramAst,
+    t: Tables
+) -> void ! Fail {
+    with arena scratch_arena {
+        sc_args := vec.new[usize]();
+        sc_stmts := vec.new[Stmt]();
+        sc_arms := vec.new[MatchArm]();
+        sc_types := vec.new[TypeRef]();
+        sc_fields := vec.new[FieldInit]();
+        sc := scratch.make(&!sc_args, &!sc_stmts, &!sc_arms, &!sc_types, &!sc_fields);
+        parse_source_with_scratch(template, source, all, id, offset, output, &!sc, t)?;
+    }
+}
+
+pub type ModuleGraph struct {
+    paths: &!VecBuffer[u8];
+    loaded: &!VecBuffer[LoadedMod];
+    is_std: &!VecBuffer[bool];
+    internals: &!VecBuffer[Span];
+}
+
+type ImportScratch struct {
+    resolve_cache: Map[SymKey, usize];
+    loaded_index: Map[SymKey, usize];
+    physical: VecBuffer[u8];
+    logical_buf: VecBuffer[u8];
+    normalized: VecBuffer[u8];
+    probe: VecBuffer[u8];
+}
+
+pub fun lookup_overlay(overlay: ?&SourceOverlay, path: &Slice[u8]) -> ?&Slice[u8] {
+    ov := overlay?;
+    for i in 0..ov.entries.len {
+        e := ov.entries[i];
+        if bytes.same[u8](ov.bytes[e.path.start..e.path.end], path) {
+            return ov.bytes[e.content.start..e.content.end];
+        }
+    }
+    return none;
+}
+
+pub fun load_imports(template: &!Parser, roots: SourceRoots, graph: ModuleGraph, r: &!Report, t: Tables) -> void ! Fail {
+    return load_imports_with_overlay(template, roots, graph, none, r, t);
+}
+
+fun load_one_import(
+    template: &!Parser,
+    roots: SourceRoots,
+    graph: ModuleGraph,
+    overlay: ?&SourceOverlay,
+    r: &!Report,
+    imp_cursor: usize,
+    isc: &!ImportScratch,
+    sc: &!ParseScratch,
+    t: Tables
+) -> void ! Fail {
+    source := r.all;
+    imports := template.imports;
+    module_paths := graph.paths;
+    loaded := graph.loaded;
+    imp := imports[imp_cursor];
+    importer := loaded[imp.module_id];
+    if importer.origin == ModuleOrigin.Program {
+        files: &Slice[u8] = &module_paths;
+        file := files[importer.path.start..importer.path.end];
+        importrules.check(roots.rules, file, &source, imp, t, r.arena, template.pending)?;
+    }
+    // Key the resolution cache by `(importer.origin, importer.lib_id)` so per-library
+    // authorization is never bypassed by another library's cached import.
+    cache_scope: usize = @cast(usize, importer.origin) + importer.lib_id * 4;
+    cache_key := symbols.key(SymKind.Import, cache_scope, source[imp.path.start..imp.path.end]);
+    if cached := map.get[SymKey, usize](&isc.resolve_cache, cache_key) {
+        imp.target_mod = cached;
+        imports[imp_cursor] = imp;
+        return;
+    }
+    vec.clear[u8](&!isc.physical);
+    ps := PathScratch {
+        normalized = &!isc.normalized,
+        probe = &!isc.probe,
+        out = &!isc.physical,
+    };
+    resolved := rootpaths.resolve_import_with_scratch(
+        roots,
+        &source,
+        imp.path,
+        importer.origin,
+        importer.lib_id,
+        t,
+        overlay,
+        &!ps,
+        template.pending
+    )?;
+    origin := resolved.origin;
+    rootpaths.write_logical_path(roots, resolved, &isc.physical, &!isc.logical_buf) or (err) {
+        return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+    };
+    relative: &Slice[u8] = &isc.logical_buf;
+    loaded_key := symbols.key(SymKind.ModImports, @cast(usize, origin), relative);
+    if existing := map.get[SymKey, usize](&isc.loaded_index, loaded_key) {
+        imp.target_mod = existing;
+    } else {
+        imp.target_mod = loaded.len;
+        remember(module_paths, loaded, relative, origin, resolved.lib_id, resolved.is_compiler) or (err) {
+            return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+        };
+        _prev_mod := map.insert[SymKey, usize](&!isc.loaded_index, loaded_key, imp.target_mod) or (_err) {
+            return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+        };
+        hidden := roots.hides_program && origin == ModuleOrigin.Program && !rootpaths.is_named(resolved);
+        read_import(template, graph, overlay, r, &isc.physical, relative, imp, origin, hidden, sc, t)?;
+    }
+    _prev := map.insert[SymKey, usize](&!isc.resolve_cache, cache_key, imp.target_mod) or (err) {
+        imports[imp_cursor] = imp;
+        return;
+    };
+    imports[imp_cursor] = imp;
+}
+
+fun make_import_scratch(graph: ModuleGraph) -> ImportScratch ! AllocErr {
+    loaded_index := map.with_cap[SymKey, usize](128)?;
+    gpaths := graph.paths;
+    gloaded := graph.loaded;
+    for i in 0..gloaded.len {
+        entry := gloaded[i];
+        k := symbols.key(SymKind.ModImports, @cast(usize, entry.origin), gpaths[entry.path.start..entry.path.end]);
+        _prev := map.insert[SymKey, usize](&!loaded_index, k, i)?;
+    }
+    return ImportScratch {
+        resolve_cache = map.with_cap[SymKey, usize](128)?,
+        loaded_index,
+        physical = vec.with_cap[u8](rootpaths.capacity())?,
+        logical_buf = vec.with_cap[u8](rootpaths.capacity())?,
+        normalized = vec.with_cap[u8](256)?,
+        probe = vec.with_cap[u8](rootpaths.capacity())?,
+    };
+}
+
+pub fun load_imports_with_overlay(
+    template: &!Parser,
+    roots: SourceRoots,
+    graph: ModuleGraph,
+    overlay: ?&SourceOverlay,
+    r: &!Report,
+    t: Tables
+) -> void ! Fail {
+    imports := template.imports;
+    flows.add_import(template, 0, r.all) or (_err) {
+        return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+    };
+    resolved_roots := roots;
+    if resolved_roots.program_is_compiler is None {
+        resolved_roots.program_is_compiler = rootpaths.compiler_sources(resolved_roots.program, t);
+    }
+    with arena import_scratch(64 * 1024) {
+        isc := make_import_scratch(graph) or (_err) {
+            return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+        };
+        sc_args := vec.new[usize]();
+        sc_stmts := vec.new[Stmt]();
+        sc_arms := vec.new[MatchArm]();
+        sc_types := vec.new[TypeRef]();
+        sc_fields := vec.new[FieldInit]();
+        sc := scratch.make(&!sc_args, &!sc_stmts, &!sc_arms, &!sc_types, &!sc_fields);
+        imp_cursor: usize = 0;
+        for imp_cursor < imports.len {
+            load_one_import(template, resolved_roots, graph, overlay, r, imp_cursor, &!isc, &!sc, t)?;
+            imp_cursor = imp_cursor + 1;
+        }
+    }
+    flows.expand_all(template, r, t)?;
+}
+
+fun finish_import_parse(
+    template: &!Parser,
+    graph: ModuleGraph,
+    r: &!Report,
+    mod_src: &Slice[u8],
+    relative: &Slice[u8],
+    imp: ImportDecl,
+    origin: ModuleOrigin,
+    hidden: bool,
+    sc: &!ParseScratch,
+    t: Tables
+) -> void ! Fail {
+    src_base := r.all.len;
+    vec.extend[u8](r.all, mod_src) or (err) {
+        return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+    };
+    if !report.add_file(r.paths, r.files, src_base, mod_src.len, relative, hidden) {
+        return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+    }
+    mod_ast := ast.empty_ast();
+    parse_source_with_scratch(template, mod_src, r.all, imp.target_mod, src_base, &!mod_ast, sc, t)?;
+    flows.add_import(template, imp.target_mod, r.all) or (_err) {
+        return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+    };
+    if mod_ast.has_lexeme_literal {
+        implicit_import(r.all, template.imports, imp.target_mod, t.names.meta_module) or (err) {
+            return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    // Only `Standard` (`std/`) modules receive `@internal` / `asm` privileges.
+    is_std := origin == ModuleOrigin.Standard;
+    vec.push[bool](graph.is_std, is_std) or (err) {
+        return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+    };
+    vec.push[Span](graph.internals, mod_ast.internals_span) or (err) {
+        return diag.fail(template.pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+fun read_import(
+    template: &!Parser,
+    graph: ModuleGraph,
+    overlay: ?&SourceOverlay,
+    r: &!Report,
+    physical: &Slice[u8],
+    relative: &Slice[u8],
+    imp: ImportDecl,
+    origin: ModuleOrigin,
+    hidden: bool,
+    sc: &!ParseScratch,
+    t: Tables
+) -> void ! Fail {
+    if shadowed := lookup_overlay(overlay, physical) {
+        return finish_import_parse(template, graph, r, shadowed, relative, imp, origin, hidden, sc, t);
+    }
+    with arena read_scratch {
+        mod_src := fs.read_file(physical) or (err) {
+            return diag.fail(template.pending, diag.named(DiagCode.UnknownModule, imp.path));
+        };
+        finish_import_parse(template, graph, r, &mod_src, relative, imp, origin, hidden, sc, t)?;
+    }
+}

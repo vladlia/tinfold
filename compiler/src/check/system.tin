@@ -1,0 +1,494 @@
+import shapes "check/vector_shapes"
+import rows "tables/rows"
+// System calls, panic support and arena allocation.
+import _lowering "check/lowering"
+import bytes "std/bytes"
+import callscope "check/callscope"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import tables "tables"
+import ctype "check/properties"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import checkdiag "check/diagnostics"
+import typeintern "check/intern"
+import coerce "check/coerce"
+import callvalues "check/callvalues"
+import fields "check/fields"
+
+pub fun variant_arity(tname: Span, qc: QualCallExpr, want: usize) -> Diagnostic {
+    d := checkdiag.counted(DiagCode.ArityVariant, qc.span, tname, want, qc.args_len);
+    d.b = qc.member;
+    return d;
+}
+
+// `&!VecBuffer[Frame]` for `@stack_capture`. The runtime writes frames
+// with this layout, so the checker holds `Frame` to it.
+fun frame_buffer_type(c: &!Checker, at: Span) -> TypeId ! Fail {
+    fty := checklookup.find_named_type(c, c.t.names.frame_type) or {
+        return diag.fail(c.pending, diag.at(DiagCode.FrameShape, at));
+    };
+    if fty.kind != TypeKind.Struct {
+        return diag.fail(c.pending, diag.at(DiagCode.FrameShape, at));
+    }
+    sdef := c.struct_defs[fty.id];
+    f_off := fields.struct_field_offset(c, fty.id, c.t.names.frame_function) or {
+        return diag.fail(c.pending, diag.at(DiagCode.FrameShape, at));
+    };
+    p_off := fields.struct_field_offset(c, fty.id, c.t.names.frame_file) or {
+        return diag.fail(c.pending, diag.at(DiagCode.FrameShape, at));
+    };
+    l_off := fields.struct_field_offset(c, fty.id, c.t.names.frame_line) or {
+        return diag.fail(c.pending, diag.at(DiagCode.FrameShape, at));
+    };
+    k_off := fields.struct_field_offset(c, fty.id, c.t.names.frame_column) or {
+        return diag.fail(c.pending, diag.at(DiagCode.FrameShape, at));
+    };
+    if f_off != 0 || p_off != 16 || l_off != 32 || k_off != 40 || sdef.size != 48 {
+        return diag.fail(c.pending, diag.at(DiagCode.FrameShape, at));
+    }
+    return typeintern.intern_mut_ref(c, typeintern.intern_buffer(c, fty));
+}
+
+fun sys_shape_type(c: &!Checker, shape: Shape, at: Span) -> TypeId ! Fail {
+    match shape {
+        FrameBuffer -> {
+            return frame_buffer_type(c, at);
+        }
+        Usize -> {
+            return mir.prim(TypeKind.Usize);
+        }
+        U8 -> {
+            return mir.prim(TypeKind.U8);
+        }
+        Bool -> {
+            return mir.prim(TypeKind.Bool);
+        }
+        Bytes -> {
+            return mir.prim(TypeKind.SliceU8);
+        }
+        MutBytes -> {
+            return typeintern.intern_mut_slice(c, mir.prim(TypeKind.U8));
+        }
+        BufferRef -> {
+            return typeintern.intern_mut_ref(c, typeintern.intern_buffer(c, mir.prim(TypeKind.U8)));
+        }
+        OptUsize -> {
+            return typeintern.intern_optional(c, mir.prim(TypeKind.Usize));
+        }
+        OptU8 -> {
+            return typeintern.intern_optional(c, mir.prim(TypeKind.U8));
+        }
+        I64 -> {
+            return mir.prim(TypeKind.I64);
+        }
+        Void -> {
+            return mir.prim(TypeKind.Void);
+        }
+        _ -> {
+            return shapes.resolve(c, shape);
+        }
+    }
+}
+
+// A fixed-signature intrinsic, typed from its row in the builtin table. MIR keeps
+// the row index so the VM and backend dispatch on the row's operation.
+pub fun lower_sys_call[L: Lowering](c: &!Checker, call: CallExpr, idx: usize) -> TypedPlace ! Fail {
+    sig := c.t.builtins[idx];
+    args_start := callvalues.reserve_call_args(c, call.args_len)?;
+    payload: usize = 0;
+    if sig.op == Builtin.TensorPanels {
+        payload = shapes.panels[L](c, call, args_start)?;
+    }
+    for i in 0..call.args_len {
+        if sig.op == Builtin.TensorPanels {
+            break;
+        }
+        shape := sig.p0;
+        if i == 1 {
+            shape = sig.p1;
+        }
+        if i == 2 {
+            shape = sig.p2;
+        }
+        want := sys_shape_type(c, shape, call.callee)?;
+        val := Lowering.expression[L](c, c.arg_ids[call.args_start + i], want)?;
+        if !c.no_emit {
+            c.out_call_args[args_start + i] = val.place;
+        }
+    }
+    ret_ty := sys_shape_type(c, sig.ret, call.callee)?;
+    dst := checkslots.alloc_slot(c, ret_ty);
+    if ret_ty.kind == TypeKind.Optional {
+        payload = typeintern.opt_layout(c, ret_ty).payload_offset;
+    }
+    c.cur_span = call.span;
+    write: usize = 0;
+    writes: usize = 0;
+    if arg := rows.overwritten_argument(sig.op) {
+        if !c.no_emit {
+            writes = 1;
+            write = c.out_call_args[args_start + arg].offset;
+        }
+    }
+    _sys := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Sys,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = write,
+            rhs_off = payload,
+            imm = writes,
+            callee = idx,
+            args_start,
+            args_len = call.args_len,
+        }
+    );
+    return TypedPlace {
+        place = dst,
+        ty = ret_ty,
+    };
+}
+
+pub fun arena_pointer_flag(dest: ArenaDest) -> usize {
+    if dest.indirect {
+        return 1;
+    }
+    return 0;
+}
+
+fun expected_box_value(c: &!Checker, expected: ?TypeId) -> ?TypeId {
+    exp := expected?;
+    if exp.kind != TypeKind.Result {
+        return none;
+    }
+    ok := c.result_defs[exp.id].ok;
+    if !typeintern.is_ref(ok) {
+        return none;
+    }
+    return typeintern.ref_inner(c, ok);
+}
+
+fun wants_shared_box(c: &!Checker, expected: ?TypeId) -> bool {
+    exp := expected or {
+        return false;
+    };
+    if exp.kind != TypeKind.Result {
+        return false;
+    }
+    return c.result_defs[exp.id].ok.kind == TypeKind.Ref;
+}
+
+pub fun lower_arena_box[L: Lowering](c: &!Checker, qc: QualCallExpr, dest: ArenaDest, expected: ?TypeId) -> TypedPlace ! Fail {
+    arg_id := c.arg_ids[qc.args_start];
+    val := Lowering.expression[L](c, arg_id, expected_box_value(c, expected))?;
+    if ctype.is_linear(c, val.ty) {
+        return diag.fail(
+            c.pending,
+            checkdiag.typed(c, DiagCode.ArenaLinearPayload, coerce.expr_span(c, arg_id), val.ty)
+        );
+    }
+    ref_ty := typeintern.intern_mut_ref(c, val.ty);
+    if wants_shared_box(c, expected) {
+        ref_ty = typeintern.intern_ref(c, val.ty);
+    }
+    return emit_box(c, val, ref_ty, dest, qc.span, expected);
+}
+
+pub fun emit_box(c: &!Checker, val: TypedPlace, ok: TypeId, dest: ArenaDest, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    ty := typeintern.intern_result(c, ok, mir.prim(TypeKind.Error));
+    payload := c.result_defs[ty.id].payload_offset;
+    ptr := payload;
+    if ok.kind == TypeKind.Any {
+        ptr = ptr + coerce.any_ptr_offset();
+    }
+    dst := checkslots.alloc_slot(c, ty);
+    c.cur_span = span;
+    _box := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.ArenaBox,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = dest.place.offset,
+            rhs_off = val.place.offset,
+            imm = ptr,
+            callee = arena_pointer_flag(dest),
+            args_start = typeintern.type_width(c, val.ty),
+            args_len = typeintern.type_align(c, val.ty),
+        }
+    );
+    if ok.kind == TypeKind.Any {
+        coerce.snapshot_tag(c, dst.offset, payload, val.ty);
+    }
+    result := TypedPlace { place = dst, ty };
+    return coerce.wrap_if_needed(c, result, expected, span);
+}
+
+fun emit_arena_copy(c: &!Checker, input: TypedPlace, elem: TypeId, dest: ArenaDest, span: Span, expected: ?TypeId) -> TypedPlace ! Fail {
+    if ctype.is_linear(c, elem) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ArenaLinearPayload, span, elem));
+    }
+    ty := typeintern.intern_result(
+        c,
+        input.ty,
+        TypeId {
+            kind = TypeKind.Error,
+            id = 0,
+        }
+    );
+    dst := checkslots.alloc_slot(c, ty);
+    flags := arena_pointer_flag(dest);
+    if ctype.has_borrow(c, elem) {
+        flags = flags | mir.arena_copy_borrows_flag();
+    }
+    c.cur_span = span;
+    _copy := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.ArenaCopy,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = dest.place.offset,
+            rhs_off = input.place.offset,
+            imm = c.result_defs[ty.id].payload_offset,
+            callee = flags,
+            args_start = typeintern.type_width(c, elem),
+            args_len = typeintern.type_align(c, elem),
+        }
+    );
+    return coerce.wrap_if_needed(
+        c,
+        TypedPlace {
+            place = dst,
+            ty,
+        },
+        expected,
+        span
+    );
+}
+
+pub fun lower_arena_slice_copy[L: Lowering](c: &!Checker, call: CallExpr, arity: usize, expected: ?TypeId) -> TypedPlace ! Fail {
+    if call.targs_len != 1 {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityTypeArgs, call.span, call.callee, 1, call.targs_len)
+        );
+    }
+    scope := callscope.destination(c, call.args_start, call.args_len);
+    len := callscope.positional_len(call.args_len, scope);
+    if len != arity {
+        return diag.fail(c.pending, checkdiag.counted(DiagCode.ArityBuiltin, call.span, call.callee, arity, len));
+    }
+    elem := Lowering.value_type[L](c, c.type_refs[call.targs_start])?;
+    input := Lowering.expression[L](c, c.arg_ids[call.args_start], typeintern.intern_slice(c, elem))?;
+    dest := callvalues.result_arena_for_call(c, scope, false, call.span)?;
+    return emit_arena_copy(c, input, elem, dest, call.span, expected);
+}
+
+pub fun single_dest_arena(c: &!Checker, qc: QualCallExpr) -> ?ArenaDest ! Fail {
+    if qc.targs_len != 0 {
+        return none;
+    }
+    dest := callscope.destination(c, qc.args_start, qc.args_len);
+    positional_len := callscope.positional_len(qc.args_len, dest);
+    if positional_len != 1 {
+        return none;
+    }
+    return callvalues.result_arena_for_call(c, dest, false, qc.span)?;
+}
+
+// `@mem_set_hook(hook: ?fun(MemEvent))`: records the hook and the MemEvent
+// layout (op, id, bytes, address offsets and size) in one instruction.
+pub fun lower_mem_set_hook[L: Lowering](c: &!Checker, call: CallExpr) -> void ! Fail {
+    ev_ty := checklookup.find_named_type(c, c.t.names.mem_event) or {
+        return diag.fail(c.pending, diag.at(DiagCode.MemEventShape, call.callee));
+    };
+    if ev_ty.kind != TypeKind.Struct {
+        return diag.fail(c.pending, diag.at(DiagCode.MemEventShape, call.callee));
+    }
+    sdef := c.struct_defs[ev_ty.id];
+    op := checklookup.field_def(c, ev_ty.id, c.t.names.event_op) or {
+        return diag.fail(c.pending, diag.at(DiagCode.MemEventShape, call.callee));
+    };
+    if typeintern.type_width(c, op.ty) != 1 || sdef.size > 64 {
+        return diag.fail(c.pending, diag.at(DiagCode.MemEventShape, call.callee));
+    }
+    id_off := fields.word_field_offset(c, ev_ty.id, c.t.names.event_id) or {
+        return diag.fail(c.pending, diag.at(DiagCode.MemEventShape, call.callee));
+    };
+    bytes_off := fields.word_field_offset(c, ev_ty.id, c.t.names.event_bytes) or {
+        return diag.fail(c.pending, diag.at(DiagCode.MemEventShape, call.callee));
+    };
+    address_off := fields.word_field_offset(c, ev_ty.id, c.t.names.event_address) or {
+        return diag.fail(c.pending, diag.at(DiagCode.MemEventShape, call.callee));
+    };
+    params := &Slice[TypeId] { ev_ty };
+    fun_ty := typeintern.intern_fun(c, params, mir.prim(TypeKind.Void));
+    opt_ty := typeintern.intern_optional(c, fun_ty);
+    hook := Lowering.expression[L](c, c.arg_ids[call.args_start], opt_ty)?;
+    _sh := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.MemSetHook,
+            bin_op = BinOp.Add,
+            dst_off = op.offset,
+            dst_width = sdef.size,
+            lhs_off = hook.place.offset,
+            rhs_off = id_off,
+            imm = typeintern.opt_layout(c, opt_ty).payload_offset,
+            callee = bytes_off,
+            args_start = address_off,
+            args_len = c.optional_layouts[opt_ty.id].index,
+        }
+    );
+}
+
+// Struct `name`, if it is `size` bytes: the runtime writes such structs
+// itself, so their layout is fixed.
+// The struct definition named `name`, if it has `size` bytes.
+fun sized_struct(c: &!Checker, name: &Slice[u8], size: usize) -> ?usize {
+    ty := checklookup.find_named_type(c, name)?;
+    if ty.kind != TypeKind.Struct {
+        return none;
+    }
+    if c.struct_defs[ty.id].size != size {
+        return none;
+    }
+    return ty.id;
+}
+
+fun field_at(c: &!Checker, struct_id: usize, name: &Slice[u8], off: usize) -> bool {
+    found := fields.struct_field_offset(c, struct_id, name) or {
+        return false;
+    };
+    return found == off;
+}
+
+// Whether the `Panic` error lists the variants of the panic table at the
+// values the runtime reports.
+fun panic_variants_match(c: &!Checker) -> bool {
+    ty := checklookup.find_named_type(c, c.t.names.panic_type) or {
+        return false;
+    };
+    if ty.kind != TypeKind.Error {
+        return false;
+    }
+    edef := c.error_defs[ty.id];
+    for i in 0..c.t.panics.len {
+        row := c.t.panics[i];
+        if row.value >= edef.variants_len {
+            return false;
+        }
+        if !bytes.same[u8](checkslots.span_text(c, c.error_variants[edef.variants_start + row.value]), row.variant) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// `PanicReport`, checked against the layout the runtime builds.
+fun report_type(c: &!Checker, at: Span) -> TypeId ! Fail {
+    n := c.t.names;
+    if !panic_variants_match(c) {
+        return diag.fail(c.pending, diag.at(DiagCode.ReportShape, at));
+    }
+    site := sized_struct(c, n.panic_site, 32) or {
+        return diag.fail(c.pending, diag.at(DiagCode.ReportShape, at));
+    };
+    if !field_at(c, site, n.site_file, 0) || !field_at(c, site, n.site_line, 16) || !field_at(
+        c,
+        site,
+        n.site_column,
+        24
+    ) {
+        return diag.fail(c.pending, diag.at(DiagCode.ReportShape, at));
+    }
+    report := sized_struct(c, n.panic_report, 72) or {
+        return diag.fail(c.pending, diag.at(DiagCode.ReportShape, at));
+    };
+    if !field_at(c, report, n.report_code, 0) || !field_at(c, report, n.report_site, 8) || !field_at(
+        c,
+        report,
+        n.report_text,
+        40
+    ) || !field_at(c, report, n.report_frames, 56) {
+        return diag.fail(c.pending, diag.at(DiagCode.ReportShape, at));
+    }
+    return checklookup.find_named_type(c, n.panic_report) or {
+        return diag.fail(c.pending, diag.at(DiagCode.ReportShape, at));
+    };
+}
+
+// `@panic_set_reporter(f: fun(PanicReport))`: installs the panic reporter.
+pub fun lower_panic_set_reporter[L: Lowering](c: &!Checker, call: CallExpr) -> void ! Fail {
+    rty := report_type(c, call.callee)?;
+    params := &Slice[TypeId] { rty };
+    fun_ty := typeintern.intern_fun(c, params, mir.prim(TypeKind.Void));
+    f := Lowering.expression[L](c, c.arg_ids[call.args_start], fun_ty)?;
+    inst := checkslots.bare_inst(MirOp.PanicSetReporter, 0, 0);
+    inst.lhs_off = f.place.offset;
+    _sr := checkslots.emit_inst(c, inst);
+}
+
+// `@panic_leave(prev, site) -> ?Panic`: restores the boundary. After a
+// panic, it clears it, fills `site` and returns its `Panic` variant.
+pub fun lower_panic_leave[L: Lowering](c: &!Checker, call: CallExpr) -> TypedPlace ! Fail {
+    _rt := report_type(c, call.callee)?;
+    site_ty := checklookup.find_named_type(c, c.t.names.panic_site) or {
+        return diag.fail(c.pending, diag.at(DiagCode.ReportShape, call.callee));
+    };
+    panic_ty := checklookup.find_named_type(c, c.t.names.panic_type) or {
+        return diag.fail(c.pending, diag.at(DiagCode.ReportShape, call.callee));
+    };
+    prev := Lowering.expression[L](c, c.arg_ids[call.args_start], mir.prim(TypeKind.Usize))?;
+    site := Lowering.expression[L](c, c.arg_ids[call.args_start + 1], typeintern.intern_mut_ref(c, site_ty))?;
+    opt_ty := typeintern.intern_optional(c, panic_ty);
+    dst := checkslots.alloc_slot(c, opt_ty);
+    inst := checkslots.bare_inst(MirOp.PanicLeave, typeintern.opt_layout(c, opt_ty).payload_offset, 0);
+    inst.args_len = c.optional_layouts[opt_ty.id].index;
+    inst.dst_off = dst.offset;
+    inst.dst_width = dst.width;
+    inst.lhs_off = prev.place.offset;
+    inst.rhs_off = site.place.offset;
+    _pl := checkslots.emit_inst(c, inst);
+    return TypedPlace {
+        place = dst,
+        ty = opt_ty,
+    };
+}
+
+// `@panic(msg)`: panics with E0609 and the text `msg` as the message.
+pub fun lower_panic[L: Lowering](c: &!Checker, call: CallExpr) -> void ! Fail {
+    msg := Lowering.expression[L](c, c.arg_ids[call.args_start], typeintern.text_type(c))?;
+    inst := checkslots.bare_inst(MirOp.Panic, 0, 0);
+    inst.lhs_off = msg.place.offset;
+    c.cur_span = call.span;
+    _p := checkslots.emit_inst(c, inst);
+}
+
+// The built-in row the callee names, if any.
+pub fun builtin_row(c: &!Checker, name: Span) -> ?usize {
+    return tables.find_builtin(c.t, checkslots.span_text(c, name));
+}
+
+pub fun without_call_scope(c: &!Checker, call: CallExpr) -> CallExpr ! Fail {
+    if name := callscope.destination(c, call.args_start, call.args_len) {
+        _arena := callvalues.result_arena_for_call(c, name, true, call.span)?;
+        call.args_len = call.args_len - 1;
+    }
+    return call;
+}
+
+pub fun check_builtin_arity(c: &!Checker, call: CallExpr, arity: usize) -> void ! Fail {
+    if call.args_len != arity {
+        return diag.fail(
+            c.pending,
+            checkdiag.counted(DiagCode.ArityBuiltin, call.span, call.callee, arity, call.args_len)
+        );
+    }
+}

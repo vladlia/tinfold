@@ -1,0 +1,489 @@
+// LLVM IR emission as one module or several.
+import _rows "tables/rows"
+import file "std/file"
+import vec "std/vec"
+import hash "std/hash"
+import fmt "std/fmt"
+import map "std/map"
+import diag "diagnostics/diagnostic"
+import dwarf "llvm/dwarf"
+import codegen "llvm/emit"
+import irdata "llvm/data"
+import ircgu "llvm/cgu"
+import thr "llvm/threads"
+import driverargs "driver/args"
+import queue "driver/cgu_queue"
+import _builder "llvm/builder"
+import _sites "diagnostics/sites"
+import _tables "tables"
+import _mir "mir"
+import _span "span"
+
+pub type CguInput struct {
+    all: &Slice[u8];
+    files: &Slice[SourceFile];
+    paths_text: &Slice[u8];
+    ix: LineIndex;
+    inst_sites: &Slice[u32];
+    audited: &Slice[bool];
+    max_depth: &Slice[usize];
+    cannot_panic: &Slice[u8];
+    data: &DataView;
+    rt: &RuntimeSyms;
+    has_mem_obs: bool;
+    entry: usize;
+    live: &Slice[usize];
+    opt_layouts: &Slice[MirOptLayout];
+    rodata: &Slice[u8];
+    asm_text: &Slice[u8];
+    target: Target;
+    funs: &Slice[MirFun];
+    params: &Slice[MirPlace];
+    insts: &Slice[MirCell];
+    call_args: &Slice[MirPlace];
+    slots: &Slice[SlotCell];
+    spans: &Slice[Span];
+    fun_names: &Slice[Span];
+}
+
+// Reusable per-function buffers allocated once per compilation.
+type FunBuffers struct {
+    param_alias: &!Slice[usize];
+    const_ok: &!Slice[u8];
+    const_val: &!Slice[usize];
+    slot_offs: &!Slice[u32];
+    compact: CompactScratch;
+    emit: EmitScratch;
+}
+
+fun max_fun_slots(funs: &Slice[MirFun]) -> usize {
+    best: usize = 0;
+    for i in 0..funs.len {
+        if funs[i].slots_len > best {
+            best = funs[i].slots_len;
+        }
+    }
+    return best;
+}
+
+fun max_fun_insts(funs: &Slice[MirFun]) -> usize {
+    best: usize = 0;
+    for i in 0..funs.len {
+        if funs[i].insts_len > best {
+            best = funs[i].insts_len;
+        }
+    }
+    return best;
+}
+
+fun make_cgu_gen(
+    ci: &CguInput,
+    inv: &Invocation,
+    t: Tables,
+    call_args: &!Slice[Ref],
+    bufs: &!FunBuffers,
+    ir: &!VecBuffer[u8],
+    dw: DwarfState
+) -> Gen {
+    return Gen {
+        out = ir,
+        funs = ci.funs,
+        slots = ci.slots,
+        params = ci.params,
+        opt_layouts = ci.opt_layouts,
+        insts = ci.insts,
+        call_args = ci.call_args,
+        builtins = t.builtins,
+        inst_sites = ci.inst_sites,
+        audited = ci.audited,
+        panics = t.panics,
+        rodata = ci.rodata,
+        asm_text = ci.asm_text,
+        target = ci.target,
+        rt = ci.rt,
+        args = call_args,
+        max_depth = ci.max_depth,
+        cannot_panic = ci.cannot_panic,
+        call_depth = t.limits.call_depth,
+        fun_idx = 0,
+        fn_start = 0,
+        fn_len = 0,
+        slots_start = 0,
+        slots_len = 0,
+        ret_width = 0,
+        ret_is_ptr = false,
+        share_return_epilogue = !inv.release,
+        share_scalar_return = false,
+        debugger = inv.debugger,
+        source_end = ci.files[0].len,
+        mem_hooks = inv.mem_hooks,
+        has_mem_obs = ci.has_mem_obs,
+        profile_copies = driverargs.profiles_copies(inv),
+        copy_site = 0,
+        tmp = 0,
+        inner = 0,
+        open = false,
+        spans = ci.spans,
+        fun_names = ci.fun_names,
+        dwarf = dw,
+        has_dbg = false,
+        in_panic_enter = false,
+        cur_span = diag.none_span(),
+        has_unwind = false,
+        unwind_pc = 0,
+        has_exc = false,
+        hidden_defs = true,
+        avail_extern = false,
+        param_alias = bufs.param_alias,
+        const_ok = bufs.const_ok,
+        const_val = bufs.const_val,
+        slot_offs = bufs.slot_offs,
+        compact = bufs.compact,
+    };
+}
+
+fun make_dwarf_state(
+    ci: &CguInput,
+    ix: &!LineIndex,
+    locs: &!VecBuffer[LocKey],
+    loc_index: &!Map[LocKey, u32],
+    inv: &Invocation
+) -> DwarfState {
+    return DwarfState {
+        source = ci.all,
+        ix,
+        file_count = ci.files.len,
+        fun_count = ci.funs.len,
+        locs,
+        loc_index,
+        last_fun = 0,
+        last_start = 0,
+        last_md = 0,
+        has_last = false,
+        optimized = inv.release || inv.release_small,
+        alloc_failed = false,
+    };
+}
+
+fun emit_single_with_bufs(
+    ci: &CguInput,
+    inv: &Invocation,
+    t: Tables,
+    call_args: &!Slice[Ref],
+    bufs: &!FunBuffers,
+    ir: &!VecBuffer[u8]
+) -> bool {
+    irdata.emit_declarations(ir, ci.rt, driverargs.profiles_copies(inv));
+    if inv.debugger {
+        fmt.push_slice[u8](ir, b"@tf_debug_source = constant i64 ");
+        fmt.push_dec[usize](ir, hash.fnv1a(ci.all[0..ci.files[0].len]));
+        fmt.push_byte(ir, b'\n');
+        fmt.push_slice[u8](ir, b"declare void @tf_debug(i64, i64, ptr, i64)");
+        fmt.push_byte(ir, b'\n');
+    }
+    irdata.emit_data(ir, ci.data);
+    with arena dwarf_scratch {
+        ix := ci.ix;
+        est_locs := ci.insts.len / 6 + 128;
+        dwarf_locs := vec.with_cap[LocKey](est_locs) or (_err) {
+            return false;
+        };
+        dwarf_loc_index := map.with_cap[LocKey, u32](est_locs) or (_err) {
+            return false;
+        };
+        dw := make_dwarf_state(ci, &!ix, &!dwarf_locs, &!dwarf_loc_index, inv);
+        g := make_cgu_gen(ci, inv, t, call_args, bufs, ir, dw);
+        g.hidden_defs = false;
+        codegen.emit_functions(&!g, &!bufs.emit, ci.entry, ci.live);
+        if g.dwarf.alloc_failed {
+            return false;
+        }
+        dwarf.emit_metadata(ir, &!g.dwarf, ci.files, ci.paths_text, ci.funs, ci.fun_names);
+    }
+    return true;
+}
+
+fun emit_single(ci: &CguInput, inv: &Invocation, t: Tables, args: &!Slice[Ref], ir: &!VecBuffer[u8]) -> bool ! AllocErr {
+    ms := max_fun_slots(ci.funs) + 1;
+    mi := max_fun_insts(ci.funs) + 2;
+    param_alias := vec.alloc[usize](ms)?;
+    const_ok := vec.alloc[u8](ms)?;
+    const_val := vec.alloc[usize](ms)?;
+    slot_offs := vec.alloc[u32](ms)?;
+    bad := vec.alloc[u8](ms)?;
+    def_kind := vec.alloc[u8](ms)?;
+    def_bb := vec.alloc[usize](ms)?;
+    def_pc := vec.alloc[usize](ms)?;
+    targets := vec.alloc[u8](mi)?;
+    skip := vec.alloc[u8](mi)?;
+    tail_ret := vec.alloc[u8](mi)?;
+    lpad_used := vec.alloc[u8](mi)?;
+    inst_lpad := vec.alloc[usize](mi)?;
+    no_zero := vec.alloc[u8](ms)?;
+    bufs := FunBuffers {
+        param_alias = &!param_alias,
+        const_ok = &!const_ok,
+        const_val = &!const_val,
+        slot_offs = &!slot_offs,
+        compact = CompactScratch {
+            bad = &!bad,
+            def_kind = &!def_kind,
+            def_bb = &!def_bb,
+            def_pc = &!def_pc,
+        },
+        emit = EmitScratch {
+            targets = &!targets,
+            skip = &!skip,
+            tail_ret = &!tail_ret,
+            lpad_used = &!lpad_used,
+            inst_lpad = &!inst_lpad,
+            no_zero = &!no_zero,
+        },
+    };
+    return emit_single_with_bufs(ci, inv, t, args, &!bufs, ir);
+}
+
+pub fun emit_single_ir(ci: &CguInput, inv: &Invocation, t: Tables, call_args: &!Slice[Ref], ir: &!VecBuffer[u8]) -> bool {
+    vec.reserve[u8](ir, ci.insts.len * 140 + 65536) or (_err) {
+        return false;
+    };
+    with arena scratch {
+        return emit_single(ci, inv, t, call_args, ir) or (_err) {
+            return false;
+        };
+    }
+}
+
+fun emit_one_cgu(
+    ci: &CguInput,
+    cgu_of: &Slice[usize],
+    external_ref: &Slice[u8],
+    tramps: &Slice[TrampKey],
+    n_cgu: usize,
+    k: usize,
+    inv: &Invocation,
+    t: Tables,
+    call_args: &!Slice[Ref],
+    bufs: &!FunBuffers,
+    ir: &!VecBuffer[u8]
+) -> bool {
+    vec.clear[u8](ir);
+    irdata.emit_declarations(ir, ci.rt, driverargs.profiles_copies(inv));
+    if k == 0 {
+        irdata.emit_data(ir, ci.data);
+    } else {
+        ircgu.emit_extern_data(ir, ci.data);
+    }
+    with arena cgu_scratch {
+        ix := ci.ix;
+        est_locs := (ci.insts.len / n_cgu) / 6 + 256;
+        dwarf_locs := vec.with_cap[LocKey](est_locs) or (_err) {
+            return false;
+        };
+        dwarf_loc_index := map.with_cap[LocKey, u32](est_locs) or (_err) {
+            return false;
+        };
+        dw := make_dwarf_state(ci, &!ix, &!dwarf_locs, &!dwarf_loc_index, inv);
+        g := make_cgu_gen(ci, inv, t, call_args, bufs, ir, dw);
+        inline_copy := vec.alloc[u8](ci.funs.len) or {
+            return false;
+        };
+        ircgu.emit_cgu_functions(
+            &!g,
+            &!bufs.emit,
+            ci.entry,
+            ci.live,
+            cgu_of,
+            external_ref,
+            &!inline_copy,
+            tramps,
+            k,
+            inv.release || inv.release_small
+        );
+        if g.dwarf.alloc_failed {
+            return false;
+        }
+        dwarf.emit_metadata_cgu(
+            ir,
+            &!g.dwarf,
+            ci.files,
+            ci.paths_text,
+            ci.funs,
+            ci.fun_names,
+            ci.live,
+            cgu_of,
+            &inline_copy,
+            k
+        );
+    }
+    return true;
+}
+
+fun emit_modules_loop(
+    ci: &CguInput,
+    n: usize,
+    cgu_of: &Slice[usize],
+    external_ref: &Slice[u8],
+    tramps: &Slice[TrampKey],
+    q: &!CguQueue,
+    plan: CguPlan,
+    inv: &Invocation,
+    t: Tables,
+    call_args: &!Slice[Ref],
+    bufs: &!FunBuffers,
+    out_file: ?&File
+) -> bool ! AllocErr {
+    ir := vec.with_cap[u8]((ci.insts.len * 140) / n + 65536)?;
+    order := vec.alloc[usize](n)?;
+    ircgu.order_by_weight(ci.funs, ci.live, cgu_of, n, &!order)?;
+    base_key := queue.plan_base_key(plan, t);
+    total_bytes: usize = 0;
+    for idx in 0..n {
+        k := order[idx];
+        if !emit_one_cgu(ci, cgu_of, external_ref, tramps, n, k, inv, t, call_args, bufs, &!ir) {
+            return false;
+        }
+        total_bytes = total_bytes + ir.len;
+        if !queue.add_module_keyed(q, plan, base_key, k, &ir, t) {
+            return false;
+        }
+        if f := out_file {
+            if !file.write(f, &ir) {
+                return false;
+            }
+        }
+    }
+    driverargs.log_phase(inv, b"generated LLVM IR", total_bytes, b"bytes");
+    return true;
+}
+
+fun emit_modules_with_bufs(
+    ci: &CguInput,
+    n: usize,
+    cgu_of: &Slice[usize],
+    external_ref: &Slice[u8],
+    tramps: &Slice[TrampKey],
+    q: &!CguQueue,
+    plan: CguPlan,
+    inv: &Invocation,
+    t: Tables,
+    call_args: &!Slice[Ref],
+    out_file: ?&File
+) -> bool ! AllocErr {
+    ms := max_fun_slots(ci.funs) + 1;
+    mi := max_fun_insts(ci.funs) + 2;
+    param_alias := vec.alloc[usize](ms)?;
+    const_ok := vec.alloc[u8](ms)?;
+    const_val := vec.alloc[usize](ms)?;
+    slot_offs := vec.alloc[u32](ms)?;
+    bad := vec.alloc[u8](ms)?;
+    def_kind := vec.alloc[u8](ms)?;
+    def_bb := vec.alloc[usize](ms)?;
+    def_pc := vec.alloc[usize](ms)?;
+    targets := vec.alloc[u8](mi)?;
+    skip := vec.alloc[u8](mi)?;
+    tail_ret := vec.alloc[u8](mi)?;
+    lpad_used := vec.alloc[u8](mi)?;
+    inst_lpad := vec.alloc[usize](mi)?;
+    no_zero := vec.alloc[u8](ms)?;
+    bufs := FunBuffers {
+        param_alias = &!param_alias,
+        const_ok = &!const_ok,
+        const_val = &!const_val,
+        slot_offs = &!slot_offs,
+        compact = CompactScratch {
+            bad = &!bad,
+            def_kind = &!def_kind,
+            def_bb = &!def_bb,
+            def_pc = &!def_pc,
+        },
+        emit = EmitScratch {
+            targets = &!targets,
+            skip = &!skip,
+            tail_ret = &!tail_ret,
+            lpad_used = &!lpad_used,
+            inst_lpad = &!inst_lpad,
+            no_zero = &!no_zero,
+        },
+    };
+    return emit_modules_loop(ci, n, cgu_of, external_ref, tramps, q, plan, inv, t, call_args, &!bufs, out_file)?;
+}
+
+// Emits `n` modules, queues each one, and streams each CGU's text to `out_file`
+// when building (eliminating any whole-program `all_ir` buffer).
+fun emit_modules(
+    ci: &CguInput,
+    n: usize,
+    q: &!CguQueue,
+    plan: CguPlan,
+    inv: &Invocation,
+    t: Tables,
+    call_args: &!Slice[Ref],
+    out_file: ?&File
+) -> bool ! AllocErr {
+    cgu_of := vec.alloc[usize](ci.funs.len)?;
+    ircgu.partition(ci.funs, ci.live, n, &!cgu_of);
+    external_ref := vec.alloc[u8](ci.funs.len)?;
+    ircgu.mark_external_refs(
+        ci.funs,
+        ci.insts,
+        ci.slots,
+        ci.params,
+        ci.call_args,
+        ci.entry,
+        ci.live,
+        &cgu_of,
+        inv.release || inv.release_small,
+        &!external_ref
+    )?;
+    tramps := vec.new[TrampKey]();
+    if !thr.collect_trampolines(ci.insts, &!tramps) {
+        return false;
+    }
+    return emit_modules_with_bufs(ci, n, &cgu_of, &external_ref, &tramps, q, plan, inv, t, call_args, out_file)?;
+}
+
+fun emit_modules_checked(
+    ci: &CguInput,
+    n: usize,
+    q: &!CguQueue,
+    plan: CguPlan,
+    inv: &Invocation,
+    t: Tables,
+    call_args: &!Slice[Ref],
+    out_file: ?&File
+) -> bool {
+    return emit_modules(ci, n, q, plan, inv, t, call_args, out_file) or (_err) {
+        q.ok = false;
+        return false;
+    };
+}
+
+// Emits and compiles the program as `n` modules. The queue then holds their
+// pending objects. The caller drains the queue even on failure.
+pub fun compile_modules(
+    ci: &CguInput,
+    n: usize,
+    out_ll: &Slice[u8],
+    q: &!CguQueue,
+    plan: CguPlan,
+    inv: &Invocation,
+    t: Tables,
+    call_args: &!Slice[Ref]
+) -> bool {
+    if inv.cmd != Command.Build {
+        return emit_modules_checked(ci, n, q, plan, inv, t, call_args, none);
+    }
+    out_file := file.open(out_ll, FileMode.WriteTruncate) or (_err) {
+        q.ok = false;
+        return false;
+    };
+    ok := emit_modules_checked(ci, n, q, plan, inv, t, call_args, &out_file);
+    file.close(out_file) or (_err) {
+        return false;
+    };
+    if ok {
+        driverargs.log_phase(inv, b"wrote LLVM IR", 0, b"");
+    }
+    return ok;
+}

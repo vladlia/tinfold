@@ -1,0 +1,327 @@
+import quantified "check/quantified"
+import constraints "check/constraints"
+// Field layout and Flow row validation run with the owner's parameters in scope.
+import _lowering "check/lowering"
+import record "ide/bit_fields"
+import flowcheck "check/flow"
+import vec "std/vec"
+import num "std/num"
+import diag "diagnostics/diagnostic"
+import checkdiag "check/diagnostics"
+import mir "mir"
+import typeintern "check/intern"
+import checkslots "check/slots"
+import checklookup "check/lookup"
+import dropcov "check/drop_coverage"
+import coerce "check/coerce"
+import ctype "check/properties"
+
+fun is_flow_key_type[L: Lowering](c: &!Checker, ty: TypeId) -> bool {
+    if ty.kind != TypeKind.Struct {
+        return mir.is_int(ty) || ty.kind is Bool | Enum;
+    }
+    def := c.struct_defs[ty.id];
+    if def.is_tuple || def.fields_len == 0 {
+        return false;
+    }
+    if Lowering.manual_drop[L](c, ty) {
+        return false;
+    }
+    for j in 0..def.fields_len {
+        if !is_flow_key_type[L](c, c.struct_fdefs[def.fields_start + j].ty) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Resolve each row before applying the standard relation's Copy bound. This
+// keeps invalid key diagnostics anchored in the original declaration.
+fun check_flow_rows[L: Lowering](c: &!Checker, fd: FlowDecl, sd: StructDecl) -> void ! Fail {
+    for j in 0..fd.rels_len {
+        rel := c.namespace_files.flow_rels[fd.rels_start + j];
+        wrapper := c.struct_fields[sd.fields_start + j].ty;
+        if wrapper is TypeRef.Path(path) && path.args_len == 1 {
+            row := Lowering.value_type[L](c, c.type_refs[path.args_start])?;
+            Lowering.layout[L](c, row)?;
+            if row.kind != TypeKind.Struct || !is_flow_key_type[L](c, row) {
+                span := flowcheck.invalid_column(c, rel, row);
+                return diag.fail(c.pending, checkdiag.typed(c, DiagCode.FlowRowType, span, row));
+            }
+            flowcheck.validate_row(c, fd, rel, row)?;
+        }
+    }
+}
+
+pub type PackedLayout struct {
+    size: usize;
+    align: usize;
+}
+
+pub fun pack(c: &!Checker, ftys: &Slice[TypeId], c_layout: bool, offsets: &!VecBuffer[usize]) -> PackedLayout ! Fail {
+    aligns := vec.with_cap[usize](ftys.len) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    max_align: usize = 1;
+    for j in 0..ftys.len {
+        fa := typeintern.type_align(c, ftys[j]);
+        max_align = num.max[usize](max_align, fa);
+        vec.push[usize](&!aligns, fa) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+        vec.push[usize](offsets, 0) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    off: usize = 0;
+    if c_layout {
+        for j in 0..ftys.len {
+            off = num.align_up[usize](off, aligns[j]);
+            offsets[j] = off;
+            off = off + typeintern.type_width(c, ftys[j]);
+        }
+    } else {
+        cur := max_align;
+        for cur > 0 {
+            for j in 0..ftys.len {
+                if aligns[j] == cur {
+                    off = num.align_up[usize](off, cur);
+                    offsets[j] = off;
+                    off = off + typeintern.type_width(c, ftys[j]);
+                }
+            }
+            cur = cur >> 1;
+        }
+    }
+    return PackedLayout {
+        size = num.align_up[usize](off, max_align),
+        align = max_align,
+    };
+}
+
+// Anonymous fields and the trailing backing word resolve in the enclosing generic scope.
+fun member_type[L: Lowering](c: &!Checker, i: usize, sd: StructDecl, j: usize, ref: TypeRef) -> TypeId ! Fail {
+    if sd.anonymous {
+        return c.inst_args[c.struct_defs[i].args_start + j];
+    }
+    return Lowering.value_type[L](c, ref);
+}
+
+fun bit_layout[L: Lowering](c: &!Checker, i: usize, sd: StructDecl, word: usize) -> void ! Fail {
+    ty := member_type[L](c, i, sd, sd.fields_len, c.type_refs[word])?;
+    if !mir.is_int(ty) || mir.is_signed(ty) {
+        return diag.fail(c.pending, diag.at(DiagCode.BitBacking, sd.name));
+    }
+    def := c.struct_defs[i];
+    def.bit_word = ty.kind;
+    def.size = typeintern.type_width(c, ty);
+    def.align = typeintern.type_align(c, ty);
+    def.fields_start = c.struct_fdefs.len;
+    def.fields_len = sd.fields_len;
+    used: usize = 0;
+    for j in 0..sd.fields_len {
+        field := c.struct_fields[sd.fields_start + j];
+        ft := member_type[L](c, i, sd, j, field.ty)?;
+        w := field_width(c, field, ft)?;
+        if used + w > def.size * 8 {
+            return diag.fail(c.pending, diag.at(DiagCode.BitCapacity, field.name));
+        }
+        checkslots.grow_push[StructFieldDef](
+            c,
+            c.struct_fdefs,
+            StructFieldDef {
+                name = field.name,
+                ty = ft,
+                bit_shift = @cast(u8, used),
+                bit_width = @cast(u8, w),
+                offset = 0,
+                is_priv = false,
+            }
+        );
+        checklookup.add_sym(c, SymKind.Field, i, field.name, j)?;
+        if c.ide is Some {
+            record.bit_detail(c, sd, c.struct_fdefs[def.fields_start + j]);
+        }
+        used = used + w;
+    }
+    if !sd.anonymous && sd.constraint is Some(rel) {
+        start := def.fields_start;
+        constraints.validate_pair(c, sd, rel, c.struct_fdefs[start].ty, c.struct_fdefs[start + 1].ty)?;
+    }
+    c.struct_defs[i] = def;
+    if Lowering.manual_drop[L](
+        c,
+        TypeId {
+            kind = TypeKind.Struct,
+            id = i,
+        }
+    ) {
+        return diag.fail(c.pending, diag.at(DiagCode.BitOperation, sd.name));
+    }
+}
+
+fun field_width(c: &!Checker, field: FieldDecl, ty: TypeId) -> usize ! Fail {
+    if ty.kind == TypeKind.Bool && field.bit_width == 0 {
+        return 1;
+    }
+    if !mir.is_int(ty) || mir.is_signed(ty) {
+        return diag.fail(c.pending, diag.at(DiagCode.BitField, field.name));
+    }
+    limit := typeintern.type_width(c, ty) * 8;
+    if field.bit_width == 0 {
+        return limit;
+    }
+    width := @cast(usize, field.bit_width);
+    if width > limit {
+        start := @cast(usize, field.width_start);
+        span := Span {
+            start,
+            end = start + @cast(usize, field.width_len),
+        };
+        return diag.fail(c.pending, diag.at(DiagCode.BitWidth, span));
+    }
+    return width;
+}
+
+pub fun lay_out_struct[L: Lowering](c: &!Checker, i: usize, sd: StructDecl) -> void ! Fail {
+    if word := sd.bit_word {
+        return bit_layout[L](c, i, sd, word);
+    }
+    if fd := flowcheck.declaration(c, sd) {
+        check_flow_rows[L](c, fd, sd)?;
+    }
+    ftys := vec.with_cap[TypeId](sd.fields_len + 1) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    for j in 0..sd.fields_len {
+        fty := member_type[L](c, i, sd, j, c.struct_fields[sd.fields_start + j].ty)?;
+        Lowering.layout[L](c, fty)?;
+        vec.push[TypeId](&!ftys, fty) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    constraints.validate(c, sd, &ftys)?;
+    quantified.validate[L](c, sd, &ftys)?;
+    offsets := vec.with_cap[usize](ftys.len) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    layout := pack(c, &ftys, sd.is_c_layout, &!offsets)?;
+    fstart := c.struct_fdefs.len;
+    linear := false;
+    move_only := false;
+    for j in 0..ftys.len {
+        fdecl := c.struct_fields[sd.fields_start + j];
+        fname := fdecl.name;
+        coerce.forbid_scope_type(c, ftys[j], fname)?;
+        checkslots.grow_push[StructFieldDef](
+            c,
+            c.struct_fdefs,
+            StructFieldDef {
+                bit_shift = 0,
+                bit_width = 0,
+                name = fname,
+                ty = ftys[j],
+                offset = offsets[j],
+                is_priv = fdecl.is_priv,
+            }
+        );
+        checklookup.add_sym(c, SymKind.Field, i, fname, j)?;
+        if ctype.is_linear(c, ftys[j]) {
+            linear = true;
+        }
+        if ctype.is_move_only(c, ftys[j]) {
+            move_only = true;
+        }
+    }
+    sdef := c.struct_defs[i];
+    sdef.fields_start = fstart;
+    sdef.fields_len = sd.fields_len;
+    sdef.size = layout.size;
+    sdef.align = layout.align;
+    sdef.is_linear = linear;
+    sdef.is_move_only = move_only;
+    c.struct_defs[i] = sdef;
+    if dropcov.is_manual_linear_struct(c, sd.name, sd.module_id) {
+        sdef.is_linear = true;
+        sdef.is_move_only = true;
+        c.struct_defs[i] = sdef;
+    }
+    if Lowering.manual_drop[L](
+        c,
+        TypeId {
+            kind = TypeKind.Struct,
+            id = i,
+        }
+    ) {
+        sdef.is_linear = true;
+        sdef.is_move_only = true;
+        c.struct_defs[i] = sdef;
+    }
+}
+
+// Intern ordered names as prefixes in the symbol table. A prefix is the
+// first field index that ended it, plus one so zero can denote the root.
+pub fun instance_key(c: &!Checker, sd: StructDecl, decl: usize) -> usize ! Fail {
+    if !sd.anonymous {
+        return decl;
+    }
+    prefix: usize = 0;
+    for i in 0..sd.fields_len {
+        field := sd.fields_start + i;
+        name := checkslots.span_text(c, c.struct_fields[field].name);
+        if id := checklookup.find_sym(c, SymKind.RecordPrefix, prefix, name) {
+            prefix = id;
+        } else {
+            checklookup.add_sym_text(c, SymKind.RecordPrefix, prefix, name, field + 1)?;
+            prefix = field + 1;
+        }
+    }
+    pair := constraints.pair_key(c, sd);
+    if first := checklookup.find_sym(c, SymKind.RecordShape, prefix, pair) {
+        return first;
+    }
+    checklookup.add_sym_text(c, SymKind.RecordShape, prefix, pair, decl)?;
+    return decl;
+}
+
+pub fun record_type[L: Lowering](c: &!Checker, decl: usize) -> TypeId ! Fail {
+    sd := c.struct_decls[decl];
+    count := sd.fields_len;
+    if sd.bit_word is Some {
+        count = count + sd.fields_len + 1;
+    }
+    args := vec.with_cap[TypeId](count) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    for j in 0..sd.fields_len {
+        ty := Lowering.value_type[L](c, c.struct_fields[sd.fields_start + j].ty)?;
+        checkslots.grow_push[TypeId](c, &!args, ty);
+    }
+    // Validate before interning: an earlier equal shape can reuse its layout.
+    constraints.validate(c, sd, &args)?;
+    if word := sd.bit_word {
+        ty := Lowering.value_type[L](c, c.type_refs[word])?;
+        checkslots.grow_push[TypeId](c, &!args, ty);
+        // Intern effective widths so an explicit full width equals the default.
+        for j in 0..sd.fields_len {
+            w := field_width(c, c.struct_fields[sd.fields_start + j], args[j])?;
+            checkslots.grow_push[TypeId](
+                c,
+                &!args,
+                TypeId {
+                    kind = TypeKind.ConstUsize,
+                    id = w,
+                }
+            );
+        }
+    }
+    result := Lowering.structure[L](c, decl, sd.name, &args)?;
+    if c.ide is Some && sd.bit_word is Some && c.struct_defs[result.id].decl != decl {
+        for j in 0..sd.fields_len {
+            field := c.struct_fdefs[c.struct_defs[result.id].fields_start + j];
+            field.name = c.struct_fields[sd.fields_start + j].name;
+            record.bit_detail(c, sd, field);
+        }
+    }
+    return result;
+}

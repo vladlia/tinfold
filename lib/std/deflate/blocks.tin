@@ -1,0 +1,280 @@
+// Block header, stored block, and dynamic Huffman header parsers for `std/deflate`.
+import bytes "std/bytes"
+import huff "std/deflate/huffman"
+import st "std/deflate/state"
+
+pub fun step_block_header<s>(s: &!st.SharedState<s>, src: &Slice[u8], src_pos: &!usize) -> bool ! st.FlateErr {
+    st.refill(s, src, src_pos);
+    if s.nbits < 3 {
+        return false;
+    }
+    hdr := s.bits & 7;
+    st.drop_bits(s, 3);
+    s.bfinal = (hdr & 1) != 0;
+    btype := hdr >> 1;
+    if btype == 0 {
+        st.align_to_byte(s, src_pos);
+        s.header_got = 0;
+        s.phase = st.Phase.StoredLen;
+    } else if btype == 1 {
+        s.use_fixed = true;
+        s.phase = st.Phase.Decode;
+        s.sub = st.DecodeSub.LitLen;
+    } else if btype == 2 {
+        s.phase = st.Phase.DynCounts;
+    } else {
+        return st.set_fail_shared(s, st.FlateErr.InvalidBlockType);
+    }
+    return true;
+}
+
+pub fun step_stored_len<s>(s: &!st.SharedState<s>, src: &Slice[u8], src_pos: &!usize) -> bool ! st.FlateErr {
+    for s.header_got < 4 {
+        b := st.take_aligned_byte(s, src, src_pos) or {
+            return false;
+        };
+        s.header_buf[@cast(usize, s.header_got)] = b;
+        s.header_got = s.header_got + 1;
+    }
+    slen := @cast(u16, s.header_buf[0]) | (@cast(u16, s.header_buf[1]) << 8);
+    nlen := @cast(u16, s.header_buf[2]) | (@cast(u16, s.header_buf[3]) << 8);
+    if (slen ^ nlen) != 0xffff {
+        return st.set_fail_shared(s, st.FlateErr.InvalidStoredLength);
+    }
+    s.stored_rem = slen;
+    s.header_got = 0;
+    s.phase = if s.stored_rem == 0 {
+        if s.bfinal {
+            st.Phase.Done
+        } else {
+            st.Phase.BlockHeader
+        }
+    } else {
+        st.Phase.StoredData
+    };
+    return true;
+}
+
+pub fun finish_stored_if_done<s>(s: &!st.SharedState<s>) -> bool {
+    if s.stored_rem == 0 {
+        s.phase = if s.bfinal {
+            st.Phase.Done
+        } else {
+            st.Phase.BlockHeader
+        };
+        return true;
+    }
+    return false;
+}
+
+pub fun step_stored_data<s>(dec: &!st.Decoder<s>, src: &Slice[u8], src_pos: &!usize) -> st.StepAction ! st.FlateErr {
+    room := st.MAX_PENDING - @cast(usize, dec.win_pending);
+    if room == 0 {
+        return st.StepAction.NeedOutput;
+    }
+    for dec.shared.nbits >= 8 && dec.shared.stored_rem > 0 && room > 0 {
+        if dec.total_out >= dec.shared.max_out {
+            return st.set_fail(dec, st.FlateErr.LimitExceeded);
+        }
+        b := @cast(u8, dec.shared.bits & 0xff);
+        st.drop_bits(&!dec.shared, 8);
+        wp := @cast(usize, dec.win_pos);
+        dec.window[wp] = b;
+        dec.win_pos = @cast(u32, (wp + 1) & st.WIN_MASK);
+        dec.win_pending = dec.win_pending + 1;
+        dec.total_out = dec.total_out + 1;
+        if @cast(usize, dec.win_filled) < st.MAX_DIST {
+            dec.win_filled = dec.win_filled + 1;
+        }
+        dec.shared.stored_rem = dec.shared.stored_rem - 1;
+        room = room - 1;
+    }
+    if finish_stored_if_done(&!dec.shared) {
+        return st.StepAction.Continue;
+    }
+    if room == 0 {
+        return st.StepAction.NeedOutput;
+    }
+    in_avail := src.len - *src_pos;
+    if in_avail == 0 {
+        return st.StepAction.NeedInput;
+    }
+    srem := @cast(usize, dec.shared.stored_rem);
+    take := if in_avail < srem {
+        in_avail
+    } else {
+        srem
+    };
+    if room < take {
+        take = room;
+    }
+    if take > dec.shared.max_out - dec.total_out {
+        return st.set_fail(dec, st.FlateErr.LimitExceeded);
+    }
+    wp := @cast(usize, dec.win_pos);
+    first := st.WIN_SIZE - wp;
+    if first >= take {
+        bytes.copy[u8](&!dec.window[wp..wp + take], src[*src_pos..*src_pos + take]);
+        dec.win_pos = @cast(u32, (wp + take) & st.WIN_MASK);
+    } else {
+        bytes.copy[u8](&!dec.window[wp..st.WIN_SIZE], src[*src_pos..*src_pos + first]);
+        rem := take - first;
+        bytes.copy[u8](&!dec.window[0..rem], src[*src_pos + first..*src_pos + take]);
+        dec.win_pos = @cast(u32, rem);
+    }
+    *src_pos = *src_pos + take;
+    dec.win_pending = @cast(u32, @cast(usize, dec.win_pending) + take);
+    dec.total_out = dec.total_out + take;
+    filled := @cast(usize, dec.win_filled);
+    if filled < st.MAX_DIST {
+        nf := filled + take;
+        dec.win_filled = @cast(
+            u32,
+            if nf > st.MAX_DIST {
+                st.MAX_DIST
+            } else {
+                nf
+            }
+        );
+    }
+    dec.shared.stored_rem = @cast(u16, srem - take);
+    _done := finish_stored_if_done(&!dec.shared);
+    return st.StepAction.Continue;
+}
+
+pub fun step_dyn_counts<s>(s: &!st.SharedState<s>, src: &Slice[u8], src_pos: &!usize) -> bool ! st.FlateErr {
+    st.refill(s, src, src_pos);
+    if s.nbits < 14 {
+        return false;
+    }
+    hlit := @cast(usize, s.bits & 31) + 257;
+    hdist := @cast(usize, (s.bits >> 5) & 31) + 1;
+    hclen := @cast(usize, (s.bits >> 10) & 15) + 4;
+    st.drop_bits(s, 14);
+    if hlit > 286 {
+        return st.set_fail_shared(s, st.FlateErr.InvalidHuffmanTree);
+    }
+    s.hlit = @cast(u16, hlit);
+    s.hdist = @cast(u8, hdist);
+    s.hclen = @cast(u8, hclen);
+    s.lens_idx = 0;
+    for i in 0..19 {
+        s.code_lens[i] = 0;
+    }
+    s.phase = st.Phase.DynPrecodeLens;
+    return true;
+}
+
+pub fun step_dyn_precode<s>(s: &!st.SharedState<s>, src: &Slice[u8], src_pos: &!usize) -> bool ! st.FlateErr {
+    hclen := @cast(usize, s.hclen);
+    for @cast(usize, s.lens_idx) < hclen {
+        st.refill(s, src, src_pos);
+        if s.nbits < 3 {
+            return false;
+        }
+        sym := @cast(usize, huff.PRECODE_ORDER[@cast(usize, s.lens_idx)]);
+        s.code_lens[sym] = @cast(u8, s.bits & 7);
+        st.drop_bits(s, 3);
+        s.lens_idx = s.lens_idx + 1;
+    }
+    huff.build_table(
+        s.code_lens[0..19],
+        huff.TableKind.Precode,
+        huff.PRECODE_ROOT,
+        &!s.tables[huff.PRECODE_OFF..huff.PRECODE_OFF + huff.PRECODE_CAP]
+    ) or (err) {
+        return st.set_fail_shared(s, err);
+    };
+    s.lens_idx = 0;
+    s.repeat_op = 0;
+    s.phase = st.Phase.DynCodeLens;
+    return true;
+}
+
+fun apply_code_len_repeat<s>(s: &!st.SharedState<s>, total: usize) -> bool ! st.FlateErr {
+    extra: u8 = if s.repeat_op == 16 {
+        2
+    } else if s.repeat_op == 17 {
+        3
+    } else {
+        7
+    };
+    if s.nbits < extra {
+        return false;
+    }
+    ebits := @cast(usize, s.bits & st.bit_mask(extra));
+    st.drop_bits(s, extra);
+    rep: usize = if s.repeat_op == 18 {
+        11 + ebits
+    } else {
+        3 + ebits
+    };
+    idx := @cast(usize, s.lens_idx);
+    val: u8 = if s.repeat_op == 16 {
+        s.code_lens[idx - 1]
+    } else {
+        0
+    };
+    s.repeat_op = 0;
+    if idx + rep > total {
+        return st.set_fail_shared(s, st.FlateErr.InvalidHuffmanTree);
+    }
+    for _i in 0..rep {
+        s.code_lens[idx] = val;
+        idx = idx + 1;
+    }
+    s.lens_idx = @cast(u16, idx);
+    return true;
+}
+
+pub fun step_dyn_code_lens<s>(s: &!st.SharedState<s>, src: &Slice[u8], src_pos: &!usize) -> bool ! st.FlateErr {
+    hlit := @cast(usize, s.hlit);
+    total := hlit + @cast(usize, s.hdist);
+    pre_tbl := s.tables[huff.PRECODE_OFF..huff.PRECODE_OFF + huff.PRECODE_CAP];
+    for @cast(usize, s.lens_idx) < total {
+        st.refill(s, src, src_pos);
+        if s.repeat_op != 0 {
+            if !apply_code_len_repeat(s, total)? {
+                return false;
+            }
+            continue;
+        }
+        e := st.decode_huffman(s, pre_tbl, huff.PRECODE_ROOT) or {
+            return false;
+        };
+        if huff.entry_kind(e) != huff.KIND_LITERAL {
+            return st.set_fail_shared(s, st.FlateErr.InvalidHuffmanTree);
+        }
+        sym := huff.entry_val(e);
+        if sym < 16 {
+            s.code_lens[@cast(usize, s.lens_idx)] = @cast(u8, sym);
+            s.lens_idx = s.lens_idx + 1;
+        } else if sym == 16 && s.lens_idx == 0 {
+            return st.set_fail_shared(s, st.FlateErr.InvalidHuffmanTree);
+        } else if sym <= 18 {
+            s.repeat_op = @cast(u8, sym);
+        } else {
+            return st.set_fail_shared(s, st.FlateErr.InvalidHuffmanTree);
+        }
+    }
+    huff.build_table(
+        s.code_lens[0..hlit],
+        huff.TableKind.LitLen,
+        huff.LITLEN_ROOT,
+        &!s.tables[huff.LITLEN_OFF..huff.LITLEN_OFF + huff.LITLEN_CAP]
+    ) or (err) {
+        return st.set_fail_shared(s, err);
+    };
+    huff.build_table(
+        s.code_lens[hlit..total],
+        huff.TableKind.Dist,
+        huff.DIST_ROOT,
+        &!s.tables[huff.DIST_OFF..huff.DIST_OFF + huff.DIST_CAP]
+    ) or (err) {
+        return st.set_fail_shared(s, err);
+    };
+    s.use_fixed = false;
+    s.phase = st.Phase.Decode;
+    s.sub = st.DecodeSub.LitLen;
+    return true;
+}

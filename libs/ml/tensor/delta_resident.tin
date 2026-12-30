@@ -1,0 +1,213 @@
+
+// One FP32 gated delta layer with a four-tap depthwise convolution,
+// 128-wide heads, grouped values and epsilon 1e-6. All projections are
+// row-major. The value-major state and channel-major history can stay
+// resident across chunks, or be handed back to a host continuation.
+import tensor_rt "std/tensor_rt"
+import t "ml/tensor"
+import r "ml/tensor/resident"
+import p "ml/tensor/packed"
+import batch "ml/tensor/batch"
+import vec "std/vec"
+import simd "std/simd"
+
+const RUN: usize = 339;
+const PLAN: usize = 340;
+const PROJECT: usize = 341;
+const PROJECT_PLAN: usize = 342;
+const D: usize = 128;
+
+fun request(op: usize, rows: usize, hk: usize, hv: usize,
+            inputs: usize, outputs: usize, handles: &Slice[f32]) -> usize {
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { handles, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    d := [usize; 10] { rows, hk, hv, D, inputs, outputs, op, 0, 0, 0 };
+    return tensor_rt.resident(args, dst, d);
+}
+
+// Zero declines the GPU path before any allocations or transfers.
+pub fun prefill_rows(rows: usize, hk: usize, hv: usize) -> usize {
+    return request(PLAN, rows, hk, hv, 0, 0, []);
+}
+
+// Preserve both halves of each opaque handle without numerical conversion.
+fun encode(ids: &Slice[usize]) -> [f32;26] {
+    data := [f32; _] { 0.0; 26 };
+    pair := [f32; _] { 0.0; 4 };
+    for i in 0..ids.len {
+        lo := @cast(u32, ids[i] & 0xffffffff);
+        hi := @cast(u32, ids[i] >> 32);
+        pair = simd.to_array(simd.from_bits([lo,hi,0,0]));
+        data[2*i] = pair[0];
+        data[2*i+1] = pair[1];
+    }
+    return data;
+}
+
+pub fun key_heads(channels: usize, hv: usize) -> usize ! t.TensorErr {
+    total := channels / D;
+    if hv == 0 || channels % D != 0 || total <= hv || (total - hv) % 2 != 0 {
+        return t.TensorErr.ShapeMismatch;
+    }
+    hk := (total - hv) / 2;
+    if hv % hk != 0 { return t.TensorErr.ShapeMismatch; }
+    return hk;
+}
+
+// C = (2 * key_heads + value_heads) * D, V = value_heads * D.
+// qkv [rows,C], z and output [rows,V], a and b [rows,value_heads].
+// conv [C,4], gain [1,D], decay (A_log) and bias [1,value_heads].
+// On success memory [V,D] and history [C,3] include the new rows.
+pub fun resident(
+    qkv: &r.Matrix, z: &r.Matrix, a: &r.Matrix, b: &r.Matrix,
+    conv: &r.Matrix, gain: &r.Matrix, decay: &r.Matrix, bias: &r.Matrix,
+    memory: &!r.Matrix, history: &!r.Matrix, output: &!r.Matrix
+) -> void ! t.TensorErr {
+    hv := r.cols(a);
+    hk := key_heads(r.cols(qkv), hv)?;
+    data := encode([
+        r.id(qkv),r.id(z),r.id(a),r.id(b),r.id(conv),r.id(gain),
+        r.id(decay),r.id(bias),r.id(memory),r.id(history),r.id(output)
+    ]);
+    status := request(RUN, r.rows(qkv), hk, hv, 0, 0, data[..22]);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+}
+
+fun upload(x: &Slice[f32], rows: usize, cols: usize) -> r.Matrix ! t.TensorErr {
+    if rows > x.len / cols { return t.TensorErr.ShapeMismatch; }
+    return r.upload(x[..rows * cols], rows, cols);
+}
+
+fun state(x: &Slice[f32], index: usize, rows: usize, cols: usize, load: bool) -> r.Matrix ! t.TensorErr {
+    if index >= x.len / rows / cols { return t.TensorErr.ShapeMismatch; }
+    if !load { return r.zeros(rows,cols); }
+    n := rows * cols;
+    return r.upload(x[index*n..index*n+n],rows,cols);
+}
+
+fun destinations(memory: &Slice[f32], history: &Slice[f32], output: &Slice[f32]) -> void ! t.TensorErr {
+    t.disjoint(memory,history,false)?;
+    t.disjoint(memory,output,false)?;
+    t.disjoint(history,output,false)?;
+}
+
+// Consume only the active prefix of each projection. index selects
+// one layer within the two contiguous host state arrays. When fresh,
+// start from zero. Otherwise resume from the supplied state.
+// A declined operation leaves the host buffers available for fallback.
+pub fun prefill(
+    rows: usize, qkv: &Slice[f32], z: &Slice[f32], a: &Slice[f32], b: &Slice[f32],
+    conv: &Slice[f32], gain: &Slice[f32], decay: &Slice[f32], bias: &Slice[f32],
+    memory: &!Slice[f32], history: &!Slice[f32], index: usize, output: &!Slice[f32], fresh: bool
+) -> void ! t.TensorErr {
+    channels := conv.len / 4;
+    hv := decay.len;
+    hk := key_heads(channels,hv)?;
+    width := hv * D;
+    if rows == 0 || rows > output.len / width { return t.TensorErr.ShapeMismatch; }
+    if prefill_rows(rows,hk,hv) != rows { return t.TensorErr.BackendUnavailable; }
+    destinations(memory[..],history[..],output[..])?;
+    mem := state(memory[..],index,width,D,!fresh)?;
+    hist := state(history[..],index,channels,3,!fresh)?;
+    out := r.zeros(rows,width)?;
+    project(rows,qkv,z,a,b,conv,gain,decay,bias,&!mem,&!hist,&!out)?;
+    r.read_rows_into(&out,0,rows,output,0)?;
+    r.read_rows_into(&mem,0,width,memory,index * width * D)?;
+    r.read_rows_into(&hist,0,channels,history,index * channels * 3)?;
+}
+
+fun project(
+    rows: usize, qkv: &Slice[f32], z: &Slice[f32], a: &Slice[f32], b: &Slice[f32],
+    conv: &Slice[f32], gain: &Slice[f32], decay: &Slice[f32], bias: &Slice[f32],
+    memory: &!r.Matrix, history: &!r.Matrix, output: &!r.Matrix
+) -> void ! t.TensorErr {
+    hv := decay.len;
+    q := upload(qkv,rows,conv.len / 4)?;
+    gate := upload(z,rows,hv * D)?;
+    rate := upload(a,rows,hv)?;
+    beta := upload(b,rows,hv)?;
+    filter := r.upload(conv,conv.len / 4,4)?;
+    norm := r.upload(gain,1,D)?;
+    log := r.upload(decay,1,hv)?;
+    dt := r.upload(bias,1,hv)?;
+    resident(&q,&gate,&rate,&beta,&filter,&norm,&log,&dt,memory,history,output)?;
+}
+
+// Plan the entire projection and scan before uploading any operands.
+pub fun projected_rows(rows: usize, hk: usize, hv: usize, inputs: usize, outputs: usize) -> usize {
+    return request(PROJECT_PLAN, rows, hk, hv, inputs, outputs, []);
+}
+
+// Replace the four projected inputs of resident with x [rows,I] and
+// immutable BF16 weights [I,C], [I,V], [I,hv], [I,hv]. Down [V,O]
+// projects the gated result before publishing output [rows,O] and state.
+pub fun projected(
+    x: &r.Matrix, qkv: &r.BFloat, z: &r.BFloat, a: &r.BFloat, b: &r.BFloat, down: &r.BFloat,
+    conv: &r.Matrix, gain: &r.Matrix, decay: &r.Matrix, bias: &r.Matrix,
+    memory: &!r.Matrix, history: &!r.Matrix, output: &!r.Matrix
+) -> void ! t.TensorErr {
+    hv := r.cols(decay);
+    hk := key_heads(r.rows(conv), hv)?;
+    data := encode([
+        r.id(x),r.bf_id(qkv),r.bf_id(z),r.bf_id(a),r.bf_id(b),r.bf_id(down),
+        r.id(conv),r.id(gain),r.id(decay),r.id(bias),r.id(memory),r.id(history),r.id(output)
+    ]);
+    status := request(PROJECT, r.rows(x), hk, hv, r.cols(x), r.cols(output), data[..]);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+}
+
+// Host adapter for projected. Keep all intermediates resident and
+// publish only the final projection and continuation state.
+pub fun prefill_projected(
+    rows: usize, x: &Slice[f32], qkv: &p.BFloatWeights, z: &p.BFloatWeights,
+    a: &p.BFloatWeights, b: &p.BFloatWeights, down: &p.BFloatWeights,
+    conv: &Slice[f32], gain: &Slice[f32], decay: &Slice[f32], bias: &Slice[f32],
+    memory: &!Slice[f32], history: &!Slice[f32], index: usize, output: &!Slice[f32], fresh: bool
+) -> void ! t.TensorErr {
+    channels := conv.len / 4;
+    hv := decay.len;
+    hk := key_heads(channels,hv)?;
+    inputs := p.BFloatWeights.rhs_shape(qkv)[0];
+    outputs := p.BFloatWeights.rhs_shape(down)[1];
+    if rows == 0 || inputs == 0 || outputs == 0 || rows > output.len / outputs || rows > x.len / inputs {
+        return t.TensorErr.ShapeMismatch;
+    }
+    if conv.len % 4 != 0 || gain.len != D || bias.len != hv {
+        return t.TensorErr.ShapeMismatch;
+    }
+    if projected_rows(rows,hk,hv,inputs,outputs) != rows { return t.TensorErr.BackendUnavailable; }
+    destinations(memory[..],history[..],output[..])?;
+    width := hv * D;
+    mem := state(memory[..],index,width,D,!fresh)?;
+    hist := state(history[..],index,channels,3,!fresh)?;
+    out := r.zeros(rows,outputs)?;
+    src := upload(x,rows,inputs)?;
+    submit_projected(&src,qkv,z,a,b,down,conv,gain,decay,bias,&!mem,&!hist,&!out)?;
+    r.read_rows_into(&out,0,rows,output,0)?;
+    r.read_rows_into(&mem,0,width,memory,index * width * D)?;
+    r.read_rows_into(&hist,0,channels,history,index * channels * 3)?;
+}
+
+fun submit_projected(
+    src: &r.Matrix, qkv: &p.BFloatWeights, z: &p.BFloatWeights,
+    a: &p.BFloatWeights, b: &p.BFloatWeights, down: &p.BFloatWeights,
+    conv: &Slice[f32], gain: &Slice[f32], decay: &Slice[f32], bias: &Slice[f32],
+    mem: &!r.Matrix, hist: &!r.Matrix, out: &!r.Matrix
+) -> void ! t.TensorErr {
+    hv := decay.len;
+    channels := conv.len / 4;
+    q := r.upload_bf16(qkv)?;
+    gate := r.upload_bf16(z)?;
+    rate := r.upload_bf16(a)?;
+    beta := r.upload_bf16(b)?;
+    weight := r.upload_bf16(down)?;
+    filter := r.upload(conv,channels,4)?;
+    norm := r.upload(gain,1,D)?;
+    log := r.upload(decay,1,hv)?;
+    dt := r.upload(bias,1,hv)?;
+    projected(src,&q,&gate,&rate,&beta,&weight,&filter,&norm,&log,&dt,mem,hist,out)?;
+}

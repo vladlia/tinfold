@@ -1,0 +1,494 @@
+
+// Depth-major groups are a storage format, independent of execution width.
+import tensor_rt "std/tensor_rt"
+import t "ml/tensor"
+import s "std/simd"
+import meta "std/meta"
+import num "std/num"
+import vec "std/vec"
+
+pub fun groups(n: usize) -> usize {
+    if n % 4 == 0 { return n / 4; }
+    return n / 4 + 1;
+}
+
+pub fun mul(a: usize, b: usize) -> usize ! TensorErr {
+    return num.checked_mul[usize](a, b) or {
+        return TensorErr.Overflow;
+    };
+}
+
+fun width[T]() -> usize {
+    id := meta.type_id[T]().id;
+    if id == meta.type_id[t.Block]().id { return 16; }
+    if id == meta.type_id[t.HalfBlock]().id { return 8; }
+    if id == meta.type_id[t.ByteBlock]().id { return 4; }
+    if id == meta.type_id[t.NibbleBlock]().id { return 2; }
+    meta.error("unsupported packed tensor block");
+    return 0;
+}
+
+pub fun count[T](extent: usize, depth: usize) -> usize ! TensorErr {
+    bytes := comptime width[T]();
+    n := mul(groups(extent), depth)?;
+    _size := mul(n, bytes)?;
+    return n;
+}
+
+fun encode[T: Copy](x: t.Block) -> T {
+    comptime if width[T]() == 16 {
+        return x;
+    } else comptime if width[T]() == 8 {
+        return s.pack_f16(s.from_array(x));
+    } else comptime if width[T]() == 4 {
+        return s.pack_f8(s.from_array(x));
+    } else {
+        return s.pack_f4(s.from_array(x));
+    }
+}
+
+@inline
+fun decode[T: Copy](x: T) -> t.Block {
+    comptime if width[T]() == 16 {
+        return x;
+    } else comptime if width[T]() == 8 {
+        return s.to_array(s.unpack_f16(x));
+    } else comptime if width[T]() == 4 {
+        return s.to_array(s.unpack_f8(x));
+    } else {
+        return s.to_array(s.unpack_f4(x));
+    }
+}
+
+fun store[T: Copy](v: &View2[f32], left: bool) -> VecBuffer[T]<out> ! TensorErr {
+    extent := t.cols(v);
+    depth := t.rows(v);
+    if left {
+        extent = t.rows(v);
+        depth = t.cols(v);
+    }
+    n := count[T](extent, depth)?;
+    data := vec.alloc[T](n)<out> or (err) {
+        return TensorErr.OutOfMemory;
+    };
+    if n == 0 {
+        return data;
+    }
+    stride := groups(extent);
+    x: t.Block = [0.0; 4];
+    for k in 0..depth {
+        for g in 0..stride {
+            x = [0.0; 4];
+            for lane in 0..4 {
+                i := g * 4 + lane;
+                if i < extent {
+                    if left {
+                        x[lane] = t.read(*v, i, k);
+                    } else {
+                        x[lane] = t.read(*v, k, i);
+                    }
+                }
+            }
+            data[k * stride + g] = encode[T](x);
+        }
+    }
+    return data;
+}
+
+pub type Left[T]<s> struct {
+    priv data: VecBuffer[T]<s>;
+    priv rows: usize;
+    priv cols: usize;
+}
+
+pub type LeftView[T] struct {
+    priv data: &Slice[T];
+    priv rows: usize;
+    priv cols: usize;
+}
+
+pub fun pack_lhs[T: Copy](v: &View2[f32]) -> Left[T]<out> ! TensorErr {
+    data := store[T](v, true)<out>?;
+    return Left[T] {
+        data,
+        rows = t.rows(v),
+        cols = t.cols(v),
+    };
+}
+
+pub fun lhs_view[T: Copy](v: &Left[T]) -> LeftView[T] {
+    return LeftView[T] {
+        data = &v.data,
+        rows = v.rows,
+        cols = v.cols,
+    };
+}
+
+pub fun borrow_lhs[T: Copy](data: &Slice[T], rows: usize, cols: usize) -> LeftView[T] ! TensorErr {
+    expected := count[T](rows, cols)?;
+    if expected != data.len {
+        return TensorErr.InvalidLayout;
+    }
+    return LeftView[T] {
+        data,
+        rows,
+        cols,
+    };
+}
+
+pub fun lhs_blocks[T: Copy](v: LeftView[T]) -> &Slice[T] {
+    return v.data;
+}
+
+pub type LeftInput trait {
+    fun lhs_shape(v: &Self) -> [usize; 2];
+    fun lhs_read(v: &Self, i: usize, k: usize) -> f32;
+    fun lhs_group(v: &Self, i: usize, k: usize) -> t.Block;
+}
+
+impl LeftInput for View2[f32] {
+    fun lhs_shape(v: &Self) -> [usize; 2] {
+        return [t.rows(v), t.cols(v)];
+    }
+    fun lhs_read(v: &Self, i: usize, k: usize) -> f32 {
+        return t.read(*v, i, k);
+    }
+    fun lhs_group(v: &Self, i: usize, k: usize) -> t.Block {
+        x: t.Block = [0.0; 4];
+        comptime for lane in 0..4 {
+            x[lane] = t.read(*v, i + lane, k);
+        }
+        return x;
+    }
+}
+
+impl[T: Copy] LeftInput for Left[T] {
+    fun lhs_shape(v: &Self) -> [usize; 2] {
+        return [v.rows, v.cols];
+    }
+    fun lhs_read(v: &Self, i: usize, k: usize) -> f32 {
+        data: &Slice[T] = &v.data;
+        x := decode[T](data[k * groups(v.rows) + i / 4]);
+        return x[i % 4];
+    }
+    fun lhs_group(v: &Self, i: usize, k: usize) -> t.Block {
+        data: &Slice[T] = &v.data;
+        return decode[T](data[k * groups(v.rows) + i / 4]);
+    }
+}
+
+impl[T: Copy] LeftInput for LeftView[T] {
+    fun lhs_shape(v: &Self) -> [usize; 2] {
+        return [v.rows, v.cols];
+    }
+    fun lhs_read(v: &Self, i: usize, k: usize) -> f32 {
+        data: &Slice[T] = v.data;
+        x := decode[T](data[k * groups(v.rows) + i / 4]);
+        return x[i % 4];
+    }
+    fun lhs_group(v: &Self, i: usize, k: usize) -> t.Block {
+        data: &Slice[T] = v.data;
+        return decode[T](data[k * groups(v.rows) + i / 4]);
+    }
+}
+
+pub type Right[T]<s> struct {
+    priv data: VecBuffer[T]<s>;
+    priv rows: usize;
+    priv cols: usize;
+}
+
+pub type RightView[T] struct {
+    priv data: &Slice[T];
+    priv rows: usize;
+    priv cols: usize;
+}
+
+pub fun pack_rhs[T: Copy](v: &View2[f32]) -> Right[T]<out> ! TensorErr {
+    data := store[T](v, false)<out>?;
+    return Right[T] {
+        data,
+        rows = t.rows(v),
+        cols = t.cols(v),
+    };
+}
+
+pub fun rhs_view[T: Copy](v: &Right[T]) -> RightView[T] {
+    return RightView[T] {
+        data = &v.data,
+        rows = v.rows,
+        cols = v.cols,
+    };
+}
+
+pub fun borrow_rhs[T: Copy](data: &Slice[T], rows: usize, cols: usize) -> RightView[T] ! TensorErr {
+    expected := count[T](cols, rows)?;
+    if expected != data.len {
+        return TensorErr.InvalidLayout;
+    }
+    return RightView[T] {
+        data,
+        rows,
+        cols,
+    };
+}
+
+pub fun rhs_blocks[T: Copy](v: RightView[T]) -> &Slice[T] {
+    return v.data;
+}
+
+pub type RightInput trait {
+    fun rhs_shape(v: &Self) -> [usize; 2];
+    fun rhs_read(v: &Self, i: usize, k: usize) -> f32;
+    fun rhs_group(v: &Self, i: usize, k: usize) -> t.Block;
+}
+
+impl RightInput for View2[f32] {
+    fun rhs_shape(v: &Self) -> [usize; 2] {
+        return [t.rows(v), t.cols(v)];
+    }
+    fun rhs_read(v: &Self, i: usize, k: usize) -> f32 {
+        return t.read(*v, k, i);
+    }
+    fun rhs_group(v: &Self, i: usize, k: usize) -> t.Block {
+        x: t.Block = [0.0; 4];
+        comptime for lane in 0..4 {
+            x[lane] = t.read(*v, k, i + lane);
+        }
+        return x;
+    }
+}
+
+impl[T: Copy] RightInput for Right[T] {
+    fun rhs_shape(v: &Self) -> [usize; 2] {
+        return [v.rows, v.cols];
+    }
+    fun rhs_read(v: &Self, i: usize, k: usize) -> f32 {
+        data: &Slice[T] = &v.data;
+        x := decode[T](data[k * groups(v.cols) + i / 4]);
+        return x[i % 4];
+    }
+    fun rhs_group(v: &Self, i: usize, k: usize) -> t.Block {
+        data: &Slice[T] = &v.data;
+        return decode[T](data[k * groups(v.cols) + i / 4]);
+    }
+}
+
+impl[T: Copy] RightInput for RightView[T] {
+    fun rhs_shape(v: &Self) -> [usize; 2] {
+        return [v.rows, v.cols];
+    }
+    fun rhs_read(v: &Self, i: usize, k: usize) -> f32 {
+        data: &Slice[T] = v.data;
+        x := decode[T](data[k * groups(v.cols) + i / 4]);
+        return x[i % 4];
+    }
+    fun rhs_group(v: &Self, i: usize, k: usize) -> t.Block {
+        data: &Slice[T] = v.data;
+        return decode[T](data[k * groups(v.cols) + i / 4]);
+    }
+}
+
+fun owned_left[A]() -> bool {
+    id := meta.type_id[A]().id;
+    wide := id == meta.type_id[Left[t.Block]]().id || id == meta.type_id[Left[t.HalfBlock]]().id;
+    return wide || id == meta.type_id[
+        Left[t.ByteBlock]
+    ]().id || id == meta.type_id[Left[t.NibbleBlock]]().id;
+}
+
+fun owned_right[B]() -> bool {
+    id := meta.type_id[B]().id;
+    wide := id == meta.type_id[Right[t.Block]]().id || id == meta.type_id[Right[t.HalfBlock]]().id;
+    return wide || id == meta.type_id[
+        Right[t.ByteBlock]
+    ]().id || id == meta.type_id[Right[t.NibbleBlock]]().id;
+}
+
+fun left_view[A]() -> bool {
+    id := meta.type_id[A]().id;
+    wide := id == meta.type_id[LeftView[t.Block]]().id || id == meta.type_id[LeftView[t.HalfBlock]]().id;
+    return wide || id == meta.type_id[
+        LeftView[t.ByteBlock]
+    ]().id || id == meta.type_id[LeftView[t.NibbleBlock]]().id;
+}
+
+fun right_view[B]() -> bool {
+    id := meta.type_id[B]().id;
+    wide := id == meta.type_id[RightView[t.Block]]().id || id == meta.type_id[RightView[t.HalfBlock]]().id;
+    return wide || id == meta.type_id[
+        RightView[t.ByteBlock]
+    ]().id || id == meta.type_id[RightView[t.NibbleBlock]]().id;
+}
+
+fun invoke[L: Copy, R: Copy](
+    x: &Slice[L],
+    y: &Slice[R],
+    dst: &!Slice[f32],
+    bias: &Slice[f32],
+    d: &[usize; 10]
+) -> usize {
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { empty, empty, bias };
+    return tensor_rt.panels(args, dst, *d, x, y);
+}
+
+// Word 9 in the panel descriptor. Keep in sync with tensor-panels.h.
+const BF16_FLAG: usize = 1;
+const GROUP_FLAG: usize = 2;
+const ROW_SHIFT: usize = 2;
+
+pub fun grouped_output(row: usize) -> usize { return (row << ROW_SHIFT) | GROUP_FLAG; }
+
+fun dispatch_rhs[L: Copy, B](
+    x: &Slice[L],
+    b: &B,
+    dst: &!Slice[f32],
+    bias: &Slice[f32],
+    d: &[usize; 10]
+) -> usize {
+    comptime if meta.type_id[B]().id == meta.type_id[t.View2[f32]]().id {
+        return invoke(x, t.occupied(*b), dst, bias, d);
+    } else comptime if meta.type_id[B]().id == meta.type_id[BFloatWeights]().id {
+        plan := *d;
+        plan[9] = plan[9] | BF16_FLAG;
+        return invoke(x, &b.data, dst, bias, &plan);
+    } else comptime if owned_right[B]() {
+        return invoke(x, &b.data, dst, bias, d);
+    } else comptime if right_view[B]() {
+        return invoke(x, b.data, dst, bias, d);
+    } else {
+        return 3;
+    }
+}
+
+pub fun native[A, B](
+    a: &A,
+    b: &B,
+    dst: &!Slice[f32],
+    bias: &Slice[f32],
+    descriptor: &[usize; 10]
+) -> usize {
+    d := *descriptor;
+    comptime if meta.type_id[B]().id == meta.type_id[t.View2[f32]]().id {
+        d[4] = t.stride(b);
+    }
+    comptime if meta.type_id[A]().id == meta.type_id[t.View2[f32]]().id {
+        d[3] = t.stride(a);
+        return dispatch_rhs(t.occupied(*a), b, dst, bias, &d);
+    } else comptime if owned_left[A]() {
+        return dispatch_rhs(&a.data, b, dst, bias, &d);
+    } else comptime if left_view[A]() {
+        return dispatch_rhs(a.data, b, dst, bias, &d);
+    } else {
+        return 3;
+    }
+}
+
+pub fun projection[T: Copy](weights: &View2[f32]) -> Right[T]<out> ! TensorErr {
+    data := store[T](weights, true)<out>?;
+    return Right[T] { data, rows = t.cols(weights), cols = t.rows(weights) };
+}
+
+// Distinct owner prevents treating BF16 checkpoint bits as IEEE half.
+pub type BFloatWeights<s> struct {
+    priv data: VecBuffer[t.HalfBlock]<s>;
+    priv inputs: usize;
+    priv outputs: usize;
+}
+
+impl RightInput for BFloatWeights {
+    fun rhs_shape(v: &Self) -> [usize; 2] {
+        return [v.inputs, v.outputs];
+    }
+    fun rhs_read(v: &Self, i: usize, k: usize) -> f32 {
+        data: &Slice[t.HalfBlock] = &v.data;
+        x := widen(data[k * groups(v.outputs) + i / 4]);
+        return x[i % 4];
+    }
+    fun rhs_group(v: &Self, i: usize, k: usize) -> t.Block {
+        data: &Slice[t.HalfBlock] = &v.data;
+        return widen(data[k * groups(v.outputs) + i / 4]);
+    }
+}
+
+fun widen(words: t.HalfBlock) -> t.Block {
+    bits := [u32; _] { 0; 4 };
+    comptime for i in 0..4 {
+        bits[i] = @cast(u32, words[i]) << 16;
+    }
+    return s.to_array(s.from_bits(bits));
+}
+
+pub fun projection_bf16(words: &Slice[u16], outputs: usize, inputs: usize) -> BFloatWeights<out> ! TensorErr {
+    size := mul(outputs, inputs)?;
+    if words.len != size {
+        return TensorErr.InvalidLayout;
+    }
+    n := count[t.HalfBlock](outputs, inputs)?;
+    data := vec.alloc[t.HalfBlock](n)<out> or (err) {
+        return TensorErr.OutOfMemory;
+    };
+    stride := groups(outputs);
+    block: t.HalfBlock = [0;4];
+    for index in 0..n {
+        g := index % stride;
+        k := index / stride;
+        block = [0;4];
+        for lane in 0..4 {
+            row := g * 4 + lane;
+            if row < outputs {
+                block[lane] = words[row * inputs + k];
+            }
+        }
+        data[index] = block;
+    }
+    return BFloatWeights { data, inputs, outputs };
+}
+
+// Only ordinary RHS views share the destination's element type.
+// Packed blocks have separate typed storage, including borrowed blocks.
+pub fun check_rhs[W: RightInput](w: &W, out: &Slice[f32]) -> void ! TensorErr {
+    comptime if meta.type_id[W]().id == meta.type_id[t.View2[f32]]().id {
+        t.disjoint(out,t.occupied(*w),false)?;
+    } else comptime if !owned_right[W]() && !right_view[W]() &&
+        meta.type_id[W]().id != meta.type_id[BFloatWeights]().id {
+        meta.error("expected a tensor RHS view or prepared weights");
+    }
+}
+
+// Keep the fallback projection in FP32 storage with the same rounded
+// coefficients as a BF16 snapshot. Round ties to even.
+pub fun round_bf16(x: s.F32x4) -> s.F32x4 {
+    lanes := s.to_array(x);
+    bits := [u32; _] { 0; 4 };
+    for i in 0..4 { bits[i] = @cast(u32, bf16_word(lanes[i])) << 16; }
+    return s.from_bits(bits);
+}
+
+fun bf16_word(x: f32) -> u16 {
+    bits := s.to_bits(s.splat(x))[0];
+    if x != x { return @cast(u16,(bits >> 16) | 0x40); }
+    return @cast(u16,(bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+}
+
+pub fun set_projection[W: RightInput](w: &!W, row: usize, col: usize, x: f32) {
+    comptime if meta.type_id[W]().id == meta.type_id[Right[t.Block]]().id {
+        data: &!Slice[t.Block] = &!w.data;
+        i := col * groups(w.cols) + row/4;
+        block := data[i];
+        block[row%4] = x;
+        data[i] = block;
+    } else comptime if meta.type_id[W]().id == meta.type_id[BFloatWeights]().id {
+        data: &!Slice[t.HalfBlock] = &!w.data;
+        i := col * groups(w.outputs) + row/4;
+        block := data[i];
+        block[row%4] = bf16_word(x);
+        data[i] = block;
+    } else {
+        meta.error("scatter requires mutable FP32 or BF16 prepared weights");
+    }
+}
+
+// Immutable view of the depth-major BF16 storage, including padded lanes.
+pub fun bf16_blocks(w: &BFloatWeights) -> &Slice[t.HalfBlock] { return &w.data; }

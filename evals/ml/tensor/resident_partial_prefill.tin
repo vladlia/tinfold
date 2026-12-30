@@ -1,0 +1,303 @@
+import r "ml/tensor/resident"
+import p "ml/tensor/packed"
+import t "ml/tensor"
+import cfg "ml/tensor/config"
+import vec "std/vec"
+
+fun filled(rows: usize, cols: usize, value: f32) -> r.Matrix {
+    data := vec.alloc[f32](rows * cols)!;
+    for i in 0..data.len { data[i] = value; }
+    return r.upload(&data, rows, cols)!;
+}
+
+fun pattern(rows: usize, cols: usize, shift: usize) -> VecBuffer[f32] {
+    data := vec.alloc[f32](rows * cols)!;
+    for i in 0..rows {
+        for j in 0..cols {
+            v := @cast(f32, ((i + shift) * 5 + j * 3) % 7) - 3.0;
+            data[i * cols + j] = v * 0.25;
+        }
+    }
+    return data;
+}
+
+fun bf_weight(rows: usize, cols: usize, word: u16, plan_rows: usize, compact: bool) -> r.BFloat {
+    w := vec.alloc[u16](rows * cols)!;
+    for i in 0..cols {
+        if i < rows { w[i * cols + i] = word; }
+    }
+    packed := p.projection_bf16(&w, cols, rows)!;
+    return r.upload_block_bf16(&packed, plan_rows, compact)!;
+}
+
+fun make_layer(capacity: usize, plan_rows: usize, compact: bool) -> r.DecoderBlock {
+    keys := r.zeros(capacity, 64)!;
+    values := r.zeros(capacity, 64)!;
+    if compact {
+        keys = r.zeros_bf16_cache(capacity, 64)!;
+        values = r.zeros_bf16_cache(capacity, 64)!;
+    }
+    return r.DecoderBlock {
+        q = bf_weight(128, 128, 0x3f80, plan_rows, compact),
+        k = bf_weight(128, 64, 0x3f80, plan_rows, compact),
+        v = bf_weight(128, 64, 0x3f00, plan_rows, compact),
+        o = bf_weight(128, 128, 0x3f80, plan_rows, compact),
+        gate = bf_weight(128, 128, 0x3f80, plan_rows, compact),
+        up = bf_weight(128, 128, 0x3f80, plan_rows, compact),
+        down = bf_weight(128, 128, 0x3f80, plan_rows, compact),
+        input_gain = filled(1, 128, 1.0),
+        post_gain = filled(1, 128, 1.0),
+        keys,
+        values,
+    };
+}
+
+fun head_weight() -> r.BFloat {
+    vocab: usize = 4096;
+    w := vec.alloc[u16](vocab * 128)!;
+    for tok in 0..vocab {
+        if tok == 7 {
+            for j in 0..128 { w[tok * 128 + j] = 0x3f80; }
+        } else if tok == 255 {
+            for j in 0..128 { w[tok * 128 + j] = 0x4000; }
+        }
+    }
+    packed := p.projection_bf16(&w, vocab, 128)!;
+    return r.upload_bf16(&packed)!;
+}
+
+fun assert_close(a: &Slice[f32], b: &Slice[f32], tol: f32, msg: &str) {
+    if a.len != b.len { @panic(msg); }
+    for i in 0..a.len {
+        diff := a[i] - b[i];
+        if diff < 0.0 { diff = -diff; }
+        if diff > tol { @panic(msg); }
+    }
+}
+
+fun compare_keys(ref_layers: &Slice[r.DecoderBlock], fast_layers: &Slice[r.DecoderBlock], rows: usize, tol: f32) {
+    ka := vec.alloc[f32](rows * 64)!;
+    kb := vec.alloc[f32](rows * 64)!;
+    ref_l := &ref_layers[0];
+    fast_l := &fast_layers[0];
+    r.read_rows(&ref_l.keys, 0, &!ka)!;
+    r.read_rows(&fast_l.keys, 0, &!kb)!;
+    assert_close(&ka, &kb, tol, "unaligned short key mismatch");
+}
+
+fun check_unaligned_short(plan_rows: usize, compact: bool) {
+    rows: usize = 37;
+    raw := pattern(rows, 128, 1);
+    ref_layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!ref_layers, make_layer(rows, plan_rows, false))!;
+    fast_layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!fast_layers, make_layer(rows, plan_rows, compact))!;
+    co := filled(rows, 32, 1.0);
+    si := r.zeros(rows, 32)!;
+    x_ref := r.upload(&raw, rows, 128)!;
+    x_fast := r.upload(&raw, rows, 128)!;
+    r.blocks(&!ref_layers, &!x_ref, &co, &si, 0, rows, 2, 1, 3.0)!;
+    if compact {
+        r.blocks_bf16(&!fast_layers, &!x_fast, &co, &si, 0, rows, 2, 1, 3.0)!;
+    } else {
+        r.blocks_fast(&!fast_layers, &!x_fast, &co, &si, 0, rows, 2, 1, 3.0)!;
+    }
+    tol: f32 = 0.001;
+    if compact { tol = 0.03; }
+    a := vec.alloc[f32](rows * 128)!;
+    b := vec.alloc[f32](rows * 128)!;
+    r.download(&x_ref, &!a)!;
+    r.download(&x_fast, &!b)!;
+    assert_close(&a, &b, tol, "unaligned short output mismatch");
+    compare_keys(&ref_layers, &fast_layers, rows, tol);
+}
+
+fun make_poison() -> VecBuffer[f32] {
+    poison := vec.alloc[f32](128)!;
+    for j in 0..128 { poison[j] = 1.0e35; }
+    return poison;
+}
+
+fun check_tail_greedy(
+    raw: &Slice[f32], co: &r.Matrix, si: &r.Matrix, gain: &r.Matrix, head: &r.BFloat,
+    compact: bool, ref_tok: f32, ref_last: &Slice[f32]
+) {
+    full: usize = 64;
+    tail: usize = 29;
+    total := full + tail;
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!layers, make_layer(total, 0, compact))!;
+    x_buf := r.upload(raw[..full * 128], full, 128)!;
+    r.blocks_cache(&!layers, &!x_buf, co, si, 0, full, 2, 1, 3.0, compact)!;
+    r.write_rows(&!x_buf, 0, raw[full * 128..total * 128])!;
+    poison := make_poison();
+    r.write_rows(&!x_buf, tail, &poison)!;
+    bat_tok := vec.alloc[f32](1)!;
+    r.prefill_greedy_rows(
+        &!layers, &!x_buf, co, si, full, tail, 2, 1, 3.0, compact, gain, head, &!bat_tok
+    )!;
+    if bat_tok[0] != ref_tok { @panic("partial tail greedy token mismatch"); }
+    bat_last := vec.alloc[f32](128)!;
+    r.read_rows_into(&x_buf, tail - 1, 1, &!bat_last, 0)!;
+    assert_close(ref_last, &bat_last, 0.02, "partial tail residual mismatch");
+    untouched := vec.alloc[f32](128)!;
+    r.read_rows_into(&x_buf, tail, 1, &!untouched, 0)!;
+    if untouched[0] != 1.0e35 { @panic("partial tail overwrote unused row"); }
+}
+
+fun check_tail_token(
+    raw: &Slice[f32], co: &r.Matrix, si: &r.Matrix, gain: &r.Matrix, head: &r.BFloat,
+    compact: bool, ref_tok: f32
+) {
+    full: usize = 64;
+    tail: usize = 29;
+    total := full + tail;
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!layers, make_layer(total, 0, compact))!;
+    x_buf := r.upload(raw[..full * 128], full, 128)!;
+    r.blocks_cache(&!layers, &!x_buf, co, si, 0, full, 2, 1, 3.0, compact)!;
+    r.write_rows(&!x_buf, 0, raw[full * 128..total * 128])!;
+    poison := make_poison();
+    r.write_rows(&!x_buf, tail, &poison)!;
+    tok_out := vec.alloc[f32](1)!;
+    r.prefill_token_rows(
+        &!layers, &!x_buf, co, si, full, tail, 2, 1, 3.0, compact, gain, head, &!tok_out
+    )!;
+    if tok_out[0] != ref_tok { @panic("partial tail token_rows mismatch"); }
+    check_row := vec.alloc[f32](128)!;
+    r.read_rows_into(&x_buf, 0, 1, &!check_row, 0)!;
+    assert_close(&check_row, raw[full * 128..full * 128 + 128], 0.0, "token_rows mutated x");
+}
+
+fun check_tail_ids(
+    raw: &Slice[f32], co: &r.Matrix, si: &r.Matrix, gain: &r.Matrix, head: &r.BFloat, compact: bool
+) {
+    full: usize = 64;
+    tail: usize = 29;
+    total := full + tail;
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!layers, make_layer(total, 0, compact))!;
+    x_buf := r.upload(raw[..full * 128], full, 128)!;
+    r.blocks_cache(&!layers, &!x_buf, co, si, 0, full, 2, 1, 3.0, compact)!;
+    ids := vec.alloc[f32](tail)!;
+    for i in 0..tail { ids[i] = 7.0; }
+    ids_tok := vec.alloc[f32](1)!;
+    r.prefill_token_ids_rows(
+        &!layers, &!x_buf, co, si, full, tail, 2, 1, 3.0, compact, gain, head, &ids, &!ids_tok
+    )!;
+    if ids_tok[0] != 255.0 { @panic("partial tail token_ids_rows wrong token"); }
+    reject_contracts(&!layers, &!x_buf, co, si, full, compact, gain, head);
+}
+
+fun check_partial_tail(compact: bool) {
+    full: usize = 64;
+    tail: usize = 29;
+    total := full + tail;
+    raw_buf := pattern(total, 128, 2);
+    raw: &Slice[f32] = &raw_buf;
+    co := filled(full, 32, 1.0);
+    si := r.zeros(full, 32)!;
+    gain := filled(1, 128, 1.0);
+    head := head_weight();
+
+    ref_layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!ref_layers, make_layer(total, 0, compact))!;
+    x_full := r.upload(raw[..full * 128], full, 128)!;
+    r.blocks_cache(&!ref_layers, &!x_full, &co, &si, 0, full, 2, 1, 3.0, compact)!;
+    step_x := r.zeros(1, 128)!;
+    step_co := filled(1, 32, 1.0);
+    step_si := r.zeros(1, 32)!;
+    ref_tok := vec.alloc[f32](1)!;
+    for i in 0..tail {
+        row_off := (full + i) * 128;
+        r.write_rows(&!step_x, 0, raw[row_off..row_off + 128])!;
+        r.blocks_greedy(
+            &!ref_layers, &!step_x, &step_co, &step_si, full + i, 2, 1, 3.0, compact,
+            &gain, &head, &!ref_tok
+        )!;
+    }
+    ref_last := vec.alloc[f32](128)!;
+    r.download(&step_x, &!ref_last)!;
+    check_tail_greedy(raw, &co, &si, &gain, &head, compact, ref_tok[0], &ref_last);
+    check_tail_token(raw, &co, &si, &gain, &head, compact, ref_tok[0]);
+    check_tail_ids(raw, &co, &si, &gain, &head, compact);
+}
+
+fun reject_zero_rows(
+    layers: &!Slice[r.DecoderBlock], x: &!r.Matrix, co: &r.Matrix, si: &r.Matrix,
+    start: usize, compact: bool, gain: &r.Matrix, head: &r.BFloat
+) {
+    tok := vec.alloc[f32](1)!;
+    r.prefill_token_rows(layers, x, co, si, start, 0, 2, 1, 3.0, compact, gain, head, &!tok) or (err) {
+        if err != t.TensorErr.ShapeMismatch { @panic("expected ShapeMismatch for rows=0"); }
+        return;
+    };
+    @panic("accepted rows=0");
+}
+
+fun reject_excess_rows(
+    layers: &!Slice[r.DecoderBlock], x: &!r.Matrix, co: &r.Matrix, si: &r.Matrix,
+    start: usize, compact: bool, gain: &r.Matrix, head: &r.BFloat
+) {
+    tok := vec.alloc[f32](1)!;
+    r.prefill_greedy_rows(layers, x, co, si, start, 65, 2, 1, 3.0, compact, gain, head, &!tok) or (err) {
+        if err != t.TensorErr.ShapeMismatch { @panic("expected ShapeMismatch for rows>x.rows"); }
+        return;
+    };
+    @panic("accepted rows>x.rows");
+}
+
+fun reject_bad_ids_len(
+    layers: &!Slice[r.DecoderBlock], x: &!r.Matrix, co: &r.Matrix, si: &r.Matrix,
+    start: usize, compact: bool, gain: &r.Matrix, head: &r.BFloat
+) {
+    tok := vec.alloc[f32](1)!;
+    bad_len := vec.alloc[f32](28)!;
+    r.prefill_token_ids_rows(layers, x, co, si, start, 29, 2, 1, 3.0, compact, gain, head, &bad_len, &!tok) or (err) {
+        if err != t.TensorErr.ShapeMismatch { @panic("expected ShapeMismatch for mismatched ids"); }
+        return;
+    };
+    @panic("accepted mismatched ids len");
+}
+
+fun reject_contracts(
+    layers: &!Slice[r.DecoderBlock], x: &!r.Matrix, co: &r.Matrix, si: &r.Matrix,
+    start: usize, compact: bool, gain: &r.Matrix, head: &r.BFloat
+) {
+    reject_zero_rows(layers, x, co, si, start, compact, gain, head);
+    reject_excess_rows(layers, x, co, si, start, compact, gain, head);
+    reject_bad_ids_len(layers, x, co, si, start, compact, gain, head);
+    tok := vec.alloc[f32](1)!;
+    tok[0] = 42.0;
+    bad_ids := vec.alloc[f32](29)!;
+    for i in 0..29 { bad_ids[i] = 7.0; }
+    bad_ids[28] = 5000.0;
+    r.prefill_token_ids_rows(layers, x, co, si, start, 29, 2, 1, 3.0, compact, gain, head, &bad_ids, &!tok) or (err) {
+        if err != t.TensorErr.BackendUnavailable || tok[0] != 42.0 {
+            @panic("failed to reject invalid id in partial tail");
+        }
+        return;
+    };
+    @panic("accepted invalid id in partial tail");
+}
+
+fun main() {
+    cfg.configure([t.Backend.Auto], [], t.Backend.Gpu, cfg.Trace.Off) or (err) {
+        return;
+    };
+    if r.prefill_rows_bf16(51, 576, 1536, 9, 3, 128, 30) != 51 {
+        @panic("compact planner rejected unaligned prompt >= 32");
+    }
+    if r.prefill_rows_bf16(31, 576, 1536, 9, 3, 128, 30) != 0 {
+        @panic("compact planner accepted prompt < 32");
+    }
+    if r.prefill_rows_bf16(1021, 576, 1536, 9, 3, 1085, 30) != 992 {
+        @panic("compact planner misaligned long prompt");
+    }
+    // Paneled FP32 (block_mma), linear FP32 (cooperative), and compact BF16 (>32 rows).
+    check_unaligned_short(37, false);
+    check_unaligned_short(0, false);
+    check_unaligned_short(0, true);
+    check_partial_tail(false);
+    check_partial_tail(true);
+}

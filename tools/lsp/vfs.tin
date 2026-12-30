@@ -1,0 +1,641 @@
+// Virtual filesystem overlay and upward source-root discovery for tinfold-lsp.
+import _drop "std/drop"
+import bytes "std/bytes"
+import fs "std/fs"
+import vec "std/vec"
+import _manifest "driver/manifest"
+import paths "driver/paths"
+import _diag "diagnostics/diagnostic"
+import project "ide/project"
+import _module_model "driver/module_model"
+import pos "pos"
+
+pub type OpenDoc struct {
+    open: bool;
+    uri: VecBuffer[u8];
+    canonical_path: VecBuffer[u8];
+    text: VecBuffer[u8];
+    line_starts: VecBuffer[usize];
+    source_root: VecBuffer[u8];
+    version: i64;
+    dirty_tier2: bool;
+    dirty_root: bool;
+    last_change_ms: usize;
+}
+
+impl Drop for OpenDoc {
+    fun drop(self: Self) {
+        let OpenDoc{
+            open: _,
+            uri,
+            canonical_path,
+            text,
+            line_starts,
+            source_root,
+            version: _,
+            dirty_tier2: _,
+            dirty_root: _,
+            last_change_ms: _,
+        } = self;
+        Drop.drop(source_root);
+        Drop.drop(line_starts);
+        Drop.drop(text);
+        Drop.drop(canonical_path);
+        Drop.drop(uri);
+    }
+}
+
+pub type Vfs struct {
+    docs: VecBuffer[OpenDoc];
+    configured_source_root: VecBuffer[u8];
+    workspace_root: VecBuffer[u8];
+    toolchain_lib: VecBuffer[u8];
+    // The toolchain's directory, or empty if there is none.
+    home: VecBuffer[u8];
+    // What each module can import, as ranges of `rule_text`.
+    rules: VecBuffer[ImportRule];
+    rule_text: VecBuffer[u8];
+    encoding: pos.PositionEncoding;
+    snippets: bool;
+}
+
+impl Drop for Vfs {
+    fun drop(self: Self) {
+        let Vfs{
+            docs,
+            configured_source_root,
+            workspace_root,
+            toolchain_lib,
+            home,
+            rules,
+            rule_text,
+            encoding: _,
+            snippets: _,
+        } = self;
+        Drop.drop(rule_text);
+        Drop.drop(rules);
+        Drop.drop(home);
+        Drop.drop(toolchain_lib);
+        Drop.drop(workspace_root);
+        Drop.drop(configured_source_root);
+        Drop.drop(docs);
+    }
+}
+
+fun alloc_lib_buf() -> VecBuffer[u8]<out> {
+    return vec.with_cap[u8](paths.capacity())<out> or (_err) {
+        return vec.new[u8]()<out>;
+    };
+}
+
+pub fun new_vfs() -> Vfs {
+    return Vfs {
+        docs = vec.new[OpenDoc]()<heap>,
+        configured_source_root = vec.new[u8]()<heap>,
+        workspace_root = vec.new[u8]()<heap>,
+        toolchain_lib = alloc_lib_buf()<heap>,
+        home = vec.new[u8]()<heap>,
+        rules = vec.new[ImportRule]()<heap>,
+        rule_text = vec.new[u8]()<heap>,
+        encoding = pos.PositionEncoding.Utf16,
+        snippets = false,
+    };
+}
+
+pub fun import_rules(store: &Vfs) -> ImportRules {
+    return ImportRules {
+        items = &store.rules,
+        text = &store.rule_text,
+    };
+}
+
+fun clear_bytes(buf: &!VecBuffer[u8]) {
+    for vec.len[u8](buf) > 0 {
+        _b := vec.pop[u8](buf);
+    }
+}
+
+fun clear_usize(buf: &!VecBuffer[usize]) {
+    for vec.len[usize](buf) > 0 {
+        _v := vec.pop[usize](buf);
+    }
+}
+
+pub fun set_bytes(buf: &!VecBuffer[u8], data: &Slice[u8]) {
+    clear_bytes(buf);
+    vec.extend[u8](buf, data) or (_err) {
+        return;
+    };
+}
+
+pub fun matches_disk(path: &Slice[u8], text: &Slice[u8]) -> bool {
+    if path.len == 0 {
+        return false;
+    }
+    with arena scratch(32 * 1024) {
+        disk := fs.read_file(path)<scratch> or (_err) {
+            return false;
+        };
+        return bytes.same[u8](&disk, text);
+    }
+}
+
+// Uses the toolchain and the libraries of `named`, or of the default home if it is empty.
+pub fun set_home(store: &!Vfs, named: &Slice[u8], t: Tables) {
+    with arena scratch(3 * paths.capacity()) {
+        home := vec.with_cap[u8](paths.capacity())<scratch> or (_err) {
+            return;
+        };
+        library := vec.with_cap[u8](paths.capacity())<scratch> or (_err) {
+            return;
+        };
+        if !paths.find_home(t, named, &!home, &!library) {
+            vec.clear[u8](&!home);
+            vec.clear[u8](&!library);
+        }
+        set_bytes(&!store.home, &home);
+        set_bytes(&!store.toolchain_lib, &library);
+    }
+}
+
+pub fun set_explicit_lib_root(store: &!Vfs, raw: &Slice[u8]) -> bool {
+    if raw.len == 0 {
+        return false;
+    }
+    with arena scratch(2048) {
+        probe := vec.new[u8]()<scratch>;
+        if raw[0] == b'/' || vec.len[u8](&store.workspace_root) == 0 {
+            vec.extend[u8](&!probe, raw) or (_err) {
+                return false;
+            };
+        } else {
+            paths.join(&store.workspace_root, raw, b"", &!probe) or (_err) {
+                return false;
+            };
+        }
+        canon := vec.with_cap[u8](paths.capacity())<scratch> or (_err) {
+            return false;
+        };
+        if fs.canonical_path(&probe, &!canon) {
+            set_bytes(&!store.toolchain_lib, &canon);
+        } else {
+            set_bytes(&!store.toolchain_lib, &probe);
+        }
+        return true;
+    }
+}
+
+pub fun probe_workspace_lib(store: &!Vfs, lib_suffix: &Slice[u8], runtime_rel: &Slice[u8]) -> bool {
+    if vec.len[u8](&store.toolchain_lib) > 0 || vec.len[u8](&store.workspace_root) == 0 {
+        return false;
+    }
+    with arena scratch(2048) {
+        probe := vec.new[u8]()<scratch>;
+        vec.extend[u8](&!probe, &store.workspace_root) or (_err) {
+            return false;
+        };
+        vec.extend[u8](&!probe, lib_suffix) or (_err) {
+            return false;
+        };
+        canon := vec.with_cap[u8](paths.capacity())<scratch> or (_err) {
+            return false;
+        };
+        if !fs.canonical_path(&probe, &!canon) {
+            return false;
+        }
+        rt := vec.new[u8]()<scratch>;
+        paths.join(&canon, runtime_rel, b"", &!rt) or (_err) {
+            return false;
+        };
+        if fs.exists(&rt) {
+            set_bytes(&!store.toolchain_lib, &canon);
+            return true;
+        }
+        return false;
+    }
+}
+
+pub fun doc_ref(store: &Vfs, idx: usize) -> &OpenDoc {
+    docs: &Slice[OpenDoc] = &store.docs;
+    return &docs[idx];
+}
+
+pub fun doc_mut(store: &!Vfs, idx: usize) -> &!OpenDoc {
+    docs: &!Slice[OpenDoc] = &!store.docs;
+    return &!docs[idx];
+}
+
+// --- Source-root discovery ---
+fun has_vfs_file(store: &Vfs, path: &Slice[u8]) -> bool {
+    n := vec.len[OpenDoc](&store.docs);
+    for i in 0..n {
+        d := doc_ref(store, i);
+        if d.open && bytes.same[u8](&d.canonical_path, path) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun candidate_exists(store: &Vfs, root: &Slice[u8], rel: &Slice[u8], source_ext: &Slice[u8]) -> bool {
+    with arena scratch(1024) {
+        norm := vec.new[u8]()<scratch>;
+        if !paths.normalize(rel, source_ext, &!norm) {
+            return false;
+        }
+        joined := vec.new[u8]()<scratch>;
+        paths.join(root, &norm, source_ext, &!joined) or (_err) {
+            return false;
+        };
+        if has_vfs_file(store, &joined) {
+            return true;
+        }
+        return fs.exists(&joined);
+    }
+}
+
+fun extract_import_path(line: &Slice[u8]) -> ?&Slice[u8] {
+    i: usize = 0;
+    for i < line.len && line[i] is b' ' | b'\t' {
+        i = i + 1;
+    }
+    if line.len - i < 7 || !bytes.starts_with[u8](line[i..line.len], b"import ") {
+        return none;
+    }
+    q1 := i + 7;
+    for q1 < line.len && line[q1] != b'"' {
+        q1 = q1 + 1;
+    }
+    if q1 + 1 >= line.len {
+        return none;
+    }
+    q2 := q1 + 1;
+    for q2 < line.len && line[q2] != b'"' {
+        q2 = q2 + 1;
+    }
+    if q2 >= line.len || q2 == q1 + 1 {
+        return none;
+    }
+    return line[q1 + 1..q2];
+}
+
+// The project of the file at `path`. A project with an error has no libraries here; the check of
+// the file reports the error.
+pub fun find_project(store: &Vfs, path: &Slice[u8]) -> ResolvedManifest {
+    messages := vec.new[u8]()<heap>;
+    defer Drop.drop(messages);
+    problem: ?Diagnostic = none;
+    return project.load(path, b"", &store.home, &store.toolchain_lib, &!messages, &!problem);
+}
+
+// Where the imports of a program at `root` lead.
+pub fun roots_of(store: &Vfs, root: &Slice[u8], found: &ResolvedManifest) -> SourceRoots {
+    roots := paths.view(root, b"", [], [], import_rules(store), &store.toolchain_lib);
+    roots.libs = &found.libs;
+    roots.lib_deps = &found.lib_deps;
+    roots.lib_text = &found.text;
+    return roots;
+}
+
+fun check_imports_at_root(
+    store: &Vfs,
+    text: &Slice[u8],
+    root: &Slice[u8],
+    found: &ResolvedManifest,
+    source_ext: &Slice[u8]
+) -> bool {
+    found_local := false;
+    cur: usize = 0;
+    for cur < text.len {
+        end := cur;
+        for end < text.len && text[end] != b'\n' {
+            end = end + 1;
+        }
+        if imp := extract_import_path(text[cur..end]) {
+            if !bytes.starts_with[u8](imp, b"std/") && paths.find_external_lib(roots_of(store, root, found), imp) is None && !bytes.starts_with[
+                u8
+            ](imp, b"lib:") {
+                found_local = true;
+                if !candidate_exists(store, root, imp, source_ext) {
+                    return false;
+                }
+            }
+        }
+        if end < text.len {
+            cur = end + 1;
+        } else {
+            break;
+        }
+    }
+    return found_local;
+}
+
+fun resolve_configured_root(store: &Vfs, out: &!VecBuffer[u8]) -> bool {
+    if vec.len[u8](&store.configured_source_root) == 0 {
+        return false;
+    }
+    cfg: &Slice[u8] = &store.configured_source_root;
+    with arena scratch(1024) {
+        probe := vec.new[u8]()<scratch>;
+        if cfg[0] == b'/' || vec.len[u8](&store.workspace_root) == 0 {
+            vec.extend[u8](&!probe, cfg) or (_err) {
+                return false;
+            };
+        } else {
+            paths.join(&store.workspace_root, cfg, b"", &!probe) or (_err) {
+                return false;
+            };
+        }
+        canon := vec.with_cap[u8](paths.capacity())<scratch> or (_err) {
+            return false;
+        };
+        if fs.canonical_path(&probe, &!canon) {
+            set_bytes(out, &canon);
+            return true;
+        }
+        set_bytes(out, &probe);
+        return true;
+    }
+}
+
+// The root that doesn't depend on what the file says. An import list names its
+// module by the path from the root, so the module's own text can't choose it.
+fun fixed_source_root(store: &Vfs, file_path: &Slice[u8], out: &!VecBuffer[u8]) {
+    workspace: &Slice[u8] = &store.workspace_root;
+    if workspace.len > 0 && paths.under(file_path, workspace) {
+        set_bytes(out, workspace);
+        return;
+    }
+    set_bytes(out, file_path[0..paths.parent_end(file_path)]);
+}
+
+pub fun discover_source_root(
+    store: &Vfs,
+    file_path: &Slice[u8],
+    text: &Slice[u8],
+    source_ext: &Slice[u8],
+    out: &!VecBuffer[u8],
+) {
+    with arena scratch(8192) {
+        found := find_project(store, file_path);
+        source_root_in(store, file_path, text, &found, source_ext, out);
+    }
+}
+
+// The root to which the imports of the file are relative: the one that the client names, the fixed
+// one if there are import lists, the one that the manifest names, or the nearest directory in which the imports exist.
+pub fun source_root_in(
+    store: &Vfs,
+    file_path: &Slice[u8],
+    text: &Slice[u8],
+    found: &ResolvedManifest,
+    source_ext: &Slice[u8],
+    out: &!VecBuffer[u8],
+) {
+    clear_bytes(out);
+    with arena scratch(1024) {
+        cfg_root := vec.new[u8]()<scratch>;
+        if resolve_configured_root(store, &!cfg_root) {
+            if paths.under(file_path, &cfg_root) {
+                set_bytes(out, &cfg_root);
+                return;
+            }
+        }
+    }
+    if vec.len[ImportRule](&store.rules) > 0 {
+        fixed_source_root(store, file_path, out);
+        return;
+    }
+    if named := project.source_root(found, file_path) {
+        set_bytes(out, named);
+        return;
+    }
+    parent_end := paths.parent_end(file_path);
+    if parent_end == 0 {
+        set_bytes(out, b"/");
+        return;
+    }
+    cur_end := parent_end;
+    for _step in 0..8 {
+        if cur_end == 0 {
+            break;
+        }
+        candidate := file_path[0..cur_end];
+        if check_imports_at_root(store, text, candidate, found, source_ext) {
+            set_bytes(out, candidate);
+            return;
+        }
+        next_end := paths.parent_end(candidate);
+        if next_end == 0 || next_end == cur_end {
+            break;
+        }
+        cur_end = next_end;
+    }
+    set_bytes(out, file_path[0..parent_end]);
+}
+
+// --- Open document store operations ---
+pub fun find_by_uri(store: &Vfs, uri: &Slice[u8]) -> ?usize {
+    n := vec.len[OpenDoc](&store.docs);
+    for i in 0..n {
+        d := doc_ref(store, i);
+        if d.open && bytes.same[u8](&d.uri, uri) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun find_by_path(store: &Vfs, canonical_path: &Slice[u8]) -> ?usize {
+    n := vec.len[OpenDoc](&store.docs);
+    for i in 0..n {
+        d := doc_ref(store, i);
+        if d.open && bytes.same[u8](&d.canonical_path, canonical_path) {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun find_free_slot(store: &Vfs) -> ?usize {
+    n := vec.len[OpenDoc](&store.docs);
+    for i in 0..n {
+        d := doc_ref(store, i);
+        if !d.open {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun open_doc(store: &!Vfs, uri: &Slice[u8], text: &Slice[u8], version: i64, now_ms: usize, source_ext: &Slice[u8],) -> usize {
+    if existing := find_by_uri(store, uri) {
+        d := doc_mut(store, existing);
+        set_bytes(&!d.text, text);
+        pos.build_line_starts(text, &!d.line_starts);
+        d.version = version;
+        d.dirty_tier2 = true;
+        d.last_change_ms = now_ms;
+        refresh_source_root(store, existing, source_ext);
+        return existing;
+    }
+    path_buf := vec.new[u8]()<heap>;
+    pos.uri_to_path(uri, &!path_buf);
+    root_buf := vec.new[u8]()<heap>;
+    discover_source_root(store, &path_buf, text, source_ext, &!root_buf);
+    if slot := find_free_slot(store) {
+        d := doc_mut(store, slot);
+        d.open = true;
+        set_bytes(&!d.uri, uri);
+        set_bytes(&!d.canonical_path, &path_buf);
+        set_bytes(&!d.text, text);
+        pos.build_line_starts(text, &!d.line_starts);
+        set_bytes(&!d.source_root, &root_buf);
+        d.version = version;
+        d.dirty_tier2 = true;
+        d.last_change_ms = now_ms;
+        Drop.drop(root_buf);
+        Drop.drop(path_buf);
+        return slot;
+    }
+    doc := OpenDoc {
+        open = true,
+        uri = vec.new[u8]()<heap>,
+        canonical_path = path_buf,
+        text = vec.new[u8]()<heap>,
+        line_starts = vec.new[usize]()<heap>,
+        source_root = root_buf,
+        version,
+        dirty_tier2 = true,
+        dirty_root = true,
+        last_change_ms = now_ms,
+    };
+    set_bytes(&!doc.uri, uri);
+    set_bytes(&!doc.text, text);
+    pos.build_line_starts(text, &!doc.line_starts);
+    idx := vec.len[OpenDoc](&store.docs);
+    vec.push[OpenDoc](&!store.docs, doc) or (_err) {
+        return 0;
+    };
+    return idx;
+}
+
+pub fun apply_range_edit(
+    doc: &!OpenDoc,
+    start_line: usize,
+    start_char: usize,
+    end_line: usize,
+    end_char: usize,
+    replacement: &Slice[u8],
+    encoding: pos.PositionEncoding,
+) {
+    start_off := pos.pos_to_offset(&doc.text, &doc.line_starts, start_line, start_char, encoding);
+    end_off := pos.pos_to_offset(&doc.text, &doc.line_starts, end_line, end_char, encoding);
+    if end_off < start_off {
+        end_off = start_off;
+    }
+    text_len := vec.len[u8](&doc.text);
+    with arena scratch(4096) {
+        next := vec.with_cap[u8](start_off + replacement.len + (text_len - end_off))<scratch> or (_err) {
+            return;
+        };
+        cur: &Slice[u8] = &doc.text;
+        vec.extend[u8](&!next, cur[0..start_off]) or (_err) {
+            return;
+        };
+        vec.extend[u8](&!next, replacement) or (_err) {
+            return;
+        };
+        vec.extend[u8](&!next, cur[end_off..cur.len]) or (_err) {
+            return;
+        };
+        set_bytes(&!doc.text, &next);
+    }
+    pos.build_line_starts(&doc.text, &!doc.line_starts);
+}
+
+pub fun refresh_source_root(store: &!Vfs, idx: usize, source_ext: &Slice[u8]) {
+    with arena scratch(1024) {
+        path_copy := vec.new[u8]()<scratch>;
+        text_copy := vec.new[u8]()<scratch>;
+        d := doc_ref(store, idx);
+        vec.extend[u8](&!path_copy, &d.canonical_path) or (_err) {
+            return;
+        };
+        vec.extend[u8](&!text_copy, &d.text) or (_err) {
+            return;
+        };
+        root_buf := vec.new[u8]()<scratch>;
+        discover_source_root(store, &path_copy, &text_copy, source_ext, &!root_buf);
+        d2 := doc_mut(store, idx);
+        set_bytes(&!d2.source_root, &root_buf);
+    }
+}
+
+pub fun update_doc_full(
+    store: &!Vfs,
+    idx: usize,
+    text: &Slice[u8],
+    version: i64,
+    now_ms: usize,
+    source_ext: &Slice[u8],
+) {
+    with arena scratch(1024) {
+        path_copy := vec.new[u8]()<scratch>;
+        d := doc_mut(store, idx);
+        set_bytes(&!d.text, text);
+        pos.build_line_starts(text, &!d.line_starts);
+        d.version = version;
+        d.dirty_tier2 = true;
+        d.last_change_ms = now_ms;
+        vec.extend[u8](&!path_copy, &d.canonical_path) or (_err) {
+            return;
+        };
+        root_buf := vec.new[u8]()<scratch>;
+        discover_source_root(store, &path_copy, text, source_ext, &!root_buf);
+        d2 := doc_mut(store, idx);
+        set_bytes(&!d2.source_root, &root_buf);
+    }
+}
+
+pub fun close_doc(store: &!Vfs, uri: &Slice[u8]) -> bool {
+    idx := find_by_uri(store, uri) or {
+        return false;
+    };
+    d := doc_mut(store, idx);
+    d.open = false;
+    d.dirty_tier2 = false;
+    clear_bytes(&!d.uri);
+    clear_bytes(&!d.canonical_path);
+    clear_bytes(&!d.text);
+    clear_usize(&!d.line_starts);
+    clear_bytes(&!d.source_root);
+    return true;
+}
+
+pub fun next_dirty_wait(store: &Vfs, now_ms: usize, debounce_ms: usize) -> ?(usize, i64) {
+    found := false;
+    best_idx: usize = 0;
+    best_wait: i64 = 0;
+    n := vec.len[OpenDoc](&store.docs);
+    for i in 0..n {
+        d := doc_ref(store, i);
+        if !d.open || !d.dirty_tier2 {
+            continue;
+        }
+        due := d.last_change_ms + debounce_ms;
+        wait: i64 = 0;
+        if due > now_ms {
+            wait = @cast(i64, due - now_ms);
+        }
+        if !found || wait < best_wait {
+            found = true;
+            best_idx = i;
+            best_wait = wait;
+        }
+    }
+    if !found {
+        return none;
+    }
+    return (best_idx, best_wait);
+}

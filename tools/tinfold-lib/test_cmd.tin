@@ -1,0 +1,697 @@
+// Pure-Tinfold `tinfold test [path] [--interpret] [--isolate] [--evals]` runner.
+// Discovers `@test` and `@test(comptime)` functions with a lexical scanner,
+// synthesizes an isolated harness using `std/worker` and per-test arenas (or
+// separate child processes with `--isolate`), and reports `file:line` on failures.
+import bytes "std/bytes"
+import dir "std/dir"
+import env "std/env"
+import fmt "std/fmt"
+import fs "std/fs"
+import io "std/io"
+import process "std/process"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import rootpaths "driver/paths"
+import manifest "driver/manifest"
+import evalcmd "eval_cmd"
+
+type DiscoveredTest struct {
+    name: Span;
+    line: usize;
+    is_comptime: bool;
+    returns_result: bool;
+    takes_context: bool;
+}
+
+fun is_excluded_segment(seg: &Slice[u8]) -> bool {
+    if bytes.same[u8](seg, b"evals") || bytes.same[u8](seg, b".git") {
+        return true;
+    }
+    return bytes.same[u8](seg, b"build") || bytes.same[u8](seg, b"deps") || bytes.same[u8](seg, b".worktrees");
+}
+
+fun path_is_excluded(rel: &Slice[u8]) -> bool {
+    start: usize = 0;
+    for start < rel.len {
+        end := start;
+        for end < rel.len && rel[end] != b'/' {
+            end = end + 1;
+        }
+        if is_excluded_segment(rel[start..end]) {
+            return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+fun is_ident(c: u8) -> bool {
+    return (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_';
+}
+
+fun is_ws(c: u8) -> bool {
+    return c == b' ' || c == b'\t' || c == b'\r' || c == b'\n';
+}
+
+fun count_newlines(src: &Slice[u8], start: usize, end: usize) -> usize {
+    n: usize = 0;
+    for i in start..end {
+        if src[i] == b'\n' {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+fun skip_block_comment(src: &Slice[u8], start: usize) -> usize {
+    depth: usize = 1;
+    i := start + 2;
+    for i + 1 < src.len {
+        if src[i] == b'/' && src[i + 1] == b'*' {
+            depth = depth + 1;
+            i = i + 2;
+        } else if src[i] == b'*' && src[i + 1] == b'/' {
+            depth = depth - 1;
+            i = i + 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return src.len;
+}
+
+fun skip_ws_and_comments(src: &Slice[u8], pos: usize) -> usize {
+    i := pos;
+    for i < src.len {
+        if is_ws(src[i]) {
+            i = i + 1;
+            continue;
+        }
+        if i + 1 < src.len && src[i] == b'/' && src[i + 1] == b'/' {
+            i = i + 2;
+            for i < src.len && src[i] != b'\n' {
+                i = i + 1;
+            }
+            continue;
+        }
+        if i + 1 < src.len && src[i] == b'/' && src[i + 1] == b'*' {
+            i = skip_block_comment(src, i);
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+fun skip_quoted(src: &Slice[u8], pos: usize, quote: u8) -> usize {
+    i := pos + 1;
+    for i < src.len {
+        if src[i] == b'\\' && i + 1 < src.len {
+            i = i + 2;
+            continue;
+        }
+        if src[i] == quote {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    return src.len;
+}
+
+fun match_kw(src: &Slice[u8], pos: usize, kw: &Slice[u8]) -> bool {
+    if pos + kw.len > src.len {
+        return false;
+    }
+    if !bytes.same[u8](src[pos..pos + kw.len], kw) {
+        return false;
+    }
+    if pos + kw.len < src.len && is_ident(src[pos + kw.len]) {
+        return false;
+    }
+    return true;
+}
+
+fun signature_returns_result(src: &Slice[u8], after_name: usize) -> bool {
+    i := after_name;
+    depth: usize = 0;
+    for i < src.len {
+        c := src[i];
+        if c == b'"' || c == b'\'' {
+            i = skip_quoted(src, i, c);
+            continue;
+        }
+        if c == b'/' {
+            next := skip_ws_and_comments(src, i);
+            if next > i {
+                i = next;
+                continue;
+            }
+        }
+        if c == b'(' || c == b'[' {
+            depth = depth + 1;
+        } else if (c == b')' || c == b']') && depth > 0 {
+            depth = depth - 1;
+        } else if depth == 0 && c == b'{' {
+            return false;
+        } else if depth == 0 && c == b'!' {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fun parse_test_fun_after(
+    src: &Slice[u8],
+    pos: usize,
+    base_line: usize,
+    is_comptime: bool,
+    tests: &!VecBuffer[DiscoveredTest],
+    names: &!VecBuffer[u8]
+) {
+    i := skip_ws_and_comments(src, pos);
+    if match_kw(src, i, b"pub") {
+        i = skip_ws_and_comments(src, i + 3);
+    }
+    if !match_kw(src, i, b"fun") {
+        return;
+    }
+    fn_line := base_line + count_newlines(src, pos, i);
+    i = skip_ws_and_comments(src, i + 3);
+    start := i;
+    for i < src.len && is_ident(src[i]) {
+        i = i + 1;
+    }
+    if i == start {
+        return;
+    }
+    open := skip_ws_and_comments(src, i);
+    param := skip_ws_and_comments(src, open + 1);
+    takes_context := !is_comptime && param < src.len && src[param] != b')';
+    ret_res := signature_returns_result(src, i);
+    ns := names.len;
+    fmt.push_slice[u8](names, src[start..i]);
+    vec.push[DiscoveredTest](
+        tests,
+        DiscoveredTest {
+            name = diag.range(ns, names.len),
+            line = fn_line,
+            is_comptime,
+            returns_result = ret_res,
+            takes_context,
+        }
+    ) or (_err) {
+        return;
+    };
+}
+
+// Token-aware rewriter: strips `@test` / `@test(comptime)` attributes while recording
+// every annotated test function, enables `@test import`, and renames `fun main(`.
+fun transform_test_source(
+    src: &Slice[u8],
+    out_src: &!VecBuffer[u8],
+    tests: &!VecBuffer[DiscoveredTest],
+    names: &!VecBuffer[u8]
+) {
+    i: usize = 0;
+    line_no: usize = 1;
+    for i < src.len {
+        c := src[i];
+        if c == b'"' || c == b'\'' {
+            end := skip_quoted(src, i, c);
+            line_no = line_no + count_newlines(src, i, end);
+            fmt.push_slice[u8](out_src, src[i..end]);
+            i = end;
+            continue;
+        }
+        if i + 1 < src.len && c == b'/' && src[i + 1] == b'/' {
+            end := i + 2;
+            for end < src.len && src[end] != b'\n' {
+                end = end + 1;
+            }
+            fmt.push_slice[u8](out_src, src[i..end]);
+            i = end;
+            continue;
+        }
+        if i + 1 < src.len && c == b'/' && src[i + 1] == b'*' {
+            end := skip_block_comment(src, i);
+            line_no = line_no + count_newlines(src, i, end);
+            fmt.push_slice[u8](out_src, src[i..end]);
+            i = end;
+            continue;
+        }
+        if c == b'@' && match_kw(src, i + 1, b"test") {
+            after_at := i + 5;
+            next := skip_ws_and_comments(src, after_at);
+            is_ct := false;
+            if next < src.len && src[next] == b'(' {
+                inner := skip_ws_and_comments(src, next + 1);
+                if match_kw(src, inner, b"comptime") {
+                    after_ct := skip_ws_and_comments(src, inner + 8);
+                    if after_ct < src.len && src[after_ct] == b')' {
+                        is_ct = true;
+                        after_at = after_ct + 1;
+                        next = skip_ws_and_comments(src, after_at);
+                    }
+                }
+            }
+            if !is_ct && match_kw(src, next, b"import") {
+                line_no = line_no + count_newlines(src, i, after_at);
+                i = after_at;
+                continue;
+            }
+            line_no = line_no + count_newlines(src, i, after_at);
+            parse_test_fun_after(src, after_at, line_no, is_ct, tests, names);
+            i = after_at;
+            continue;
+        }
+        if (i == 0 || !is_ident(src[i - 1])) && match_kw(src, i, b"fun") {
+            after_fun := skip_ws_and_comments(src, i + 3);
+            if match_kw(src, after_fun, b"main") {
+                after_main := skip_ws_and_comments(src, after_fun + 4);
+                if after_main < src.len && src[after_main] == b'(' {
+                    fmt.push_slice[u8](out_src, b"fun __tinfold_orig_main");
+                    line_no = line_no + count_newlines(src, i, after_fun + 4);
+                    i = after_fun + 4;
+                    continue;
+                }
+            }
+        }
+        if c == b'\n' {
+            line_no = line_no + 1;
+        }
+        fmt.push_byte(out_src, c);
+        i = i + 1;
+    }
+}
+
+fun append_runtime_wrapper(out_src: &!VecBuffer[u8], item: DiscoveredTest, nm: &Slice[u8], index: usize) {
+    fmt.push_slice[u8](out_src, b"fun __tf_wrap_");
+    fmt.push_dec[usize](out_src, index);
+    fmt.push_slice[u8](out_src, b"(_a: usize) -> usize {\n    with arena __tf_arena(256 * 1024) {\n        ");
+    if item.takes_context {
+        fmt.push_slice[u8](out_src, b"__tf_ctx := __tf_test.context(\"");
+        fmt.push_slice[u8](out_src, nm);
+        fmt.push_slice[u8](out_src, b"\");\n        return __tf_test.run");
+        if item.returns_result {
+            fmt.push_slice[u8](out_src, b"_result");
+        }
+        fmt.push_slice[u8](out_src, b"(&!__tf_ctx, ");
+        fmt.push_slice[u8](out_src, nm);
+        fmt.push_slice[u8](out_src, b");\n    }\n}\n\n");
+        return;
+    }
+    fmt.push_slice[u8](out_src, nm);
+    if item.returns_result {
+        fmt.push_slice[u8](out_src, b"() or (_err) { return 1; };\n");
+    } else {
+        fmt.push_slice[u8](out_src, b"();\n");
+    }
+    fmt.push_slice[u8](out_src, b"    }\n    return 0;\n}\n\n");
+}
+
+fun append_test_harness(
+    file_path: &Slice[u8],
+    tests: &Slice[DiscoveredTest],
+    names: &Slice[u8],
+    out_src: &!VecBuffer[u8]
+) {
+    fmt.push_slice[u8](out_src, b"\nimport __tf_worker \"std/worker\"\nimport __tf_panic \"std/panic\"\n");
+    fmt.push_slice[u8](
+        out_src,
+        b"import __tf_io \"std/io\"\nimport __tf_env \"std/env\"\nimport __tf_bytes \"std/bytes\"\n\n"
+    );
+    for i in 0..tests.len {
+        if tests[i].takes_context {
+            fmt.push_slice[u8](out_src, b"import __tf_test \"std/test\"\n");
+            break;
+        }
+    }
+    for i in 0..tests.len {
+        nm := names[tests[i].name.start..tests[i].name.end];
+        if tests[i].is_comptime {
+            fmt.push_slice[u8](out_src, b"fun __tf_ct_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b"() -> usize {\n    ");
+            fmt.push_slice[u8](out_src, nm);
+            fmt.push_slice[u8](out_src, b"();\n    return 0;\n}\n\n");
+        } else {
+            append_runtime_wrapper(out_src, tests[i], nm, i);
+        }
+    }
+    fmt.push_slice[u8](
+        out_src,
+        b"fun __tf_want(idx: &Slice[u8]) -> bool {\n    if __tf_env.arg_count() == 0 { return true; }\n    a := __tf_env.arg(0) or (_e) { return false; };\n    return __tf_bytes.same[u8](&a, idx);\n}\n\nfun main() {\n"
+    );
+    for i in 0..tests.len {
+        if tests[i].is_comptime {
+            fmt.push_slice[u8](out_src, b"    _ct_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b" := comptime __tf_ct_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b"();\n");
+        }
+    }
+    fmt.push_slice[u8](
+        out_src,
+        b"    __tf_failed: usize = 0;\n    __tf_site := __tf_panic.PanicSite { file = b\"\", line = 0, column = 0 };\n"
+    );
+    for i in 0..tests.len {
+        if !tests[i].is_comptime {
+            nm := names[tests[i].name.start..tests[i].name.end];
+            fmt.push_slice[u8](out_src, b"    if __tf_want(b\"");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b"\") {\n");
+            fmt.push_slice[u8](out_src, b"        __tf_res_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b" := __tf_worker.run[usize, usize](0, &!__tf_site, __tf_wrap_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b");\n        __tf_bad_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b" := __tf_res_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b" is Err || (__tf_res_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](out_src, b" or 1) != 0;\n        if __tf_bad_");
+            fmt.push_dec[usize](out_src, i);
+            fmt.push_slice[u8](
+                out_src,
+                b" {\n            __tf_failed = __tf_failed + 1;\n            __tf_io.write_stderr(b\"FAIL "
+            );
+            fmt.push_slice[u8](out_src, file_path);
+            fmt.push_byte(out_src, b':');
+            fmt.push_dec[usize](out_src, tests[i].line);
+            fmt.push_byte(out_src, b' ');
+            fmt.push_slice[u8](out_src, nm);
+            fmt.push_slice[u8](
+                out_src,
+                b"\\n\") or (_e) { return; };\n        } else {\n            __tf_io.write_stdout(b\"PASS "
+            );
+            fmt.push_slice[u8](out_src, file_path);
+            fmt.push_byte(out_src, b':');
+            fmt.push_dec[usize](out_src, tests[i].line);
+            fmt.push_byte(out_src, b' ');
+            fmt.push_slice[u8](out_src, nm);
+            fmt.push_slice[u8](out_src, b"\\n\") or (_e) { return; };\n        }\n    }\n");
+        }
+    }
+    fmt.push_slice[u8](out_src, b"    if __tf_failed > 0 { __tf_env.exit(1); }\n}\n");
+}
+
+fun push_common_args(
+    argv: &!VecBuffer[u8],
+    home_dir: &Slice[u8],
+    manifest_path: &Slice[u8],
+    pkg_name: &Slice[u8],
+    pkg_root: &Slice[u8]
+) {
+    fmt.push_slice[u8](argv, b"--home=");
+    fmt.push_slice[u8](argv, home_dir);
+    fmt.push_byte(argv, 0);
+    if manifest_path.len > 0 {
+        fmt.push_slice[u8](argv, b"--manifest");
+        fmt.push_byte(argv, 0);
+        fmt.push_slice[u8](argv, manifest_path);
+        fmt.push_byte(argv, 0);
+    }
+    if pkg_name.len > 0 && pkg_root.len > 0 {
+        fmt.push_slice[u8](argv, b"--lib");
+        fmt.push_byte(argv, 0);
+        fmt.push_slice[u8](argv, pkg_name);
+        fmt.push_byte(argv, b'=');
+        fmt.push_slice[u8](argv, pkg_root);
+        fmt.push_byte(argv, 0);
+    }
+}
+
+fun run_isolated_tests(
+    exe_path: &Slice[u8],
+    home_dir: &Slice[u8],
+    runner_file: &Slice[u8],
+    tmp_dir: &Slice[u8],
+    manifest_path: &Slice[u8],
+    pkg_name: &Slice[u8],
+    pkg_root: &Slice[u8],
+    file_path: &Slice[u8],
+    tests: &Slice[DiscoveredTest],
+    names: &Slice[u8]
+) -> usize {
+    bin_file := vec.new[u8]();
+    rootpaths.join(tmp_dir, b"runner_bin", b"", &!bin_file) or (_err) {
+        return 1;
+    };
+    b_argv := vec.new[u8]();
+    fmt.push_slice[u8](&!b_argv, exe_path);
+    fmt.push_byte(&!b_argv, 0);
+    fmt.push_slice[u8](&!b_argv, b"build");
+    fmt.push_byte(&!b_argv, 0);
+    push_common_args(&!b_argv, home_dir, manifest_path, pkg_name, pkg_root);
+    fmt.push_slice[u8](&!b_argv, b"-o");
+    fmt.push_byte(&!b_argv, 0);
+    fmt.push_slice[u8](&!b_argv, &bin_file);
+    fmt.push_byte(&!b_argv, 0);
+    fmt.push_slice[u8](&!b_argv, runner_file);
+    fmt.push_byte(&!b_argv, 0);
+    b_rc := process.spawn(&b_argv) or {
+        return 1;
+    };
+    if b_rc != 0 {
+        return 1;
+    }
+    failed: usize = 0;
+    for i in 0..tests.len {
+        if tests[i].is_comptime {
+            continue;
+        }
+        c_argv := vec.new[u8]();
+        fmt.push_slice[u8](&!c_argv, &bin_file);
+        fmt.push_byte(&!c_argv, 0);
+        fmt.push_dec[usize](&!c_argv, i);
+        fmt.push_byte(&!c_argv, 0);
+        rc := process.spawn(&c_argv) or {
+            failed = failed + 1;
+            continue;
+        };
+        if rc != 0 {
+            failed = failed + 1;
+            nm := names[tests[i].name.start..tests[i].name.end];
+            msg := vec.new[u8]();
+            fmt.push_slice[u8](&!msg, b"FAIL ");
+            fmt.push_slice[u8](&!msg, file_path);
+            fmt.push_byte(&!msg, b':');
+            fmt.push_dec[usize](&!msg, tests[i].line);
+            fmt.push_byte(&!msg, b' ');
+            fmt.push_slice[u8](&!msg, nm);
+            fmt.push_slice[u8](&!msg, b" (exit ");
+            fmt.push_dec[u8](&!msg, rc);
+            fmt.push_slice[u8](&!msg, b")\n");
+            _w := io.write_stderr(&msg);
+        }
+    }
+    return failed;
+}
+
+fun run_file_tests(
+    exe_path: &Slice[u8],
+    home_dir: &Slice[u8],
+    file_path: &Slice[u8],
+    manifest_path: &Slice[u8],
+    pkg_name: &Slice[u8],
+    pkg_root: &Slice[u8],
+    interpret: bool,
+    isolate: bool
+) -> usize {
+    src := fs.read_file(file_path) or (_err) {
+        return 1;
+    };
+    rewritten := vec.new[u8]();
+    tests := vec.new[DiscoveredTest]();
+    names := vec.new[u8]();
+    transform_test_source(&src, &!rewritten, &!tests, &!names);
+    tests_view: &Slice[DiscoveredTest] = &tests;
+    if tests_view.len == 0 {
+        return 0;
+    }
+    append_test_harness(file_path, tests_view, &names, &!rewritten);
+    tmp_dir := vec.new[u8]();
+    fmt.push_slice[u8](&!tmp_dir, b"/tmp/tinfold-test-");
+    fmt.push_dec[usize](&!tmp_dir, process.pid());
+    fmt.push_byte(&!tmp_dir, b'-');
+    fmt.push_dec[usize](&!tmp_dir, process.clock_us());
+    if !fs.temp_dir(&tmp_dir) {
+        return 1;
+    }
+    runner_file := vec.new[u8]();
+    rootpaths.join(&tmp_dir, b"runner.tin", b"", &!runner_file) or (_err) {
+        return 1;
+    };
+    fs.write_file(&runner_file, &rewritten) or (_err) {
+        return 1;
+    };
+    if isolate && !interpret {
+        return run_isolated_tests(
+            exe_path,
+            home_dir,
+            &runner_file,
+            &tmp_dir,
+            manifest_path,
+            pkg_name,
+            pkg_root,
+            file_path,
+            tests_view,
+            &names
+        );
+    }
+    argv := vec.new[u8]();
+    fmt.push_slice[u8](&!argv, exe_path);
+    fmt.push_byte(&!argv, 0);
+    fmt.push_slice[u8](&!argv, b"run");
+    fmt.push_byte(&!argv, 0);
+    if interpret {
+        fmt.push_slice[u8](&!argv, b"--interpret");
+        fmt.push_byte(&!argv, 0);
+    }
+    push_common_args(&!argv, home_dir, manifest_path, pkg_name, pkg_root);
+    fmt.push_slice[u8](&!argv, &runner_file);
+    fmt.push_byte(&!argv, 0);
+    rc := process.spawn(&argv) or {
+        return 1;
+    };
+    if rc != 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fun run_dir_tests(
+    exe_path: &Slice[u8],
+    home_dir: &Slice[u8],
+    target: &Slice[u8],
+    mpath: &Slice[u8],
+    pkg_name: &Slice[u8],
+    pkg_root: &Slice[u8],
+    interpret: bool,
+    isolate: bool
+) -> u8 {
+    if !dir.is_directory(target) {
+        if run_file_tests(exe_path, home_dir, target, mpath, pkg_name, pkg_root, interpret, isolate) != 0 {
+            return 1;
+        }
+        return 0;
+    }
+    files := dir.list_files_with_ext(target, b".tin") or (_err) {
+        return 2;
+    };
+    total := dir.path_len(&files);
+    failed: usize = 0;
+    for i in 0..total {
+        rel := dir.path_get(&files, i);
+        if path_is_excluded(rel) {
+            continue;
+        }
+        full_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return 2;
+        };
+        rootpaths.join(target, rel, b"", &!full_path) or (_err) {
+            return 2;
+        };
+        if run_file_tests(exe_path, home_dir, &full_path, mpath, pkg_name, pkg_root, interpret, isolate) != 0 {
+            failed = failed + 1;
+        }
+    }
+    if failed > 0 {
+        return 1;
+    }
+    return 0;
+}
+
+pub fun run_standalone(home_dir: &Slice[u8]) -> u8 {
+    interpret := false;
+    isolate := false;
+    run_evals := false;
+    no_manifest := false;
+    target := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    has_target := false;
+    seen_cmd := false;
+    count := env.arg_count();
+    for i in 0..count {
+        a := env.arg(i) or (_err) {
+            continue;
+        };
+        if !seen_cmd {
+            if bytes.starts_with[u8](&a, b"--home=") {
+                continue;
+            }
+            seen_cmd = true;
+            continue;
+        }
+        if bytes.same[u8](&a, b"--interpret") {
+            interpret = true;
+        } else if bytes.same[u8](&a, b"--isolate") {
+            isolate = true;
+        } else if bytes.same[u8](&a, b"--evals") {
+            run_evals = true;
+        } else if bytes.same[u8](&a, b"--no-manifest") {
+            no_manifest = true;
+        } else if a.len > 0 && a[0] != b'-' && !has_target {
+            if !fs.canonical_path(&a, &!target) {
+                return 2;
+            }
+            has_target = true;
+        }
+    }
+    if run_evals {
+        return evalcmd.run_standalone(home_dir);
+    }
+    if !has_target && !fs.canonical_path(b".", &!target) {
+        return 2;
+    }
+    target_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    if dir.is_directory(&target) {
+        fmt.push_slice[u8](&!target_dir, &target);
+    } else {
+        t_slice: &Slice[u8] = &target;
+        fmt.push_slice[u8](&!target_dir, t_slice[0..rootpaths.parent_end(t_slice)]);
+    }
+    exe_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return 2;
+    };
+    rootpaths.join(home_dir, b"bin/tinfold", b"", &!exe_path) or (_err) {
+        return 2;
+    };
+    if !fs.exists(&exe_path) {
+        vec.clear[u8](&!exe_path);
+        rootpaths.join(home_dir, b"build/release2/tinfold", b"", &!exe_path) or (_err) {
+            return 2;
+        };
+    }
+    mpath := vec.new[u8]();
+    if !no_manifest {
+        _found := manifest.find_manifest_upward(&target_dir, &!mpath);
+    }
+    arena := vec.new[u8]();
+    pending := diag.new_pending();
+    res := manifest.load(&target_dir, home_dir, &mpath, no_manifest, false, false, [], b"", &!arena, &!pending) or (
+        _err
+    ) {
+        return 2;
+    };
+    pkg_name: &Slice[u8] = b"";
+    if res.pkg_name.end > res.pkg_name.start {
+        pkg_name = res.text[res.pkg_name.start..res.pkg_name.end];
+    }
+    pkg_root: &Slice[u8] = &target_dir;
+    if res.source_root.end > res.source_root.start {
+        pkg_root = res.text[res.source_root.start..res.source_root.end];
+    } else if res.manifest_dir.end > res.manifest_dir.start {
+        pkg_root = res.text[res.manifest_dir.start..res.manifest_dir.end];
+    }
+    return run_dir_tests(&exe_path, home_dir, &target, &mpath, pkg_name, pkg_root, interpret, isolate);
+}

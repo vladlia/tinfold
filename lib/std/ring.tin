@@ -1,0 +1,441 @@
+// Lock-free single-producer single-consumer byte-record ring in shared arena memory
+// (docs/NET.md §6).
+enable @internals
+
+import arena "std/arena"
+import atomic "std/atomic"
+import bytes "std/bytes"
+import _drop "std/drop"
+import mem "std/mem"
+import num "std/num"
+
+// Why there is no room for a record: it can never fit, or an end is closed.
+pub type RingErr error {
+    TooLarge;
+    Closed;
+}
+
+// Peer wakeup target for the sequentially consistent wakeup protocol:
+// 1. Publish the ring state change.
+// 2. Swap `sleeping` to false.
+// 3. If it was true, record the wakeup and invoke `wake(token)` if present.
+pub type Wakeup struct {
+    sleeping: &Atomic[bool];
+    wakes: ?&Atomic[usize];
+    wake: ?fun(usize);
+    token: usize;
+}
+
+type RingState struct {
+    head: Atomic[usize];
+    // Separate producer-written `head` from consumer-written `tail` onto distinct 64 B cache lines.
+    pad: [
+        u64;
+        7
+    ];
+    tail: Atomic[usize];
+    closed: Atomic[u8];
+    rel_wake_needed: Atomic[bool];
+    cap: usize;
+    buf: &Slice[u8];
+}
+
+// The sending end. Only one thread may use it. Dropping it closes it.
+pub type RingSender struct {
+    priv ring: &RingState;
+    priv pending_start: usize;
+    priv pending_len: usize;
+    priv pending_next: usize;
+    priv pending_wrap: bool;
+    priv pending_wrap_pos: usize;
+    priv has_pending: bool;
+    priv closed: bool;
+    priv peer_wakeup: ?Wakeup;
+}
+
+// The receiving end. Only one thread may use it. Dropping it closes it.
+pub type RingReceiver struct {
+    priv ring: &RingState;
+    priv pending_next: usize;
+    priv has_pending: bool;
+    priv closed: bool;
+    priv peer_wakeup: ?Wakeup;
+}
+
+// Both ends of a new ring. Take them with `take_sender` and `take_receiver`.
+pub type Ends struct {
+    sender: ?RingSender;
+    receiver: ?RingReceiver;
+}
+
+type SlotPlan struct {
+    start: usize;
+    next: usize;
+    wrap: bool;
+    wrap_pos: usize;
+}
+
+// Takes the sending end, or returns `none` if it was taken before.
+pub fun take_sender(ends: &!Ends) -> ?RingSender {
+    return mem.replace[?RingSender](&!ends.sender, none);
+}
+
+// Takes the receiving end, or returns `none` if it was taken before.
+pub fun take_receiver(ends: &!Ends) -> ?RingReceiver {
+    return mem.replace[?RingReceiver](&!ends.receiver, none);
+}
+
+fun wrap_sentinel() -> usize {
+    return 18446744073709551615;
+}
+
+fun closed_sender_bit() -> u8 {
+    return 1;
+}
+
+fun closed_receiver_bit() -> u8 {
+    return 2;
+}
+
+fun record_size(len: usize) -> ?usize {
+    total := num.checked_add[usize](8, len)?;
+    rem := total % 8;
+    if rem == 0 {
+        return total;
+    }
+    return num.checked_add[usize](total, 8 - rem);
+}
+
+fun max_payload_for(cap: usize) -> usize {
+    half := cap / 2;
+    aligned := half - (half % 8);
+    if aligned <= 8 {
+        return 0;
+    }
+    return aligned - 8;
+}
+
+fun find_slot(cap: usize, head: usize, tail: usize, rec: usize) -> ?SlotPlan {
+    if head >= tail {
+        if cap - head >= rec {
+            next := head + rec;
+            if next == cap {
+                if tail == 0 {
+                    return none;
+                }
+                next = 0;
+            }
+            return SlotPlan {
+                start = head,
+                next,
+                wrap = false,
+                wrap_pos = 0,
+            };
+        }
+        if tail <= rec {
+            return none;
+        }
+        return SlotPlan {
+            start = 0,
+            next = rec,
+            wrap = true,
+            wrap_pos = head,
+        };
+    }
+    if head + rec >= tail {
+        return none;
+    }
+    return SlotPlan {
+        start = head,
+        next = head + rec,
+        wrap = false,
+        wrap_pos = 0,
+    };
+}
+
+fun mark_closed(closed: &Atomic[u8], bit: u8) {
+    for true {
+        cur := atomic.load[u8](closed);
+        next := cur | bit;
+        if next == cur || atomic.compare_swap[u8](closed, cur, next) {
+            return;
+        }
+    }
+}
+
+fun notify_peer(opt: ?Wakeup) {
+    if w := opt {
+        if atomic.swap[bool](w.sleeping, false) {
+            if counter := w.wakes {
+                _prev := atomic.wrapping_add(counter, 1);
+            }
+            if cb := w.wake {
+                cb(w.token);
+            }
+        }
+    }
+}
+
+impl Drop for RingSender {
+    fun drop(self: Self) {
+        let RingSender{
+            ring,
+            pending_start: _,
+            pending_len: _,
+            pending_next: _,
+            pending_wrap: _,
+            pending_wrap_pos: _,
+            has_pending: _,
+            closed,
+            peer_wakeup,
+        } = self;
+        if !closed {
+            mark_closed(&ring.closed, closed_sender_bit());
+            notify_peer(peer_wakeup);
+        }
+    }
+}
+
+impl Drop for RingReceiver {
+    fun drop(self: Self) {
+        let RingReceiver{ring, pending_next: _, has_pending: _, closed, peer_wakeup,} = self;
+        if !closed {
+            mark_closed(&ring.closed, closed_receiver_bit());
+            notify_peer(peer_wakeup);
+        }
+    }
+}
+
+// Allocates a ring of at least `capacity` bytes (rounded up to a 16-byte multiple)
+// in the selected arena (<out>).
+@internal
+pub fun open(capacity: usize) -> Ends ! AllocErr {
+    raw := num.max[usize](capacity, 32);
+    buf_cap := raw;
+    if raw < (1 << 60) {
+        buf_cap = num.align_up[usize](raw, 16);
+    }
+    buf := @arena_alloc_bytes(buf_cap)?;
+    state := arena.box(
+        RingState {
+            head = atomic.new[usize](0),
+            pad = [
+                0;
+                7
+            ],
+            tail = atomic.new[usize](0),
+            closed = atomic.new[u8](0),
+            rel_wake_needed = atomic.new[bool](true),
+            cap = buf_cap,
+            buf,
+        }
+    )?;
+    return Ends {
+        sender = RingSender {
+            ring = state,
+            pending_start = 0,
+            pending_len = 0,
+            pending_next = 0,
+            pending_wrap = false,
+            pending_wrap_pos = 0,
+            has_pending = false,
+            closed = false,
+            peer_wakeup = none,
+        },
+        receiver = RingReceiver {
+            ring = state,
+            pending_next = 0,
+            has_pending = false,
+            closed = false,
+            peer_wakeup = none,
+        },
+    };
+}
+
+// The size of the ring in bytes, with the 8 bytes that each record needs besides its data.
+pub fun capacity(to: &RingSender) -> usize {
+    return to.ring.cap;
+}
+
+// The longest record that can ever fit.
+pub fun max_record_len(to: &RingSender) -> usize {
+    return max_payload_for(to.ring.cap);
+}
+
+// Whether the receiving end is closed.
+pub fun is_receiver_closed(to: &RingSender) -> bool {
+    return (atomic.load[u8](&to.ring.closed) & closed_receiver_bit()) != 0;
+}
+
+// Whether the sending end is closed. Records may still be left.
+pub fun is_sender_closed(from: &RingReceiver) -> bool {
+    return (atomic.load[u8](&from.ring.closed) & closed_sender_bit()) != 0;
+}
+
+// Whether there is a record to receive.
+pub fun has_message(from: &RingReceiver) -> bool {
+    return atomic.load[usize](&from.ring.head) != atomic.load[usize](&from.ring.tail);
+}
+
+// Sets what `commit` and closing the sender wake, which is the receiver's side.
+pub fun set_sender_wakeup(to: &!RingSender, w: Wakeup) {
+    to.peer_wakeup = w;
+}
+
+// Sets what `release` and closing the receiver wake, which is the sender's side.
+pub fun set_receiver_wakeup(from: &!RingReceiver, w: Wakeup) {
+    from.peer_wakeup = w;
+}
+
+// Controls whether `release()` wakes the sender. Close wakes stay unconditional.
+@internal
+pub fun set_release_wake_needed(to: &RingSender, needed: bool) {
+    atomic.store[bool](&to.ring.rel_wake_needed, needed);
+}
+
+// Explicitly closes the sender end and wakes the receiver if sleeping.
+// Idempotent with `Drop`.
+@internal
+pub fun close_sender(to: &!RingSender) {
+    @borrow_end(to);
+    to.has_pending = false;
+    if to.closed {
+        return;
+    }
+    to.closed = true;
+    mark_closed(&to.ring.closed, closed_sender_bit());
+    notify_peer(to.peer_wakeup);
+}
+
+// Explicitly closes the receiver end and wakes the sender if sleeping.
+// Idempotent with `Drop`.
+@internal
+pub fun close_receiver(from: &!RingReceiver) {
+    @borrow_end(from);
+    from.has_pending = false;
+    if from.closed {
+        return;
+    }
+    from.closed = true;
+    mark_closed(&from.ring.closed, closed_receiver_bit());
+    notify_peer(from.peer_wakeup);
+}
+
+// Checks whether a record of `len` bytes would fit right now without reserving it.
+pub fun can_reserve(to: &RingSender, len: usize) -> bool {
+    if to.closed || is_receiver_closed(to) || len > max_payload_for(to.ring.cap) {
+        return false;
+    }
+    rec := record_size(len) or {
+        return false;
+    };
+    head := atomic.load[usize](&to.ring.head);
+    tail := atomic.load[usize](&to.ring.tail);
+    if _plan := find_slot(to.ring.cap, head, tail, rec) {
+        return true;
+    }
+    return false;
+}
+
+// Reserves a contiguous writable slot for a record of `len` bytes.
+// Returns `none` if the ring is temporarily full, `RingErr.TooLarge` if `len`
+// can never fit, or `RingErr.Closed` if either end has closed.
+@internal
+pub fun reserve(to: &!RingSender, len: usize) -> ?&!Slice[u8] ! RingErr {
+    @borrow_end(to);
+    to.has_pending = false;
+    if to.closed || is_receiver_closed(to) {
+        return RingErr.Closed;
+    }
+    cap := to.ring.cap;
+    if len > max_payload_for(cap) {
+        return RingErr.TooLarge;
+    }
+    rec := record_size(len) or {
+        return RingErr.TooLarge;
+    };
+    head := atomic.load[usize](&to.ring.head);
+    tail := atomic.load[usize](&to.ring.tail);
+    plan := find_slot(cap, head, tail, rec) or {
+        return none;
+    };
+    to.pending_start = plan.start;
+    to.pending_len = len;
+    to.pending_next = plan.next;
+    to.pending_wrap = plan.wrap;
+    to.pending_wrap_pos = plan.wrap_pos;
+    to.has_pending = true;
+    payload_start := plan.start + 8;
+    return @shared_bytes_mut(to, to.ring.buf, payload_start, payload_start + len);
+}
+
+// Publishes the reserved record and ends all borrows from `reserve`.
+@internal
+pub fun commit(to: &!RingSender) {
+    @borrow_end(to);
+    if to.closed || !to.has_pending {
+        to.has_pending = false;
+        return;
+    }
+    to.has_pending = false;
+    if to.pending_wrap {
+        ws := @shared_bytes_mut(to, to.ring.buf, to.pending_wrap_pos, to.pending_wrap_pos + 8);
+        bytes.write_u64_le(ws, 0, wrap_sentinel());
+    }
+    hdr := @shared_bytes_mut(to, to.ring.buf, to.pending_start, to.pending_start + 8);
+    bytes.write_u64_le(hdr, 0, to.pending_len);
+    @borrow_end(to);
+    atomic.store[usize](&to.ring.head, to.pending_next);
+    notify_peer(to.peer_wakeup);
+}
+
+// Returns an in-place read-only view of the next record, valid until `release`.
+@internal
+pub fun receive(from: &!RingReceiver) -> ?&Slice[u8] {
+    @borrow_end(from);
+    from.has_pending = false;
+    if from.closed {
+        return none;
+    }
+    head := atomic.load[usize](&from.ring.head);
+    tail := atomic.load[usize](&from.ring.tail);
+    if tail == head {
+        return none;
+    }
+    len := bytes.read_u64_le(from.ring.buf, tail);
+    if len == wrap_sentinel() {
+        tail = 0;
+        if tail == head {
+            return none;
+        }
+        len = bytes.read_u64_le(from.ring.buf, tail);
+    }
+    rec := record_size(len) or {
+        return none;
+    };
+    next := tail + rec;
+    if next == from.ring.cap {
+        next = 0;
+    }
+    from.pending_next = next;
+    from.has_pending = true;
+    payload_start := tail + 8;
+    return @shared_bytes_ref(from, from.ring.buf, payload_start, payload_start + len);
+}
+
+// Releases the received record's space, wakes the sender if sleeping (and ungated), and ends
+// all borrows from `receive`.
+@internal
+pub fun release(from: &!RingReceiver) {
+    @borrow_end(from);
+    if !from.has_pending {
+        return;
+    }
+    from.has_pending = false;
+    atomic.store[usize](&from.ring.tail, from.pending_next);
+    // Check the gate before `notify_peer` so a suppressed release never clears a shared `sleeping` flag.
+    if !atomic.load[bool](&from.ring.rel_wake_needed) {
+        return;
+    }
+    notify_peer(from.peer_wakeup);
+}

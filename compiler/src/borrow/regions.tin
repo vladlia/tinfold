@@ -1,0 +1,468 @@
+// Transfers borrow origins through value copies, addresses, and call results.
+import bslots "borrow/slots"
+import projection "borrow/projection"
+import facts "borrow/facts"
+import backing "borrow/backing"
+import mir "mir"
+import words "borrow/words"
+
+// Unwraps `held` from local origins while keeping parameter origins `held` so
+// moving elements back into the same parameter never forms a self-borrow.
+@inline
+pub fun unwrap_held(r: usize) -> usize {
+    if facts.reg_kind(r) == 1 {
+        return r;
+    }
+    return facts.without_held(r);
+}
+
+// Whether `dst` takes a `&str` out of an aggregate `src` that has other
+// borrows. The view is not one of the aggregate's mutable borrows.
+pub fun reads_view(dst: MirSlot, src: MirSlot) -> bool {
+    return dst.text.only && src.text.direct && !src.text.only;
+}
+
+// Copies `src`'s regions into the whole of `dst`. A field tag means the same
+// place in both only when their fields start at the same words; otherwise the
+// position becomes unknown.
+pub fun union_regs(slots: &Slice[SlotCell], mf: &!MirFun, regs: &!RowTable, dst: usize, src: usize) -> bool {
+    if dst >= mf.slots_len || src >= mf.slots_len {
+        return false;
+    }
+    dst_c := slots[mf.slots_start + dst];
+    if !bslots.has_borrow(dst_c) {
+        return false;
+    }
+    rem := facts.row_len(regs, src);
+    if rem == 0 {
+        return false;
+    }
+    src_c := slots[mf.slots_start + src];
+    keep_excl := bslots.is_mut_borrow(dst_c) || bslots.is_scoped_handle(dst_c) || bslots.has_closure(dst_c);
+    skip_excl := bslots.text_only(dst_c) && bslots.text_direct(src_c) && !bslots.text_only(src_c);
+    same_fields := dst_c.fields == src_c.fields && (dst_c.fields == 0 || dst_c.width == src_c.width);
+    changed := false;
+    cur := facts.row_head(regs, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if skip_excl && facts.reg_excl(r) != 0 {
+            continue;
+        }
+        if !keep_excl {
+            r = facts.without_excl(r);
+        }
+        if !same_fields {
+            r = facts.with_local_field(r, 0);
+            if facts.reg_held(r) == 0 {
+                r = words.forget(r);
+            }
+        }
+        if facts.set_add(regs, dst, r) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+pub fun copy_span(spans: &!Slice[Span], dst: usize, src: usize, fallback: Span) {
+    if dst == facts.no_slot() {
+        return;
+    }
+    if spans[dst].end > spans[dst].start {
+        return;
+    }
+    if src != facts.no_slot() && spans[src].end > spans[src].start {
+        spans[dst] = spans[src];
+    } else {
+        spans[dst] = fallback;
+    }
+}
+
+// Adds `(root, d + add_depth)` for every region in `src` into `dst`; if `src`
+// carries no region yet, `src` itself is the local root `(Local, src, 0, add_depth)`.
+pub fun borrow_from(regs: &!RowTable, bspans: &!Slice[Span], dst: usize, src: usize, add_depth: usize, span: Span) -> bool {
+    if dst == facts.no_slot() || src == facts.no_slot() {
+        return false;
+    }
+    rem := facts.row_len(regs, src);
+    cur := facts.row_head(regs, src);
+    changed := false;
+    has_address := false;
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            if facts.set_add(regs, dst, words.spread(r)) {
+                changed = true;
+            }
+            continue;
+        }
+        has_address = true;
+        if facts.reg_kind(r) == 2 && add_depth > 0 {
+            continue;
+        }
+        d := facts.reg_depth(r) + add_depth;
+        if d > 15 {
+            d = 15;
+        }
+        nr := (r & 0xfffffffffffffff0) + d;
+        if facts.set_add(regs, dst, nr) {
+            changed = true;
+        }
+    }
+    origin := src;
+    if !has_address {
+        if facts.set_add(regs, dst, facts.pack_reg(RootKind.Local, src, 0, add_depth)) {
+            changed = true;
+        }
+        // The borrow starts here, not where `src` got its value.
+        origin = facts.no_slot();
+    }
+    copy_span(bspans, dst, origin, span);
+    return changed;
+}
+
+// BufferAsSlice borrows `src`'s elements. Arena-backing regions (`is_arena` or
+// `out`) describe where `src`'s buffer lives rather than a pointer indirection,
+// so `src` itself is still recorded as `(Local, src, 0, 1)` for grow/free checks.
+// `owned` says `src` is the buffer itself, not a header loaded through a pointer.
+pub fun shared_bytes_regions(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    inst: MirInst,
+    dst: usize,
+    span: Span
+) -> bool {
+    if dst >= mf.slots_len {
+        return false;
+    }
+    owner := bslots.at_fast(slots, offsets, mf.slots_start, mf.slots_len, inst.args_start - 1);
+    if owner >= mf.slots_len {
+        return false;
+    }
+    changed := false;
+    rem := facts.row_len(regs, owner);
+    cur := facts.row_head(regs, owner);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            continue;
+        }
+        d := facts.reg_depth(r) + 1;
+        if d > 15 {
+            d = 15;
+        }
+        nr := (r & 0xfffffffffffffff0) + d;
+        if inst.args_len != 0 {
+            nr = facts.with_excl(nr);
+        } else {
+            nr = facts.without_excl(nr);
+        }
+        if facts.set_add(regs, dst, nr) {
+            changed = true;
+        }
+    }
+    copy_span(bspans, dst, owner, span);
+    return changed;
+}
+
+pub fun buffer_slice_regions(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    bspans: &!Slice[Span],
+    dst: usize,
+    src: usize,
+    owned: bool,
+    span: Span
+) -> bool {
+    if dst == facts.no_slot() || src == facts.no_slot() {
+        return false;
+    }
+    excl := dst < mf.slots_len && bslots.is_mut_borrow(slots[mf.slots_start + dst]);
+    changed := false;
+    has_pointer := false;
+    rem := facts.row_len(regs, src);
+    cur := facts.row_head(regs, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 || backing.is_backing_region(slots, mf, r) {
+            if owned && facts.reg_held(r) == 0 {
+                r = backing.with_owner(r);
+            }
+            if facts.set_add(regs, dst, words.spread(r)) {
+                changed = true;
+            }
+            continue;
+        }
+        has_pointer = true;
+        if facts.reg_kind(r) == 2 {
+            continue;
+        }
+        d := facts.reg_depth(r) + 1;
+        if d > 15 {
+            d = 15;
+        }
+        nr := (r & 0xfffffffffffffff0) + d;
+        if excl {
+            nr = facts.with_excl(nr);
+        }
+        if facts.set_add(regs, dst, nr) {
+            changed = true;
+        }
+    }
+    // A struct or tuple slot holds the buffer header in place; borrows its
+    // other fields carry do not say where that buffer lives.
+    src_c := slots[mf.slots_start + src];
+    in_place := src < mf.slots_len && !bslots.is_buffer_owner(src_c) && !bslots.is_ptr(src_c);
+    if !has_pointer || in_place {
+        base := facts.pack_reg(RootKind.Local, src, 0, 1);
+        if excl {
+            base = facts.with_excl(base);
+        }
+        if facts.set_add(regs, dst, base) {
+            changed = true;
+        }
+    }
+    copy_span(bspans, dst, src, span);
+    return changed;
+}
+
+// AddrOf borrows the frame slot itself. Regions in its value describe
+// things reachable through the stored value, not the address of that slot.
+pub fun address_regions(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    dst: usize,
+    src: usize,
+    inst: MirInst,
+    span: Span
+) -> bool {
+    if dst == facts.no_slot() || src == facts.no_slot() {
+        return false;
+    }
+    base := projection.address(src, mir.unpack_slot(slots[mf.slots_start + src]), inst);
+    if inst.imm != 0 {
+        base = facts.with_excl(base);
+    }
+    if (inst.callee & mir.addr_of_slice()) != 0 {
+        base = facts.with_slice_address(base);
+    }
+    changed := facts.set_add(regions.table, dst, base);
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        // The vector allocator describes the vector's backing, not a
+        // referent stored in one of its elements.
+        slice := (inst.callee & mir.addr_of_slice()) != 0;
+        in_backing := (inst.callee & mir.addr_of_buffer()) != 0 && backing.is_backing_region(slots, mf, r);
+        if !slice && !in_backing {
+            if backing.is_backing_region(slots, mf, r) {
+                r = facts.with_held(r);
+            } else {
+                r = words.behind(r, inst.lhs_off - mir.unpack_slot(slots[mf.slots_start + src]).offset);
+            }
+        }
+        if facts.set_add(regions.table, dst, r) {
+            changed = true;
+        }
+    }
+    copy_span(regions.spans, dst, facts.no_slot(), span);
+    return changed;
+}
+
+// Gives every tagged local region of struct `dst` an entry whose field is
+// unknown. A value that arrives through a pointer or a call can carry the tag of
+// the struct it came from, which names another place in `dst`.
+pub fun forget_fields(slots: &Slice[SlotCell], mf: &!MirFun, regs: &!RowTable, dst: usize) -> bool {
+    if dst >= mf.slots_len || slots[mf.slots_start + dst].fields == 0 {
+        return false;
+    }
+    changed := false;
+    rem := facts.row_len(regs, dst);
+    cur := facts.row_head(regs, dst);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        cur = node.next;
+        if facts.set_add(regs, dst, facts.with_local_field(node.val, 0)) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Whether region `r` of struct `slot` belongs to another field than the one at
+// byte `off`. A store through a pointer holds `r` with a tag from elsewhere.
+pub fun in_sibling_field(slot: MirSlot, off: usize, r: usize) -> bool {
+    tag := facts.reg_field(r);
+    if slot.fields == 0 || off >= 512 || !facts.is_local(r) || facts.reg_held(r) != 0 {
+        return false;
+    }
+    return !projection.may_share_field(slot, tag, projection.outer_field(slot, off));
+}
+
+// The id of the field of `dst` that a copy writes, or zero when it writes all of
+// `dst`. A copy into part of an aggregate slot, or of one pointer-sized value
+// into a single-field aggregate, writes one of its fields.
+pub fun stored_field(slots: &Slice[SlotCell], mf: &!MirFun, inst: MirInst, dst: usize) -> usize {
+    slot := mir.unpack_slot(slots[mf.slots_start + dst]);
+    if slot.is_ptr || slot.is_buffer_owner || (inst.dst_width >= slot.width && inst.dst_width != 8) {
+        return 0;
+    }
+    return projection.outer_field(slot, inst.dst_off - slot.offset);
+}
+
+// Whether `inst` copies only the leading field of the struct in slot `src`.
+pub fun copies_leading_field(slots: &Slice[SlotCell], mf: &!MirFun, inst: MirInst, src: usize) -> bool {
+    slot := mir.unpack_slot(slots[mf.slots_start + src]);
+    return slot.fields != 0 && inst.dst_width < slot.width;
+}
+
+// Copies `src`'s regions into field `fid` of the struct `dst`, tagging local
+// regions with it. A callee's effect names the outermost field it loads, so a
+// nested aggregate takes one tag for all its regions. When `leading`, the
+// regions of `src`'s other fields stay behind.
+pub fun store_field(
+    slots: &Slice[SlotCell],
+    mf: &!MirFun,
+    regs: &!RowTable,
+    dst: usize,
+    src: usize,
+    fid: usize,
+    off: usize,
+    leading: bool
+) -> bool {
+    if dst >= mf.slots_len || src >= mf.slots_len {
+        return false;
+    }
+    dst_c := slots[mf.slots_start + dst];
+    if !bslots.has_borrow(dst_c) {
+        return false;
+    }
+    rem := facts.row_len(regs, src);
+    if rem == 0 {
+        return false;
+    }
+    keep_excl := bslots.is_mut_borrow(dst_c) || bslots.is_scoped_handle(dst_c) || bslots.has_closure(dst_c);
+    src_sl := mir.unpack_slot(slots[mf.slots_start + src]);
+    changed := false;
+    cur := facts.row_head(regs, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if leading && in_sibling_field(src_sl, 0, r) {
+            continue;
+        }
+        if !keep_excl {
+            r = facts.without_excl(r);
+        }
+        r = words.store(r, src_sl, off);
+        if facts.set_add(regs, dst, facts.with_local_field(r, fid)) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+pub fun project_optional(regions: &!FnRegions, dst: usize, src: usize, span: Span) -> bool {
+    if src >= regions.spans.len || dst >= regions.spans.len {
+        return false;
+    }
+    changed := false;
+    rem := facts.row_len(regions.table, src);
+    cur := facts.row_head(regions.table, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) == 0 {
+            r = facts.with_optional_payload(r);
+        }
+        if facts.set_add(regions.table, dst, r) {
+            changed = true;
+        }
+    }
+    copy_span(regions.spans, dst, src, span);
+    return changed;
+}
+
+// Whether two regions borrow the same storage, wherever each is stored.
+pub fun same_target(a: usize, b: usize) -> bool {
+    return facts.reg_kind(a) == facts.reg_kind(b) && facts.reg_id(a) == facts.reg_id(b) && facts.reg_excl(a) == facts.reg_excl(
+        b
+    );
+}
+
+// Whether slot `slot` records a borrow of what region `r` names.
+pub fun records_target(regs: &RowTable, slot: usize, r: usize) -> bool {
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        if same_target(node.val, r) {
+            return true;
+        }
+        cur = node.next;
+    }
+    return false;
+}
+
+// Whether slot `slot` holds one borrow of what `r` names. A closure and what
+// stores it tag a captured borrow with different fields, so two captures of the
+// same storage are told from one by their number.
+pub fun borrows_once(regs: &RowTable, slot: usize, r: usize) -> bool {
+    count: usize = 0;
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        if same_target(node.val, r) {
+            count = count + 1;
+        }
+        cur = node.next;
+    }
+    return count == 1;
+}
+
+pub fun union_held_regs(slots: &Slice[SlotCell], mf: &!MirFun, regs: &!RowTable, dst: usize, src: usize) -> bool {
+    if dst >= mf.slots_len || src >= mf.slots_len || !bslots.has_borrow(slots[mf.slots_start + dst]) {
+        return false;
+    }
+    rem := facts.row_len(regs, src);
+    if rem == 0 {
+        return false;
+    }
+    changed := false;
+    cur := facts.row_head(regs, src);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.set_add(regs, dst, facts.with_held(r)) {
+            changed = true;
+        }
+    }
+    return changed;
+}

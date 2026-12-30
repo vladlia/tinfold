@@ -1,0 +1,321 @@
+// Unused-import detection for `tinfold lint` and `tinfold fmt`.
+import bytes "std/bytes"
+import fs "std/fs"
+import hash "std/hash"
+import map "std/map"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import paths "driver/paths"
+import linthygiene "lint/hygiene"
+import locals "lint/locals"
+import _astdecl "syntax/astdecl"
+import _tables "tables"
+
+type ImportCheck enum[u8] {
+    NotFound = 0;
+    Unused = 1;
+    ExportsUsed = 2;
+}
+
+fun dir_of(path: &Slice[u8]) -> &Slice[u8] {
+    i := path.len;
+    for i > 0 {
+        i = i - 1;
+        if path[i] == b'/' {
+            return path[0..i + 1];
+        }
+    }
+    return b"";
+}
+
+fun trim_left_space(line: &Slice[u8]) -> &Slice[u8] {
+    i: usize = 0;
+    for i < line.len && (line[i] == b' ' || line[i] == b'\t') {
+        i = i + 1;
+    }
+    return line[i..line.len];
+}
+
+fun try_read_joined(prefix: &Slice[u8], rel: &Slice[u8], ext: &Slice[u8]) -> VecBuffer[u8]<out> ! IoErr {
+    has_ext := rel.len >= ext.len && bytes.same[u8](rel[rel.len - ext.len..rel.len], ext);
+    extra := ext.len;
+    if has_ext {
+        extra = 0;
+    }
+    full := vec.with_cap[u8](prefix.len + rel.len + extra + 1) or (_err) {
+        return IoErr.IoFailure;
+    };
+    vec.extend[u8](&!full, prefix) or (_err) {
+        return IoErr.IoFailure;
+    };
+    vec.extend[u8](&!full, rel) or (_err) {
+        return IoErr.IoFailure;
+    };
+    if !has_ext {
+        vec.extend[u8](&!full, ext) or (_err) {
+            return IoErr.IoFailure;
+        };
+    }
+    return fs.read_file(&full);
+}
+
+fun after_word(line: &Slice[u8], word: &Slice[u8]) -> usize {
+    if line.len <= word.len || !bytes.same[u8](line[0..word.len], word) || !bytes.is_space(line[word.len]) {
+        return 0;
+    }
+    i := word.len + 1;
+    for i < line.len && bytes.is_space(line[i]) {
+        i = i + 1;
+    }
+    return i;
+}
+
+fun line_declared_type(raw: &Slice[u8], names: &Names) -> ?&Slice[u8] {
+    line := trim_left_space(raw);
+    clayout := after_word(line, b"@c_layout");
+    if clayout != 0 {
+        line = line[clayout..line.len];
+    }
+    start := after_word(line, names.pub_kw);
+    declaration := line[start..line.len];
+    first := after_word(declaration, names.type_kw);
+    if first != 0 {
+        end := first;
+        for end < declaration.len && bytes.is_ident_continue(declaration[end]) {
+            end = end + 1;
+        }
+        if end > first {
+            return declaration[first..end];
+        }
+    }
+    // Legacy `Name <= struct/enum/error` declaration.
+    if line.len > 0 && bytes.is_ident_start(line[0]) {
+        ne: usize = 0;
+        for ne < line.len && bytes.is_ident_continue(line[ne]) {
+            ne = ne + 1;
+        }
+        k := ne;
+        for k < line.len && line[k] == b' ' {
+            k = k + 1;
+        }
+        if k + 1 < line.len && line[k] == b'<' && line[k + 1] == b'=' {
+            return line[0..ne];
+        }
+    }
+    return none;
+}
+
+fun published_alias(raw: &Slice[u8], names: &Names) -> ?&Slice[u8] {
+    line := trim_left_space(raw);
+    start := after_word(line, names.pub_kw);
+    if start == 0 {
+        return none;
+    }
+    decl := line[start..line.len];
+    first := after_word(decl, names.alias_word);
+    if first == 0 {
+        return none;
+    }
+    end := first;
+    for end < decl.len && !bytes.is_space(decl[end]) && decl[end] != b'=' {
+        end = end + 1;
+    }
+    if first == end {
+        return none;
+    }
+    return decl[first..end];
+}
+
+fun module_exports_used_type(mod_src: &Slice[u8], names: &Names, file_used: &!Map[Hashed[&Slice[u8]], bool]) -> bool {
+    pos: usize = 0;
+    for pos < mod_src.len {
+        lstart := pos;
+        lend := linthygiene.line_end_of(mod_src, pos);
+        line := mod_src[lstart..lend];
+        name := line_declared_type(line, names);
+        if alias := published_alias(line, names) {
+            name = alias;
+        }
+        if name := name {
+            if _hit := map.get[Hashed[&Slice[u8]], bool](file_used, hash.of_bytes(name)) {
+                return true;
+            }
+        }
+        pos = lend;
+        if pos < mod_src.len && mod_src[pos] == b'\n' {
+            pos = pos + 1;
+        }
+    }
+    return false;
+}
+
+fun canonical_path_used(rel: &Slice[u8], names: &Names, file_used: &!Map[Hashed[&Slice[u8]], bool]) -> bool {
+    start: usize = 0;
+    if bytes.starts_with[u8](rel, names.lib_prefix) {
+        start = names.lib_prefix.len;
+    }
+    end := rel.len;
+    ext := names.source_ext;
+    if end >= start + ext.len && bytes.same[u8](rel[end - ext.len..end], ext) {
+        end = end - ext.len;
+    }
+    if end <= start {
+        return false;
+    }
+    with arena scratch {
+        dotted := vec.with_cap[u8](end - start) or (_err) {
+            return false;
+        };
+        for i in start..end {
+            ch := rel[i];
+            if ch == b'/' {
+                ch = b'.';
+            }
+            vec.push[u8](&!dotted, ch) or (_err) {
+                return false;
+            };
+        }
+        if _hit := map.get[Hashed[&Slice[u8]], bool](file_used, hash.of_bytes(&dotted)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun check_import_module(
+    prefix: &Slice[u8],
+    rel: &Slice[u8],
+    t: Tables,
+    file_used: &!Map[Hashed[&Slice[u8]], bool]
+) -> ImportCheck {
+    with arena scratch {
+        mod_src := try_read_joined(prefix, rel, t.names.source_ext) or (_err) {
+            return ImportCheck.NotFound;
+        };
+        if module_exports_used_type(&mod_src, t.names, file_used) {
+            return ImportCheck.ExportsUsed;
+        }
+        return ImportCheck.Unused;
+    }
+}
+
+fun merge_check(cur: ImportCheck, next: ImportCheck) -> ImportCheck {
+    if next == ImportCheck.ExportsUsed || cur == ImportCheck.ExportsUsed {
+        return ImportCheck.ExportsUsed;
+    }
+    if next == ImportCheck.Unused {
+        return ImportCheck.Unused;
+    }
+    return cur;
+}
+
+fun resolve_import_usage(
+    base_dir: &Slice[u8],
+    lib_dir: &Slice[u8],
+    rel: &Slice[u8],
+    t: Tables,
+    file_used: &!Map[Hashed[&Slice[u8]], bool]
+) -> ImportCheck {
+    state := ImportCheck.NotFound;
+    dir := base_dir;
+    for dir.len > 1 && state != ImportCheck.ExportsUsed {
+        state = merge_check(state, check_import_module(dir, rel, t, file_used));
+        dir = dir_of(dir[0..dir.len - 1]);
+    }
+    if lib_dir.len > 0 && state != ImportCheck.ExportsUsed {
+        state = merge_check(state, check_import_module(lib_dir, rel, t, file_used));
+    }
+    for i in 0..t.search.len {
+        if state == ImportCheck.ExportsUsed {
+            break;
+        }
+        state = merge_check(state, check_import_module(t.search[i].prefix, rel, t, file_used));
+    }
+    return state;
+}
+
+fun ensure_lib_dir(t: Tables, resolved: &!bool, lib_dir: &!VecBuffer[u8]) {
+    if *resolved {
+        return;
+    }
+    *resolved = true;
+    if paths.library(t, lib_dir) && lib_dir.len > 0 && lib_dir[lib_dir.len - 1] != b'/' {
+        vec.push[u8](lib_dir, b'/') or (_err) {
+            return;
+        };
+    }
+}
+
+fun is_unused_import(
+    imp: ImportDecl,
+    base_dir: &Slice[u8],
+    source: &Slice[u8],
+    file_used: &!Map[Hashed[&Slice[u8]], bool],
+    t: Tables,
+    lib_resolved: &!bool,
+    lib_dir: &!VecBuffer[u8]
+) -> bool {
+    if locals.starts_with_underscore(source, imp.alias) {
+        return false;
+    }
+    text := source[imp.alias.start..imp.alias.end];
+    if _ok := map.get[Hashed[&Slice[u8]], bool](file_used, hash.of_bytes(text)) {
+        return false;
+    }
+    rel := source[imp.path.start..imp.path.end];
+    if canonical_path_used(rel, t.names, file_used) {
+        return false;
+    }
+    ensure_lib_dir(t, lib_resolved, lib_dir);
+    return resolve_import_usage(base_dir, lib_dir[..], rel, t, file_used) == ImportCheck.Unused;
+}
+
+pub fun collect_unused(
+    path: &Slice[u8],
+    source: &Slice[u8],
+    imports: &Slice[ImportDecl],
+    file_used: &!Map[Hashed[&Slice[u8]], bool],
+    t: Tables,
+    out_ctx: &!LintOut,
+    unused: &!VecBuffer[ImportDecl]
+) -> void ! AllocErr {
+    if imports.len == 0 {
+        return;
+    }
+    base_dir := dir_of(path);
+    with arena scratch(4096) {
+        lib_dir := vec.with_cap[u8](paths.capacity())?;
+        lib_resolved := false;
+        for i in 0..imports.len {
+            imp := imports[i];
+            if !is_unused_import(imp, base_dir, source, file_used, t, &!lib_resolved, &!lib_dir) {
+                continue;
+            }
+            if !linthygiene.is_suppressed(source, imp.alias.start, out_ctx, out_ctx.rules.unused_import) {
+                vec.push[ImportDecl](unused, imp)?;
+            }
+        }
+    }
+}
+
+pub fun check_unused_imports(
+    path: &Slice[u8],
+    source: &Slice[u8],
+    imports: &Slice[ImportDecl],
+    file_used: &!Map[Hashed[&Slice[u8]], bool],
+    t: Tables,
+    out: &!LintOut
+) {
+    if imports.len == 0 {
+        return;
+    }
+    with arena scratch(4096) {
+        unused := vec.new[ImportDecl]();
+        collect_unused(path, source, imports, file_used, t, out, &!unused) or (_err) {
+            return;
+        };
+        for i in 0..unused.len {
+            linthygiene.emit_lint(out, diag.named(DiagCode.LintUnusedImport, unused[i].alias));
+        }
+    }
+}

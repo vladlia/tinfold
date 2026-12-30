@@ -1,0 +1,300 @@
+// Compiles modules of one program with a limited number of processes, reusing
+// the objects that earlier builds left in the cache.
+import diag "diagnostics/diagnostic"
+import cachekey "driver/cache_key"
+import cachewords "tables/cache"
+import workfiles "driver/cgu_cache"
+import fmt "std/fmt"
+import fs "std/fs"
+import kernels "driver/kernels"
+import process "std/process"
+import mem "std/mem"
+import vec "std/vec"
+import _span "span"
+import _tables "tables"
+import _toolchain "driver/toolchain"
+import _workfiles "driver/cgu_cache"
+
+// One module. The spans index the queue's `text`.
+pub type CguUnit struct {
+    // What the program links.
+    object: Span;
+    // What Clang writes. The same as `object` when no cache can hold it.
+    output: Span;
+    // Zero on a cache hit or after reaping the compiler.
+    pid: usize;
+    cached: bool;
+}
+
+// How to compile every module.
+pub type CguPlan struct {
+    tool: &Toolchain;
+    opt: &Slice[u8];
+    // Empty when there is no cache.
+    cache_dir: &Slice[u8];
+    // Identifies the C compiler.
+    compiler: &Slice[u8];
+}
+
+pub type ExitWatch struct {
+    watcher: ?Watcher;
+    registered: usize;
+}
+
+pub type CguQueue struct {
+    units: &!VecBuffer[CguUnit];
+    text: &!VecBuffer[u8];
+    files: &!WorkFiles;
+    exits: ?&!ExitWatch;
+    ok: bool;
+}
+
+pub fun plan_base_key(plan: CguPlan, t: Tables) -> CacheKey {
+    options := vec.new[u8]();
+    kernels.push_ir_options(&!options, plan.tool, plan.opt, t);
+    key := cachekey.new_key();
+    key = cachekey.add_field(key, plan.tool.target.name);
+    key = cachekey.add_field(key, plan.compiler);
+    return cachekey.add_field(key, &options);
+}
+
+fun push_entry_name_with_key(
+    q: &!CguQueue,
+    plan: CguPlan,
+    base_key: CacheKey,
+    leaf: &Slice[u8],
+    ir: &Slice[u8],
+    t: Tables
+) -> Span {
+    start := q.text.len;
+    key := cachekey.add_field(base_key, ir);
+    fmt.push_slice[u8](q.text, plan.cache_dir);
+    fmt.push_slice[u8](q.text, leaf);
+    cachekey.push_key(q.text, key);
+    fmt.push_slice[u8](q.text, t.names.obj_suffix);
+    return diag.range(start, q.text.len);
+}
+
+fun push_entry_name(q: &!CguQueue, plan: CguPlan, leaf: &Slice[u8], ir: &Slice[u8], t: Tables) -> Span {
+    return push_entry_name_with_key(q, plan, plan_base_key(plan, t), leaf, ir, t);
+}
+
+fun push_unit_temp(q: &!CguQueue, tool: &Toolchain, k: usize, suffix: &Slice[u8]) -> Span {
+    start := q.text.len;
+    workfiles.temp_path(q.text, tool, b"-c");
+    fmt.push_dec[usize](q.text, k);
+    fmt.push_slice[u8](q.text, suffix);
+    return diag.range(start, q.text.len);
+}
+
+fun path_at(q: &CguQueue, span: Span) -> &Slice[u8] {
+    text := q.text;
+    view: &Slice[u8] = &text;
+    return view[span.start..span.end];
+}
+
+// Chooses where unit `k` goes: beside `object` in the cache, or in the
+// temporary directory when the cache is missing or read-only.
+fun choose_output(q: &!CguQueue, plan: CguPlan, object: Span, k: usize, t: Tables) -> CguUnit {
+    if plan.cache_dir.len > 0 {
+        name := vec.new[u8]();
+        workfiles.partial_path(&!name, path_at(q, object));
+        if workfiles.write_file_ok(&name, b"") {
+            workfiles.push_arg(q.files.objects, &name);
+            start := q.text.len;
+            fmt.push_slice[u8](q.text, &name);
+            return CguUnit {
+                object,
+                output = diag.range(start, q.text.len),
+                pid = 0,
+                cached = false,
+            };
+        }
+    }
+    own := push_unit_temp(q, plan.tool, k, t.names.obj_suffix);
+    return CguUnit {
+        object = own,
+        output = own,
+        pid = 0,
+        cached = false,
+    };
+}
+
+fun push_unit(q: &!CguQueue, unit: CguUnit) -> bool {
+    vec.push[CguUnit](q.units, unit) or (err) {
+        if unit.pid != 0 {
+            _status := process.wait(unit.pid);
+        }
+        q.ok = false;
+        return false;
+    };
+    return true;
+}
+
+// The seed lacks exit watchers and automatic cleanup. Its compiler
+// waits for the first running unit, as we also do if watching fails.
+comptime if @has_feature("fieldwise_drop") {
+    // Open lazily on the first full queue. On error, dropping the
+    // watcher lets the next wait start fresh with all live children.
+    fun take_watcher(exits: &!ExitWatch) -> ?Watcher {
+        if existing := mem.replace[?Watcher](&!exits.watcher, none) {
+            return existing;
+        }
+        exits.registered = 0;
+        return process.open_watcher() or (_err) {
+            return none;
+        };
+    }
+    fun completed(q: &!CguQueue) -> ?usize {
+        exits := q.exits?;
+        watcher := take_watcher(exits)?;
+        for i in exits.registered..q.units.len {
+            pid := q.units[i].pid;
+            if pid != 0 && !ProcessWatcher.watch_process(&!watcher, pid) {
+                return none;
+            }
+        }
+        event := process.wait_exit(&!watcher, -1) or (_err) {
+            return none;
+        };
+        pid := event or {
+            return none;
+        };
+        for i in 0..q.units.len {
+            if q.units[i].pid == pid {
+                exits.registered = q.units.len;
+                exits.watcher = watcher;
+                return i;
+            }
+        }
+        return none;
+    }
+} else {
+    fun completed(_q: &!CguQueue) -> ?usize {
+        return none;
+    }
+}
+
+// Publish by completion order but keep the link arguments in module order.
+fun finish_unit(q: &!CguQueue, i: usize, t: Tables) {
+    unit := q.units[i];
+    status := process.wait(unit.pid) or 1;
+    unit.pid = 0;
+    if status != 0 {
+        q.ok = false;
+    } else if unit.object.start != unit.output.start {
+        if !workfiles.move_file(path_at(q, unit.output), path_at(q, unit.object), t) {
+            unit.object = unit.output;
+        }
+    }
+    q.units[i] = unit;
+}
+
+fun start_unit(q: &!CguQueue, plan: CguPlan, object: Span, k: usize, ir: &Slice[u8], t: Tables) -> ?CguUnit {
+    unit := choose_output(q, plan, object, k, t);
+    source := push_unit_temp(q, plan.tool, k, t.names.ir_suffix);
+    if !workfiles.write_file_ok(path_at(q, source), ir) {
+        return none;
+    }
+    unit.pid = kernels.start_ir_object(path_at(q, source), path_at(q, unit.output), plan.tool, plan.opt, t)?;
+    return unit;
+}
+
+pub fun make_room(q: &!CguQueue, jobs: usize, t: Tables) {
+    running: usize = 0;
+    first := q.units.len;
+    for i in 0..q.units.len {
+        if q.units[i].pid != 0 {
+            if running == 0 {
+                first = i;
+            }
+            running = running + 1;
+        }
+    }
+    if running < jobs {
+        return;
+    }
+    if running > 1 {
+        first = completed(q) or first;
+    }
+    finish_unit(q, first, t);
+}
+
+// Compiles module `k`, whose text is `ir`, reusing a precomputed `base_key`.
+pub fun add_module_keyed(q: &!CguQueue, plan: CguPlan, base: CacheKey, k: usize, ir: &Slice[u8], t: Tables) -> bool {
+    object := diag.none_span();
+    if plan.cache_dir.len > 0 {
+        object = push_entry_name_with_key(q, plan, base, cachewords.cgu_leaf(), ir, t);
+        if fs.exists(path_at(q, object)) {
+            return push_unit(
+                q,
+                CguUnit {
+                    object,
+                    output = object,
+                    pid = 0,
+                    cached = true,
+                }
+            );
+        }
+    }
+    make_room(q, plan.tool.jobs, t);
+    unit := start_unit(q, plan, object, k, ir, t) or {
+        return false;
+    };
+    return push_unit(q, unit);
+}
+
+// Compiles module `k`, whose text is `ir`, unless the cache has its object.
+pub fun add_module(q: &!CguQueue, plan: CguPlan, k: usize, ir: &Slice[u8], t: Tables) -> bool {
+    return add_module_keyed(q, plan, plan_base_key(plan, t), k, ir, t);
+}
+
+// Starts compiling the only module of a program before the C compiler is
+// identified, when no earlier build can have stored its object. A marker for
+// each module's text tells that apart.
+pub fun start_new(q: &!CguQueue, plan: CguPlan, ir: &Slice[u8], t: Tables) -> ?CguUnit {
+    if plan.cache_dir.len == 0 {
+        return none;
+    }
+    marker := push_entry_name(q, plan, cachewords.seen_leaf(), ir, t);
+    if fs.exists(path_at(q, marker)) || !workfiles.write_file_ok(path_at(q, marker), b"") {
+        return none;
+    }
+    return start_unit(q, plan, marker, 0, ir, t);
+}
+
+// Adds the module from `start_new`, now that `plan` identifies the compiler.
+pub fun add_started(q: &!CguQueue, plan: CguPlan, unit: CguUnit, ir: &Slice[u8], t: Tables) -> bool {
+    if unit.object.start != unit.output.start {
+        unit.object = push_entry_name(q, plan, cachewords.cgu_leaf(), ir, t);
+    }
+    return push_unit(q, unit);
+}
+
+// Waits for every module. True when all of them compiled.
+pub fun finish(q: &!CguQueue, t: Tables) -> bool {
+    for i in 0..q.units.len {
+        if q.units[i].pid != 0 {
+            finish_unit(q, i, t);
+        }
+    }
+    return q.ok;
+}
+
+// Whether the cache holds every object under its final name.
+pub fun all_cached(q: &CguQueue) -> bool {
+    for i in 0..q.units.len {
+        unit := q.units[i];
+        if !unit.cached && unit.object.start == unit.output.start {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Appends every module's object to a link command, in module order.
+pub fun push_objects(q: &CguQueue, argv: &!VecBuffer[u8]) {
+    for i in 0..q.units.len {
+        workfiles.push_arg(argv, path_at(q, q.units[i].object));
+    }
+}

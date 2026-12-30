@@ -1,0 +1,485 @@
+// Routes, hooks and the call of a handler. This module never sees a socket: it turns a
+// parsed request into a `Reply` (docs/HTTP.md).
+import bytes "std/bytes"
+import closure "std/closure"
+import mem "std/mem"
+import _panic "std/panic"
+import vec "std/vec"
+import worker "std/worker"
+import pat "std/http/pattern"
+import reply "std/http/reply"
+import wire "std/http/proto"
+import ht "std/http/types"
+
+type HttpErr = ht.HttpErr;
+
+type Method = wire.Method;
+
+type Request = pat.Request;
+
+type Response = ht.Response;
+
+type Bytes = &Slice[u8];
+
+type Route struct {
+    method: wire.Method;
+    pat: pat.ParsedPattern;
+    handler: fun<heap>(&Request, &!Response) -> void ! HttpErr;
+}
+
+// Maps methods and paths to handlers.
+pub type Router struct {
+    priv routes: VecBuffer[Route];
+    priv not_found: VecBuffer[fun<heap>(&Request, &!Response) -> void ! HttpErr];
+    // Paths whose requests need no place.
+    priv light: VecBuffer[VecBuffer[u8]];
+    priv first: VecBuffer[fun<heap>(&Request) -> ?wire.Status];
+    priv first_reply: VecBuffer[fun<heap>(&Request, &!Response) -> bool ! HttpErr];
+    // Who owns a request, and how many requests one owner may have in progress (0: any).
+    priv owner: VecBuffer[fun<heap>(&Request) -> u64];
+    priv owner_most: usize;
+    priv before: VecBuffer[fun<heap>(&Request, &!Response) -> bool ! HttpErr];
+    priv after: VecBuffer[fun<heap>(&Request, &!Response) -> void ! HttpErr];
+}
+
+// Creates a router without routes.
+pub fun router_new() -> Router {
+    return Router {
+        routes = vec.new[Route]()<heap>,
+        not_found = vec.new[fun<heap>(&Request, &!Response) -> void ! HttpErr]()<heap>,
+        light = vec.new[VecBuffer[u8]]()<heap>,
+        first = vec.new[fun<heap>(&Request) -> ?wire.Status]()<heap>,
+        first_reply = vec.new[fun<heap>(&Request, &!Response) -> bool ! HttpErr]()<heap>,
+        owner = vec.new[fun<heap>(&Request) -> u64]()<heap>,
+        owner_most = 0,
+        before = vec.new[fun<heap>(&Request, &!Response) -> bool ! HttpErr]()<heap>,
+        after = vec.new[fun<heap>(&Request, &!Response) -> void ! HttpErr]()<heap>,
+    };
+}
+
+// Adds a handler for a method and a path. In a pattern, `:name` matches one segment, and a
+// final `*` matches the rest.
+//
+// - **Errors:** `InvalidPattern`, `DuplicateRoute` for the same method and pattern, or
+//   `OutOfMemory`.
+pub fun route(r: &!Router, m: Method, p: Bytes, h: &fun(&Request, &!Response) -> void ! HttpErr) -> void ! HttpErr {
+    routes: &Slice[Route] = &r.routes;
+    for i in 0..routes.len {
+        rt := &routes[i];
+        if rt.method == m && bytes.same[u8](&rt.pat.pattern, p) {
+            return HttpErr.DuplicateRoute;
+        }
+    }
+    parsed := pat.parse_pattern(p) or (err) {
+        if err == pat.PatternErr.InvalidPattern {
+            return HttpErr.InvalidPattern;
+        }
+        return HttpErr.OutOfMemory;
+    };
+    boxed := closure.heap(h) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+    rt := Route {
+        method = m,
+        pat = parsed,
+        handler = boxed,
+    };
+    vec.push[Route](&!r.routes, rt) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+}
+
+// Sets the handler for paths without a route. It replaces an earlier one.
+pub fun set_not_found(r: &!Router, h: &fun(&Request, &!Response) -> void ! HttpErr) -> void ! HttpErr {
+    boxed := closure.heap(h) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+    if _old := vec.pop[fun<heap>(&Request, &!Response) -> void ! HttpErr](&!r.not_found) {}
+    vec.push[fun<heap>(&Request, &!Response) -> void ! HttpErr](&!r.not_found, boxed) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+}
+
+// Marks a path whose requests need no place, so they are answered while others wait. They
+// can't have a body.
+pub fun use_light(r: &!Router, path: Bytes) -> void ! HttpErr {
+    own := vec.from[u8](path)<heap> or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+    vec.push[VecBuffer[u8]](&!r.light, own) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+}
+
+// Whether `path` was given to `use_light`.
+pub fun is_light(r: &Router, path: &Slice[u8]) -> bool {
+    light: &Slice[VecBuffer[u8]] = &r.light;
+    for i in 0..light.len {
+        if bytes.same[u8](&light[i], path) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Adds a function that sees a request before its body was read, and can refuse it with a
+// status.
+pub fun use_first(r: &!Router, h: &fun(&Request) -> ?wire.Status) -> void ! HttpErr {
+    boxed := closure.heap(h) or (_e) { return HttpErr.OutOfMemory; };
+    vec.push[fun<heap>(&Request) -> ?wire.Status](&!r.first, boxed) or (_e) { return HttpErr.OutOfMemory; };
+}
+
+pub fun use_first_reply(r: &!Router, h: &fun(&Request, &!Response) -> bool ! HttpErr) -> void ! HttpErr {
+    boxed := closure.heap(h) or (_e) { return HttpErr.OutOfMemory; };
+    vec.push[fun<heap>(&Request, &!Response) -> bool ! HttpErr](&!r.first_reply, boxed) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+}
+
+// Where a panic in a hook is reported: nowhere in particular.
+pub fun empty_site() -> PanicSite {
+    return PanicSite {
+        file = b"",
+        line = 0,
+        column = 0,
+    };
+}
+
+// Sets who owns a request once its head has passed `use_first`. 0 means nobody; later calls replace it.
+pub fun use_owner(r: &!Router, h: &fun(&Request) -> u64) -> void ! HttpErr {
+    boxed := closure.heap(h) or (_e) { return HttpErr.OutOfMemory; };
+    if (&r.owner).len > 0 {
+        owners: &!Slice[fun<heap>(&Request) -> u64] = &!r.owner;
+        _old := mem.replace[fun<heap>(&Request) -> u64](&!owners[0], boxed);
+        return;
+    }
+    vec.push[fun<heap>(&Request) -> u64](&!r.owner, boxed) or (_e) { return HttpErr.OutOfMemory; };
+}
+
+pub fun limit_owner(r: &!Router, most: usize) { r.owner_most = most; }
+pub fun owner_limit(r: &Router) -> usize { return r.owner_most; }
+pub fun first_hooks(r: &Router) -> &Slice[fun<heap>(&Request) -> ?wire.Status] { return &r.first; }
+pub fun first_reply_hooks(
+    r: &Router
+) -> &Slice[fun<heap>(&Request, &!Response) -> bool ! HttpErr] { return &r.first_reply; }
+pub fun owner_hooks(r: &Router) -> &Slice[fun<heap>(&Request) -> u64] { return &r.owner; }
+
+// Adds a function that runs before the handlers. If it returns `false`, the handler doesn't
+// run.
+pub fun use_before(r: &!Router, h: &fun(&Request, &!Response) -> bool ! HttpErr) -> void ! HttpErr {
+    boxed := closure.heap(h) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+    vec.push[fun<heap>(&Request, &!Response) -> bool ! HttpErr](&!r.before, boxed) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+}
+
+// Adds a function that runs after the handlers, unless one of them failed.
+pub fun use_after(r: &!Router, h: &fun(&Request, &!Response) -> void ! HttpErr) -> void ! HttpErr {
+    boxed := closure.heap(h) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+    vec.push[fun<heap>(&Request, &!Response) -> void ! HttpErr](&!r.after, boxed) or (_e) {
+        return HttpErr.OutOfMemory;
+    };
+}
+
+fun route_matches(rt: &Route, path: &Slice[u8]) -> bool {
+    if rt.pat.tier == pat.RouteTier.Exact {
+        return bytes.same[u8](&rt.pat.pattern, path);
+    }
+    return pat.match_segments_check(&rt.pat.segments, path);
+}
+
+fun find_best_route(r: &Router, method: wire.Method, path: &Slice[u8]) -> ?usize {
+    best_idx: ?usize = none;
+    best_tier: u8 = 255;
+    best_prefix: usize = 0;
+    routes: &Slice[Route] = &r.routes;
+    for i in 0..routes.len {
+        rt := &routes[i];
+        if rt.method != method || !pat.route_beats(rt.pat.tier, rt.pat.literal_prefix_len, best_tier, best_prefix) {
+            continue;
+        }
+        if route_matches(rt, path) {
+            if rt.pat.tier == pat.RouteTier.Exact {
+                return i;
+            }
+            best_idx = i;
+            best_tier = pat.tier_rank(rt.pat.tier);
+            best_prefix = rt.pat.literal_prefix_len;
+        }
+    }
+    return best_idx;
+}
+
+fun allowed_methods_mask(r: &Router, path: &Slice[u8]) -> u8 {
+    mask: u8 = 0;
+    routes: &Slice[Route] = &r.routes;
+    for i in 0..routes.len {
+        rt := &routes[i];
+        if route_matches(rt, path) {
+            mask = mask | pat.method_bit(rt.method);
+        }
+    }
+    if (mask & 1) != 0 {
+        mask = mask | 2;
+    }
+    return mask;
+}
+
+type DispatchArg struct {
+    router: &Router;
+    kind: ht.DispatchKind;
+    route_idx: usize;
+    allow_mask: u8;
+    req: &Request;
+    res: &!Response;
+}
+
+fun call_void_fn(h: &fun(&Request, &!Response) -> void ! HttpErr, req: &Request, res: &!Response) -> void ! HttpErr {
+    return h(req, res);
+}
+
+fun call_bool_fn(h: &fun(&Request, &!Response) -> bool ! HttpErr, req: &Request, res: &!Response) -> bool ! HttpErr {
+    return h(req, res);
+}
+
+fun invoke_target(
+    router: &Router,
+    kind: ht.DispatchKind,
+    route_idx: usize,
+    allow_mask: u8,
+    req: &Request,
+    res: &!Response,
+) -> void ! HttpErr {
+    if kind == ht.DispatchKind.Route {
+        routes: &Slice[Route] = &router.routes;
+        rt := &routes[route_idx];
+        return call_void_fn(&rt.handler, req, res);
+    }
+    if kind == ht.DispatchKind.MethodNotAllowed {
+        if !reply.write_405_into_res(res, allow_mask) {
+            return HttpErr.OutOfMemory;
+        }
+        return;
+    }
+    if kind == ht.DispatchKind.NotFoundHandler {
+        res.status = wire.Status.NotFound;
+        nf_slice: &Slice[fun<heap>(&Request, &!Response) -> void ! HttpErr] = &router.not_found;
+        return call_void_fn(&nf_slice[0], req, res);
+    }
+    res.status = wire.Status.NotFound;
+    return ht.res_text(res, wire.status_reason(wire.Status.NotFound));
+}
+
+fun invoke_handler(arg: DispatchArg) -> ?HttpErr {
+    let DispatchArg{router, kind, route_idx, allow_mask, req, res} = arg;
+    before: &Slice[fun<heap>(&Request, &!Response) -> bool ! HttpErr] = &router.before;
+    cont := true;
+    for i in 0..before.len {
+        ok := call_bool_fn(&before[i], req, res) or (err) {
+            return err;
+        };
+        if !ok {
+            cont = false;
+            break;
+        }
+    }
+    if cont {
+        invoke_target(router, kind, route_idx, allow_mask, req, res) or (err) {
+            return err;
+        };
+    }
+    after: &Slice[fun<heap>(&Request, &!Response) -> void ! HttpErr] = &router.after;
+    for i in 0..after.len {
+        call_void_fn(&after[i], req, res) or (err) {
+            return err;
+        };
+    }
+    return none;
+}
+
+fun http_err_status(err: HttpErr) -> wire.Status {
+    if err == HttpErr.BadRequest {
+        return wire.Status.BadRequest;
+    }
+    if err == HttpErr.HeadersTooLarge {
+        return wire.Status.HeaderFieldsTooLarge;
+    }
+    if err == HttpErr.PayloadTooLarge {
+        return wire.Status.PayloadTooLarge;
+    }
+    if err == HttpErr.MethodNotAllowed {
+        return wire.Status.MethodNotAllowed;
+    }
+    if err == HttpErr.NotFound {
+        return wire.Status.NotFound;
+    }
+    if err == HttpErr.NotImplemented {
+        return wire.Status.NotImplemented;
+    }
+    return wire.Status.InternalServerError;
+}
+
+// What a request led to.
+pub type Outcome enum {
+    // The reply is ready. The connection stays open if `true`.
+    Ready: bool;
+    // The program answers later. The number is the handler's.
+    Later: usize;
+}
+
+type Target struct {
+    kind: ht.DispatchKind;
+    route_idx: usize;
+    allow_mask: u8;
+}
+
+fun find_target(router: &Router, head: &wire.RequestHead) -> Target {
+    found := find_best_route(router, head.method, head.path);
+    if found == none && head.method == wire.Method.Head {
+        found = find_best_route(router, wire.Method.Get, head.path);
+    }
+    if idx := found {
+        return Target {
+            kind = ht.DispatchKind.Route,
+            route_idx = idx,
+            allow_mask = 0,
+        };
+    }
+    mask := allowed_methods_mask(router, head.path);
+    kind := ht.DispatchKind.DefaultNotFound;
+    if mask != 0 {
+        kind = ht.DispatchKind.MethodNotAllowed;
+    } else if (&router.not_found).len > 0 {
+        kind = ht.DispatchKind.NotFoundHandler;
+    }
+    return Target {
+        kind,
+        route_idx = 0,
+        allow_mask = mask,
+    };
+}
+
+// Answers without a handler, if there is no hook that has to see the request.
+fun answer_directly(router: &Router, t: Target, shape: reply.Shape, out: &!ht.Reply) -> bool {
+    if (&router.before).len > 0 || (&router.after).len > 0 {
+        return false;
+    }
+    if t.kind == ht.DispatchKind.MethodNotAllowed {
+        reply.build_not_allowed(out, shape, t.allow_mask);
+        return true;
+    }
+    if t.kind == ht.DispatchKind.DefaultNotFound {
+        reply.build_status(out, shape, wire.Status.NotFound);
+        return true;
+    }
+    return false;
+}
+
+fun fail(out: &!ht.Reply, shape: reply.Shape) -> Outcome {
+    shape.keep = false;
+    reply.build_status(out, shape, wire.Status.InternalServerError);
+    return Outcome.Ready(false);
+}
+
+fun finish_answer(res: &!Response, failure: ?HttpErr, shape: reply.Shape) -> Outcome {
+    out := res.out;
+    if err := failure {
+        if err == HttpErr.UnsupportedVersion {
+            reply.build_bad_version(out, shape.head_only);
+            return Outcome.Ready(false);
+        }
+        reply.build_status(out, shape, http_err_status(err));
+        return Outcome.Ready(shape.keep);
+    }
+    if tag := res.later {
+        return Outcome.Later(tag);
+    }
+    connection := !res.has_connection || (!shape.keep && !res.close_requested);
+    shape.keep = shape.keep && !res.close_requested;
+    if !reply.finish(out, shape, res.status, connection) {
+        return fail(out, shape);
+    }
+    return Outcome.Ready(shape.keep);
+}
+
+fun make_arg(router: &Router, target: Target, req: &Request, res: &!Response) -> DispatchArg {
+    return DispatchArg {
+        router,
+        kind = target.kind,
+        route_idx = target.route_idx,
+        allow_mask = target.allow_mask,
+        req,
+        res,
+    };
+}
+
+fun run_request(router: &Router, target: Target, req: &Request, shape: reply.Shape, out: &!ht.Reply) -> Outcome {
+    res := ht.make_response(wire.Status.Ok, out);
+    with arena request {
+        site := empty_site();
+        failure := worker.run(make_arg(router, target, req, &!res), &!site, invoke_handler) or (_p) {
+            return fail(out, shape);
+        };
+        return finish_answer(&!res, failure, shape);
+    }
+}
+
+fun dispatch_param_route(
+    router: &Router,
+    target: Target,
+    head: &wire.RequestHead,
+    headers: &Slice[wire.Header],
+    body: &Slice[u8],
+    shape: reply.Shape,
+    out: &!ht.Reply
+) -> Outcome {
+    params := pat.empty_params();
+    routes: &Slice[Route] = &router.routes;
+    rt := &routes[target.route_idx];
+    count := pat.extract_pattern_params(&rt.pat, head.path, &!params);
+    req := pat.make_req(head, headers, body, params[0..count], shape.keep);
+    res := ht.make_response(wire.Status.Ok, out);
+    with arena request {
+        site := empty_site();
+        failure := worker.run(make_arg(router, target, &req, &!res), &!site, invoke_handler) or (_p) {
+            return fail(out, shape);
+        };
+        return finish_answer(&!res, failure, shape);
+    }
+}
+
+// Runs the hooks and the handler of a request, and builds the reply in `out`. A handler that
+// panics gives a 500 reply.
+pub fun dispatch(
+    router: &Router,
+    head: &wire.RequestHead,
+    headers: &Slice[wire.Header],
+    body: &Slice[u8],
+    keep: bool,
+    out: &!ht.Reply,
+) -> Outcome {
+    reply.clear(out);
+    shape := reply.Shape {
+        version = head.version,
+        keep,
+        head_only = head.method == wire.Method.Head,
+    };
+    target := find_target(router, head);
+    if answer_directly(router, target, shape, out) {
+        return Outcome.Ready(keep);
+    }
+    if target.kind == ht.DispatchKind.Route {
+        routes: &Slice[Route] = &router.routes;
+        rt := &routes[target.route_idx];
+        if rt.pat.tier != pat.RouteTier.Exact {
+            return dispatch_param_route(router, target, head, headers, body, shape, out);
+        }
+    }
+    empty := &Slice[pat.Param] {};
+    req := pat.make_req(head, headers, body, empty, keep);
+    return run_request(router, target, &req, shape, out);
+}

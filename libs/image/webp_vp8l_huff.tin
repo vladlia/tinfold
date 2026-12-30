@@ -1,0 +1,345 @@
+// Bitstream reader, canonical prefix (Huffman) trees, and LZ77 tables for WebP VP8L (RFC 9649).
+import _drop "std/drop"
+import it "image/types"
+import num "std/num"
+import vec "std/vec"
+
+pub type ImageErr = it.ImageErr;
+
+const FAST_BITS: usize = 10;
+const FAST_SIZE: usize = 1024;
+const FAST_MASK: u64 = 1023;
+
+pub type BitReader struct {
+    buf: &Slice[u8];
+    pos: usize;
+    bits: u64;
+    nbits: usize;
+}
+
+pub fun br_new(data: &Slice[u8]) -> BitReader {
+    return BitReader { buf = data, pos = 0, bits = 0, nbits = 0 };
+}
+
+@inline
+pub fun br_fill(br: &!BitReader) {
+    pos := br.pos;
+    bits := br.bits;
+    nbits := br.nbits;
+    buf := br.buf;
+    for nbits <= 32 && pos + 4 <= buf.len {
+        blk := buf[pos..][..4];
+        b3 := @cast(u64, blk[3]);
+        w := @cast(u64, blk[0]) | (@cast(u64, blk[1]) << 8) | (@cast(u64, blk[2]) << 16) | (b3 << 24);
+        bits = bits | (w << @cast(u64, nbits));
+        pos = num.wrapping_add[usize](pos, 4);
+        nbits = num.wrapping_add[usize](nbits, 32);
+    }
+    for nbits <= 56 && pos < buf.len {
+        bits = bits | (@cast(u64, buf[pos]) << @cast(u64, nbits));
+        pos = num.wrapping_add[usize](pos, 1);
+        nbits = num.wrapping_add[usize](nbits, 8);
+    }
+    br.pos = pos;
+    br.bits = bits;
+    br.nbits = nbits;
+}
+
+@inline
+pub fun br_read(br: &!BitReader, n: usize) -> usize ! ImageErr {
+    if n == 0 { return 0; }
+    if br.nbits < n { br_fill(br); }
+    if br.nbits < n { return ImageErr.Corrupt; }
+    mask: u64 = (1 << @cast(u64, n)) - 1;
+    v := @cast(usize, br.bits & mask);
+    br.bits = br.bits >> @cast(u64, n);
+    br.nbits = num.wrapping_sub[usize](br.nbits, n);
+    return v;
+}
+
+@inline
+pub fun br_peek(br: &!BitReader, n: usize) -> usize {
+    if br.nbits < n { br_fill(br); }
+    mask: u64 = (1 << @cast(u64, n)) - 1;
+    return @cast(usize, br.bits & mask);
+}
+
+@inline
+pub fun br_drop(br: &!BitReader, n: usize) -> void ! ImageErr {
+    if br.nbits < n { br_fill(br); }
+    if br.nbits < n { return ImageErr.Corrupt; }
+    br.bits = br.bits >> @cast(u64, n);
+    br.nbits = num.wrapping_sub[usize](br.nbits, n);
+}
+
+// Fast 10-bit lookup + canonical fallback for 11..15-bit codes.
+// `fast[b]` packs `(len << 16) | sym` when `len <= 10`, or 0 when longer.
+pub type PrefixCode struct {
+    is_single: bool;
+    single_sym: u16;
+    fast: VecBuffer[u32];
+    counts: [u16; 16];
+    first_code: [u32; 16];
+    first_sym: [u16; 16];
+    syms: VecBuffer[u16];
+}
+
+pub fun reverse_bits(v: usize, n: usize) -> usize {
+    r: usize = 0;
+    x := v;
+    for _i in 0..n {
+        r = (r << 1) | (x & 1);
+        x = x >> 1;
+    }
+    return r;
+}
+
+pub fun build_prefix(lengths: &Slice[u8]) -> PrefixCode<out> ! ImageErr {
+    counts := [u16; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    total: usize = 0;
+    last_sym: usize = 0;
+    for i in 0..lengths.len {
+        l := @cast(usize, lengths[i]);
+        if l > 15 { return ImageErr.Corrupt; }
+        if l > 0 {
+            counts[l] = counts[l] + 1;
+            total = total + 1;
+            last_sym = i;
+        }
+    }
+    fast := vec.new[u32]()<out>;
+    syms := vec.new[u16]()<out>;
+    first_code := [u32; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    first_sym := [u16; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if total == 0 {
+        return PrefixCode { is_single = true, single_sym = 0, fast, counts, first_code, first_sym, syms };
+    }
+    if total == 1 {
+        return PrefixCode {
+            is_single = true, single_sym = @cast(u16, last_sym), fast, counts, first_code, first_sym, syms,
+        };
+    }
+    vec.fill[u32](&!fast, 0, FAST_SIZE) or (_e) { return ImageErr.OutOfMemory; };
+    vec.fill[u16](&!syms, 0, total) or (_e) { return ImageErr.OutOfMemory; };
+    code: u32 = 0;
+    off: usize = 0;
+    next_off := [usize; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    for bits in 1..16 {
+        code = (code + @cast(u32, counts[bits - 1])) << 1;
+        first_code[bits] = code;
+        first_sym[bits] = @cast(u16, off);
+        next_off[bits] = off;
+        off = off + @cast(usize, counts[bits]);
+    }
+    for i in 0..lengths.len {
+        l := @cast(usize, lengths[i]);
+        if l == 0 { continue; }
+        idx := next_off[l];
+        next_off[l] = idx + 1;
+        syms[idx] = @cast(u16, i);
+        if l <= FAST_BITS {
+            c := @cast(usize, first_code[l]) + (idx - @cast(usize, first_sym[l]));
+            rev := reverse_bits(c, l);
+            step: usize = 1 << l;
+            entry := (@cast(u32, l) << 16) | @cast(u32, i);
+            pos := rev;
+            for pos < FAST_SIZE {
+                fast[pos] = entry;
+                pos = pos + step;
+            }
+        }
+    }
+    return PrefixCode { is_single = false, single_sym = 0, fast, counts, first_code, first_sym, syms };
+}
+
+fun read_sym_slow(br: &!BitReader, pc: &PrefixCode) -> usize ! ImageErr {
+    code: u32 = 0;
+    for bits in 1..16 {
+        b := br_read(br, 1)?;
+        code = (code << 1) | @cast(u32, b);
+        cnt := @cast(u32, pc.counts[bits]);
+        fc := pc.first_code[bits];
+        if code >= fc && code - fc < cnt {
+            idx := @cast(usize, pc.first_sym[bits]) + @cast(usize, code - fc);
+            return @cast(usize, pc.syms[idx]);
+        }
+    }
+    return ImageErr.Corrupt;
+}
+
+@inline
+pub fun read_sym_local(br: &!BitReader, pc: &PrefixCode, bits: &!u64, nbits: &!usize) -> usize ! ImageErr {
+    if pc.is_single {
+        return @cast(usize, pc.single_sym);
+    }
+    if *nbits < FAST_BITS {
+        br.bits = *bits; br.nbits = *nbits;
+        br_fill(br);
+        *bits = br.bits; *nbits = br.nbits;
+    }
+    p := @cast(usize, *bits & FAST_MASK);
+    entry := pc.fast[p];
+    if entry != 0 {
+        l := @cast(usize, entry >> 16);
+        if *nbits < l { return ImageErr.Corrupt; }
+        *bits = *bits >> @cast(u64, l);
+        *nbits = num.wrapping_sub[usize](*nbits, l);
+        return @cast(usize, entry & 0xffff);
+    }
+    br.bits = *bits; br.nbits = *nbits;
+    sym := read_sym_slow(br, pc)?;
+    *bits = br.bits; *nbits = br.nbits;
+    return sym;
+}
+
+@inline
+pub fun read_sym(br: &!BitReader, pc: &PrefixCode) -> usize ! ImageErr {
+    if pc.is_single {
+        return @cast(usize, pc.single_sym);
+    }
+    if br.nbits < FAST_BITS { br_fill(br); }
+    p := @cast(usize, br.bits & FAST_MASK);
+    entry := pc.fast[p];
+    if entry != 0 {
+        l := @cast(usize, entry >> 16);
+        if br.nbits < l { return ImageErr.Corrupt; }
+        br.bits = br.bits >> @cast(u64, l);
+        br.nbits = num.wrapping_sub[usize](br.nbits, l);
+        return @cast(usize, entry & 0xffff);
+    }
+    return read_sym_slow(br, pc);
+}
+
+const CL_ORDER: [usize; 19] = [usize; 19] {
+    17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+};
+
+pub fun decode_prefix_code(br: &!BitReader, alphabet_size: usize) -> PrefixCode<out> ! ImageErr {
+    is_simple := br_read(br, 1)?;
+    if is_simple == 1 {
+        return decode_simple_prefix(br, alphabet_size)<out>;
+    }
+    return decode_normal_prefix(br, alphabet_size)<out>;
+}
+
+fun decode_simple_prefix(br: &!BitReader, alphabet_size: usize) -> PrefixCode<out> ! ImageErr {
+    num_syms := br_read(br, 1)? + 1;
+    is_first_8 := br_read(br, 1)?;
+    sym0 := br_read(br, if is_first_8 == 1 { 8 } else { 1 })?;
+    if sym0 >= alphabet_size { return ImageErr.Corrupt; }
+    fast := vec.new[u32]()<out>;
+    syms := vec.new[u16]()<out>;
+    counts := [u16; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    first_code := [u32; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    first_sym := [u16; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if num_syms == 1 {
+        return PrefixCode {
+            is_single = true, single_sym = @cast(u16, sym0), fast, counts, first_code, first_sym, syms,
+        };
+    }
+    sym1 := br_read(br, 8)?;
+    if sym1 >= alphabet_size { return ImageErr.Corrupt; }
+    vec.fill[u32](&!fast, 0, FAST_SIZE) or (_e) { return ImageErr.OutOfMemory; };
+    e0: u32 = (1 << 16) | @cast(u32, sym0);
+    e1: u32 = (1 << 16) | @cast(u32, sym1);
+    for i in 0..FAST_SIZE / 2 {
+        fast[i * 2] = e0;
+        fast[i * 2 + 1] = e1;
+    }
+    return PrefixCode { is_single = false, single_sym = 0, fast, counts, first_code, first_sym, syms };
+}
+
+fun read_cl_tree(br: &!BitReader) -> PrefixCode<out> ! ImageErr {
+    num_cl := br_read(br, 4)? + 4;
+    if num_cl > 19 { return ImageErr.Corrupt; }
+    cl_lens := [u8; 19] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    for i in 0..num_cl {
+        cl_lens[CL_ORDER[i]] = @cast(u8, br_read(br, 3)?);
+    }
+    return build_prefix(cl_lens[..])<out>;
+}
+
+fun read_rle_code(br: &!BitReader, code: usize, prev: u8, lens: &!Slice[u8], sym: usize) -> usize ! ImageErr {
+    rep: usize = 0;
+    val: u8 = 0;
+    if code == 16 {
+        rep = br_read(br, 2)? + 3;
+        val = prev;
+    } else if code == 17 {
+        rep = br_read(br, 3)? + 3;
+    } else {
+        rep = br_read(br, 7)? + 11;
+    }
+    if sym + rep > lens.len { return ImageErr.Corrupt; }
+    s := sym;
+    for _k in 0..rep {
+        lens[s] = val;
+        s = s + 1;
+    }
+    return s;
+}
+
+fun decode_normal_prefix(br: &!BitReader, alphabet_size: usize) -> PrefixCode<out> ! ImageErr {
+    with arena scratch {
+        cl_tree := read_cl_tree(br)?;
+        max_sym := alphabet_size;
+        if br_read(br, 1)? == 1 {
+            len_nbits := 2 + 2 * br_read(br, 3)?;
+            max_sym = 2 + br_read(br, len_nbits)?;
+            if max_sym > alphabet_size { return ImageErr.Corrupt; }
+        }
+        lens := vec.new[u8]();
+        vec.fill[u8](&!lens, 0, alphabet_size) or (_e) { return ImageErr.OutOfMemory; };
+        prev: u8 = 8;
+        sym: usize = 0;
+        rem := max_sym;
+        for sym < alphabet_size && rem > 0 {
+            rem = rem - 1;
+            code := read_sym(br, &cl_tree)?;
+            if code < 16 {
+                lens[sym] = @cast(u8, code);
+                if code != 0 { prev = @cast(u8, code); }
+                sym = sym + 1;
+            } else {
+                sym = read_rle_code(br, code, prev, &!lens[..], sym)?;
+            }
+        }
+        return build_prefix(&lens)<out>;
+    }
+}
+
+// Decodes an LZ77 length or distance prefix code (`0..23` or `0..39`).
+@inline
+pub fun read_lz77_val(br: &!BitReader, code: usize) -> usize ! ImageErr {
+    if code < 4 { return code + 1; }
+    extra := (code - 2) >> 1;
+    offset := (2 + (code & 1)) << extra;
+    return offset + br_read(br, extra)? + 1;
+}
+
+// RFC 9649 §3.5.1.1 2D distance map (120 entries: `(dx + 8) | (dy << 4)`).
+const DIST_MAP: [u8; 120] = [u8; 120] {
+    0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a,
+    0x26, 0x2a, 0x38, 0x05, 0x37, 0x39, 0x15, 0x1b, 0x36, 0x3a,
+    0x25, 0x2b, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b,
+    0x46, 0x4a, 0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03,
+    0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d, 0x44, 0x4c,
+    0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1e,
+    0x66, 0x6a, 0x22, 0x2e, 0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b,
+    0x32, 0x3e, 0x78, 0x01, 0x77, 0x79, 0x53, 0x5d, 0x11, 0x1f,
+    0x64, 0x6c, 0x42, 0x4e, 0x76, 0x7a, 0x21, 0x2f, 0x75, 0x7b,
+    0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e, 0x00, 0x74, 0x7c, 0x41,
+    0x4f, 0x10, 0x20, 0x62, 0x6e, 0x30, 0x73, 0x7d, 0x51, 0x5f,
+    0x40, 0x72, 0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70,
+};
+
+@inline
+pub fun plane_to_dist(width: usize, dist_code: usize) -> usize {
+    if dist_code > 120 { return dist_code - 120; }
+    packed := @cast(usize, DIST_MAP[dist_code - 1]);
+    dy := packed >> 4;
+    dx := 8 - @cast(i64, packed & 0x0f);
+    d := @cast(i64, dy * width) + dx;
+    if d < 1 { return 1; }
+    return @cast(usize, d);
+}

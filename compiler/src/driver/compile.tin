@@ -1,0 +1,730 @@
+// Compiler phases from source loading through MIR optimization.
+import _rows "tables/rows"
+import flow_sites "driver/flow_sites"
+import syntaxbuf "syntax/buffers"
+import tables "tables"
+import chunked "std/chunked"
+import vec "std/vec"
+import arenas "arena_sizes"
+import diag "diagnostics/diagnostic"
+import ast "syntax/ast"
+import astdecl "syntax/astdecl"
+import mir "mir"
+import view "mir/view"
+import ops "mir/ops"
+import check "check/lower"
+import checkcache "check/cache"
+import finish "driver/finish"
+import flowmode "mir/flow_mode"
+import proven "mir/proven"
+import specialize "mir/specialize"
+import miropt "mir/optimize"
+import bufproof "mir/buffers"
+import dropflags "mir/drop_flags"
+import checks "driver/checks"
+import engine "driver/engine"
+import reachable "mir/reachable"
+import symbols "symbols"
+import rootpaths "driver/paths"
+import _namespaces "check/namespaces"
+import _map "std/map"
+import _toolchain "driver/toolchain"
+import driverreport "driver/report"
+import moduleload "driver/modules"
+import manifest "driver/manifest"
+import libcmd "driver/lib_cmd"
+import namedmodules "driver/named_modules"
+import driverargs "driver/args"
+import _settings "interp/settings"
+import interpsettings "interp/settings"
+import recorder "driver/recorder"
+import env "std/env"
+
+// Checks a program once and runs it in the sandbox for each input of `batch`.
+// Returns 0 when all of them ran, however they ended. They get no arguments, not
+// even when they may read them: those are the caller's.
+pub fun run_batch(
+    path: &Slice[u8],
+    root_source: &Slice[u8],
+    inv: &Invocation,
+    imports: ImportOptions,
+    t: Tables,
+    tool: &Toolchain,
+    batch: Batch
+) -> u8 {
+    if !inv.sandbox {
+        return driverreport.usage();
+    }
+    return compile_for(path, root_source, inv, imports, b"", env.arg_count(), t, tool, batch, none);
+}
+
+pub fun compile_and_run(
+    path: &Slice[u8],
+    root_source: &Slice[u8],
+    inv: &Invocation,
+    imports: ImportOptions,
+    out_path: &Slice[u8],
+    arg_base: usize,
+    t: Tables,
+    tool: &Toolchain
+) -> u8 {
+    return compile_for(path, root_source, inv, imports, out_path, arg_base, t, tool, none, none);
+}
+
+pub fun compile_for(
+    path: &Slice[u8],
+    src: &Slice[u8],
+    inv: &Invocation,
+    imports: ImportOptions,
+    out: &Slice[u8],
+    arg_base: usize,
+    t: Tables,
+    tool: &Toolchain,
+    batch: ?Batch,
+    err_out: ?&!VecBuffer[u8]
+) -> u8 {
+    if driverargs.incompatible_flags(inv) || recorder.is_incompatible(tool, inv) {
+        return driverreport.usage();
+    }
+    if !interpsettings.are_limits(tool.limits) {
+        return driverreport.bad_limit(inv.color);
+    }
+    tparam_bounds := vec.new[TypeParamBound]();
+    trait_assocs := vec.new[TraitAssocDecl]();
+    trait_funs := vec.new[TraitFunDecl]();
+    trait_decls := vec.new[TraitDecl]();
+    impl_assocs := vec.new[ImplAssocDecl]();
+    impl_funs := vec.new[FunDecl]();
+    impl_decls := vec.new[ImplDecl]();
+    type_aliases := vec.new[TypeAliasDecl]();
+    const_decls := vec.new[ConstDecl]();
+    traits := TraitAst {
+        tparam_bounds = &!tparam_bounds,
+        trait_assocs = &!trait_assocs,
+        trait_funs = &!trait_funs,
+        trait_decls = &!trait_decls,
+        impl_assocs = &!impl_assocs,
+        impl_funs = &!impl_funs,
+        impl_decls = &!impl_decls,
+        type_aliases = &!type_aliases,
+        const_decls = &!const_decls,
+    };
+    limits := *t.limits;
+    limits.sandbox = inv.sandbox;
+    limits.copy_sites = driverargs.profiles_copies(inv);
+    limits.check_library = inv.check_library;
+    if limit := inv.warn_copy {
+        limits.large_copy = limit;
+    }
+    known := t;
+    known.limits = &limits;
+    return compile_with_traits(path, src, inv, imports, out, arg_base, known, tool, batch, err_out, traits);
+}
+
+fun load_project_manifest(
+    inv: &Invocation,
+    imports: ImportOptions,
+    entry: &Slice[u8],
+    home: &Slice[u8],
+    library: &Slice[u8],
+    program: &!VecBuffer[u8],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> ResolvedManifest ! Fail {
+    explicit_manifest := vec.new[u8]();
+    if inv.manifest_index != 0 {
+        m_arg := env.arg(inv.manifest_index) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Usage));
+        };
+        vec.extend[u8](&!explicit_manifest, &m_arg) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    entry_parent := entry[0..rootpaths.parent_end(entry)];
+    search_dir := entry_parent;
+    probe_m := vec.new[u8]();
+    if !inv.no_manifest && inv.manifest_index == 0 && !manifest.find_manifest_upward(entry_parent, &!probe_m) {
+        search_dir = &program;
+    }
+    res := manifest.load(
+        search_dir,
+        home,
+        &explicit_manifest,
+        inv.no_manifest,
+        inv.no_overrides,
+        inv.verify_deps,
+        imports.libs,
+        imports.text,
+        arena,
+        pending
+    )?;
+    if inv.root_index == 0 && res.has_manifest && res.source_root.end > res.source_root.start {
+        sr_text: &Slice[u8] = &res.text;
+        sr := sr_text[res.source_root.start..res.source_root.end];
+        if rootpaths.under(entry, sr) {
+            vec.clear[u8](program);
+            vec.extend[u8](program, sr) or (_err) {
+                return diag.fail(pending, diag.bare(DiagCode.Internal));
+            };
+        }
+    }
+    libcmd.check_clashes(&program, &res, arena, pending)?;
+    if inv.verify_deps && !libcmd.verify_locked_deps(home) {
+        return diag.fail(pending, diag.bare(DiagCode.DepHashMismatch));
+    }
+    libcmd.log_verbose_libs(inv, home, library, &res);
+    return res;
+}
+
+fun compile_with_traits(
+    path: &Slice[u8],
+    root_source: &Slice[u8],
+    inv: &Invocation,
+    imports: ImportOptions,
+    out_path: &Slice[u8],
+    arg_base: usize,
+    t: Tables,
+    tool: &Toolchain,
+    batch: ?Batch,
+    err_out: ?&!VecBuffer[u8],
+    traits: TraitAst
+) -> u8 {
+    all_sources := vec.with_cap[u8](root_source.len + 4096) or (alloc_err) {
+        return driverreport.exit_driver();
+    };
+    arena := vec.new[u8]();
+    paths := vec.new[u8]();
+    files := vec.new[SourceFile]();
+    warnings := vec.new[Diagnostic]();
+    diags := vec.with_cap[Diagnostic](t.limits.diags) or (alloc_err) {
+        return driverreport.exit_driver();
+    };
+    report_to := err_out;
+    if report_to is None {
+        report_to = interpsettings.problems_of(batch);
+    }
+    r := Report {
+        all = &!all_sources,
+        arena = &!arena,
+        paths = &!paths,
+        files = &!files,
+        diags = &!diags,
+        truncated = false,
+        color = inv.color,
+        to = report_to,
+        capture_warnings = err_out is Some,
+    };
+    vec.extend[u8](&!all_sources, root_source) or (alloc_err) {
+        return driverreport.internal(&!r);
+    };
+    shown := namedmodules.entry_name(imports, path);
+    if !driverreport.add_file(&!paths, &!files, 0, root_source.len, shown, imports.hides_program) {
+        return driverreport.internal(&!r);
+    }
+    entry := vec.with_cap[u8](rootpaths.capacity()) or (err) {
+        return driverreport.internal(&!r);
+    };
+    program := vec.with_cap[u8](rootpaths.capacity()) or (err) {
+        return driverreport.internal(&!r);
+    };
+    home := vec.with_cap[u8](rootpaths.capacity()) or (err) {
+        return driverreport.internal(&!r);
+    };
+    library := vec.with_cap[u8](rootpaths.capacity()) or (err) {
+        return driverreport.internal(&!r);
+    };
+    extra_bytes := vec.new[u8]();
+    extra_roots := vec.new[Span]();
+    pending := diag.new_pending();
+    at := inv.root_index;
+    rootpaths.select_with_home(path, at, tool.home, t, &!entry, &!program, &!home, &!library, &!pending) or (_err) {
+        return driverreport.fail(&!r, pending.diag, driverreport.exit_driver());
+    };
+    resolved_manifest := load_project_manifest(inv, imports, &entry, &home, &library, &!program, &!arena, &!pending) or (
+        _err
+    ) {
+        return driverreport.fail(&!r, pending.diag, driverreport.exit_driver());
+    };
+    named := vec.new[NamedModule]();
+    entry_path := &entry;
+    entry_relative := entry_path[rootpaths.relative_start(&program)..entry.len];
+    namedmodules.select(imports, entry_relative, t, &!extra_bytes, &!extra_roots, &!named, &!arena, &!pending) or (_err) {
+        return driverreport.fail(&!r, pending.diag, driverreport.exit_driver());
+    };
+    roots := rootpaths.view(&program, &extra_bytes, &extra_roots, &named, namedmodules.rules(imports), &library);
+    roots.libs = &resolved_manifest.libs;
+    roots.lib_deps = &resolved_manifest.lib_deps;
+    roots.lib_text = &resolved_manifest.text;
+    roots.hides_program = imports.hides_program;
+    self := rootpaths.has_compiler_sources(roots, t);
+    compile_chunk := arenas.scaled(root_source.len, 32, 1020 * 1024);
+    if compile_chunk < 252 * 1024 { compile_chunk = 252 * 1024; }
+    if self { compile_chunk = 1020 * 1024; }
+    with arena compile_arena(compile_chunk) {
+        exprs := chunked.init[Expr](11) or (_err) {
+            return driverreport.internal(&!r);
+        };
+        buf := syntaxbuf.new();
+        stmts := chunked.init[Stmt](11) or (_err) {
+            return driverreport.internal(&!r);
+        };
+        aliases := vec.new[AliasDecl]();
+        mod_is_std := vec.new[bool]();
+        mod_internals := vec.new[Span]();
+        prog_ast := ast.empty_ast();
+        scratch_ast := ast.empty_ast();
+        flow_origins := vec.new[FlowOrigin]();
+        pending_fields := vec.new[FieldDecl]();
+        parser_template := Parser {
+            pending_fields = &!pending_fields,
+            flow_origins = &!flow_origins,
+            module_id = 0,
+            source = b"",
+            names = t.names,
+            tokens = [],
+            pos = 0,
+            format_roles = none,
+            allow_struct_lit = true,
+            exprs = &!exprs,
+            expr_ranges = none,
+            arg_ids = &!buf.arg_ids,
+            field_inits = &!buf.field_inits,
+            params = &!buf.params,
+            stmts = &!stmts,
+            match_arms = &!buf.match_arms,
+            funs = &!buf.funs,
+            flows = &!buf.flows,
+            flow_rels = &!buf.flow_rels,
+            flow_indexes = &!buf.flow_indexes,
+            flow_rules = &!buf.flow_rules,
+            flow_body = &!buf.flow_body,
+            flow_cols = &!buf.flow_cols,
+            flow_args = &!buf.flow_args,
+            enum_variants = &!buf.enum_variants,
+            enums = &!buf.enums,
+            struct_fields = &!buf.struct_fields,
+            structs = &!buf.structs,
+            error_variants = &!buf.error_variants,
+            asm_pieces = &!buf.asm_pieces,
+            errors = &!buf.errors,
+            imports = &!buf.imports,
+            aliases = &!aliases,
+            fun_types = &!buf.fun_type_decls,
+            type_refs = &!buf.type_refs,
+            decl_param_names = &!buf.decl_param_names, decl_param_targets = &!buf.decl_param_targets,
+            decl_param_const = &!buf.decl_param_const,
+            traits,
+            prog = &!scratch_ast,
+            pending = &!pending,
+            alloc_failed = false,
+            recover = false,
+            skip_bodies = false,
+            syntax_errors = none,
+            suppress_errors = false,
+        };
+        moduleload.parse_source(&!parser_template, root_source, &!all_sources, 0, 0, &!prog_ast, t) or (_err) {
+            return driverreport.fail(&!r, pending.diag, driverreport.exit_rejected());
+        };
+        vec.push[bool](&!mod_is_std, false) or (alloc_err) {
+            return driverreport.internal(&!r);
+        };
+        vec.push[Span](&!mod_internals, prog_ast.internals_span) or (alloc_err) {
+            return driverreport.internal(&!r);
+        };
+        core := tables.core_modules(t.names);
+        for i in 0..core.len {
+            moduleload.add_core_import(&!all_sources, &!buf.imports, core[i]) or (err) {
+                return driverreport.internal(&!r);
+            };
+        }
+        if prog_ast.has_lexeme_literal {
+            moduleload.add_core_import(&!all_sources, &!buf.imports, t.names.meta_module) or (err) {
+                return driverreport.internal(&!r);
+            };
+        }
+        loaded := vec.new[LoadedMod]();
+        module_paths := vec.new[u8]();
+        entry_is_compiler := rootpaths.compiler_sources(&program, t);
+        moduleload.remember(&!module_paths, &!loaded, entry_relative, ModuleOrigin.Program, 0, entry_is_compiler) or (e) {
+            return driverreport.internal(&!r);
+        };
+        graph := ModuleGraph {
+            paths = &!module_paths,
+            loaded = &!loaded,
+            is_std = &!mod_is_std,
+            internals = &!mod_internals,
+        };
+        moduleload.load_imports_with_overlay(&!parser_template, roots, graph, imports.overlay, &!r, t) or (_err) {
+            if pending.diag.code == DiagCode.Internal {
+                return driverreport.internal(&!r);
+            }
+            return driverreport.fail(&!r, pending.diag, driverreport.exit_rejected());
+        };
+        moduleload.check_cycles(&buf.imports, loaded.len, &!arena, &paths, &files, &!pending) or (_err) {
+            return driverreport.fail(&!r, pending.diag, driverreport.exit_rejected());
+        };
+        enum_vdefs := checkcache.cap_vec[EnumVariantDef](checkcache.slen[EnumVariantDecl](&buf.enum_variants));
+        enum_defs := checkcache.cap_vec[EnumDef](checkcache.slen[EnumDecl](&buf.enums));
+        struct_fdefs := checkcache.cap_vec[StructFieldDef](checkcache.slen[FieldDecl](&buf.struct_fields));
+        struct_defs := checkcache.cap_vec[StructDef](checkcache.slen[StructDecl](&buf.structs));
+        array_defs := vec.new[ArrayDef]();
+        error_defs := checkcache.cap_vec[ErrorDef](checkcache.slen[ErrorDecl](&buf.errors) + 2);
+        slices := vec.new[TypeId]();
+        buffer_scopes := vec.new[Backing]();
+        buffers := vec.new[TypeId]();
+        threads := vec.new[TypeId]();
+        scoped_threads := vec.new[TypeId]();
+        sync_elems := vec.new[TypeId]();
+        optional_layouts := vec.new[OptionalLayout]();
+        opt_layouts := vec.new[MirOptLayout]();
+        optionals := vec.new[TypeId]();
+        mut_refs := vec.new[TypeId]();
+        refs := vec.new[TypeId]();
+        result_defs := vec.new[ResultDef]();
+        nf := checkcache.slen[FunDecl](&buf.funs);
+        ns := checkcache.slen[StructDecl](&buf.structs);
+        np := checkcache.slen[ParamDecl](&buf.params);
+        sigs := checkcache.cap_vec[FunSig](nf + nf / 4);
+        ast_args := vec.new[usize]();
+        sig_params := checkcache.cap_vec[TypeId](np + np / 2);
+        mono_cache := vec.new[MonoEntry]();
+        impl_mono_cache := vec.new[ImplMonoEntry]();
+        nfd := checkcache.slen[FieldDecl](&buf.struct_fields);
+        syms := symbols.new_table(checkcache.syms_cap(nf, nfd, checkcache.slen[ImportDecl](&buf.imports))) or (e) {
+            return driverreport.internal(&!r);
+        };
+        interned := symbols.new_type_table(checkcache.interned_cap(ns, nf)) or (alloc_err) {
+            return driverreport.internal(&!r);
+        };
+        inst_args := checkcache.cap_vec[TypeId](ns * 2 + 64);
+        layout_state := checkcache.cap_vec[u8]((ns + checkcache.slen[EnumDecl](&buf.enums)) * 2 + 16);
+        literal_kind := vec.new[u8]();
+        locals := vec.new[LocalSlot]();
+        fn_insts := vec.new[MirCell]();
+        fn_spans := vec.new[Span]();
+        rodata := vec.new[u8]();
+        asm_text := vec.new[u8]();
+        mir_funs := checkcache.cap_vec[MirFun](nf + nf / 4);
+        identities := vec.new[BackingFact]();
+        fn_slots := vec.new[SlotCell]();
+        mir_slots := checkcache.cap_vec[SlotCell](chunked.len[Expr](&exprs) + chunked.len[Stmt](&stmts));
+        mir_params := checkcache.cap_vec[MirPlace](np * 2);
+        mir_insts := checkcache.cap_vec[MirCell](chunked.len[Expr](&exprs) * 2 + chunked.len[Stmt](&stmts) * 2);
+        mir_spans := checkcache.cap_vec[Span](chunked.len[Expr](&exprs) * 2 + chunked.len[Stmt](&stmts) * 2);
+        mir_call_args := checkcache.cap_vec[MirPlace](checkcache.slen[usize](&buf.arg_ids) * 2);
+        fun_types := vec.new[FunTypeDef]();
+        defers := vec.new[Deferred]();
+        unwind_blocks := vec.new[usize]();
+        defer_rungs := vec.new[usize]();
+        loops := vec.new[LoopCtx]();
+        loop_jumps := vec.new[LoopJump]();
+        loop_moves := vec.new[LocalSlot]();
+        move_stack := vec.new[LocalSlot]();
+        captures := vec.new[Capture]();
+        const_state := vec.new[u8]();
+        const_vals := vec.new[ConstVal]();
+        query_stack := vec.new[QueryEntry]();
+        sig_to_fdecl := checkcache.cap_vec[usize](nf + nf / 4);
+        fun_lowered := checkcache.cap_vec[u8](nf + nf / 4);
+        static_bytes := vec.new[u8]();
+        static_blobs := vec.new[StaticBlob]();
+        static_relocs := vec.new[StaticReloc]();
+        pub_spans := vec.new[PublishSpan]();
+        pub_plans := vec.new[PublishPlan]();
+        comptime_locals := vec.new[ComptimeLocal]();
+        lexeme_spans := vec.new[Span]();
+        meta_types := vec.new[TypeId]();
+        lexeme_blobs := vec.new[LexemeBlob]();
+        meta_info_blobs := vec.new[usize]();
+        field_bindings := vec.new[FieldBinding]();
+        variant_bindings := vec.new[VariantBinding]();
+        driverargs.log_phase(inv, b"parsed", files.len, b"files");
+        namespace := ast.namespace_name(prog_ast, &all_sources, t.names.user_root);
+        flow_predicates := vec.new[Span]();
+        namespace_files := NamespaceFiles {
+            paths = &module_paths,
+            modules = &loaded,
+            program = namespace,
+            aliases = &aliases,
+            flow_origins = &flow_origins,
+            flow_predicates = &!flow_predicates,
+            flow_generated_start = files[files.len - 1].base + files[files.len - 1].len,
+            flow_decls = &buf.flows,
+            flow_rels = &buf.flow_rels,
+            flow_rules = &buf.flow_rules,
+            flow_args = &buf.flow_args,
+        };
+        cache := checkcache.new(&t, &namespace_files, &mod_is_std);
+        c := Checker {
+            t,
+            source = &all_sources,
+            exprs = &!exprs,
+            arg_ids = &buf.arg_ids,
+            field_inits = &buf.field_inits,
+            params = &buf.params,
+            stmts = &stmts,
+            match_arms = &buf.match_arms,
+            funs = &buf.funs,
+            enum_variants = &buf.enum_variants,
+            enum_decls = &buf.enums,
+            struct_fields = &buf.struct_fields,
+            struct_decls = &buf.structs,
+            error_variants = &buf.error_variants,
+            asm_pieces = &buf.asm_pieces,
+            error_decls = &buf.errors,
+            imports = &buf.imports,
+            namespace_files = &!namespace_files, cache = &!cache,
+            fun_type_decls = &buf.fun_type_decls,
+            type_refs = &buf.type_refs,
+            decl_param_names = &buf.decl_param_names, decl_param_targets = &buf.decl_param_targets,
+            decl_param_const = &buf.decl_param_const,
+            traits = astdecl.trait_views(traits),
+            self_ty = none,
+            active_impl = none,
+            mono_depth = 0,
+            impl_mono_cache = &!impl_mono_cache,
+            syms = &!syms,
+            interned = &!interned,
+            any_tags = 0,
+            alloc_failed = false,
+            inst_args = &!inst_args,
+            layout_state = &!layout_state,
+            literal_kind = &!literal_kind,
+            fun_types = &!fun_types,
+            defers = &!defers,
+            defer_count = 0,
+            fn_defer_base = 0,
+            unwind_blocks = &!unwind_blocks,
+            defer_rungs = &!defer_rungs,
+            unwind_top = 0,
+            in_cleanup = false,
+            no_emit = false,
+            has_ret_slot = false,
+            fn_ret_slot = ops.empty_place(),
+            loops = &!loops,
+            loop_count = 0,
+            fn_loop_base = 0,
+            loop_jumps = &!loop_jumps,
+            jump_count = 0,
+            loop_moves = &!loop_moves, move_stack = &!move_stack,
+            captures = &!captures,
+            loop_move_count = 0,
+            enum_vdefs = &!enum_vdefs,
+            enum_defs = &!enum_defs,
+            struct_fdefs = &!struct_fdefs,
+            struct_defs = &!struct_defs,
+            array_defs = &!array_defs,
+            error_defs = &!error_defs,
+            slices = &!slices,
+            buffer_scopes = &!buffer_scopes,
+            buffers = &!buffers,
+            threads = &!threads,
+            scoped_threads = &!scoped_threads,
+            sync_elems = &!sync_elems,
+            optional_layouts = &!optional_layouts,
+            opt_layouts = &!opt_layouts,
+            optionals = &!optionals,
+            mut_refs = &!mut_refs,
+            refs = &!refs,
+            result_defs = &!result_defs,
+            sigs = &!sigs,
+            ast_args = &!ast_args,
+            sig_params = &!sig_params,
+            mono_cache = &!mono_cache,
+            current_mod = 0,
+            tp = TpFrame {
+                start = 0,
+                count = 0,
+                args = 0,
+            },
+            inferred_return = none,
+            fn_scope = 0,
+            scope_count = 0,
+            locals = &!locals,
+            local_count = 0,
+            rodata = &!rodata,
+            asm_text = &!asm_text,
+            fn_insts = &!fn_insts,
+            before_stmt = BlockRange { start = 0, len = 0 },
+            value_guard = none, index_fact = none,
+            fn_inst_count = 0,
+            fn_slots = &!fn_slots,
+            fn_slot_count = 0,
+            out_slots = &!mir_slots,
+            out_funs = &!mir_funs,
+            out_params = &!mir_params,
+            out_insts = &!mir_insts,
+            out_call_args = &!mir_call_args,
+            frame_size = 0,
+            returned = false,
+            ret_ty = mir.prim(TypeKind.Void),
+            out_place = none,
+            entry_arena = none,
+            local_arena = none,
+            deferred = none,
+            current_fun = CurrentFun.None,
+            closure = none,
+            in_heap_scope = false,
+            in_defer = false,
+            allow_scope_move = false,
+            names = &!arena,
+            errors = &!diags,
+            warnings = &!warnings,
+            pending = &!pending,
+            truncated = false,
+            root_len = root_source.len,
+            debugger = recorder.shows_steps(tool, inv),
+            cur_span = diag.none_span(),
+            frame = FrameLayout {
+                spans = &!fn_spans,
+                identities = &!identities,
+                seen = 0,
+            },
+            out_spans = &!mir_spans,
+            mod_is_std = &mod_is_std,
+            mod_internals = &mod_internals,
+            allow_missing_main = false,
+            ide = none,
+            expr_ranges = none,
+            const_state = &!const_state,
+            const_vals = &!const_vals,
+            query_stack = &!query_stack,
+            sig_to_fdecl = &!sig_to_fdecl,
+            fun_lowered = &!fun_lowered,
+            in_comptime = false,
+            comptime_outer_locals = none,
+            comptime_outer_local_count = 0,
+            syntax_nodes = none,
+            static_bytes = &!static_bytes,
+            static_blobs = &!static_blobs,
+            static_relocs = &!static_relocs,
+            pub_spans = &!pub_spans,
+            pub_plans = &!pub_plans,
+            comptime_locals = &!comptime_locals,
+            stage = check.initial_stage(t.limits.comptime_fuel),
+            comptime_unroll_depth = 0,
+            lexeme_spans = &!lexeme_spans,
+            lexeme_blobs = &!lexeme_blobs,
+            meta_types = &!meta_types,
+            meta_info_blobs = &!meta_info_blobs,
+            field_bindings = &!field_bindings,
+            field_binding_base = 0,
+            variant_bindings = &!variant_bindings,
+            variant_binding_base = 0,
+        };
+        prog := check.check(&!c) or (_err) {
+            flow_sites.errors(&flow_origins, &!diags, &!pending);
+            r.truncated = c.truncated;
+            if diags.len > 0 {
+                return driverreport.write_report(&!r, driverreport.exit_rejected());
+            }
+            return driverreport.fail(&!r, pending.diag, driverreport.exit_rejected());
+        };
+        flow_sites.sites(&flow_origins, &!mir_spans);
+        miropt.resolve_calls(&mir_funs, &mir_slots, &mir_params, &!mir_insts);
+        if !dropflags.elide(&mir_funs, &!mir_insts, &!mir_slots) {
+            return driverreport.internal(&!r);
+        }
+        fun_names := vec.new[Span]();
+        finish.add_fun_names(&!c, &!fun_names) or (err) {
+            return driverreport.internal(&!r);
+        };
+        flow_sites.sites(&flow_origins, &!fun_names);
+        if status := finish.check_mir(
+            &!r,
+            &!c,
+            BorrowProgram {
+                funs = &mir_funs,
+                slots = &mir_slots,
+                params = &mir_params,
+                insts = &mir_insts,
+                call_args = &mir_call_args,
+                spans = &mir_spans,
+                source = &all_sources,
+                fun_names = &fun_names,
+                builtins = t.builtins,
+                pending = &!pending,
+            }
+        ) {
+            return status;
+        }
+        flow_sites.errors(&flow_origins, &!warnings, &!pending);
+        driverreport.write_warnings(&!r, &warnings);
+        driverargs.log_phase(inv, b"checked", mir_insts.len, b"MIR instructions");
+        if inv.cmd != Command.Check {
+            flowmode.specialize(&!c);
+            if !proven.specialize(
+                &!mir_funs,
+                &mir_slots,
+                &mir_params,
+                &!mir_insts,
+                &mir_call_args,
+                &!mir_spans,
+                &!fun_names,
+                &all_sources,
+                t.builtins
+            ) {
+                return driverreport.internal(&!r);
+            }
+            if !specialize.specialize(
+                &!mir_funs,
+                &mir_slots,
+                &mir_params,
+                &!mir_insts,
+                &mir_call_args,
+                &!mir_spans,
+                &!fun_names
+            ) {
+                return driverreport.internal(&!r);
+            }
+            miropt.elide_checks(&mir_funs, &mir_slots, &mir_params, &!mir_insts, inv.no_overflow_checks);
+            if !bufproof.simplify(&mir_funs, &mir_slots, &mir_params, &mir_call_args, &!mir_insts) {
+                return driverreport.internal(&!r);
+            }
+            removed := reachable.prune(&!mir_funs, &!mir_insts, &!mir_spans) or {
+                return driverreport.internal(&!r);
+            };
+            driverargs.log_phase(inv, b"removed", removed, b"unreachable MIR instructions");
+        }
+        live := vec.new[usize]();
+        violation := reachable.runtime(&mir_funs, &mir_insts, prog.entry, &!live) or {
+            return driverreport.internal(&!r);
+        };
+        if bad := violation {
+            d := diag.at(DiagCode.ComptimeNotConst, mir_spans[bad]);
+            return driverreport.fail(&!r, d, driverreport.exit_rejected());
+        }
+        if inv.cmd == Command.Check {
+            return 0;
+        }
+        shown_types := finish.no_types();
+        if !finish.prepare_runtime(&!c, &!mir_funs, &live, &mir_slots, tool, &!shown_types) {
+            return driverreport.internal(&!r);
+        }
+        audited := checks.prove(inv, tool, &!mir_funs, &live, &mir_slots, &mir_params, &!mir_insts, &!mir_spans) or (_e) {
+            return driverreport.internal(&!r);
+        };
+        views := view.program(&mir_insts, &mir_spans, &mir_funs, &fun_names) or {
+            return driverreport.internal(&!r);
+        };
+        prog_view := Program {
+            audited = &audited,
+            live = &live,
+            opt_layouts = &opt_layouts,
+            rodata = &rodata,
+            asm_text = &asm_text,
+            static_bytes = &static_bytes,
+            static_blobs = &static_blobs,
+            static_relocs = &static_relocs,
+            functions = views.functions,
+            params = &mir_params,
+            code = views.code,
+            call_args = &mir_call_args,
+            slots = &mir_slots,
+            entry = prog.entry,
+            shapes = &shown_types,
+        };
+        return engine.run_or_build(&!r, &prog_view, inv, out_path, arg_base, t, &library, tool, batch);
+    }
+    return 0;
+}

@@ -1,0 +1,384 @@
+// Panic state, memory hooks, unwind checks and trap blocks
+// (docs/COMPILER.md §6).
+import mir "mir"
+import tables "tables"
+import gen "llvm/builder"
+import floats "llvm/floats"
+import mem "llvm/memory"
+import panics "mir/panics"
+
+// Panic state (§6).
+fun is_panicking(g: &!Gen) -> usize {
+    return mem.icmp(g, b"ne", 8, gen.v(mem.ld_tls(g, g.rt.tls_panicking)), gen.k(0));
+}
+
+// While panicking, leave through the cleanup block of the pending defers,
+// or return when there are none.
+fun emit_unwind_check(g: &!Gen, inst: MirInst, pc: usize) {
+    target := g.fn_len;
+    if inst.callee == 1 {
+        target = inst.imm;
+    }
+    c := is_panicking(g);
+    gen.br_if(g, c, gen.block(target), gen.block(pc + 1), true);
+}
+
+fun emit_unwind_leave(g: &!Gen) {
+    if !g.has_exc {
+        gen.put(g, b"  unreachable");
+        gen.eol(g);
+        g.open = false;
+        return;
+    }
+    emit_void_rt(g, g.rt.fn_unwind_leave);
+    lp := gen.def(g);
+    gen.put(g, b"load { ptr, i32 }, ptr %exc, align 8");
+    gen.eol(g);
+    gen.put(g, b"  resume { ptr, i32 } ");
+    gen.put_tmp(g, lp);
+    gen.eol(g);
+    g.open = false;
+}
+
+fun emit_panic_enter(g: &!Gen, inst: MirInst) {
+    mem.stf(g, 8, gen.v(mem.ld_tls(g, g.rt.tls_boundary)), inst.dst_off);
+    fp_ptr := gen.def(g);
+    gen.put(g, b"call ptr @llvm.frameaddress.p0(i32 0)");
+    gen.eol(g);
+    fp := gen.def(g);
+    gen.put(g, b"ptrtoint ptr ");
+    gen.put_tmp(g, fp_ptr);
+    gen.put(g, b" to i64");
+    gen.eol(g);
+    mem.st_tls(g, g.rt.tls_boundary, gen.v(fp));
+}
+
+// `@panic_leave`: restore the boundary; after a panic, clear it, copy the
+// panic site from frame 0 of the trace, and yield `some(code)`.
+fun emit_panic_leave(g: &!Gen, inst: MirInst) {
+    mem.st_tls(g, g.rt.tls_boundary, gen.v(mem.ldf(g, 8, inst.lhs_off)));
+    mem.store_absent(g, inst, inst.dst_width);
+    caught := gen.new_inner(g);
+    done := gen.new_inner(g);
+    c := is_panicking(g);
+    gen.br_if(g, c, caught, done, true);
+    gen.start(g, caught);
+    emit_void_rt(g, g.rt.fn_panic_caught);
+    mem.store_present(g, inst);
+    code := mem.resize(g, mem.ld_tls(g, g.rt.tls_panic_code), 8, 2);
+    mem.stf(g, 2, gen.v(code), inst.dst_off + inst.imm);
+    site := mem.ldf_ptr(g, inst.rhs_off);
+    frame := mem.tls_ptr(g, g.rt.tls_panic_site);
+    mem.copy(g, gen.tmp_ref(site), frame, 32);
+    gen.start(g, done);
+}
+
+// Memory hook slot: published atomically as one word by the runtime.
+fun emit_mem_set_hook(g: &!Gen, inst: MirInst) {
+    set := mem.resize(g, mem.present(g, inst), 1, 8);
+    code := mem.ldf_ptr(g, inst.lhs_off + inst.imm);
+    _c := gen.call_rt(g, none, g.rt.fn_mem_set_hook);
+    gen.arg_i64(g, gen.v(set), true);
+    gen.arg_ptr(g, gen.tmp_ref(code), true);
+    gen.arg_i64(g, gen.k(inst.dst_off), true);
+    gen.arg_i64(g, gen.k(inst.rhs_off), true);
+    gen.arg_i64(g, gen.k(inst.callee), true);
+    gen.arg_i64(g, gen.k(inst.args_start), false);
+    gen.end_call(g);
+}
+
+fun emit_void_rt(g: &!Gen, name: &Slice[u8]) {
+    _c := gen.call_rt(g, none, name);
+    gen.end_call(g);
+}
+
+pub fun emit_panic_op(g: &!Gen, inst: MirInst, pc: usize, at: usize) {
+    match inst.op {
+        UnwindCheck -> {
+            emit_unwind_check(g, inst, pc);
+        }
+        UnwindEnter -> {
+            emit_void_rt(g, g.rt.fn_unwind_enter);
+        }
+        UnwindLeave -> {
+            emit_unwind_leave(g);
+        }
+        Panic -> {
+            gen.br(g, gen.trap_label(at));
+        }
+        PanicSetReporter -> {
+            code := mem.ldf_ptr(g, inst.lhs_off);
+            _c := gen.call_rt(g, none, g.rt.fn_panic_set_reporter);
+            gen.arg_ptr(g, gen.tmp_ref(code), false);
+            gen.end_call(g);
+        }
+        PanicClearReporter -> {
+            emit_void_rt(g, g.rt.fn_panic_clear_reporter);
+        }
+        PanicEnter -> {
+            emit_panic_enter(g, inst);
+        }
+        PanicLeave -> {
+            emit_panic_leave(g, inst);
+        }
+        MemSetHook -> {
+            if g.mem_hooks {
+                emit_mem_set_hook(g, inst);
+            }
+        }
+        MemClearHook -> {
+            if g.mem_hooks {
+                emit_void_rt(g, g.rt.fn_mem_clear_hook);
+            }
+        }
+        _ -> {}
+    }
+}
+
+// Trap blocks.
+// The message values of a trap: holes n, m and k, and the `@panic` text.
+pub type TrapValues struct {
+    n: Val;
+    m: Val;
+    k: Val;
+    msg: Ref;
+    msg_len: Val;
+}
+
+fun slice_index_trap(g: &!Gen, inst: MirInst, tv: &!TrapValues) {
+    tv.n = mem.ldf_val(g, 8, inst.rhs_off);
+    tv.m = gen.v(mem.ldf(g, 8, inst.lhs_off + mir.slice_len_offset()));
+}
+
+fun trap_values(g: &!Gen, inst: MirInst) -> TrapValues {
+    tv := TrapValues {
+        n = gen.k(0),
+        m = gen.k(0),
+        k = gen.k(0),
+        msg = Ref {
+            kind = RefKind.Null,
+            n = 0,
+        },
+        msg_len = gen.k(0),
+    };
+    match inst.op {
+        SliceIndex -> {
+            slice_index_trap(g, inst, &!tv);
+        }
+        SliceStore -> {
+            slice_index_trap(g, inst, &!tv);
+        }
+        SliceElemAddr -> {
+            slice_index_trap(g, inst, &!tv);
+        }
+        SubSlice -> {
+            tv.n = mem.ldf_val(g, 8, inst.rhs_off);
+            tv.m = mem.ldf_val(g, 8, inst.callee);
+            tv.k = gen.v(mem.ldf(g, 8, inst.lhs_off + mir.slice_len_offset()));
+        }
+        Cast -> {
+            if (inst.callee & 4) != 0 {
+                tv.n = gen.v(floats.shown(g, inst));
+                return tv;
+            }
+            from := gen.word_width(inst.rhs_off);
+            tv.n = gen.v(mem.resize_ext(g, mem.ldf(g, from, inst.lhs_off), from, 8, panics.shows_signed(inst)));
+        }
+        HeapPush -> {
+            tv.n = gen.v(mem.ld_at(g, mem.ldf_ptr(g, inst.lhs_off), 16));
+        }
+        HeapExtend -> {
+            tv.n = gen.v(mem.ld_at(g, mem.ldf_ptr(g, inst.lhs_off), 16));
+        }
+        CheckEmpty -> {
+            tv.n = gen.v(mem.ldf(g, 8, inst.lhs_off + 8));
+        }
+        HeapGrow -> {
+            tv.n = gen.v(mem.ldf(g, 8, inst.rhs_off));
+            tv.m = gen.v(mem.ld_at(g, mem.ldf_ptr(g, inst.lhs_off), 8));
+        }
+        Panic -> {
+            if inst.imm == panics.panic_str_boundary() {
+                tv.n = mem.ldf_val(g, 8, inst.rhs_off);
+            }
+            tv.msg = gen.tmp_ref(mem.ldf_ptr(g, inst.lhs_off + mir.slice_addr_offset()));
+            tv.msg_len = gen.v(mem.ldf(g, 8, inst.lhs_off + mir.slice_len_offset()));
+        }
+        _ -> {}
+    }
+    return tv;
+}
+
+// Index into `@tf_panic_codes` / `@tf_panic_msgs` .
+fun panic_msg_id(inst: MirInst, c: DiagCode) -> usize {
+    match c {
+        PanicIndex -> {
+            return 0;
+        }
+        PanicSlice -> {
+            return 1;
+        }
+        PanicPush -> {
+            return 2;
+        }
+        PanicOverflow -> {
+            if inst.bin_op == BinOp.Sub {
+                return 4;
+            }
+            if inst.bin_op == BinOp.Mul {
+                return 5;
+            }
+            return 3;
+        }
+        PanicDivZero -> {
+            return 6;
+        }
+        PanicStack -> {
+            return 9;
+        }
+        PanicFree -> {
+            return 10;
+        }
+        PanicExplicit -> {
+            return 11;
+        }
+        PanicGrow -> {
+            return 12;
+        }
+        PanicFreeOwned -> {
+            return 8;
+        }
+        PanicStrBoundary -> {
+            return 7;
+        }
+        PanicCast -> {
+            return 13 + inst.args_start;
+        }
+        _ -> {
+            return 0;
+        }
+    }
+}
+
+pub fun free_owned_msg_id() -> usize {
+    return panic_msg_id(
+        MirInst {
+            op = MirOp.CheckEmpty,
+            bin_op = BinOp.Add,
+            dst_off = 0,
+            dst_width = 0,
+            lhs_off = 0,
+            rhs_off = 0,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        },
+        DiagCode.PanicFreeOwned
+    );
+}
+
+// The bit of the descriptor for a check that was proved, `TF_WRONG_PROOF` in the
+// runtime. Template indices stay below it.
+fun wrong_proof() -> usize {
+    return 64;
+}
+
+fun hole_count(c: DiagCode) -> usize {
+    match c {
+        PanicSlice -> {
+            return 3;
+        }
+        PanicIndex -> {
+            return 2;
+        }
+        PanicGrow -> {
+            return 2;
+        }
+        PanicPush -> {
+            return 1;
+        }
+        PanicCast -> {
+            return 1;
+        }
+        PanicFreeOwned -> {
+            return 1;
+        }
+        PanicStrBoundary -> {
+            return 1;
+        }
+        _ -> {
+            return 0;
+        }
+    }
+}
+
+fun packed_trap_entry(rt: &RuntimeSyms, holes: usize) -> &Slice[u8] {
+    if holes == 0 {
+        return rt.fn_panic_packed0;
+    }
+    if holes == 1 {
+        return rt.fn_panic_packed1;
+    }
+    if holes == 2 {
+        return rt.fn_panic_packed2;
+    }
+    return rt.fn_panic_packed3;
+}
+
+// Renders, reports, and throws the panic via `_Unwind_RaiseException`.
+// `next_pc` is the non-trapping continuation block.
+pub fun emit_trap_block(g: &!Gen, inst: MirInst, next_pc: usize, at: usize) {
+    if inst.op is CheckedBinary | Call | CallIndirect {
+        return;
+    }
+    c := panics.panic_code(inst) or {
+        return;
+    };
+    if g.open {
+        gen.br(g, gen.block(next_pc));
+    }
+    gen.start(g, gen.trap_label(at));
+    tv := trap_values(g, inst);
+    code := tables.panic_value(g.panics, c);
+    site := @cast(usize, g.inst_sites[at]);
+    if c == DiagCode.PanicExplicit {
+        _r := gen.call_rt_notail(g, none, g.rt.fn_panic_msg);
+        gen.arg_i64(g, gen.k(site), true);
+        gen.arg_ptr(g, tv.msg, true);
+        gen.arg_i64(g, tv.msg_len, true);
+        gen.arg_i64(g, gen.k(code), false);
+        gen.end_call(g);
+        gen.put(g, b"  unreachable");
+        gen.eol(g);
+        g.open = false;
+        return;
+    }
+    // The low 6 bits select the rendering template. The next one marks a proved
+    // check, and the one after says that the first number is signed. The higher bits preserve the numeric Panic
+    // variant passed to the reporter and worker.
+    descriptor := code * 256 + panic_msg_id(inst, c);
+    if g.audited.len > at && g.audited[at] {
+        descriptor = descriptor + wrong_proof();
+    }
+    if panics.shows_signed(inst) {
+        descriptor = descriptor + 128;
+    }
+    holes := hole_count(c);
+    _r := gen.call_rt_notail(g, none, packed_trap_entry(g.rt, holes));
+    gen.arg_i64(g, gen.k(site), true);
+    gen.arg_i64(g, gen.k(descriptor), holes > 0);
+    if holes > 0 {
+        gen.arg_i64(g, tv.n, holes > 1);
+    }
+    if holes > 1 {
+        gen.arg_i64(g, tv.m, holes > 2);
+    }
+    if holes > 2 {
+        gen.arg_i64(g, tv.k, false);
+    }
+    gen.end_call(g);
+    gen.put(g, b"  unreachable");
+    gen.eol(g);
+    g.open = false;
+}

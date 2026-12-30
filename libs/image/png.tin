@@ -1,0 +1,403 @@
+// Pure-Tinfold PNG decoder (8-bit Gray/RGB/Indexed/GrayA/RGBA, all 5 scanline filters,
+// decompression-bomb limits) and PNG encoder using `std/deflate` and `std/crc32`.
+import _drop "std/drop"
+import bytes "std/bytes"
+import crc32 "std/crc32"
+import deflate "std/deflate"
+import direct "std/deflate/direct"
+import it "image/types"
+import pe "image/png_enc"
+import pf "image/png_filter"
+import vec "std/vec"
+
+pub type ImageErr = it.ImageErr;
+
+pub type Image = it.Image;
+
+pub type Limits = it.Limits;
+
+const PNG_SIG: &Slice[u8] = b"\x89PNG\r\n\x1a\n";
+
+const MAX_IDAT_HARD_CAP: usize = 128 * 1024 * 1024;
+
+type Ihdr struct {
+    width: usize;
+    height: usize;
+    bit_depth: u8;
+    color_type: u8;
+    bpp: usize;
+    row_bytes: usize;
+}
+
+// Decodes a PNG image into RGBA8, enforcing `lim` from `IHDR` before allocating pixel buffers.
+pub fun decode(data: &Slice[u8], lim: &Limits) -> Image<out> ! ImageErr {
+    if data.len < 33 || !bytes.same[u8](data[0..8], PNG_SIG) {
+        return ImageErr.InvalidHeader;
+    }
+    ihdr := parse_ihdr(data, lim)?;
+    row_bytes := ihdr.row_bytes;
+    expected_raw := ihdr.height * (1 + row_bytes);
+    max_idat := expected_raw + (expected_raw / 65535 + 1) * 5 + 64;
+    if max_idat > MAX_IDAT_HARD_CAP { max_idat = MAX_IDAT_HARD_CAP; }
+    with arena scratch {
+        idat := vec.new[u8]();
+        plte := vec.new[u8]();
+        trns := vec.new[u8]();
+        collect_chunks(data, max_idat, &!idat, &!plte, &!trns)?;
+        if idat.len < 6 {
+            return ImageErr.Corrupt;
+        }
+        if ihdr.bit_depth == 8 && ihdr.color_type == 6 {
+            raw := vec.with_cap[u8](expected_raw)<out> or (_e) { return ImageErr.OutOfMemory; };
+            decompress_zlib(&idat, &!raw, expected_raw) or (err) { Drop.drop(raw); return err; };
+            if raw.len != expected_raw {
+                Drop.drop(raw);
+                return ImageErr.Corrupt;
+            }
+            pf.unfilter_and_compact_rgba(&!raw[..], ihdr.height, row_bytes) or (err) {
+                Drop.drop(raw);
+                return err;
+            };
+            vec.truncate[u8](&!raw, ihdr.height * row_bytes);
+            return Image { width = ihdr.width, height = ihdr.height, pixels = raw };
+        }
+        raw := vec.with_cap[u8](expected_raw) or (_e) { return ImageErr.OutOfMemory; };
+        decompress_zlib(&idat, &!raw, expected_raw)?;
+        if raw.len != expected_raw {
+            return ImageErr.Corrupt;
+        }
+        pf.unfilter_scanlines(&!raw[..], ihdr.height, row_bytes, ihdr.bpp)?;
+        pixels := expand_to_rgba(&raw, &ihdr, &plte, &trns)<out>?;
+        return Image { width = ihdr.width, height = ihdr.height, pixels };
+    }
+}
+
+fun write_ihdr(out: &!VecBuffer[u8], width: usize, height: usize) -> void ! ImageErr {
+    ihdr_data := [u8; 13] {
+        @cast(u8, (width >> 24) & 0xff), @cast(u8, (width >> 16) & 0xff),
+        @cast(u8, (width >> 8) & 0xff), @cast(u8, width & 0xff),
+        @cast(u8, (height >> 24) & 0xff), @cast(u8, (height >> 16) & 0xff),
+        @cast(u8, (height >> 8) & 0xff), @cast(u8, height & 0xff),
+        8, 6, 0, 0, 0,
+    };
+    return write_chunk(out, b"IHDR", ihdr_data[..]);
+}
+
+// Encodes an RGBA8 `Image` as a compressed PNG using Sub filtering and fast fixed-Huffman LZ77.
+pub fun encode(img: &Image, out: &!VecBuffer[u8]) -> void ! ImageErr {
+    if img.width == 0 || img.height == 0 || img.pixels.len != img.width * img.height * 4 {
+        return ImageErr.InvalidHeader;
+    }
+    vec.extend[u8](out, PNG_SIG) or (_e) { return ImageErr.OutOfMemory; };
+    write_ihdr(out, img.width, img.height)?;
+    pe.write_compressed_idat(img, out)?;
+    write_chunk(out, b"IEND", b"")?;
+}
+
+// --- Internal PNG decoder helpers ---
+
+fun valid_depth(ctype: u8, depth: u8) -> bool {
+    if ctype == 0 { return depth is 1 | 2 | 4 | 8 | 16; }
+    if ctype == 3 { return depth is 1 | 2 | 4 | 8; }
+    if ctype is 2 | 4 | 6 { return depth is 8 | 16; }
+    return false;
+}
+
+fun check_chunk_crc(ctype: &Slice[u8], payload: &Slice[u8], want: u32) -> void ! ImageErr {
+    h := crc32.new();
+    crc32.update(&!h, ctype);
+    crc32.update(&!h, payload);
+    if crc32.finish(h) != want {
+        return ImageErr.Corrupt;
+    }
+}
+
+fun parse_ihdr(data: &Slice[u8], lim: &Limits) -> Ihdr ! ImageErr {
+    clen := @cast(usize, it.read_be32(data, 8));
+    if clen != 13 || !bytes.same[u8](data[12..16], b"IHDR") {
+        return ImageErr.InvalidHeader;
+    }
+    w := @cast(usize, it.read_be32(data, 16));
+    h := @cast(usize, it.read_be32(data, 20));
+    _npix := it.check_dims(w, h, lim)?;
+    check_chunk_crc(data[12..16], data[16..29], it.read_be32(data, 29))?;
+    depth := data[24];
+    ctype := data[25];
+    comp := data[26];
+    filt := data[27];
+    inter := data[28];
+    if comp != 0 || filt != 0 || inter != 0 || !valid_depth(ctype, depth) {
+        return ImageErr.Unsupported;
+    }
+    ch: usize = if ctype == 2 { 3 } else if ctype == 4 { 2 } else if ctype == 6 { 4 } else { 1 };
+    bits_pp := ch * @cast(usize, depth);
+    bpp: usize = if bits_pp < 8 { 1 } else { bits_pp / 8 };
+    row_bytes := (w * bits_pp + 7) / 8;
+    return Ihdr { width = w, height = h, bit_depth = depth, color_type = ctype, bpp, row_bytes };
+}
+
+fun collect_chunks(
+    data: &Slice[u8],
+    max_idat: usize,
+    idat: &!VecBuffer[u8],
+    plte: &!VecBuffer[u8],
+    trns: &!VecBuffer[u8]
+) -> void ! ImageErr {
+    pos: usize = 8;
+    seen_iend := false;
+    for pos + 12 <= data.len {
+        clen := @cast(usize, it.read_be32(data, pos));
+        if clen > data.len - pos - 12 {
+            return ImageErr.Corrupt;
+        }
+        ctype := data[pos + 4..pos + 8];
+        payload := data[pos + 8..pos + 8 + clen];
+        want_crc := it.read_be32(data, pos + 8 + clen);
+        if bytes.same[u8](ctype, b"IDAT") {
+            check_chunk_crc(ctype, payload, want_crc)?;
+            if idat.len + clen > max_idat {
+                return ImageErr.LimitExceeded;
+            }
+            vec.extend[u8](idat, payload) or (_e) { return ImageErr.OutOfMemory; };
+        } else if bytes.same[u8](ctype, b"PLTE") {
+            check_chunk_crc(ctype, payload, want_crc)?;
+            vec.clear[u8](plte);
+            vec.extend[u8](plte, payload) or (_e) { return ImageErr.OutOfMemory; };
+        } else if bytes.same[u8](ctype, b"tRNS") {
+            check_chunk_crc(ctype, payload, want_crc)?;
+            vec.clear[u8](trns);
+            vec.extend[u8](trns, payload) or (_e) { return ImageErr.OutOfMemory; };
+        } else if bytes.same[u8](ctype, b"IEND") {
+            check_chunk_crc(ctype, payload, want_crc)?;
+            seen_iend = true;
+            break;
+        }
+        pos = pos + 12 + clen;
+    }
+    if !seen_iend {
+        return ImageErr.Corrupt;
+    }
+}
+
+fun map_flate_err(err: deflate.FlateErr) -> ImageErr {
+    if err == deflate.FlateErr.LimitExceeded { return ImageErr.LimitExceeded; }
+    if err == deflate.FlateErr.OutOfMemory { return ImageErr.OutOfMemory; }
+    return ImageErr.Corrupt;
+}
+
+fun decompress_zlib(zdata: &Slice[u8], out: &!VecBuffer[u8], max_out: usize) -> void ! ImageErr {
+    cmf := @cast(usize, zdata[0]);
+    flg := @cast(usize, zdata[1]);
+    if (cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf * 256 + flg) % 31) != 0 || (flg & 0x20) != 0 {
+        return ImageErr.Corrupt;
+    }
+    payload := zdata[2..zdata.len - 4];
+    s1: u32 = 1;
+    s2: u32 = 0;
+    hashed := out.len;
+    with arena scratch {
+        dec := direct.open(max_out) or (err) {
+            vec.clear[u8](out);
+            return map_flate_err(err);
+        };
+        sp: usize = 0;
+        for true {
+            done := direct.step_to_vec(&!dec, payload, &!sp, out, 65536) or (err) {
+                vec.clear[u8](out);
+                return map_flate_err(err);
+            };
+            if out.len > hashed {
+                pf.adler_update(&!s1, &!s2, out[hashed..out.len]);
+                hashed = out.len;
+            }
+            if done { break; }
+        }
+        if sp != payload.len {
+            vec.clear[u8](out);
+            return ImageErr.Corrupt;
+        }
+    }
+    want_adler := it.read_be32(zdata, zdata.len - 4);
+    if ((s2 << 16) | s1) != want_adler {
+        vec.clear[u8](out);
+        return ImageErr.Corrupt;
+    }
+}
+
+fun expand_to_rgba(
+    raw: &Slice[u8],
+    ihdr: &Ihdr,
+    plte: &Slice[u8],
+    trns: &Slice[u8]
+) -> VecBuffer[u8]<out> ! ImageErr {
+    if ihdr.color_type == 3 && (plte.len == 0 || plte.len % 3 != 0) {
+        return ImageErr.Corrupt;
+    }
+    total := ihdr.width * ihdr.height * 4;
+    pix := vec.with_cap[u8](total)<out> or (_e) { return ImageErr.OutOfMemory; };
+    stride := 1 + ihdr.row_bytes;
+    if ihdr.bit_depth == 8 && ihdr.color_type == 6 {
+        for y in 0..ihdr.height {
+            rbase := y * stride + 1;
+            vec.extend[u8](&!pix, raw[rbase..rbase + ihdr.width * 4]) or (_e) { return ImageErr.OutOfMemory; };
+        }
+        return pix;
+    }
+    if ihdr.bit_depth == 8 {
+        pix = vec.raw_bytes(total)<out> or (_e) { return ImageErr.OutOfMemory; };
+        dst := &!pix[..];
+        for y in 0..ihdr.height {
+            expand_row_8(raw, y * stride + 1, y * ihdr.width * 4, ihdr, plte, trns, dst)?;
+        }
+        return pix;
+    }
+    for y in 0..ihdr.height {
+        rbase := y * stride + 1;
+        if ihdr.bit_depth == 16 {
+            expand_row_16(raw, rbase, ihdr, trns, &!pix)?;
+        } else {
+            expand_row_sub(raw, rbase, ihdr, plte, trns, &!pix)?;
+        }
+    }
+    return pix;
+}
+
+fun u16_to_u8(hi: u8, lo: u8) -> u8 {
+    v := (@cast(usize, hi) << 8) | @cast(usize, lo);
+    return @cast(u8, (v * 255 + 32768) / 65535);
+}
+
+fun trns_gray_match(trns: &Slice[u8], sample: usize) -> bool {
+    return trns.len >= 2 && it.read_be16(trns, 0) == sample;
+}
+
+fun trns_rgb_match(trns: &Slice[u8], r: usize, g: usize, b: usize) -> bool {
+    return trns.len >= 6
+        && it.read_be16(trns, 0) == r
+        && it.read_be16(trns, 2) == g
+        && it.read_be16(trns, 4) == b;
+}
+
+fun expand_row_16(
+    raw: &Slice[u8],
+    rbase: usize,
+    ihdr: &Ihdr,
+    trns: &Slice[u8],
+    pix: &!VecBuffer[u8]
+) -> void ! ImageErr {
+    ct := ihdr.color_type;
+    for x in 0..ihdr.width {
+        off := rbase + x * ihdr.bpp;
+        r: u8 = 0; g: u8 = 0; b: u8 = 0; a: u8 = 255;
+        if ct == 0 {
+            s := it.read_be16(raw, off);
+            v := u16_to_u8(raw[off], raw[off + 1]);
+            r = v; g = v; b = v;
+            if trns_gray_match(trns, s) { a = 0; }
+        } else if ct == 2 {
+            sr := it.read_be16(raw, off);
+            sg := it.read_be16(raw, off + 2);
+            sb := it.read_be16(raw, off + 4);
+            r = u16_to_u8(raw[off], raw[off + 1]);
+            g = u16_to_u8(raw[off + 2], raw[off + 3]);
+            b = u16_to_u8(raw[off + 4], raw[off + 5]);
+            if trns_rgb_match(trns, sr, sg, sb) { a = 0; }
+        } else if ct == 4 {
+            v := u16_to_u8(raw[off], raw[off + 1]);
+            r = v; g = v; b = v;
+            a = u16_to_u8(raw[off + 2], raw[off + 3]);
+        } else {
+            r = u16_to_u8(raw[off], raw[off + 1]);
+            g = u16_to_u8(raw[off + 2], raw[off + 3]);
+            b = u16_to_u8(raw[off + 4], raw[off + 5]);
+            a = u16_to_u8(raw[off + 6], raw[off + 7]);
+        }
+        px := [u8; 4] { r, g, b, a };
+        vec.extend[u8](pix, px[..]) or (_e) { return ImageErr.OutOfMemory; };
+    }
+}
+
+fun expand_row_sub(
+    raw: &Slice[u8],
+    rbase: usize,
+    ihdr: &Ihdr,
+    plte: &Slice[u8],
+    trns: &Slice[u8],
+    pix: &!VecBuffer[u8]
+) -> void ! ImageErr {
+    d := @cast(usize, ihdr.bit_depth);
+    per_byte := 8 / d;
+    mask: usize = (1 << d) - 1;
+    scale: usize = 255 / mask;
+    for x in 0..ihdr.width {
+        byte_val := @cast(usize, raw[rbase + x / per_byte]);
+        shift := 8 - d - (x % per_byte) * d;
+        v := (byte_val >> shift) & mask;
+        r: u8 = 0; g: u8 = 0; b: u8 = 0; a: u8 = 255;
+        if ihdr.color_type == 3 {
+            if v * 3 + 3 > plte.len { return ImageErr.Corrupt; }
+            r = plte[v * 3]; g = plte[v * 3 + 1]; b = plte[v * 3 + 2];
+            if v < trns.len { a = trns[v]; }
+        } else {
+            g8 := @cast(u8, v * scale);
+            r = g8; g = g8; b = g8;
+            if trns_gray_match(trns, v) { a = 0; }
+        }
+        px := [u8; 4] { r, g, b, a };
+        vec.extend[u8](pix, px[..]) or (_e) { return ImageErr.OutOfMemory; };
+    }
+}
+
+fun expand_row_8(
+    raw: &Slice[u8],
+    rbase: usize,
+    dst_base: usize,
+    ihdr: &Ihdr,
+    plte: &Slice[u8],
+    trns: &Slice[u8],
+    dst: &!Slice[u8]
+) -> void ! ImageErr {
+    ct := ihdr.color_type;
+    if ct == 2 {
+        has_trns := trns.len >= 6;
+        for x in 0..ihdr.width {
+            off := rbase + x * 3;
+            d := dst_base + x * 4;
+            r := raw[off]; g := raw[off + 1]; b := raw[off + 2];
+            dst[d] = r; dst[d + 1] = g; dst[d + 2] = b;
+            dst[d + 3] = if has_trns && trns_rgb_match(trns, @cast(usize, r), @cast(usize, g), @cast(usize, b)) {
+                0
+            } else { 255 };
+        }
+        return;
+    }
+    for x in 0..ihdr.width {
+        off := rbase + x * ihdr.bpp;
+        d := dst_base + x * 4;
+        if ct == 0 {
+            v := raw[off];
+            dst[d] = v; dst[d + 1] = v; dst[d + 2] = v;
+            dst[d + 3] = if trns_gray_match(trns, @cast(usize, v)) { 0 } else { 255 };
+        } else if ct == 3 {
+            idx := @cast(usize, raw[off]);
+            if idx * 3 + 3 > plte.len { return ImageErr.Corrupt; }
+            dst[d] = plte[idx * 3]; dst[d + 1] = plte[idx * 3 + 1]; dst[d + 2] = plte[idx * 3 + 2];
+            dst[d + 3] = if idx < trns.len { trns[idx] } else { 255 };
+        } else {
+            v := raw[off];
+            dst[d] = v; dst[d + 1] = v; dst[d + 2] = v; dst[d + 3] = raw[off + 1];
+        }
+    }
+}
+
+// --- Internal PNG encoder helpers ---
+
+fun write_chunk(out: &!VecBuffer[u8], ctype: &Slice[u8], payload: &Slice[u8]) -> void ! ImageErr {
+    it.push_be32(out, @cast(u32, payload.len))?;
+    vec.extend[u8](out, ctype) or (_e) { return ImageErr.OutOfMemory; };
+    vec.extend[u8](out, payload) or (_e) { return ImageErr.OutOfMemory; };
+    h := crc32.new();
+    crc32.update(&!h, ctype);
+    crc32.update(&!h, payload);
+    it.push_be32(out, crc32.finish(h))?;
+}

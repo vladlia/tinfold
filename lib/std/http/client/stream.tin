@@ -1,0 +1,389 @@
+// Streaming outbound request body helpers for `std/http/client`.
+import bytes "std/bytes"
+import calls "std/http/client/calls"
+import host "std/crypto/host"
+import message "std/http/client/message"
+import net "std/net/loop"
+import process "std/process"
+import replies "std/http/client/replies"
+import requests "std/http/client/requests"
+import state "std/http/client/state"
+import transport "std/http/client/transport"
+import url "std/url"
+import vec "std/vec"
+
+type Client = state.Client;
+
+type ClientErr = state.ClientErr;
+
+const HEX_DIGITS: &Slice[u8] = b"0123456789abcdef";
+
+// Max payload per chunked frame so `<hex>\r\n<payload>\r\n` fits in a 4 KiB send buffer or 16 KiB TLS record.
+const CHUNK_FRAME_MAX: usize = 2048;
+
+// Bounded scratch size for one-shot `send_stream`.
+const STREAM_BUF_BYTES: usize = 32768;
+
+// Max bytes pumped per event-loop turn before re-checking timers and incoming responses.
+const PUMP_TURN_BUDGET: usize = 131072;
+
+fun write_stream_head_buf(
+    c: &!Client,
+    slot: usize,
+    request: &message.Request,
+    framing: message.BodyFraming,
+    to: &url.Url
+) -> message.WrittenRequest ! ClientErr {
+    for true {
+        memory := requests.request_memory(c, slot);
+        avail := state.min_u(c.request_stride, c.cfg.max_request);
+        written := message.write_stream_head(&!memory[..avail], request, framing, to) or (_e) {
+            return ClientErr.BadRequest;
+        };
+        if w := written {
+            return w;
+        }
+        grew := requests.grow_request(c, c.request_stride * 2) or (_e) {
+            return ClientErr.OutOfMemory;
+        };
+        if !grew {
+            return ClientErr.TooLarge;
+        }
+    }
+    return ClientErr.TooLarge;
+}
+
+// Writes only the request head and starts a streaming-body call (`write_body` + `finish_body`).
+pub fun start_stream(
+    c: &!Client,
+    l: &!net.Loop,
+    request: &message.Request,
+    framing: message.BodyFraming
+) -> state.Call ! ClientErr {
+    host_buf := [u8; _] { 0; 253 };
+    to := calls.parse_and_normalize(request.url, &!host_buf[..])?;
+    if to.scheme == url.Scheme.Https && !c.has_tls {
+        return ClientErr.Unsupported;
+    }
+    host_len := to.host.len;
+    if host_len > 0 && to.host[host_len - 1] == b'.' && !host.is_ipv4_literal(to.host) {
+        host_len = host_len - 1;
+    }
+    wait_ms := request.timeout_ms or c.cfg.timeout_ms;
+    if !state.is_limit(wait_ms) {
+        return ClientErr.BadRequest;
+    }
+    slot := state.first_call(c, state.CallPhase.Free) or {
+        return ClientErr.Full;
+    };
+    until_ms := process.clock_ms() + wait_ms;
+    timer := net.start_timer(l, until_ms) or (_e) {
+        return ClientErr.Full;
+    };
+    w := write_stream_head_buf(c, slot, request, framing, &to) or (err) {
+        net.stop_timer(l, timer);
+        calls.clear_request(c, slot, 0, c.cfg.max_request);
+        return err;
+    };
+    stream_chunked := false;
+    stream_has_body := false;
+    stream_rem: usize = 0;
+    match framing {
+        message.BodyFraming.ContentLength(n) -> {
+            stream_rem = n;
+            stream_has_body = n > 0;
+        }
+        message.BodyFraming.Chunked -> {
+            stream_chunked = true;
+            stream_has_body = true;
+        }
+    }
+    gen := c.calls[slot].gen;
+    c.calls[slot] = state.CallSlot {
+        gen,
+        phase = state.CallPhase.Waiting,
+        order = state.take_order(c),
+        method = request.method,
+        size = w.size,
+        target_start = w.target_start,
+        target_end = w.target_end,
+        user_hdr_start = w.user_hdr_start,
+        user_hdr_end = w.user_hdr_end,
+        body_start = w.body_start,
+        body_end = w.body_end,
+        redirects = 0,
+        server = state.keep_server(c, slot, to.scheme, host_buf[..host_len], to.port),
+        lane = 0,
+        timer,
+        until_ms,
+        retried = false,
+        streaming = true,
+        stream_chunked,
+        stream_has_body,
+        stream_rem,
+        stream_done = false,
+        err = none,
+    };
+    calls.run_waiting(c, l);
+    return state.Call { slot, gen };
+}
+
+// Whether `call` is ready to accept streaming body bytes right now.
+pub fun can_write_body(c: &Client, call: state.Call) -> bool {
+    if !state.is_current(c, call) {
+        return false;
+    }
+    cs := c.calls[call.slot];
+    if cs.phase != state.CallPhase.Running || !cs.streaming || cs.stream_done {
+        return false;
+    }
+    lane := c.lanes[@cast(usize, cs.lane)];
+    return !lane.gone && lane.phase is Head | Body && lane.sent >= cs.size;
+}
+
+fun write_hex_usize(n: usize, out: &!Slice[u8]) -> usize {
+    tmp := [u8; _] { 0; 16 };
+    len: usize = 0;
+    v := n;
+    for true {
+        tmp[len] = HEX_DIGITS[v & 15];
+        len = len + 1;
+        v = v >> 4;
+        if v == 0 { break; }
+    }
+    for i in 0..len {
+        out[i] = tmp[len - 1 - i];
+    }
+    return len;
+}
+
+// Writes as much of `data` as fits into `call`'s transport without copying into `CallSlot`.
+// Returns bytes accepted (`0` means backpressure — retry after `Event.Room` / `net.wait`).
+pub fun write_body(c: &!Client, l: &!net.Loop, call: state.Call, data: &Slice[u8]) -> usize ! ClientErr {
+    if !state.is_current(c, call) {
+        return ClientErr.Closed;
+    }
+    slot := call.slot;
+    cs := c.calls[slot];
+    if !cs.streaming || cs.stream_done {
+        return ClientErr.BadRequest;
+    }
+    if cs.phase != state.CallPhase.Running {
+        return 0;
+    }
+    at := @cast(usize, cs.lane);
+    lane := c.lanes[at];
+    if lane.gone {
+        return ClientErr.Closed;
+    }
+    if lane.phase is Resolving | Connecting | Handshaking {
+        return 0;
+    }
+    if !(lane.phase is Head | Body) {
+        return ClientErr.Closed;
+    }
+    if lane.sent < cs.size {
+        transport.drive_send(c, l, at);
+        if c.lanes[at].sent < cs.size {
+            return 0;
+        }
+    }
+    if data.len == 0 {
+        return 0;
+    }
+    if !cs.stream_chunked {
+        if data.len > cs.stream_rem {
+            return ClientErr.BadRequest;
+        }
+        n := transport.write_stream_bytes(c, l, at, data)?;
+        c.calls[slot].stream_rem = c.calls[slot].stream_rem - n;
+        return n;
+    }
+    take := state.min_u(data.len, CHUNK_FRAME_MAX);
+    frame := [u8; _] { 0; CHUNK_FRAME_MAX + 16 };
+    pos := write_hex_usize(take, &!frame[..]);
+    frame[pos] = b'\r';
+    frame[pos + 1] = b'\n';
+    pos = pos + 2;
+    bytes.copy[u8](&!frame[pos..pos + take], data[..take]);
+    pos = pos + take;
+    frame[pos] = b'\r';
+    frame[pos + 1] = b'\n';
+    pos = pos + 2;
+    if !transport.send_stream_frame(c, l, at, frame[..pos])? {
+        return 0;
+    }
+    return take;
+}
+
+// Completes a streaming request body (`stream_rem == 0` for Content-Length; writes `0\r\n\r\n` for Chunked).
+// Returns `false` if backpressured (retry after `Event.Room` / `net.wait`).
+pub fun finish_body(c: &!Client, l: &!net.Loop, call: state.Call) -> bool ! ClientErr {
+    if !state.is_current(c, call) {
+        return ClientErr.Closed;
+    }
+    slot := call.slot;
+    cs := c.calls[slot];
+    if !cs.streaming {
+        return ClientErr.BadRequest;
+    }
+    if cs.stream_done {
+        return true;
+    }
+    if cs.phase != state.CallPhase.Running {
+        return false;
+    }
+    at := @cast(usize, cs.lane);
+    lane := c.lanes[at];
+    if lane.gone {
+        return ClientErr.Closed;
+    }
+    if lane.phase is Resolving | Connecting | Handshaking {
+        return false;
+    }
+    if lane.sent < cs.size {
+        transport.drive_send(c, l, at);
+        if c.lanes[at].sent < cs.size {
+            return false;
+        }
+    }
+    if !cs.stream_chunked {
+        if cs.stream_rem != 0 {
+            return ClientErr.BadRequest;
+        }
+        c.calls[slot].stream_done = true;
+        return true;
+    }
+    if !transport.send_stream_frame(c, l, at, b"0\r\n\r\n")? {
+        return false;
+    }
+    c.calls[slot].stream_done = true;
+    return true;
+}
+
+type PumpState struct {
+    eof: bool;
+    off: usize;
+    len: usize;
+    total_read: usize;
+}
+
+// Drives one bounded pump cycle of `read_chunk` -> `write_body` / `finish_body`.
+// Returns `true` if more body data can be pumped immediately without waiting on I/O.
+fun pump_body(
+    c: &!Client,
+    l: &!net.Loop,
+    call: state.Call,
+    chunk: &!Slice[u8],
+    ps: &!PumpState,
+    read_chunk: &fun(usize, &!Slice[u8]) -> usize ! ClientErr
+) -> bool ! ClientErr {
+    budget: usize = 0;
+    for can_write_body(c, call) {
+        if calls.is_late(c, call.slot) {
+            return ClientErr.TimedOut;
+        }
+        if budget >= PUMP_TURN_BUDGET {
+            return true;
+        }
+        if ps.off < ps.len {
+            wrote := write_body(c, l, call, chunk[ps.off..ps.len])?;
+            if wrote == 0 {
+                return false;
+            }
+            ps.off = ps.off + wrote;
+            budget = budget + wrote;
+            continue;
+        }
+        if ps.eof {
+            _done := finish_body(c, l, call)?;
+            return false;
+        }
+        n := read_chunk(ps.total_read, chunk)?;
+        if n == 0 {
+            ps.eof = true;
+            _done := finish_body(c, l, call)?;
+            return false;
+        }
+        ps.off = 0;
+        ps.len = state.min_u(n, chunk.len);
+        ps.total_read = ps.total_read + ps.len;
+    }
+    return false;
+}
+
+fun finish_if_done(c: &!Client, l: &!net.Loop, slot: usize) -> bool ! ClientErr {
+    if c.calls[slot].phase != state.CallPhase.Finished {
+        return false;
+    }
+    if err := c.calls[slot].err {
+        calls.release(c, l, slot);
+        return err;
+    }
+    c.calls[slot].phase = state.CallPhase.Lent;
+    c.lent = slot;
+    return true;
+}
+
+fun drain_loop(c: &!Client, l: &!net.Loop, wait: bool) -> void ! ClientErr {
+    if wait {
+        net.wait(l) or (_e) { return ClientErr.Connect; };
+    }
+    for true {
+        ev := net.next(l) or { break; };
+        if ev is Stop { return ClientErr.Stopped; }
+        _mine := replies.take(c, l, ev);
+    }
+}
+
+// Runs the event loop for a single streaming call until the reply is ready or an error occurs.
+pub fun wait_stream(
+    c: &!Client,
+    l: &!net.Loop,
+    call: state.Call,
+    read_chunk: &fun(usize, &!Slice[u8]) -> usize ! ClientErr
+) -> void ! ClientErr {
+    chunk := vec.alloc[u8](STREAM_BUF_BYTES) or (_e) { return ClientErr.OutOfMemory; };
+    defer Drop.drop(chunk);
+    ps := PumpState { eof = false, off = 0, len = 0, total_read = 0 };
+    for true {
+        if finish_if_done(c, l, call.slot)? { return; }
+        more := pump_body(c, l, call, &!chunk[..], &!ps, read_chunk) or (err) {
+            if finish_if_done(c, l, call.slot)? { return; }
+            calls.give_up(c, l, call.slot, err);
+            return err;
+        };
+        drain_loop(c, l, !more)?;
+    }
+}
+
+// Zero-copy event-loop driver for a borrowed `body` slice (no scratch buffer allocation or copy).
+pub fun wait_stream_slice(c: &!Client, l: &!net.Loop, call: state.Call, body: &Slice[u8]) -> void ! ClientErr {
+    sent: usize = 0;
+    for true {
+        if finish_if_done(c, l, call.slot)? { return; }
+        more := pump_slice(c, l, call, body, &!sent) or (err) {
+            if finish_if_done(c, l, call.slot)? { return; }
+            calls.give_up(c, l, call.slot, err);
+            return err;
+        };
+        drain_loop(c, l, !more)?;
+    }
+}
+
+fun pump_slice(c: &!Client, l: &!net.Loop, call: state.Call, body: &Slice[u8], sent: &!usize) -> bool ! ClientErr {
+    budget: usize = 0;
+    for can_write_body(c, call) {
+        if calls.is_late(c, call.slot) { return ClientErr.TimedOut; }
+        if budget >= PUMP_TURN_BUDGET { return true; }
+        if *sent >= body.len {
+            _done := finish_body(c, l, call)?;
+            return false;
+        }
+        wrote := write_body(c, l, call, body[*sent..])?;
+        if wrote == 0 { return false; }
+        *sent = *sent + wrote;
+        budget = budget + wrote;
+    }
+    return false;
+}

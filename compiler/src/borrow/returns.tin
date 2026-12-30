@@ -1,0 +1,180 @@
+// Escape checks for return values and storage constraints.
+import _proof "borrow/returnproof"
+import diag "diagnostics/diagnostic"
+import facts "borrow/facts"
+import borrowcontext "borrow/context"
+import mir "mir"
+
+pub fun check_escape(f: &!BorrowFn, point: BorrowPoint, slot: usize, code: DiagCode, arena_only: bool) -> void ! Fail {
+    if slot >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if !facts.is_local(r) {
+            continue;
+        }
+        root := facts.reg_id(r);
+        if arena_only && !mir.unpack_slot(f.program.slots[f.function.slots_start + root]).is_arena {
+            continue;
+        }
+        if borrowcontext.origin_active(f, root, slot, point)? {
+            return diag.fail(f.program.pending, borrowcontext.escape_diag(f, code, point, root, slot));
+        }
+    }
+}
+
+fun matches_return_storage(mf: MirFun, r: usize, proven_out_mask: usize) -> bool {
+    if mf.storage == ReturnStorage.Static {
+        return r == facts.static_region();
+    }
+    if mf.owner_return != OwnerReturn.No {
+        return facts.is_param(r) && facts.reg_id(r) == mf.return_source && facts.reg_held(r) == 0;
+    }
+    if mf.storage == ReturnStorage.Named {
+        return facts.is_named_region(mf, r);
+    }
+    // A projection through a Result or struct field preserves its root.
+    if facts.is_out_region(mf, r) && facts.reg_held(r) == 0 && facts.reg_depth(r) == 1 {
+        return true;
+    }
+    if facts.is_param(r) && facts.reg_held(r) == 0 && facts.reg_elem(r) == 0 && facts.reg_depth(r) == 0 {
+        pid := facts.reg_id(r);
+        return pid < 32 && ((proven_out_mask >> pid) & 1) != 0;
+    }
+    return false;
+}
+
+fun matches_element_scope(scope: ElementScope, r: usize) -> bool {
+    if scope.is_static {
+        return facts.reg_kind(r) == 2;
+    }
+    return facts.is_param(r) && facts.reg_id(r) == scope.param && facts.reg_elem(r) != 0;
+}
+
+// A consumed owner carries a held region. A proven equality can establish
+// the owner backing, but never extends a reference or an element lifetime.
+fun backed_input(f: &!BorrowFn, r: usize, mask: usize) -> bool {
+    if !facts.is_param(r) || facts.reg_elem(r) != 0 || facts.reg_depth(r) != 0 {
+        return false;
+    }
+    i := facts.reg_id(r);
+    if i >= 32 || ((mask >> i) & 1) == 0 {
+        return false;
+    }
+    p := f.program.params[f.function.params_start + i];
+    slot := facts.slot_of(f.program.slots, f.function, p.offset);
+    if slot >= f.function.slots_len {
+        return false;
+    }
+    owner := mir.unpack_slot(f.program.slots[f.function.slots_start + slot]);
+    return owner.backing == BackingPolicy.Owner || (f.function.storage == ReturnStorage.Named && owner.is_buffer_owner);
+}
+
+// Whether the result names the storage of an owner the function consumes.
+fun names_owner(f: &!BorrowFn) -> bool {
+    p := f.program.params[f.function.params_start + f.function.return_source];
+    slot := facts.slot_of(f.program.slots, f.function, p.offset);
+    if slot >= f.function.slots_len {
+        return false;
+    }
+    owner := mir.unpack_slot(f.program.slots[f.function.slots_start + slot]);
+    return owner.is_buffer_owner || owner.backing == BackingPolicy.Owner;
+}
+
+fun allowed_return_region(f: &!BorrowFn, r: usize, proof: ReturnProof) -> bool {
+    return matches_return_storage(f.function, r, proof.proven_out_mask)
+        || (f.function.allow_heap_fields && facts.is_local(r));
+}
+
+fun counts_as_outer(f: &!BorrowFn, r: usize) -> bool {
+    return !f.function.allow_heap_fields || !facts.is_local(r);
+}
+
+pub fun check_tagged_return(f: &!BorrowFn, point: BorrowPoint, slot: usize, proof: ReturnProof) -> void ! Fail {
+    code := DiagCode.OutReturn;
+    if f.function.storage == ReturnStorage.Static {
+        code = DiagCode.StaticReturn;
+    }
+    if f.function.storage == ReturnStorage.Named {
+        code = DiagCode.NamedReturn;
+    }
+    if slot >= f.function.slots_len || proof.unproven[slot] {
+        return diag.fail(f.program.pending, diag.at(code, point.span));
+    }
+    if facts.row_len(f.regions.table, slot) == 0 && !proof.known_error[slot] {
+        return diag.fail(f.program.pending, diag.at(code, point.span));
+    }
+    has_outer := false;
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            if scope := f.function.elements.result {
+                if !matches_element_scope(scope, r) {
+                    return diag.fail(f.program.pending, diag.at(DiagCode.ElementReturnScope, point.span));
+                }
+                continue;
+            }
+            if f.function.storage == ReturnStorage.Named && names_owner(f) {
+                one: usize = 1;
+                if backed_input(f, r, one << f.function.return_source) {
+                    has_outer = true;
+                }
+                continue;
+            }
+            if f.function.storage == ReturnStorage.Out {
+                if backed_input(f, r, proof.proven_out_mask) {
+                    has_outer = true;
+                }
+                continue;
+            }
+        }
+        if !allowed_return_region(f, r, proof) {
+            return diag.fail(f.program.pending, diag.at(code, point.span));
+        }
+        if counts_as_outer(f, r) {
+            has_outer = true;
+        }
+    }
+    if !has_outer && !proof.known_error[slot] {
+        return diag.fail(f.program.pending, diag.at(code, point.span));
+    }
+}
+
+pub fun check_out_escape(f: &!BorrowFn, point: BorrowPoint, slot: usize) -> void ! Fail {
+    if slot >= f.function.slots_len {
+        return;
+    }
+    out := f.function.params_len - 1;
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.is_out_region(f.function, r) {
+            if f.function.storage != ReturnStorage.Out {
+                return diag.fail(
+                    f.program.pending,
+                    borrowcontext.escape_diag(f, DiagCode.CallArenaEscape, point, facts.no_slot(), slot)
+                );
+            }
+            param := f.program.params[f.function.params_start + out];
+            return diag.fail(
+                f.program.pending,
+                borrowcontext.escape_diag(
+                    f,
+                    DiagCode.BorrowEscape,
+                    point,
+                    borrowcontext.point_slot(f, param.offset),
+                    slot
+                )
+            );
+        }
+    }
+}

@@ -1,0 +1,141 @@
+// Default initialization for live buffer elements.
+import arrays "check/arrays"
+import layout "check/layout"
+import ctype "check/properties"
+import mir "mir"
+import diag "diagnostics/diagnostic"
+import checkdiag "check/diagnostics"
+import checkslots "check/slots"
+import typeintern "check/intern"
+import placeemit "check/place_emit"
+import addresses "check/addresses"
+
+// A zero-filled slot may need optional sentinels, or have no valid
+// initial value at all. Never inspect an inactive variant's payload.
+type InitKind enum {
+    Zero;
+    Patch;
+    Invalid;
+}
+
+fun zero_variant(c: &!Checker, d: EnumDef) -> ?EnumVariantDef {
+    for i in 0..d.variants_len {
+        v := c.enum_vdefs[d.variants_start + i];
+        if v.value == 0 {
+            return v;
+        }
+    }
+    return none;
+}
+
+// Classify with no destination, then emit only for types needing patches.
+// Both visits follow the same active fields, including inline mutex data.
+fun shifted(off: ?usize, delta: usize) -> ?usize {
+    if base := off {
+        return base + delta;
+    }
+    return none;
+}
+
+fun struct_init(c: &!Checker, d: StructDef, off: ?usize) -> InitKind {
+    result := InitKind.Zero;
+    for i in 0..d.fields_len {
+        f := c.struct_fdefs[d.fields_start + i];
+        kind := visit(c, f.ty, shifted(off, f.offset));
+        if kind == InitKind.Invalid {
+            return kind;
+        }
+        if kind == InitKind.Patch {
+            result = kind;
+        }
+    }
+    return result;
+}
+
+fun init_array(c: &!Checker, a: ArrayDef, off: ?usize) -> InitKind {
+    if a.len == 0 {
+        return InitKind.Zero;
+    }
+    kind := visit(c, a.elem, none);
+    if kind == InitKind.Patch && off is Some(base) {
+        value := default_value(c, a.elem);
+        sl := addresses.emit_array_slice(c, base, a, true);
+        lim := placeemit.emit_const(c, mir.prim(TypeKind.Usize), a.len);
+        arrays.fill(c, sl, lim, value);
+    }
+    return kind;
+}
+
+fun init_optional(c: &!Checker, ty: TypeId, off: ?usize) -> InitKind {
+    opt := typeintern.opt_layout(c, ty);
+    if opt.none_value == 0 {
+        return InitKind.Zero;
+    }
+    if base := off {
+        st := checkslots.dst_inst(MirOp.StoreConst, base + opt.tag_offset, opt.tag_width, 0);
+        st.imm = opt.none_value;
+        _st := checkslots.emit_inst(c, st);
+    }
+    return InitKind.Patch;
+}
+
+fun visit(c: &!Checker, ty: TypeId, off: ?usize) -> InitKind {
+    if layout.requires_non_null(ty) || ty.kind is Any | Scope {
+        return InitKind.Invalid;
+    }
+    match ty.kind {
+        Optional -> {
+            return init_optional(c, ty, off);
+        }
+        Array -> {
+            return init_array(c, c.array_defs[ty.id], off);
+        }
+        Struct -> {
+            return struct_init(c, c.struct_defs[ty.id], off);
+        }
+        Mutex -> {
+            elem := c.sync_elems[ty.id];
+            return visit(c, elem, shifted(off, ctype.mutex_val_offset(c, elem)));
+        }
+        Result -> {
+            d := c.result_defs[ty.id];
+            return visit(c, d.ok, shifted(off, d.payload_offset));
+        }
+        Enum | PayloadEnum -> {
+            d := c.enum_defs[ty.id];
+            v := zero_variant(c, d) or {
+                return InitKind.Invalid;
+            };
+            if v.has_payload {
+                return visit(c, v.payload, shifted(off, d.payload_offset));
+            }
+        }
+        _ -> {}
+    }
+    return InitKind.Zero;
+}
+
+fun default_value(c: &!Checker, ty: TypeId) -> MirPlace {
+    dst := checkslots.alloc_slot(c, ty);
+    _z := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.StoreNone, dst.offset, dst.width, 0));
+    _kind := visit(c, ty, dst.offset);
+    return dst;
+}
+
+pub fun init_buffer(c: &!Checker, initialized: bool, elem: TypeId, buf: usize, span: Span) -> void ! Fail {
+    if !initialized {
+        return;
+    }
+    kind := visit(c, elem, none);
+    if kind == InitKind.Invalid {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.InvalidZeroInit, span, elem));
+    }
+    if kind == InitKind.Zero {
+        return;
+    }
+    // The allocation error path leaves the buffer header zeroed.
+    sl := placeemit.emit_buffer_slice(c, buf, elem);
+    lim := placeemit.emit_slice_len(c, sl.offset);
+    value := default_value(c, elem);
+    arrays.fill(c, sl, lim, value);
+}

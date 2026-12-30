@@ -1,0 +1,212 @@
+// Lint diagnostic collection and source-level suppression.
+import bytes "std/bytes"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import _tables "tables"
+import _token "syntax/token"
+
+// Preserve physical lines and token offsets while hiding DSL whitespace
+// and suppression directives. Allocate only on first use.
+pub fun mask_literals(source: &Slice[u8], tokens: &Slice[Token], masked: &!VecBuffer[u8]) -> void ! AllocErr {
+    for i in 0..tokens.len {
+        tok := tokens[i];
+        if tok.kind != TokenKind.LexemeLiteral {
+            continue;
+        }
+        if masked.len == 0 {
+            vec.extend[u8](masked, source)?;
+        }
+        for j in tok.span.start + 2..tok.span.end - 1 {
+            if source[j] != b'\n' {
+                masked[j] = 0;
+            }
+        }
+    }
+}
+
+pub type LintConfig struct {
+    max_cc: usize;
+    max_lines: usize;
+    max_depth: usize;
+    max_file_lines: usize;
+    max_line_len: usize;
+    stats: bool;
+}
+
+pub type LintOut struct {
+    diags: &!VecBuffer[Diagnostic];
+    pending: &!Pending;
+    truncated: bool;
+    allow: &Slice[u8];
+    rules: LintRules;
+}
+
+pub fun emit_lint(out: &!LintOut, d: Diagnostic) {
+    if out.diags.len < out.diags.cap {
+        vec.push[Diagnostic](out.diags, d) or (err) {
+            out.truncated = true;
+            return;
+        };
+    } else {
+        out.truncated = true;
+    }
+}
+
+fun line_start_of(source: &Slice[u8], pos: usize) -> usize {
+    i := pos;
+    if i > source.len {
+        i = source.len;
+    }
+    for i > 0 && source[i - 1] != b'\n' {
+        i = i - 1;
+    }
+    return i;
+}
+
+pub fun line_end_of(source: &Slice[u8], pos: usize) -> usize {
+    i := pos;
+    for i < source.len && source[i] != b'\n' {
+        i = i + 1;
+    }
+    return i;
+}
+
+fun is_rule_char(b: u8) -> bool {
+    return b is b'a'..=b'z' | b'-';
+}
+
+fun allow_list_contains(rest: &Slice[u8], rule: &Slice[u8], all_rule: &Slice[u8]) -> bool {
+    k: usize = 0;
+    for k < rest.len {
+        for k < rest.len && rest[k] is b' ' | b',' | b'\r' {
+            k = k + 1;
+        }
+        start := k;
+        for k < rest.len && is_rule_char(rest[k]) {
+            k = k + 1;
+        }
+        if k == start {
+            return false;
+        }
+        tok := rest[start..k];
+        if bytes.same[u8](tok, rule) || bytes.same[u8](tok, all_rule) {
+            return true;
+        }
+        if k < rest.len && !(rest[k] is b' ' | b',' | b'\r') {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Finds the first `//` comment outside string literals and checks for `lint-allow: <rule>`.
+fun line_allows(line: &Slice[u8], prefix: &Slice[u8], rule: &Slice[u8], all_rule: &Slice[u8]) -> bool {
+    i: usize = 0;
+    in_str := false;
+    for i < line.len {
+        if line[i] == b'"' {
+            in_str = !in_str;
+            i = i + 1;
+            continue;
+        }
+        if !in_str && i + 1 < line.len && line[i] == b'/' && line[i + 1] == b'/' {
+            j := i + 2;
+            for j < line.len && line[j] == b' ' {
+                j = j + 1;
+            }
+            if j + prefix.len > line.len {
+                return false;
+            }
+            if !bytes.same[u8](line[j..j + prefix.len], prefix) {
+                return false;
+            }
+            return allow_list_contains(line[j + prefix.len..line.len], rule, all_rule);
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Checks line 1 (file-level), the line of `pos`, and the preceding line for `// lint-allow: <rule>`.
+pub fun is_suppressed(source: &Slice[u8], pos: usize, out: &!LintOut, rule: &Slice[u8]) -> bool {
+    first_end := line_end_of(source, 0);
+    if line_allows(source[0..first_end], out.allow, rule, out.rules.all) {
+        return true;
+    }
+    cur_start := line_start_of(source, pos);
+    cur_end := line_end_of(source, cur_start);
+    if line_allows(source[cur_start..cur_end], out.allow, rule, out.rules.all) {
+        return true;
+    }
+    if cur_start > 0 {
+        prev_start := line_start_of(source, cur_start - 1);
+        if line_allows(source[prev_start..cur_start - 1], out.allow, rule, out.rules.all) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun check_hygiene_line(source: &Slice[u8], lstart: usize, lend: usize, cfg: LintConfig, out: &!LintOut) {
+    if lend > lstart && source[lend - 1] is b' ' | b'\t' {
+        if !is_suppressed(source, lstart, out, out.rules.trailing_whitespace) {
+            emit_lint(out, diag.make(DiagCode.LintTrailingWhitespace, lend - 1, lend));
+        }
+    }
+    for i in lstart..lend {
+        if source[i] == b'\t' {
+            if !is_suppressed(source, lstart, out, out.rules.tab_indent) {
+                emit_lint(out, diag.make(DiagCode.LintTabIndent, i, i + 1));
+            }
+            break;
+        }
+    }
+    line_len: usize = 0;
+    overflow := lend;
+    for i in lstart..lend {
+        if source[i] == 0 {
+            continue;
+        }
+        if line_len == cfg.max_line_len {
+            overflow = i;
+        }
+        line_len = line_len + 1;
+    }
+    if line_len > cfg.max_line_len && !is_suppressed(source, lstart, out, out.rules.line_length) {
+        d := diag.make(DiagCode.LintLineLength, overflow, lend);
+        d.n = line_len;
+        d.m = cfg.max_line_len;
+        emit_lint(out, d);
+    }
+}
+
+pub fun check_hygiene(source: &Slice[u8], cfg: LintConfig, out: &!LintOut) {
+    if source.len == 0 {
+        return;
+    }
+    pos: usize = 0;
+    line_count: usize = 0;
+    for pos < source.len {
+        lstart := pos;
+        lend := line_end_of(source, pos);
+        line_count = line_count + 1;
+        content_end := lend;
+        if content_end > lstart && source[content_end - 1] == b'\r' {
+            content_end = content_end - 1;
+        }
+        check_hygiene_line(source, lstart, content_end, cfg, out);
+        pos = lend;
+        if pos < source.len && source[pos] == b'\n' {
+            pos = pos + 1;
+        }
+    }
+    if source[source.len - 1] != b'\n' && !is_suppressed(source, source.len - 1, out, out.rules.missing_newline) {
+        emit_lint(out, diag.make(DiagCode.LintMissingNewline, source.len - 1, source.len));
+    }
+    if line_count > cfg.max_file_lines && !is_suppressed(source, 0, out, out.rules.max_file_lines) {
+        d := diag.make(DiagCode.LintFileLines, 0, 1);
+        d.n = line_count;
+        d.m = cfg.max_file_lines;
+        emit_lint(out, d);
+    }
+}

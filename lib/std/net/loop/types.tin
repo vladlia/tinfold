@@ -1,0 +1,543 @@
+// Internal slot state, bitmasks, and event-queue helpers for std/net/loop (docs/NET.md).
+enable @internals
+
+import api "std/net/loop/api"
+import mem "std/mem"
+import ring "std/ring"
+import vec "std/vec"
+
+// The listener of a server with a single thread, which accepts its clients itself.
+pub type DirectAccept struct {
+    enabled: bool;
+    listener_fd: ?usize;
+    readable: bool;
+    rest_until_ms: ?u64;
+    max_clients: usize;
+    active_clients: usize;
+    accepts_limit: usize;
+    accepted_total: usize;
+    pending_fd: ?usize;
+    asked: bool;
+    failed_flag: ?&Atomic[bool];
+    listener_closed_flag: ?&Atomic[bool];
+    stop_watched_flag: ?&Atomic[bool];
+    pending_fd_slot: ?&Atomic[usize];
+}
+
+// What a network thread needs to start its loop.
+pub type Seat[App] struct {
+    app: &App;
+    cfg: api.Config;
+    loop_fd: usize;
+    wake_fd: usize;
+    sleeping: &Atomic[bool];
+    down_rx: ?ring.RingReceiver;
+    up_tx: ?ring.RingSender;
+    taken_seq: ?&Atomic[usize];
+    rel_wake: ?&Atomic[bool];
+    direct: DirectAccept;
+}
+
+// A `Seat` without the program's part.
+pub type SeatParts struct {
+    cfg: api.Config;
+    loop_fd: usize;
+    wake_fd: usize;
+    sleeping: &Atomic[bool];
+    handover: HandoverState;
+    direct: DirectAccept;
+}
+
+// Splits off the program's part of a seat.
+pub fun take_seat[App](seat: Seat[App]) -> SeatParts {
+    let Seat{app: _, cfg, loop_fd, wake_fd, sleeping, down_rx, up_tx, taken_seq, rel_wake, direct} = seat;
+    return SeatParts {
+        cfg,
+        loop_fd,
+        wake_fd,
+        sleeping,
+        handover = HandoverState {
+            down_rx,
+            up_tx,
+            taken_seq,
+            rel_wake,
+            pending_releases = 0,
+            closed_total = 0,
+            up_release_blocked = false,
+            stop_sent = false,
+            is_worker = !direct.enabled,
+        },
+        direct,
+    };
+}
+
+// Closes the queues of a seat that is not used.
+pub fun close_seat_parts(parts: SeatParts) {
+    let SeatParts{cfg: _, loop_fd: _, wake_fd: _, sleeping: _, handover, direct: _} = parts;
+    let HandoverState{
+        down_rx,
+        up_tx,
+        taken_seq: _,
+        rel_wake: _,
+        pending_releases: _,
+        closed_total: _,
+        up_release_blocked: _,
+        stop_sent: _,
+        is_worker: _
+    } = handover;
+    if r := down_rx {
+        rx := r;
+        ring.close_receiver(&!rx);
+    }
+    if t := up_tx {
+        tx := t;
+        ring.close_sender(&!tx);
+    }
+}
+
+// Takes the queues out of a seat.
+pub fun seat_parts_to_handover(parts: SeatParts) -> HandoverState {
+    let SeatParts{cfg: _, loop_fd: _, wake_fd: _, sleeping: _, handover, direct: _} = parts;
+    return handover;
+}
+
+// The state of one connection or listener.
+pub type ConnSlot struct {
+    fd: u32;
+    gen: u32;
+    kind: u8;
+    flags: u8;
+    extra: u8;
+    // Level-triggered / lazy kernel registration state (see `reg_*`).
+    reg: u8;
+    send_head: u32;
+    send_len: u32;
+    send_high: u32;
+    timer_idx: u32;
+    deadline_ms: u64;
+    rest_until_ms: u64;
+}
+
+// A wakeup time in the heap, with the connection or timer that it is for.
+pub type TimerNode struct {
+    at_ms: u64;
+    id: u64;
+}
+
+// The state of one timer.
+pub type TimerSlot struct {
+    at_ms: u64;
+    gen: u32;
+    heap_idx: u32;
+    active: u8;
+    pad0: u8;
+    pad1: u8;
+    pad2: u8;
+}
+
+// The state of one watched child process.
+pub type WatchSlot struct {
+    pid: u64;
+    handle: u64;
+    gen: u32;
+    active: u8;
+    pad0: u8;
+    pad1: u8;
+    pad2: u8;
+}
+
+// The state of one channel end.
+pub type ChanSlot struct {
+    tx: ?ring.RingSender;
+    rx: ?ring.RingReceiver;
+    gen: u32;
+    active: bool;
+    is_sender: bool;
+    closed_reported: bool;
+    waiting: bool;
+    wait_len: usize;
+}
+
+// A network thread's ends of the queues to the main thread.
+pub type HandoverState struct {
+    down_rx: ?ring.RingReceiver;
+    up_tx: ?ring.RingSender;
+    taken_seq: ?&Atomic[usize];
+    rel_wake: ?&Atomic[bool];
+    pending_releases: usize;
+    closed_total: usize;
+    up_release_blocked: bool;
+    stop_sent: bool;
+    is_worker: bool;
+}
+
+// A `Closed` event that had no room yet, perhaps with the `Opened` before it.
+pub type PendingClose struct {
+    ev: ClosedEvent;
+    emit_open: bool;
+}
+
+// All tables and buffers of a loop. None of them grows after `open`.
+pub type LoopState struct {
+    loop_fd: usize;
+    wake_fd: usize;
+    owns_fds: bool;
+    stop_watched: bool;
+    stop_reported: bool;
+    stop_pending: bool;
+    page_size: usize;
+    max_conns: usize;
+    recv_cap: usize;
+    send_cap: usize;
+    send_stride: usize;
+    turn: usize;
+    recv_used: usize;
+    event_head: usize;
+    event_len: usize;
+    rr_head: usize;
+    rr_len: usize;
+    rw_len: usize;
+    heap_len: usize;
+    has_resting: bool;
+    has_pending_opens: bool;
+    has_pending_exits: bool;
+    pending_closed_len: usize;
+    lazy_len: usize;
+    now_ms: usize;
+    slots: VecBuffer[ConnSlot];
+    free_bits: VecBuffer[u64];
+    recv_buf: VecBuffer[u8];
+    send_slab: VecBuffer[u8];
+    raw_events: VecBuffer[u8];
+    events: VecBuffer[api.Event];
+    pending_closed: VecBuffer[PendingClose];
+    ready_read: VecBuffer[u32];
+    ready_write: VecBuffer[u32];
+    heap: VecBuffer[TimerNode];
+    timers: VecBuffer[TimerSlot];
+    watches: VecBuffer[WatchSlot];
+    sleeping: &Atomic[bool];
+    handover: HandoverState;
+    direct: DirectAccept;
+}
+
+pub fun min_u(a: usize, b: usize) -> usize {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+// Closes the channel end in a slot.
+pub fun close_chan_slot(item: ChanSlot) {
+    let ChanSlot{tx, rx, gen: _, active: _, is_sender: _, closed_reported: _, waiting: _, wait_len: _} = item;
+    if old_tx := tx {
+        t := old_tx;
+        ring.close_sender(&!t);
+    }
+    if old_rx := rx {
+        r := old_rx;
+        ring.close_receiver(&!r);
+    }
+}
+
+// Puts a new channel end into a free slot.
+pub fun reuse_chan_slot(dst: &!ChanSlot, src: ChanSlot, gen: u32) {
+    let ChanSlot{tx, rx, gen: _, active: _, is_sender, closed_reported, waiting, wait_len} = src;
+    if prev_tx := mem.replace[?ring.RingSender](&!dst.tx, tx) {
+        t := prev_tx;
+        ring.close_sender(&!t);
+    }
+    if prev_rx := mem.replace[?ring.RingReceiver](&!dst.rx, rx) {
+        r := prev_rx;
+        ring.close_receiver(&!r);
+    }
+    dst.gen = gen;
+    dst.active = true;
+    dst.is_sender = is_sender;
+    dst.closed_reported = closed_reported;
+    dst.waiting = waiting;
+    dst.wait_len = wait_len;
+}
+
+// Event bits: read, write, eof, err, wake, exit, signal.
+pub fun ev_read() -> usize {
+    return 1;
+}
+
+pub fun ev_write() -> usize {
+    return 2;
+}
+
+pub fun ev_eof() -> usize {
+    return 4;
+}
+
+pub fun ev_err() -> usize {
+    return 8;
+}
+
+pub fun ev_wake() -> usize {
+    return 16;
+}
+
+pub fun ev_exit() -> usize {
+    return 32;
+}
+
+pub fun ev_signal() -> usize {
+    return 64;
+}
+
+// The bit that marks the token of a child process.
+pub fun watch_tag() -> usize {
+    return 1 << 63;
+}
+
+// Low 32 bits == 0 never collides with connection tokens (`slot + 1 >= 1`) or watch tokens.
+pub fun direct_listener_token() -> usize {
+    return 1 << 32;
+}
+
+// The bit that marks a timer in the heap.
+pub fun timer_tag() -> usize {
+    return 1 << 63;
+}
+
+// The heap index of a connection or timer that isn't in the heap.
+pub fun none_idx() -> u32 {
+    return 4294967295;
+}
+
+// The most bytes that one connection may read in a turn.
+pub fun max_read_per_turn() -> usize {
+    return 16384;
+}
+
+// The most connections a listener accepts in one turn.
+pub fun max_accept_per_turn() -> usize {
+    return 32;
+}
+
+// The size from which on a send buffer gives its pages back.
+pub fun discard_threshold() -> usize {
+    return 65536;
+}
+
+// Slot kinds: free, local listener, handover listener, stream, connecting, adopted.
+pub fun kind_free() -> u8 {
+    return 0;
+}
+
+pub fun kind_listener() -> u8 {
+    return 1;
+}
+
+pub fun kind_accept_for() -> u8 {
+    return 2;
+}
+
+pub fun kind_stream() -> u8 {
+    return 3;
+}
+
+pub fun kind_connecting() -> u8 {
+    return 4;
+}
+
+pub fun kind_adopted() -> u8 {
+    return 5;
+}
+
+// Slot flags: readable, writable, paused, finishing, read_eof, can_read, can_write, eof_pending.
+pub fun flag_readable() -> u8 {
+    return 1;
+}
+
+pub fun flag_writable() -> u8 {
+    return 2;
+}
+
+pub fun flag_paused() -> u8 {
+    return 4;
+}
+
+pub fun flag_finishing() -> u8 {
+    return 8;
+}
+
+pub fun flag_read_eof() -> u8 {
+    return 16;
+}
+
+pub fun flag_can_read() -> u8 {
+    return 32;
+}
+
+pub fun flag_can_write() -> u8 {
+    return 64;
+}
+
+pub fun flag_eof_pending() -> u8 {
+    return 128;
+}
+
+// Slot marks: resting, in_rr, in_rw, has_deadline, handover, waiting_slot, pending_open, wants_room.
+pub fun extra_resting() -> u8 {
+    return 1;
+}
+
+pub fun extra_in_rr() -> u8 {
+    return 2;
+}
+
+pub fun extra_in_rw() -> u8 {
+    return 4;
+}
+
+pub fun extra_has_deadline() -> u8 {
+    return 8;
+}
+
+pub fun extra_handover() -> u8 {
+    return 16;
+}
+
+pub fun extra_waiting_slot() -> u8 {
+    return 32;
+}
+
+pub fun extra_pending_open() -> u8 {
+    return 64;
+}
+
+pub fun extra_wants_room() -> u8 {
+    return 128;
+}
+
+// Record size for handed-over sockets (shorter records ask for a free slot).
+pub fun handed_record() -> usize {
+    return 16;
+}
+
+pub fun ask_record() -> usize {
+    return 8;
+}
+
+pub fun zero_conn() -> Conn {
+    return Conn {
+        slot = 0,
+        gen = 0,
+    };
+}
+
+pub fun zero_timer() -> Timer {
+    return Timer {
+        slot = 0,
+        gen = 0,
+    };
+}
+
+// The number that the system returns with events of a connection or child process.
+pub fun pack_token(slot: usize, gen: usize, is_watch: bool) -> usize {
+    raw := ((gen & 2147483647) << 32) | (slot + 1);
+    if is_watch {
+        return raw | watch_tag();
+    }
+    return raw;
+}
+
+// The generation after `gen`. It is never 0.
+pub fun next_gen(gen: u32) -> u32 {
+    n := gen + 1;
+    if n == 0 || n >= 2147483647 {
+        return 1;
+    }
+    return n;
+}
+
+// The state of a loop that isn't a thread of `serve`.
+pub fun empty_handover() -> HandoverState {
+    return HandoverState {
+        down_rx = none,
+        up_tx = none,
+        taken_seq = none,
+        rel_wake = none,
+        pending_releases = 0,
+        closed_total = 0,
+        up_release_blocked = false,
+        stop_sent = false,
+        is_worker = false,
+    };
+}
+
+// Moves the events that weren't taken yet to the front of the queue.
+pub fun compact_events(l: &!LoopState) {
+    if l.event_head == l.event_len {
+        l.event_head = 0;
+        l.event_len = 0;
+        return;
+    }
+    if l.event_head == 0 {
+        return;
+    }
+    rem := l.event_len - l.event_head;
+    evs := &!l.events;
+    for i in 0..rem {
+        evs[i] = evs[l.event_head + i];
+    }
+    l.event_head = 0;
+    l.event_len = rem;
+}
+
+// Queues an event. Returns `false` if there is no room.
+@internal
+pub fun enqueue_event(l: &!LoopState, ev: api.Event) -> bool {
+    cap := l.max_conns * 2 + 64;
+    if l.event_len >= cap {
+        compact_events(l);
+        if l.event_len >= cap {
+            return false;
+        }
+    }
+    if l.event_len < vec.len[api.Event](&l.events) {
+        evs := &!l.events;
+        evs[l.event_len] = ev;
+    } else {
+        @buf_push_unchecked(&!l.events, ev);
+    }
+    l.event_len = l.event_len + 1;
+    return true;
+}
+
+// Queues `Closed`, now or once there is room. With `emit_open`, `Opened` goes first.
+@internal
+pub fun enqueue_closed(l: &!LoopState, ev: ClosedEvent, emit_open: bool) {
+    if !emit_open && enqueue_event(l, api.Event.Closed(ev)) {
+        return;
+    }
+    if emit_open && has_event_room(l, 2) {
+        _o := enqueue_event(l, api.Event.Opened(ev.conn));
+        _c := enqueue_event(l, api.Event.Closed(ev));
+        return;
+    }
+    if l.pending_closed_len >= l.max_conns {
+        return;
+    }
+    item := PendingClose {
+        ev,
+        emit_open,
+    };
+    if l.pending_closed_len < vec.len[PendingClose](&l.pending_closed) {
+        pc := &!l.pending_closed;
+        pc[l.pending_closed_len] = item;
+    } else {
+        @buf_push_unchecked(&!l.pending_closed, item);
+    }
+    l.pending_closed_len = l.pending_closed_len + 1;
+}
+
+// Whether `needed` more events fit.
+pub fun has_event_room(l: &LoopState, needed: usize) -> bool {
+    return (l.event_len - l.event_head) + needed <= l.max_conns * 2 + 64;
+}

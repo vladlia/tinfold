@@ -1,0 +1,810 @@
+// `.expect` parser, hex codec, output comparison, and diagnostic helpers.
+import bytes "std/bytes"
+import fs "std/fs"
+import strbuf "std/strbuf"
+import vec "std/vec"
+import plat "platform"
+import ty "types"
+
+fun hex_nibble(c: u8) -> ?u8 {
+    if c >= b'0' && c <= b'9' {
+        return c - b'0';
+    }
+    if c >= b'a' && c <= b'f' {
+        return c - b'a' + 10;
+    }
+    if c >= b'A' && c <= b'F' {
+        return c - b'A' + 10;
+    }
+    return none;
+}
+
+pub fun decode_hex(value: &Slice[u8], out: &!VecBuffer[u8]) -> ?ty.Span {
+    start := out.len;
+    have_hi := false;
+    hi: u8 = 0;
+    for i in 0..value.len {
+        b := value[i];
+        if ty.is_ascii_ws(b) {
+            continue;
+        }
+        nib := hex_nibble(b)?;
+        if !have_hi {
+            hi = nib;
+            have_hi = true;
+        } else {
+            ty.pool_push_byte(out, (hi << 4) | nib);
+            have_hi = false;
+        }
+    }
+    if have_hi {
+        return none;
+    }
+    return ty.Span {
+        start,
+        end = out.len,
+    };
+}
+
+pub fun encode_hex(data: &Slice[u8], out: &!strbuf.StrBuf) {
+    for i in 0..data.len {
+        strbuf.push_u8_hex(out, data[i]);
+    }
+}
+
+pub fun parse_i32(s: &Slice[u8]) -> ?i32 {
+    if s.len == 0 {
+        return none;
+    }
+    neg := false;
+    i: usize = 0;
+    if s[0] == b'-' {
+        neg = true;
+        i = 1;
+        if i == s.len {
+            return none;
+        }
+    }
+    acc: i64 = 0;
+    for i < s.len {
+        c := s[i];
+        if c < b'0' || c > b'9' {
+            return none;
+        }
+        acc = acc * 10 + @cast(i64, c - b'0');
+        if acc > 2147483648 {
+            return none;
+        }
+        i = i + 1;
+    }
+    if neg {
+        return @cast(i32, -acc);
+    }
+    if acc > 2147483647 {
+        return none;
+    }
+    return @cast(i32, acc);
+}
+
+pub fun parse_usize(s: &Slice[u8]) -> ?usize {
+    if s.len == 0 {
+        return none;
+    }
+    acc: usize = 0;
+    for i in 0..s.len {
+        c := s[i];
+        if c < b'0' || c > b'9' {
+            return none;
+        }
+        digit := @cast(usize, c - b'0');
+        if acc > (0xffffffffffffffff - digit) / 10 {
+            return none;
+        }
+        acc = acc * 10 + digit;
+    }
+    return acc;
+}
+
+fun is_word_bytes(s: &Slice[u8]) -> bool {
+    if s.len == 0 {
+        return false;
+    }
+    for i in 0..s.len {
+        b := s[i];
+        ok := (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_';
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+type HeredocHeader struct {
+    valid: bool;
+    is_stdout: bool;
+    delim: &Slice[u8];
+}
+
+fun parse_heredoc_header<owner>(line: &<owner>Slice[u8]) -> HeredocHeader {
+    pos := ty.find_subslice(line, b"<<") or {
+        return HeredocHeader {
+            valid = false,
+            is_stdout = false,
+            delim = b"",
+        };
+    };
+    stream := ty.trim_ascii(line[0..pos]);
+    delim := ty.trim_ascii(line[pos + 2..line.len]);
+    if !is_word_bytes(delim) {
+        return HeredocHeader {
+            valid = false,
+            is_stdout = false,
+            delim = b"",
+        };
+    }
+    if bytes.same[u8](stream, b"stdout") {
+        return HeredocHeader {
+            valid = true,
+            is_stdout = true,
+            delim,
+        };
+    }
+    if bytes.same[u8](stream, b"stderr") {
+        return HeredocHeader {
+            valid = true,
+            is_stdout = false,
+            delim,
+        };
+    }
+    return HeredocHeader {
+        valid = false,
+        is_stdout = false,
+        delim = b"",
+    };
+}
+
+fun set_err(err_out: &!strbuf.StrBuf, path: &Slice[u8], line_no: usize, msg: &Slice[u8]) {
+    strbuf.push(err_out, path);
+    if line_no > 0 {
+        strbuf.push_byte(err_out, b':');
+        strbuf.push_dec[usize](err_out, line_no);
+    }
+    strbuf.push(err_out, b": ");
+    strbuf.push(err_out, msg);
+}
+
+fun next_line_end(data: &Slice[u8], pos: usize) -> usize {
+    i := pos;
+    for i < data.len && data[i] != b'\n' {
+        i = i + 1;
+    }
+    return i;
+}
+
+fun strip_cr<owner>(line: &<owner>Slice[u8]) -> &<owner>Slice[u8] {
+    if line.len > 0 && line[line.len - 1] == b'\r' {
+        return line[0..line.len - 1];
+    }
+    return line;
+}
+
+// Parses whitespace-separated args into `tmp_args`.
+fun split_ws_into(value: &Slice[u8], pool: &!VecBuffer[u8], out: &!VecBuffer[ty.Span]) {
+    i: usize = 0;
+    for i < value.len {
+        for i < value.len && ty.is_ascii_ws(value[i]) {
+            i = i + 1;
+        }
+        start := i;
+        for i < value.len && !ty.is_ascii_ws(value[i]) {
+            i = i + 1;
+        }
+        if i > start {
+            sp := ty.pool_push(pool, value[start..i]);
+            vec.push[ty.Span](out, sp)!;
+        }
+    }
+}
+
+// Common fragments and the selected engine's fragments share a single order.
+fun stderr_fragment(key: &Slice[u8], interpret: bool) -> ?bool {
+    if bytes.same[u8](key, b"stderr_contains") {
+        return true;
+    }
+    if bytes.same[u8](key, b"compile_stderr_contains") {
+        return !interpret;
+    }
+    if bytes.same[u8](key, b"interpret_stderr_contains") {
+        return interpret;
+    }
+    return none;
+}
+
+pub fun read_expectation(
+    caps: &plat.HostCaps,
+    interpret: bool,
+    path: &Slice[u8],
+    store: &!ty.CaseStore,
+    err_out: &!strbuf.StrBuf
+) -> ?ty.Expectation {
+    raw := fs.read_file(path)<heap> or (_e) {
+        set_err(err_out, path, 0, b"failed to read expectation file");
+        return none;
+    };
+    defer Drop.drop(raw);
+    contents := vec.new[u8]()<heap>;
+    defer Drop.drop(contents);
+    plat.substitute(caps, &raw, &!contents);
+    data: &Slice[u8] = &contents;
+    has_term := false;
+    term := ty.Termination.Exit(0);
+    has_stdout := false;
+    stdout_kind := ty.StdoutKind.Bytes;
+    stdout_data := ty.empty_span();
+    has_stderr_hex := false;
+    stderr_any := false;
+    stderr_data := ty.empty_span();
+    has_same_as := false;
+    same_as := ty.empty_span();
+    has_command := false;
+    command := ty.empty_span();
+    has_file := false;
+    file := ty.empty_span();
+    has_toolchain := false;
+    toolchain := ty.empty_span();
+    entry_root := false;
+    isolate := false;
+    scratch := ty.Scratch.None;
+    tmp_args := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(tmp_args);
+    tmp_reqs := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(tmp_reqs);
+    tmp_frags := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(tmp_frags);
+    tmp_envs := vec.new[ty.EnvPair]()<heap>;
+    defer Drop.drop(tmp_envs);
+    pos: usize = 0;
+    line_no: usize = 0;
+    for pos < data.len {
+        line_no = line_no + 1;
+        lend := next_line_end(data, pos);
+        raw_line := strip_cr(data[pos..lend]);
+        pos = if lend < data.len {
+            lend + 1
+        } else {
+            data.len
+        };
+        line := ty.trim_ascii(raw_line);
+        if line.len == 0 || line[0] == b'#' {
+            continue;
+        }
+        hdr := parse_heredoc_header(line);
+        if hdr.valid {
+            block_start := vec.len(&store.pool);
+            closed := false;
+            for pos < data.len {
+                line_no = line_no + 1;
+                hlend := next_line_end(data, pos);
+                hline := strip_cr(data[pos..hlend]);
+                pos = if hlend < data.len {
+                    hlend + 1
+                } else {
+                    data.len
+                };
+                if bytes.same[u8](hline, hdr.delim) {
+                    closed = true;
+                    break;
+                }
+                _s := ty.pool_push(&!store.pool, hline);
+                ty.pool_push_byte(&!store.pool, b'\n');
+            }
+            if !closed {
+                set_err(err_out, path, line_no, b"unterminated heredoc block");
+                return none;
+            }
+            block_span := ty.Span {
+                start = block_start,
+                end = vec.len(&store.pool),
+            };
+            if hdr.is_stdout {
+                if has_stdout {
+                    set_err(err_out, path, line_no, b"unknown, repeated, or conflicting text block");
+                    return none;
+                }
+                has_stdout = true;
+                stdout_kind = ty.StdoutKind.Text;
+                stdout_data = block_span;
+            } else {
+                if has_stderr_hex || stderr_any || tmp_frags.len > 0 {
+                    set_err(err_out, path, line_no, b"unknown, repeated, or conflicting text block");
+                    return none;
+                }
+                has_stderr_hex = true;
+                stderr_data = block_span;
+            }
+            continue;
+        }
+        eq := bytes.find_byte(line, b'=') or {
+            set_err(err_out, path, line_no, b"expected key=value");
+            return none;
+        };
+        key := ty.trim_ascii(line[0..eq]);
+        val := ty.trim_ascii(line[eq + 1..line.len]);
+        if bytes.same[u8](key, b"command") && !has_command {
+            has_command = true;
+            command = ty.pool_push(&!store.pool, val);
+        } else if bytes.same[u8](key, b"args") && tmp_args.len == 0 {
+            split_ws_into(val, &!store.pool, &!tmp_args);
+        } else if bytes.same[u8](key, b"file") && !has_file {
+            has_file = true;
+            file = ty.pool_push(&!store.pool, val);
+        } else if bytes.same[u8](key, b"toolchain") && !has_toolchain {
+            has_toolchain = true;
+            toolchain = ty.pool_push(&!store.pool, val);
+        } else if bytes.same[u8](key, b"source_root") && !entry_root && bytes.same[u8](val, b"entry") {
+            entry_root = true;
+        } else if bytes.same[u8](key, b"isolate") && !isolate && bytes.same[u8](val, b"true") {
+            isolate = true;
+        } else if bytes.same[u8](key, b"scratch") && scratch == ty.Scratch.None {
+            if bytes.same[u8](val, b"empty") {
+                scratch = ty.Scratch.Empty;
+            } else if bytes.same[u8](val, b"readonly") {
+                scratch = ty.Scratch.ReadOnly;
+            } else {
+                set_err(err_out, path, line_no, b"scratch expects empty or readonly");
+                return none;
+            }
+        } else if bytes.same[u8](key, b"env") {
+            veq := bytes.find_byte(val, b'=') or {
+                set_err(err_out, path, line_no, b"env expects KEY=VALUE");
+                return none;
+            };
+            en := ty.pool_push(&!store.pool, val[0..veq]);
+            ev := ty.pool_push(&!store.pool, val[veq + 1..val.len]);
+            vec.push[ty.EnvPair](
+                &!tmp_envs,
+                ty.EnvPair {
+                    name = en,
+                    value = ev,
+                }
+            )!;
+        } else if bytes.same[u8](key, b"requires") {
+            if !plat.is_known(val) {
+                set_err(err_out, path, line_no, b"requires expects a known platform or capability");
+                return none;
+            }
+            rs := ty.pool_push(&!store.pool, val);
+            vec.push[ty.Span](&!tmp_reqs, rs)!;
+        } else if bytes.same[u8](key, b"exit") && !has_term {
+            code := parse_i32(val) or {
+                set_err(err_out, path, line_no, b"invalid exit status");
+                return none;
+            };
+            has_term = true;
+            term = ty.Termination.Exit(code);
+        } else if bytes.same[u8](key, b"signal") && !has_term {
+            sig := parse_i32(val) or {
+                set_err(err_out, path, line_no, b"invalid signal");
+                return none;
+            };
+            if sig <= 0 {
+                set_err(err_out, path, line_no, b"signal expectations require Unix and a positive signal");
+                return none;
+            }
+            has_term = true;
+            term = ty.Termination.Signal(sig);
+        } else if bytes.same[u8](key, b"stdout_hex") && !has_stdout {
+            sp := decode_hex(val, &!store.pool) or {
+                set_err(err_out, path, line_no, b"invalid hex in stdout_hex");
+                return none;
+            };
+            has_stdout = true;
+            stdout_kind = ty.StdoutKind.Bytes;
+            stdout_data = sp;
+        } else if bytes.same[u8](key, b"stdout_any") && !has_stdout && bytes.same[u8](val, b"true") {
+            has_stdout = true;
+            stdout_kind = ty.StdoutKind.Any;
+        } else if bytes.same[u8](key, b"stderr_hex") && !has_stderr_hex && !stderr_any && tmp_frags.len == 0 {
+            sp := decode_hex(val, &!store.pool) or {
+                set_err(err_out, path, line_no, b"invalid hex in stderr_hex");
+                return none;
+            };
+            has_stderr_hex = true;
+            stderr_data = sp;
+        } else if bytes.same[u8](key, b"stderr_any") && !has_stderr_hex && !stderr_any && tmp_frags.len == 0 && bytes.same[
+            u8
+        ](val, b"true") {
+            stderr_any = true;
+        } else if include := stderr_fragment(key, interpret) {
+            if has_stderr_hex || stderr_any || val.len == 0 {
+                set_err(err_out, path, line_no, b"conflicting or empty stderr fragment");
+                return none;
+            }
+            if include {
+                fs_sp := ty.pool_push(&!store.pool, val);
+                vec.push[ty.Span](&!tmp_frags, fs_sp)!;
+            }
+        } else if bytes.same[u8](key, b"same_as") && !has_same_as && val.len > 0 {
+            has_same_as = true;
+            same_as = ty.pool_push(&!store.pool, val);
+        } else {
+            set_err(err_out, path, line_no, b"unknown, repeated, conflicting, or empty expectation");
+            return none;
+        }
+    }
+    if !has_term {
+        set_err(err_out, path, 0, b"expected exit or signal");
+        return none;
+    }
+    args_start := vec.len(&store.spans);
+    for i in 0..tmp_args.len {
+        vec.push[ty.Span](&!store.spans, tmp_args[i])!;
+    }
+    args_list := ty.SpanList {
+        start = args_start,
+        end = vec.len(&store.spans),
+    };
+    reqs_start := vec.len(&store.spans);
+    for i in 0..tmp_reqs.len {
+        vec.push[ty.Span](&!store.spans, tmp_reqs[i])!;
+    }
+    reqs_list := ty.SpanList {
+        start = reqs_start,
+        end = vec.len(&store.spans),
+    };
+    frags_start := vec.len(&store.spans);
+    for i in 0..tmp_frags.len {
+        vec.push[ty.Span](&!store.spans, tmp_frags[i])!;
+    }
+    frags_list := ty.SpanList {
+        start = frags_start,
+        end = vec.len(&store.spans),
+    };
+    envs_start := vec.len(&store.envs);
+    for i in 0..tmp_envs.len {
+        vec.push[ty.EnvPair](&!store.envs, tmp_envs[i])!;
+    }
+    envs_list := ty.EnvList {
+        start = envs_start,
+        end = vec.len(&store.envs),
+    };
+    stderr_kind := ty.StderrKind.Exact;
+    if stderr_any {
+        stderr_kind = ty.StderrKind.Any;
+    } else if frags_list.end > frags_list.start {
+        stderr_kind = ty.StderrKind.ContainsInOrder;
+    }
+    return ty.Expectation {
+        termination = term,
+        stdout_kind,
+        stdout_data,
+        stderr_kind,
+        stderr_data,
+        stderr_fragments = frags_list,
+        invocation = ty.Invocation {
+            has_command,
+            command,
+            args = args_list,
+            has_file,
+            file,
+            has_toolchain,
+            toolchain,
+            entry_root,
+            isolate,
+            scratch,
+            env = envs_list,
+            requires = reqs_list,
+        },
+        has_same_as,
+        same_as,
+    };
+}
+
+// Whether expected stderr carries a Tinfold compiler error (`error[E...`).
+pub fun reports_error(store: &ty.CaseStore, exp: &ty.Expectation) -> bool {
+    if exp.stderr_kind == ty.StderrKind.Any {
+        return false;
+    }
+    if exp.stderr_kind == ty.StderrKind.Exact {
+        t := ty.span_slice(&store.pool, exp.stderr_data);
+        return is_error_prefix(t);
+    }
+    for i in exp.stderr_fragments.start..exp.stderr_fragments.end {
+        t := ty.span_slice(&store.pool, store.spans[i]);
+        if is_error_prefix(t) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun is_error_prefix(t: &Slice[u8]) -> bool {
+    return ty.starts_with(t, b"error[E") || ty.starts_with(t, b"\x1b[1;31merror[E");
+}
+
+fun is_panic_header(line: &Slice[u8]) -> bool {
+    return ty.starts_with(line, b"error[E06") || ty.starts_with(line, b"\x1b[1;31merror[E06");
+}
+
+pub fun strip_panic_snippets(data: &Slice[u8], out: &!VecBuffer[u8]) {
+    // Collect line boundaries (inclusive of `\n`).
+    starts := vec.new[usize]()<heap>;
+    defer Drop.drop(starts);
+    ends := vec.new[usize]()<heap>;
+    defer Drop.drop(ends);
+    pos: usize = 0;
+    for pos < data.len {
+        s := pos;
+        for pos < data.len && data[pos] != b'\n' {
+            pos = pos + 1;
+        }
+        if pos < data.len {
+            pos = pos + 1;
+        }
+        vec.push[usize](&!starts, s)!;
+        vec.push[usize](&!ends, pos)!;
+    }
+    i: usize = 0;
+    for i < starts.len {
+        l0 := data[starts[i]..ends[i]];
+        vec.extend[u8](out, l0)!;
+        if is_panic_header(l0) && i + 2 < starts.len && (
+            ty.find_subslice(data[starts[i + 1]..ends[i + 1]], b" |") is Some
+        ) && (ty.find_subslice(data[starts[i + 2]..ends[i + 2]], b" |") is Some) {
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+fun push_byte_diff(stream: &Slice[u8], expected: &Slice[u8], actual: &Slice[u8], outcome: &!ty.CaseOutcome) {
+    if bytes.same[u8](expected, actual) {
+        return;
+    }
+    min_len := if expected.len < actual.len {
+        expected.len
+    } else {
+        actual.len
+    };
+    offset := min_len;
+    for i in 0..min_len {
+        if expected[i] != actual[i] {
+            offset = i;
+            break;
+        }
+    }
+    msg := strbuf.new()<heap>;
+    defer Drop.drop(msg);
+    strbuf.push(&!msg, stream);
+    strbuf.push(&!msg, b" first differs at byte ");
+    strbuf.push_dec[usize](&!msg, offset);
+    strbuf.push(&!msg, b". Expected ");
+    strbuf.push_dec[usize](&!msg, expected.len);
+    strbuf.push(&!msg, b" bytes [");
+    push_hex_preview(&!msg, expected, offset);
+    strbuf.push(&!msg, b"], got ");
+    strbuf.push_dec[usize](&!msg, actual.len);
+    strbuf.push(&!msg, b" bytes [");
+    push_hex_preview(&!msg, actual, offset);
+    strbuf.push_byte(&!msg, b']');
+    ty.push_failure(outcome, ty.FailureKind.Differs, strbuf.as_slice(&msg));
+}
+
+fun push_hex_preview(out: &!strbuf.StrBuf, data: &Slice[u8], offset: usize) {
+    count: usize = 0;
+    i := offset;
+    for i < data.len && count < 8 {
+        if count > 0 {
+            strbuf.push_byte(out, b' ');
+        }
+        strbuf.push_u8_hex(out, data[i]);
+        i = i + 1;
+        count = count + 1;
+    }
+}
+
+fun push_quoted_line(out: &!strbuf.StrBuf, line: &Slice[u8]) {
+    s := if line.len > 0 && line[line.len - 1] == b'\n' {
+        line[0..line.len - 1]
+    } else {
+        line
+    };
+    strbuf.push_byte(out, b'"');
+    for i in 0..s.len {
+        b := s[i];
+        if b == b'"' {
+            strbuf.push(out, b"\\\"");
+        } else if b == b'\\' {
+            strbuf.push(out, b"\\\\");
+        } else if b == b'\r' {
+            strbuf.push(out, b"\\r");
+        } else if b == b'\t' {
+            strbuf.push(out, b"\\t");
+        } else {
+            strbuf.push_byte(out, b);
+        }
+    }
+    strbuf.push_byte(out, b'"');
+}
+
+fun push_line_diff(expected: &Slice[u8], actual: &Slice[u8], outcome: &!ty.CaseOutcome) {
+    if bytes.same[u8](expected, actual) {
+        return;
+    }
+    w_s := vec.new[usize]()<heap>;
+    defer Drop.drop(w_s);
+    w_e := vec.new[usize]()<heap>;
+    defer Drop.drop(w_e);
+    g_s := vec.new[usize]()<heap>;
+    defer Drop.drop(g_s);
+    g_e := vec.new[usize]()<heap>;
+    defer Drop.drop(g_e);
+    collect_lines(expected, &!w_s, &!w_e);
+    collect_lines(actual, &!g_s, &!g_e);
+    min_n := if w_s.len < g_s.len {
+        w_s.len
+    } else {
+        g_s.len
+    };
+    idx := min_n;
+    for i in 0..min_n {
+        if !bytes.same[u8](expected[w_s[i]..w_e[i]], actual[g_s[i]..g_e[i]]) {
+            idx = i;
+            break;
+        }
+    }
+    msg := strbuf.new()<heap>;
+    defer Drop.drop(msg);
+    strbuf.push(&!msg, b"stdout line ");
+    strbuf.push_dec[usize](&!msg, idx + 1);
+    strbuf.push(&!msg, b" differs. Expected ");
+    if idx < w_s.len {
+        push_quoted_line(&!msg, expected[w_s[idx]..w_e[idx]]);
+    } else {
+        strbuf.push(&!msg, b"<end of output>");
+    }
+    strbuf.push(&!msg, b", got ");
+    if idx < g_s.len {
+        push_quoted_line(&!msg, actual[g_s[idx]..g_e[idx]]);
+    } else {
+        strbuf.push(&!msg, b"<end of output>");
+    }
+    strbuf.push(&!msg, b" (");
+    strbuf.push_dec[usize](&!msg, w_s.len);
+    strbuf.push(&!msg, b" expected lines, ");
+    strbuf.push_dec[usize](&!msg, g_s.len);
+    strbuf.push(&!msg, b" actual)");
+    ty.push_failure(outcome, ty.FailureKind.Differs, strbuf.as_slice(&msg));
+}
+
+fun collect_lines(data: &Slice[u8], starts: &!VecBuffer[usize], ends: &!VecBuffer[usize]) {
+    pos: usize = 0;
+    for pos < data.len {
+        s := pos;
+        for pos < data.len && data[pos] != b'\n' {
+            pos = pos + 1;
+        }
+        if pos < data.len {
+            pos = pos + 1;
+        }
+        vec.push[usize](starts, s)!;
+        vec.push[usize](ends, pos)!;
+    }
+}
+
+pub fun compare(
+    store: &ty.CaseStore,
+    exp: &ty.Expectation,
+    actual: &ty.Observation,
+    no_panic_snippets: bool,
+    outcome: &!ty.CaseOutcome
+) {
+    term_ok := false;
+    match exp.termination {
+        ty.Termination.Exit(code) -> {
+            term_ok = actual.status_kind == ty.ChildStatusKind.Exit && actual.status_code == code;
+        }
+        ty.Termination.Signal(sig) -> {
+            term_ok = actual.status_kind == ty.ChildStatusKind.Signal && actual.status_code == sig;
+        }
+    }
+    if !term_ok {
+        msg := strbuf.new()<heap>;
+        defer Drop.drop(msg);
+        strbuf.push(&!msg, b"expected ");
+        match exp.termination {
+            ty.Termination.Exit(c) -> {
+                strbuf.push(&!msg, b"Exit(");
+                strbuf.push_dec[i32](&!msg, c);
+                strbuf.push_byte(&!msg, b')');
+            }
+            ty.Termination.Signal(s) -> {
+                strbuf.push(&!msg, b"Signal(");
+                strbuf.push_dec[i32](&!msg, s);
+                strbuf.push_byte(&!msg, b')');
+            }
+        }
+        strbuf.push(&!msg, b", got ");
+        if actual.status_kind == ty.ChildStatusKind.Exit {
+            strbuf.push(&!msg, b"exit status: ");
+            strbuf.push_dec[i32](&!msg, actual.status_code);
+        } else if actual.status_kind == ty.ChildStatusKind.Signal {
+            strbuf.push(&!msg, b"signal: ");
+            strbuf.push_dec[i32](&!msg, actual.status_code);
+        } else {
+            strbuf.push(&!msg, b"unknown status");
+        }
+        ty.push_failure(outcome, ty.FailureKind.Differs, strbuf.as_slice(&msg));
+    }
+    if exp.stdout_kind == ty.StdoutKind.Bytes {
+        want := ty.span_slice(&store.pool, exp.stdout_data);
+        push_byte_diff(b"stdout", want, &actual.stdout, outcome);
+    } else if exp.stdout_kind == ty.StdoutKind.Text {
+        want := ty.span_slice(&store.pool, exp.stdout_data);
+        push_line_diff(want, &actual.stdout, outcome);
+    }
+    if exp.stderr_kind == ty.StderrKind.Exact {
+        raw_want := ty.span_slice(&store.pool, exp.stderr_data);
+        if no_panic_snippets {
+            adj := vec.new[u8]()<heap>;
+            defer Drop.drop(adj);
+            strip_panic_snippets(raw_want, &!adj);
+            push_byte_diff(b"stderr", &adj, &actual.stderr, outcome);
+        } else {
+            push_byte_diff(b"stderr", raw_want, &actual.stderr, outcome);
+        }
+    } else if exp.stderr_kind == ty.StderrKind.ContainsInOrder {
+        actual_err: &Slice[u8] = &actual.stderr;
+        cursor: usize = 0;
+        for i in exp.stderr_fragments.start..exp.stderr_fragments.end {
+            frag := ty.span_slice(&store.pool, store.spans[i]);
+            found := ty.find_subslice(actual_err[cursor..actual_err.len], frag) or {
+                msg := strbuf.new()<heap>;
+                defer Drop.drop(msg);
+                strbuf.push(&!msg, b"stderr missing ordered fragment \"");
+                strbuf.push(&!msg, frag);
+                strbuf.push_byte(&!msg, b'"');
+                ty.push_failure(outcome, ty.FailureKind.Differs, strbuf.as_slice(&msg));
+                return;
+            };
+            cursor = cursor + found + frag.len;
+        }
+    }
+}
+
+// Extracts diagnostic headers and notes without source spans for `same_as` comparison.
+pub fun diagnostic_lines(stderr: &Slice[u8], out: &!VecBuffer[u8]) {
+    pos: usize = 0;
+    for pos < stderr.len {
+        lend := next_line_end(stderr, pos);
+        line := strip_cr(stderr[pos..lend]);
+        pos = if lend < stderr.len {
+            lend + 1
+        } else {
+            stderr.len
+        };
+        is_note := ty.starts_with(line, b"note:");
+        if ty.starts_with(line, b"error") || ty.starts_with(line, b"warning") || is_note {
+            keep := line;
+            if !is_note {
+                // Find last " at " in line.
+                if line.len >= 4 {
+                    j := line.len - 4;
+                    for true {
+                        if bytes.same[u8](line[j..j + 4], b" at ") {
+                            keep = line[0..j];
+                            break;
+                        }
+                        if j == 0 {
+                            break;
+                        }
+                        j = j - 1;
+                    }
+                }
+            }
+            vec.extend[u8](out, keep)!;
+            vec.push[u8](out, b'\n')!;
+        }
+    }
+}

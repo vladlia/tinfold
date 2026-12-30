@@ -1,0 +1,325 @@
+// All secondary indexes share a single pool. The slot is the first key,
+// followed by a complete permutation of the row. Slot zero is the primary.
+import closure "data/flow/closure_bits"
+import tree "data/flow/tree"
+import dbsp "data/flow/dbsp"
+import _planner "data/flow/plan"
+import sorted "data/flow/sorted"
+import num "std/num"
+
+pub type Entry[R: Copy] struct {
+    slot: usize;
+    row: R;
+}
+
+fun field_cmp[R: Copy](a: R, b: R, col: usize) -> i8 {
+    comptime for f in @fields[R]() {
+        if f.index == col {
+            return sorted.cmp[f.Type](@field(&a, f), @field(&b, f));
+        }
+    }
+    return 0;
+}
+
+fun compare[R: Copy, S: Schema](a: Entry[R], b: Entry[R]) -> i8 {
+    if a.slot != b.slot {
+        return sorted.cmp(a.slot, b.slot);
+    }
+    comptime for f in @fields[R]() {
+        order := field_cmp[R](a.row, b.row, S.column(a.slot, f.index));
+        if order != 0 {
+            return order;
+        }
+    }
+    return 0;
+}
+
+pub fun reserve[R: Copy, S: Schema]<a>(indexes: &!tree.Tree[Entry[R]]<a>, additions: usize) -> void ! AllocErr {
+    total := num.checked_mul[usize](S.count(), additions) or {
+        return AllocErr.OutOfMemory;
+    };
+    tree.reserve(indexes, total)?;
+}
+
+fun apply[R: Copy, S: Schema](indexes: &!tree.Tree[Entry[R]], row: R, add: bool) {
+    for j in 0..S.count() {
+        entry := Entry[R] {
+            slot = j + 1,
+            row,
+        };
+        if add {
+            _added := tree.insert_by[Entry[R]](indexes, entry, |a, b| compare[R, S](a, b))!;
+        } else {
+            _removed := tree.remove_by[Entry[R]](indexes, entry, |a, b| compare[R, S](a, b));
+        }
+    }
+}
+
+pub fun publish[R: Copy, S: Schema]<a>(indexes: &!tree.Tree[Entry[R]]<a>, changes: &Slice[dbsp.DeltaEntry[R]]) {
+    for i in 0..changes.len {
+        d := changes[i];
+        apply[R, S](indexes, d.row, d.kind == dbsp.DeltaKind.Add);
+    }
+}
+
+// After the first nonrecursive batch both snapshots use one index.
+// The first subsequent change detaches the committed copy before staging.
+pub fun committed[R: Copy](indexes: &tree.Tree[Entry[R]], pending: &tree.Tree[Entry[R]], shared: bool,) -> &tree.Tree[
+    Entry[R]
+] {
+    if shared {
+        return pending;
+    }
+    return indexes;
+}
+
+pub fun stage[R: Copy, S: Schema]<a>(
+    pending: &!tree.Tree[Entry[R]]<a>,
+    work: &tree.Tree[R],
+    state: &dbsp.State[R],
+    additions: usize,
+    stale: bool,
+) -> void ! AllocErr {
+    if stale || tree.len(work) == 0 {
+        rebuild[R, S](pending, work)?;
+    } else {
+        reserve[R, S](pending, additions)?;
+        publish[R, S](pending, dbsp.changes(state));
+    }
+}
+
+pub fun rebuild[R: Copy, S: Schema]<a>(
+    indexes: &!tree.Tree[Entry[R]]<a>,
+    rows: &tree.Tree[R],
+) -> void ! AllocErr {
+    tree.clear(indexes);
+    reserve[R, S](indexes, tree.len(rows))?;
+    it := tree.cursor(rows, 0);
+    for true {
+        row := tree.next(&!it) or {
+            break;
+        };
+        apply[R, S](indexes, row, true);
+    }
+}
+
+pub fun retract[R: Copy, S: Schema]<a>(indexes: &!tree.Tree[Entry[R]]<a>, state: &dbsp.State[R]) {
+    for i in 0..dbsp.deleted_len(state) {
+        apply[R, S](indexes, dbsp.deleted(state, i), false);
+    }
+}
+
+pub fun extend[R: Copy, S: Schema]<a>(
+    indexes: &!tree.Tree[Entry[R]]<a>,
+    state: &dbsp.State[R],
+) -> void ! AllocErr {
+    reserve[R, S](indexes, dbsp.round_len(state))?;
+    for i in 0..dbsp.round_len(state) {
+        apply[R, S](indexes, dbsp.round_get(state, i), true);
+    }
+}
+
+pub type View[R: Copy] struct {
+    primary: &tree.Tree[R];
+    indexes: &tree.Tree[Entry[R]];
+    slot: usize;
+}
+
+pub type Scan[R: Copy] struct {
+    priv main: tree.Cursor[R];
+    priv extra: tree.Cursor[Entry[R]];
+    priv primary: bool;
+    priv left: usize;
+}
+
+pub fun seek[R: Copy](data: View[R], pred: &fun(R) -> bool) -> usize {
+    if data.slot == 0 {
+        return tree.partition(data.primary, pred);
+    }
+    slot := data.slot;
+    rank := tree.partition[Entry[R]](data.indexes, |e| e.slot < slot || e.slot == slot && pred(e.row));
+    return rank - (slot - 1) * tree.len(data.primary);
+}
+
+pub fun get[R: Copy](data: View[R], i: usize) -> R {
+    if data.slot == 0 {
+        return tree.get(data.primary, i);
+    }
+    e := tree.get(data.indexes, (data.slot - 1) * tree.len(data.primary) + i);
+    return e.row;
+}
+
+pub fun scan[R: Copy](data: View[R], lo: usize, hi: usize) -> Scan[R] {
+    extra: usize = 0;
+    start: usize = 0;
+    remaining: usize = 0;
+    if hi > lo {
+        remaining = hi - lo;
+        if data.slot == 0 {
+            start = lo;
+        } else {
+            extra = (data.slot - 1) * tree.len(data.primary) + lo;
+        }
+    }
+    return Scan[R] {
+        main = tree.cursor(data.primary, start),
+        extra = tree.cursor(data.indexes, extra),
+        primary = data.slot == 0,
+        left = remaining,
+    };
+}
+
+pub fun next[R: Copy](it: &!Scan[R]) -> ?R {
+    if it.left == 0 {
+        return none;
+    }
+    it.left = it.left - 1;
+    if it.primary {
+        return tree.next(&!it.main);
+    }
+    entry := tree.next(&!it.extra)?;
+    return entry.row;
+}
+
+// While a step is in progress the pending index may differ from the
+// committed index. Failed preparations invalidate only the pending copy.
+pub type Snapshots[R: Copy]<s> struct {
+    indexes: tree.Tree[Entry[R]]<s>;
+    pending: tree.Tree[Entry[R]]<s>;
+    shared: bool;
+    stale: bool;
+    recursive: bool;
+}
+
+pub fun new[R: Copy]() -> Snapshots[R]<out> {
+    return Snapshots[R] {
+        indexes = tree.new[Entry[R]]()<out>,
+        pending = tree.new[Entry[R]]()<out>,
+        shared = false,
+        stale = false,
+        recursive = false,
+    };
+}
+
+fun detach[R: Copy](d: &!Snapshots[R]) -> void ! AllocErr {
+    tree.prepare_copy(&!d.indexes, &d.pending)?;
+    tree.copy_into(&!d.indexes, &d.pending);
+    d.shared = false;
+}
+
+pub fun survivors[R: Copy, S: Schema]<s>(
+    d: &!Snapshots[R]<s>, old: &tree.Tree[R], log: &dbsp.State[R],
+) -> void ! AllocErr {
+    if d.shared {
+        detach(d)?;
+    }
+    if d.stale {
+        rebuild[R, S](&!d.pending, old)?;
+    }
+    d.stale = true;
+    d.recursive = true;
+    retract[R, S](&!d.pending, log);
+}
+
+fun tile_end(tile: usize, n: usize) -> usize {
+    end := (tile + 1) * 64;
+    if end > n {
+        return n;
+    }
+    return end;
+}
+
+// A binary row has at most one non-primary permutation. Traverse the
+// closure matrix by column to bulk-load it in destination/source order.
+pub fun transpose[R: Copy, S: Schema]<a>(
+    d: &!Snapshots[R]<a>,
+    work: &tree.Tree[R],
+    state: &dbsp.State[R],
+    make: &fun(usize, usize) -> R
+) -> void ! AllocErr {
+    if dbsp.dimension(state) == 0 || S.count() != 1 || S.column(1, 0) != 1 || S.column(1, 1) != 0 {
+        return;
+    }
+    if d.shared {
+        detach(d)?;
+    }
+    d.stale = true;
+    d.recursive = true;
+    n := dbsp.dimension(state);
+    words := dbsp.width(state);
+    matrix := dbsp.matrix(state);
+    offset := matrix.len - n * words;
+    tree.start_sorted(&!d.pending, tree.len(work))?;
+    for block in 0..words {
+        // One bit per 64-row tile. The entire matrix has at most
+        // 4,096 rows, so the mask fits in a single machine word.
+        active: usize = 0;
+        for i in 0..n {
+            if matrix[offset + i * words + block] != 0 {
+                active = active | (1 << (i / 64));
+            }
+        }
+        for j in block * 64..tile_end(block, n) {
+            tiles := active;
+            for tiles != 0 {
+                tile := num.ctz(tiles);
+                tiles = tiles & (tiles - 1);
+                for i in tile * 64..tile_end(tile, n) {
+                    if (matrix[offset + i * words + block] & (1 << (j % 64))) != 0 {
+                        tree.append_sorted(
+                            &!d.pending,
+                            Entry[R] {
+                                slot = 1,
+                                row = make(closure.vertex(matrix, offset, i), closure.vertex(matrix, offset, j)),
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+    tree.end_sorted(&!d.pending);
+}
+
+pub fun finish[R: Copy, S: Schema]<a>(
+    d: &!Snapshots[R]<a>,
+    stable: &tree.Tree[R],
+    work: &tree.Tree[R],
+    state: &dbsp.State[R],
+    additions: usize
+) -> void ! AllocErr {
+    if d.shared {
+        if dbsp.changes(state).len == 0 {
+            return;
+        }
+        detach(d)?;
+    }
+    bulk := (dbsp.width(state) != 0 || tree.bulk(work, dbsp.changes(state).len));
+    if !bulk && (tree.len(stable) != 0 || d.recursive) {
+        reserve[R, S](&!d.indexes, additions)?;
+    }
+    if !d.recursive {
+        stage[R, S](&!d.pending, work, state, additions, d.stale)?;
+        d.stale = true;
+    }
+    if bulk && (tree.len(stable) != 0 || d.recursive) {
+        tree.prepare_copy(&!d.indexes, &d.pending)?;
+    }
+}
+
+pub fun commit[R: Copy, S: Schema]<s>(
+    d: &!Snapshots[R]<s>,
+    old: &tree.Tree[R],
+    work: &tree.Tree[R],
+    log: &dbsp.State[R]
+) {
+    if !d.recursive && tree.len(old) == 0 {
+        d.shared = tree.len(work) != 0;
+    } else if (dbsp.width(log) != 0 || tree.bulk(work, dbsp.changes(log).len)) {
+        tree.copy_into(&!d.indexes, &d.pending);
+    } else if !d.shared {
+        publish[R, S](&!d.indexes, dbsp.changes(log));
+    }
+    d.stale = false;
+    d.recursive = false;
+}

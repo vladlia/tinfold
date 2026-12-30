@@ -1,0 +1,236 @@
+import bytes "std/bytes"
+import http "std/http"
+import io "std/io"
+import net "std/net"
+import panic "std/panic"
+import proto "std/http/proto"
+import thread "std/thread"
+import vec "std/vec"
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv: srv, router: router} = args;
+    http.serve(srv, router) or (e) {
+        return false;
+    };
+    return true;
+}
+
+fun quiet_reporter(_report: PanicReport) {}
+
+fun assert_true(label: &Slice[u8], ok: bool) -> bool {
+    if !ok {
+        io.print("FAIL: ") or (e) {
+            return false;
+        };
+        io.write_stdout(label)!; io.write_stdout(b"\n") or (e) {
+            return false;
+        };
+        return false;
+    }
+    return true;
+}
+
+fun contains(haystack: &VecBuffer[u8], needle: &Slice[u8]) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if haystack.len < needle.len {
+        return false;
+    }
+    limit := haystack.len - needle.len + 1;
+    for i in 0..limit {
+        matched := true;
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun roundtrip_close(port: usize, raw_req: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    vec.clear(out);
+    conn := net.connect(b"127.0.0.1", port) or (e) {
+        return false;
+    };
+    defer net.close_stream(conn);
+    net.write_all(&conn, raw_req) or (e) {
+        return false;
+    };
+    for true {
+        vec.reserve[u8](out, 1024) or (e) {
+            return false;
+        };
+        n := net.read(&conn, out) or (e) {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+    }
+    return out.len > 0;
+}
+
+fun trigger_div_zero(den: usize) -> usize {
+    return 1 / den;
+}
+
+fun main() {
+    panic.set_reporter(quiet_reporter);
+    defer panic.clear_reporter();
+    r := http.router_new();
+    // Before hook 1: records order + triggers panic on /mw-boom.
+    http.use_before(&!r) |req, res| {
+        if bytes.same[u8](req.path, b"/mw-boom") {
+            http.res_text(res, b"partial-mw")?;
+            _z := trigger_div_zero(0);
+        }
+        http.res_write(res, b"b1>")?;
+        return true;
+    }
+    or (e) {
+        return;
+    };
+    // Before hook 2: checks auth on /secret (short-circuit 401), else records order.
+    http.use_before(&!r) |req, res| {
+        if bytes.same[u8](req.path, b"/secret") {
+            vec.clear(http.res_body(res));
+            http.res_status(res, proto.Status.Unauthorized);
+            http.res_text(res, b"denied")?;
+            return false;
+        }
+        http.res_write(res, b"b2>")?;
+        return true;
+    }
+    or (e) {
+        return;
+    };
+    // After hook 1: observes final status and appends response header.
+    http.use_after(&!r) |_req, res| {
+        if res.status == proto.Status.Unauthorized {
+            http.res_header(res, b"X-After-Status", b"401")?;
+        } else {
+            if res.status == proto.Status.NotFound {
+                http.res_header(res, b"X-After-Status", b"404")?;
+            } else {
+                http.res_header(res, b"X-After-Status", b"200")?;
+                http.res_write(res, b">a1")?;
+            }
+        }
+    }
+    or (e) {
+        return;
+    };
+    // After hook 2: proves multiple after hooks run in registration order.
+    http.use_after(&!r) |_req, res| {
+        http.res_header(res, b"X-After-2", b"yes")?;
+    }
+    or (e) {
+        return;
+    };
+    http.get(&!r, b"/ok") |_req, res| {
+        http.res_write(res, b"handler")?;
+    }
+    or (e) {
+        return;
+    };
+    http.get(&!r, b"/secret") |_req, res| {
+        http.res_text(res, b"SECRET_LEAKED")?;
+    }
+    or (e) {
+        return;
+    };
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.max_requests = 5;
+    srv := http.bind(cfg) or (e) {
+        _a := assert_true(b"bind", false);
+        return;
+    };
+    port := http.local_port(&srv);
+    resp := vec.with_cap[u8](2048) or (e) {
+        return;
+    };
+    s := thread.scope();
+    defer thread.join_all(s);
+    sh := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv = srv,
+            router = &r,
+        },
+        run_server
+    ) or (e) {
+        _a := assert_true(b"spawn", false);
+        return;
+    };
+    ok := true;
+    // 1. Normal route: b1 -> b2 -> handler -> a1 -> a2.
+    if ok {
+        ok = roundtrip_close(port, b"GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp) && assert_true(
+            b"ok 200",
+            contains(&resp, b"200 OK\r\n")
+        ) && assert_true(b"ok order", contains(&resp, b"\r\n\r\nb1>b2>handler>a1")) && assert_true(
+            b"ok after hdrs",
+            contains(&resp, b"X-After-Status: 200\r\n") && contains(&resp, b"X-After-2: yes\r\n")
+        );
+    }
+    // 2. Short-circuit 401: handler skipped, after hooks STILL run and see 401.
+    if ok {
+        ok = roundtrip_close(port, b"GET /secret HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp) && assert_true(
+            b"secret 401",
+            contains(&resp, b"401 Unauthorized\r\n")
+        ) && assert_true(b"secret body", contains(&resp, b"\r\n\r\ndenied") && !contains(&resp, b"SECRET_LEAKED")) && assert_true(
+            b"secret after 401",
+            contains(&resp, b"X-After-Status: 401\r\n") && contains(&resp, b"X-After-2: yes\r\n")
+        );
+    }
+    // 3. 404 route: after hooks still run and see 404.
+    if ok {
+        ok = roundtrip_close(port, b"GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp) && assert_true(
+            b"404 status",
+            contains(&resp, b"404 Not Found\r\n")
+        ) && assert_true(
+            b"404 after",
+            contains(&resp, b"X-After-Status: 404\r\n") && contains(&resp, b"X-After-2: yes\r\n")
+        );
+    }
+    // 4. Panic inside use_before returns 500 + Connection: close, no partial body, no after hooks.
+    if ok {
+        ok = roundtrip_close(port, b"GET /mw-boom HTTP/1.1\r\nHost: x\r\n\r\n", &!resp) && assert_true(
+            b"mw panic 500",
+            contains(&resp, b"500 Internal Server Error\r\n")
+        ) && assert_true(b"mw panic close", contains(&resp, b"Connection: close\r\n")) && assert_true(
+            b"mw panic clean",
+            !contains(&resp, b"partial-mw") && !contains(&resp, b"X-After-2:")
+        );
+    }
+    // 5. Server worker is still healthy after middleware panic.
+    if ok {
+        ok = roundtrip_close(port, b"GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", &!resp) && assert_true(
+            b"post-panic ok",
+            contains(&resp, b"200 OK\r\n") && contains(&resp, b"\r\n\r\nb1>b2>handler>a1")
+        );
+    }
+    srv_ok := thread.join_scoped(sh) or (p) {
+        _a := assert_true(b"join panic", false);
+        return;
+    };
+    if !ok || !assert_true(b"srv ok", srv_ok) {
+        return;
+    }
+    io.println("ok") or (e) {
+        return;
+    };
+}

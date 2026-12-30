@@ -1,0 +1,138 @@
+// `4 * n`, `3 < n` and `none == x`: a left operand without a type of its own takes the
+// type of the right one.
+import _lowering "check/lowering"
+import checkdiag "check/diagnostics"
+import checkemit "check/emit"
+import checkslots "check/slots"
+import chunked "std/chunked"
+import coerce "check/coerce"
+import compare "check/compare"
+import diag "diagnostics/diagnostic"
+import largecopies "check/large_copies"
+import mir "mir"
+import operators "check/operators"
+import placeemit "check/place_emit"
+
+// Whether `id` is made of integer literals only. Binary results are cached by
+// expression id so long arithmetic chains are scanned at most once.
+fun is_untyped(c: &!Checker, id: usize) -> bool {
+    match chunked.at[Expr](c.exprs, id) {
+        GeneratedInt | Int | Float -> {
+            return true;
+        }
+        Neg(u) -> {
+            return is_untyped(c, u.operand);
+        }
+        BitNot(u) -> {
+            return is_untyped(c, u.operand);
+        }
+        Binary(b) -> {
+            if id < c.literal_kind.len && c.literal_kind[id] != 0 {
+                return c.literal_kind[id] == 1;
+            }
+            untyped := !operators.is_cmp_op(b.op) && is_untyped(c, b.left) && is_untyped(c, b.right);
+            for c.literal_kind.len <= id {
+                checkslots.grow_push[u8](c, c.literal_kind, 0);
+                if c.alloc_failed {
+                    return untyped;
+                }
+            }
+            c.literal_kind[id] = 2;
+            if untyped {
+                c.literal_kind[id] = 1;
+            }
+            return untyped;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Whether evaluating `id`, which is made of literals, can fail when the program runs.
+fun may_fail(c: &!Checker, id: usize) -> bool {
+    match chunked.at[Expr](c.exprs, id) {
+        Neg(u) -> {
+            return !(chunked.at[Expr](c.exprs, u.operand) is GeneratedInt | Int | Float);
+        }
+        BitNot(u) -> {
+            return may_fail(c, u.operand);
+        }
+        Binary -> {
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Whether the right operand gives the left one its type.
+pub fun right_decides(c: &!Checker, bin: BinExpr, expected: ?TypeId) -> bool {
+    if chunked.at[Expr](c.exprs, bin.left) is NoneVal {
+        return bin.op is Eq | Ne;
+    }
+    if !operators.is_cmp_op(bin.op) {
+        if _known := coerce.value_expected(c, expected) {
+            return false;
+        }
+    }
+    return is_untyped(c, bin.left) && !is_untyped(c, bin.right);
+}
+
+// The left operand, whose code comes after that of the right one but runs before it.
+// `start` is the jump before the right operand, and `top` its cleanup.
+fun lower_first[L: Lowering](c: &!Checker, id: usize, ty: TypeId, start: usize, top: usize) -> TypedPlace ! Fail {
+    done := checkslots.emit_inst(c, checkslots.jump_inst(0));
+    checkemit.patch_target(c, start, checkslots.jump_inst(0));
+    inner := c.unwind_top;
+    c.unwind_top = top;
+    value := Lowering.expression[L](c, id, ty)?;
+    c.unwind_top = inner;
+    _back := checkslots.emit_inst(c, checkslots.jump_inst(start + 1));
+    checkemit.patch_target(c, done, checkslots.jump_inst(0));
+    return value;
+}
+
+pub fun lower[L: Lowering](c: &!Checker, bin: BinExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    top := c.unwind_top;
+    start: ?usize = none;
+    if may_fail(c, bin.left) {
+        start = checkslots.emit_inst(c, checkslots.jump_inst(0));
+    }
+    rhs := Lowering.expression[L](c, bin.right, none)?;
+    if rhs.ty.kind == TypeKind.Poison {
+        return rhs;
+    }
+    largecopies.forget(c, bin.right);
+    is_equality := bin.op is Eq | Ne;
+    is_cmp := operators.is_cmp_op(bin.op);
+    ok_float := mir.is_float(rhs.ty) && (is_cmp || bin.op is Add | Sub | Mul | Div | Rem);
+    if !is_equality && !mir.is_int(rhs.ty) && !ok_float {
+        code := DiagCode.ArithNonInteger;
+        if is_cmp {
+            code = DiagCode.CompareInvalid;
+        }
+        return diag.fail(c.pending, checkdiag.typed(c, code, bin.span, rhs.ty));
+    }
+    lhs := rhs;
+    if at := start {
+        lhs = lower_first[L](c, bin.left, rhs.ty, at, top)?;
+    } else {
+        lhs = Lowering.expression[L](c, bin.left, rhs.ty)?;
+    }
+    c.cur_span = bin.span;
+    out := TypedPlace {
+        place = rhs.place,
+        ty = mir.prim(TypeKind.Bool),
+    };
+    if is_equality {
+        out.place = compare.emit_eq_value(c, bin.op, lhs, rhs, bin.span)?;
+    } else if operators.is_cmp_op(bin.op) {
+        out.place = placeemit.emit_cmp_typed(c, bin.op, rhs.ty, lhs.place.offset, rhs.place.offset);
+    } else {
+        out.ty = rhs.ty;
+        out.place = placeemit.emit_binary(c, bin.op, rhs.ty, lhs.place.offset, rhs.place.offset, 0);
+    }
+    return coerce.wrap_if_needed(c, out, expected, bin.span);
+}

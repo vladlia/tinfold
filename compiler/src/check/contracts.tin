@@ -1,0 +1,487 @@
+// Storage obligations at function and implementation boundaries.
+import _instances "check/instances"
+import asttype "syntax/asttype"
+import backing "check/backing"
+import bytes "std/bytes"
+import diag "diagnostics/diagnostic"
+import identity "check/identity"
+import lookup "check/lookup"
+import ctype "check/properties"
+import astdecl "syntax/astdecl"
+import slots "check/slots"
+import storage "check/storage"
+import struct_contracts "check/struct_contracts"
+import tables "tables"
+import typeintern "check/intern"
+import vec "std/vec"
+
+fun ok(c: &!Checker, ty: TypeRef) -> TypeRef {
+    if ty is TypeRef.Result(r) {
+        return c.type_refs[r.ok];
+    }
+    return ty;
+}
+
+pub fun factory(c: &!Checker, f: TraitFunDecl) -> bool {
+    if !f.has_ret {
+        return false;
+    }
+    ty := ok(c, f.ret_ty);
+    if !(ty is TypeRef.Path) {
+        return false;
+    }
+    if tag := backing.field_tag(c, ty) {
+        if storage := tables.find_return_storage(slots.span_text(c, tag)) {
+            return storage == ReturnStorage.Out && bytes.same[u8](
+                slots.span_text(c, asttype.name(ty)),
+                c.t.names.self_type
+            );
+        }
+    }
+    return false;
+}
+
+fun unary(c: &!Checker, td: TraitDecl) -> bool {
+    for i in 0..td.funs_len {
+        if factory(c, c.traits.trait_funs[td.funs_start + i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun arity(c: &!Checker, head: &Slice[u8]) -> usize {
+    if decl := lookup.find_struct_template(c, head) {
+        return c.struct_decls[decl].backing.len;
+    }
+    if ty := lookup.find_named_type(c, head) {
+        if ty.kind == TypeKind.Struct {
+            return c.struct_decls[c.struct_defs[ty.id].decl].backing.len;
+        }
+    }
+    return 0;
+}
+
+pub fun implementation(c: &!Checker, td: TraitDecl, imp: ImplDecl, head: &Slice[u8]) -> void ! Fail {
+    args := backing.arguments(c, imp.target_ty);
+    required := unary(c, td);
+    if !required && args.len == 0 && imp.backing.len == 0 {
+        return;
+    }
+    count := arity(c, head);
+    if (required && count != 1) || args.len != imp.backing.len || (args.len != 0 && args.len != count) {
+        return diag.fail(c.pending, diag.at(DiagCode.StorageArity, asttype.path(imp.target_ty)));
+    }
+    for i in 0..args.len {
+        tag := c.decl_param_names[args.start + i];
+        first := backing.index(c, imp.backing, tag) or {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageArity, tag));
+        };
+        if first != i || tables.find_return_storage(slots.span_text(c, tag)) is Some {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageArity, tag));
+        }
+    }
+}
+
+pub fun factory_bound(c: &!Checker, f: &FunDecl, index: usize) -> bool {
+    for i in 0..f.bounds_len {
+        b := c.traits.tparam_bounds[f.bounds_start + i];
+        if b.param_index == index {
+            if id := lookup.find_trait(c, slots.span_text(c, b.trait_name)) {
+                if unary(c, c.traits.trait_decls[id]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+pub fun output(c: &!Checker, f: &FunDecl, ty: TypeId, tag: ReturnTag) -> void ! Fail {
+    if !(tag.storage is Out | Named) {
+        return;
+    }
+    if ty.kind == TypeKind.Result {
+        ty = c.result_defs[ty.id].ok;
+    }
+    if ty.kind != TypeKind.Struct {
+        return;
+    }
+    name := asttype.name(ok(c, f.ret_ty));
+    params := StorageArgs {
+        start = f.tparams_start,
+        len = f.tparams_len,
+    };
+    if idx := backing.index(c, params, name) {
+        if !factory_bound(c, f, idx) {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageArity, name));
+        }
+    }
+    def := c.struct_defs[ty.id];
+    if def.is_tuple {
+        return diag.fail(c.pending, diag.at(DiagCode.StorageArity, tag.span));
+    }
+    count := c.struct_decls[def.decl].backing.len;
+    if count > 1 || (count == 0 && !ctype.owns_buffer(c, ty)) {
+        return diag.fail(c.pending, diag.at(DiagCode.StorageArity, tag.span));
+    }
+}
+
+fun element(c: &!Checker, ty: TypeRef) -> StorageArgs {
+    base := ok(c, ty);
+    if asttype.is_container(base, ContainerKind.Buffer) {
+        return backing.arguments(c, base);
+    }
+    return StorageArgs {
+        start = 0,
+        len = 0,
+    };
+}
+
+fun selected(c: &!Checker, name: Span) -> usize ! Fail {
+    return struct_contracts.selected(c, name);
+}
+
+fun referent(c: &!Checker, ty: TypeRef) -> TypeRef {
+    if ty is TypeRef.Container(t) && (t.kind is Ref | MutRef) && t.inner is Some(i) {
+        return c.type_refs[i];
+    }
+    return ty;
+}
+
+fun key(c: &!Checker, ty: TypeRef, i: usize) -> usize {
+    if asttype.is_container(referent(c, ty), ContainerKind.Buffer) {
+        return identity.element_key() + i;
+    }
+    return i;
+}
+
+pub fun parameter(c: &!Checker, f: &FunDecl, ty: TypeRef, pty: TypeId, place: MirPlace) -> void ! Fail {
+    args := backing.arguments(c, ty);
+    names := StorageArgs {
+        start = f.storage_names_start,
+        len = f.storage_names_len,
+    };
+    if !struct_contracts.record_param(c, f, pty, args, place.offset)? {
+        for i in 0..args.len {
+            tag := c.decl_param_names[args.start + i];
+            if backing.is_heap_pin(c, tag) {
+                identity.record(c, place.offset, key(c, ty, i), 1, tag);
+            } else if !backing.is_wildcard(c, tag) {
+                idx := backing.index(c, names, tag) or {
+                    return diag.fail(c.pending, diag.named(DiagCode.UnknownName, tag));
+                };
+                identity.record(c, place.offset, key(c, ty, i), identity.symbolic(idx), tag);
+            }
+        }
+    }
+    if tag := vector_tag(ty) {
+        if backing.is_heap_pin(c, tag) {
+            identity.record(c, place.offset, 0, 1, tag);
+        } else if !backing.is_wildcard(c, tag) {
+            idx := backing.index(c, names, tag) or {
+                return diag.fail(c.pending, diag.named(DiagCode.UnknownName, tag));
+            };
+            identity.record(c, place.offset, 0, identity.symbolic(idx), tag);
+        }
+    }
+}
+
+// The storage that a consumed vector parameter names.
+fun vector_tag(ty: TypeRef) -> ?Span {
+    if ty is TypeRef.Container(t) && t.kind == ContainerKind.Buffer && t.storage.end != 0 {
+        return t.storage;
+    }
+    return none;
+}
+
+fun bind(c: &!Checker, bindings: &!VecBuffer[BackingFact], tag: Span, id: usize, span: Span) -> void ! Fail {
+    for i in 0..bindings.len {
+        first := bindings[i];
+        if bytes.same[u8](slots.span_text(c, first.origin), slots.span_text(c, tag)) {
+            if id == 0 || first.identity != id {
+                return diag.fail(c.pending, diag.with_sec(diag.at(DiagCode.StorageConflict, span), first.origin));
+            }
+            return;
+        }
+    }
+    slots.grow_push[BackingFact](
+        c,
+        bindings,
+        BackingFact {
+            offset = 0,
+            parameter = 0,
+            identity = id,
+            origin = tag,
+        }
+    );
+}
+
+fun check_input_arg(
+    c: &!Checker,
+    ty: TypeRef,
+    tag: Span,
+    j: usize,
+    off: usize,
+    bindings: &!VecBuffer[BackingFact],
+    span: Span
+) -> void ! Fail {
+    if backing.is_wildcard(c, tag) {
+        return;
+    }
+    id := identity.get(c, off, key(c, ty, j));
+    if backing.is_heap_pin(c, tag) {
+        if id != 1 {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+        }
+        return;
+    }
+    if id == 0 && key(c, ty, j) >= identity.element_key() {
+        return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+    }
+    bind(c, bindings, tag, id, span)?;
+}
+
+fun inputs(c: &!Checker, f: &FunDecl, sig: FunSig, start: usize, span: Span) -> void ! Fail {
+    bindings := vec.new[BackingFact]();
+    for i in 0..f.params_len {
+        ty := c.params[f.params_start + i].ty;
+        args := backing.arguments(c, ty);
+        off := c.out_call_args[start + i].offset;
+        if ty is TypeRef.Container(t) && t.kind == ContainerKind.MutRef && t.inner is Some(inner) {
+            check_vector_input(c, f, c.type_refs[inner], off, span)?;
+        }
+        if !struct_contracts.check_concrete_input(c, sig, i, args, off, span)? {
+            for j in 0..args.len {
+                check_input_arg(c, ty, c.decl_param_names[args.start + j], j, off, &!bindings, span)?;
+            }
+        }
+        if tag := vector_tag(ty) {
+            if backing.is_heap_pin(c, tag) {
+                if identity.get(c, off, 0) != 1 {
+                    return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+                }
+            } else if !backing.is_wildcard(c, tag) {
+                bind(c, &!bindings, tag, identity.get(c, off, 0), span)?;
+            }
+        }
+    }
+}
+
+// A concrete bare mutable vector permits insertion of unrelated values.
+// A parametric [T] operation takes its element contract from the caller.
+fun check_vector_input(c: &!Checker, f: &FunDecl, ty: TypeRef, off: usize, span: Span) -> void ! Fail {
+    if !identity.has_element_constraint(c, off) {
+        return;
+    }
+    if ty is TypeRef.Container(t) && t.kind == ContainerKind.Buffer {
+        if t.inner is None {
+            params := StorageArgs {
+                start = f.tparams_start,
+                len = f.tparams_len,
+            };
+            if _generic := backing.index(c, params, t.name) {
+                return;
+            }
+        }
+        if backing.arguments(c, ty).len == 0 {
+            return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+        }
+    }
+}
+
+fun insertions(c: &!Checker, f: &FunDecl, start: usize, span: Span) -> void ! Fail {
+    if f.tparams_len == 0 {
+        return;
+    }
+    for i in 0..f.params_len {
+        dst := c.out_call_args[start + i];
+        if !identity.has_element_constraint(c, dst.offset) {
+            continue;
+        }
+        if name := struct_contracts.generic_buffer(c, f, c.params[f.params_start + i].ty) {
+            for j in 0..f.params_len {
+                if struct_contracts.is_payload(c, c.params[f.params_start + j].ty, name) {
+                    identity.check_insert(c, dst, c.out_call_args[start + j], span)?;
+                }
+            }
+        }
+    }
+}
+
+fun declaration(c: &!Checker, plan: CallPlan) -> ?usize {
+    if _pending := plan.pending {
+        return plan.index;
+    }
+    if plan.index < c.sig_to_fdecl.len && c.sig_to_fdecl[plan.index] != 0 {
+        return c.sig_to_fdecl[plan.index] - 1;
+    }
+    return none;
+}
+
+fun payload_offset(c: &!Checker, value: TypedPlace) -> usize {
+    if value.ty.kind == TypeKind.Result {
+        return value.place.offset + c.result_defs[value.ty.id].payload_offset;
+    }
+    return value.place.offset;
+}
+
+// An owner returned in the storage of an input shares that input's allocator.
+fun transferred(c: &!Checker, f: &FunDecl, start: usize, value: TypedPlace) -> void ! Fail {
+    tag := f.return_tag or {
+        return;
+    };
+    if tag.storage == ReturnStorage.Named && ctype.returns_owner(c, value.ty) {
+        source := storage.named_return_source(c, f)?;
+        id := identity.get(c, c.out_call_args[start + source].offset, 0);
+        identity.record(c, payload_offset(c, value), 0, id, tag.span);
+    }
+}
+
+fun explicit(c: &!Checker, f: &FunDecl, start: usize, args: StorageArgs, elem_ty: ?TypeId, span: Span) -> void ! Fail {
+    if struct_contracts.is_whole_wild(c, args) {
+        return;
+    }
+    if ety := elem_ty {
+        if ety.kind == TypeKind.Struct && ctype.owns_buffer(c, ety) {
+            struct_contracts.check_explicit_struct(c, f, start, args, ety, span)?;
+            return;
+        }
+    }
+    for i in 0..args.len {
+        tag := c.decl_param_names[args.start + i];
+        if backing.is_wildcard(c, tag) {
+            continue;
+        }
+        required := selected(c, tag)?;
+        for j in 0..f.params_len {
+            ty := c.params[f.params_start + j].ty;
+            off := c.out_call_args[start + j].offset;
+            if struct_contracts.is_payload(c, ty, c.decl_param_names[f.tparams_start])
+                && identity.get(c, off, i) != required {
+                return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+            }
+            if _buf := struct_contracts.generic_buffer(c, f, ty) {
+                known := identity.get(c, off, identity.element_key() + i);
+                if known != 0 && known != required {
+                    return diag.fail(c.pending, diag.at(DiagCode.StorageConflict, span));
+                }
+            }
+        }
+    }
+}
+
+fun extracted(c: &!Checker, f: &FunDecl, start: usize, value: TypedPlace) {
+    if value.ty.kind != TypeKind.Optional || f.tparams_len == 0 {
+        return;
+    }
+    dst_off := value.place.offset + typeintern.opt_layout(c, value.ty).payload_offset;
+    for i in 0..f.params_len {
+        if _buf := struct_contracts.generic_buffer(c, f, c.params[f.params_start + i].ty) {
+            identity.transfer_elements_to_opt(c, c.out_call_args[start + i].offset, dst_off);
+            return;
+        }
+    }
+}
+
+pub fun call(c: &!Checker, plan: CallPlan, start: usize, value: TypedPlace, span: Span) -> void ! Fail {
+    if c.no_emit {
+        return;
+    }
+    has_explicit := false;
+    if args := plan.element {
+        has_explicit = true;
+        struct_contracts.constructed(c, value, payload_offset(c, value), args, span)?;
+    }
+    if idx := declaration(c, plan) {
+        funs := c.funs;
+        f := &funs[idx];
+        inputs(c, f, plan.sig, start, span)?;
+        if !has_explicit {
+            struct_contracts.returned(c, f, payload_offset(c, value), value.ty)?;
+        }
+        transferred(c, f, start, value)?;
+        extracted(c, f, start, value);
+        if args := plan.element {
+            elem_ty := plan.element_ty;
+            if elem_ty is None {
+                vty := value.ty;
+                if vty.kind == TypeKind.Result {
+                    vty = c.result_defs[vty.id].ok;
+                }
+                if vty.kind == TypeKind.Buffer {
+                    elem_ty = c.buffers[vty.id];
+                }
+            }
+            explicit(c, f, start, args, elem_ty, span)?;
+        }
+        insertions(c, f, start, span)?;
+    }
+}
+
+fun result_type(c: &Checker) -> ?TypeRef {
+    if f := astdecl.current_fun_at(c.funs, c.traits.impl_funs, c.current_fun) {
+        return f.ret_ty;
+    }
+    if env := c.closure {
+        return env.ret_ty;
+    }
+    return none;
+}
+
+pub fun result(c: &!Checker, val: TypedPlace, span: Span) -> void ! Fail {
+    ret_ty := result_type(c) or { return; };
+    ty := val.ty;
+    if ty.kind == TypeKind.Result {
+        if identity.get(c, val.place.offset, identity.error_result_key()) != 0 { return; }
+        ty = c.result_defs[ty.id].ok;
+    }
+    off := payload_offset(c, val);
+    if ty.kind == TypeKind.Buffer {
+        struct_contracts.result_buffer(c, off, c.buffers[ty.id], ret_ty, span)?;
+    } else if ty.kind == TypeKind.Struct && ctype.owns_buffer(c, ty) {
+        struct_contracts.result_struct(c, off, ty, ret_ty, span)?;
+    }
+}
+
+fun factory_receiver(c: &!Checker, ty: TypeRef) -> bool {
+    if ty is TypeRef.Container(t) && bytes.same[u8](slots.span_text(c, t.name), c.t.names.self_type) {
+        if idx := c.active_impl {
+            imp := c.traits.impl_decls[idx];
+            if id := lookup.find_trait_at(c, imp.module_id, slots.span_text(c, imp.trait_name)) {
+                return unary(c, c.traits.trait_decls[id]);
+            }
+        }
+    }
+    return false;
+}
+
+pub fun receiver(c: &!Checker, f: &FunDecl, p: ParamDecl, ty: TypeId, place: MirPlace) {
+    if ty.kind != TypeKind.MutRef || !slots.parameterized(c, c.mut_refs[ty.id]) {
+        return;
+    }
+    slots.require_backing(c, place.offset, BackingPolicy.Receiver, p.name);
+    if backing.arguments(c, p.ty).len > 0 || factory_receiver(c, p.ty) {
+        slots.require_backing(c, place.offset, BackingPolicy.Preserve, p.name);
+    } else if f.is_pub && p.ty is TypeRef.Container(t) {
+        if bytes.same[u8](slots.span_text(c, t.name), c.t.names.self_type) {
+            return;
+        }
+        if _generic := lookup.find_type_param(c, slots.span_text(c, t.name)) {
+            return;
+        }
+        slots.require_backing(c, place.offset, BackingPolicy.MayReplace, p.name);
+    }
+}
+
+// Use the resolved owner at the last field access, including nested places.
+pub fun projection(c: &!Checker, base: PlaceAddr, ty: TypeId, field: Span) -> ?BackingProjection {
+    return struct_contracts.projection(c, base, ty, field);
+}
+
+pub fun projected(c: &!Checker, field: BackingProjection, place: MirPlace) {
+    if place.offset != field.base {
+        slots.require_backing(c, place.offset, BackingPolicy.Preserve, field.span);
+    }
+    identity.project(c, place.offset, field.base, field.field, field.span);
+}

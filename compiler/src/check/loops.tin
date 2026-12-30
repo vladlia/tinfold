@@ -1,0 +1,299 @@
+// Loop ownership joins and control-flow patching.
+import avail "check/availability"
+import checkcache "check/cache"
+import ctype "check/properties"
+import checkemit "check/emit"
+import bytes "std/bytes"
+import diag "diagnostics/diagnostic"
+import checkdiag "check/diagnostics"
+import checkslots "check/slots"
+
+fun same_label(c: &!Checker, a: Span, b: Span) -> bool {
+    return bytes.same[u8](checkslots.span_text(c, a), checkslots.span_text(c, b));
+}
+
+// The first loop whose label a new one may not repeat. A replayed deferred body
+// was checked against its enclosing loops where it was written.
+fun first_enclosing(c: &!Checker) -> usize {
+    if body := c.deferred {
+        if body.replayed {
+            return body.loops;
+        }
+    }
+    return c.fn_loop_base;
+}
+
+// Pushes the innermost loop with the live locals' move state at entry.
+// Keep a separate snapshot for the post-loop state. It also includes the
+// path on which the condition is false before the first iteration.
+pub fun begin(c: &!Checker, label: ?Span) -> void ! Fail {
+    begin_inner(c, label, none, false, false)?;
+}
+
+pub fun begin_while(c: &!Checker, label: ?Span) -> void ! Fail {
+    begin_inner(c, label, none, false, true)?;
+}
+
+pub fun begin_comptime(c: &!Checker, label: ?Span) -> void ! Fail {
+    begin_inner(c, label, none, true, false)?;
+}
+
+pub fun begin_with_range(c: &!Checker, label: ?Span, range_stmt: ?usize) -> void ! Fail {
+    begin_inner(c, label, range_stmt, false, false)?;
+}
+
+fun begin_inner(c: &!Checker, label: ?Span, range_stmt: ?usize, is_comptime: bool, is_while: bool) -> void ! Fail {
+    if lbl := label {
+        for i in first_enclosing(c)..c.loop_count {
+            if prev := c.loops[i].label {
+                if same_label(c, prev, lbl) {
+                    return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLoopLabel, lbl, prev));
+                }
+            }
+        }
+    }
+    start := c.loop_move_count;
+    copies: usize = 2;
+    if is_comptime {
+        copies = 3;
+    }
+    for _snapshot in 0..copies {
+        for i in 0..c.local_count {
+            if checkslots.grow_set[LocalSlot](c, c.loop_moves, c.loop_move_count, c.locals[i]) {
+                c.loop_move_count = c.loop_move_count + 1;
+            }
+        }
+    }
+    if checkslots.grow_set[LoopCtx](
+        c,
+        c.loops,
+        c.loop_count,
+        LoopCtx {
+            range_stmt,
+            defer_base = c.defer_count,
+            jumps_start = c.jump_count,
+            moves_start = start,
+            outer_count = c.local_count,
+            label,
+            is_comptime,
+            is_while,
+            has_continue = false,
+            has_exit = !is_comptime && !is_while,
+        }
+    ) {
+        c.loop_count = c.loop_count + 1;
+    }
+}
+
+pub fun find_target(c: &!Checker, label: ?Span, span: Span) -> usize ! Fail {
+    target := find_loop(c, label, span)?;
+    if body := c.deferred {
+        if target < body.loops {
+            return diag.fail(c.pending, diag.named(DiagCode.DeferExit, span));
+        }
+    }
+    return target;
+}
+
+// `return` and `?` leave the function, so a deferred body can't use them: the
+// exit would run that same defer again.
+pub fun check_return(c: &!Checker, span: Span) -> void ! Fail {
+    if _body := c.deferred {
+        return diag.fail(c.pending, diag.named(DiagCode.DeferExit, span));
+    }
+}
+
+// `break` or `continue` in a closure body with no loop of its own that
+// matches: the loop it names, if any, is outside the closure.
+fun closure_exit(c: &!Checker, span: Span) -> ?Diagnostic {
+    env := c.closure?;
+    return diag.with_sec(diag.named(DiagCode.ClosureLoopExit, span), env.span);
+}
+
+fun find_loop(c: &!Checker, label: ?Span, span: Span) -> usize ! Fail {
+    if lbl := label {
+        i := c.loop_count;
+        for i > c.fn_loop_base {
+            i = i - 1;
+            if existing := c.loops[i].label {
+                if same_label(c, existing, lbl) {
+                    return i;
+                }
+            }
+        }
+        if d := closure_exit(c, span) {
+            return diag.fail(c.pending, d);
+        }
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownLoopLabel, lbl));
+    }
+    if c.loop_count == c.fn_loop_base {
+        if d := closure_exit(c, span) {
+            return diag.fail(c.pending, d);
+        }
+        return diag.fail(c.pending, diag.named(DiagCode.LoopControlOutsideLoop, span));
+    }
+    return c.loop_count - 1;
+}
+
+fun check_back_edge_slot(c: &!Checker, prev: LocalSlot, slot: LocalSlot) -> void ! Fail {
+    if prev.avail == avail.LIVE && ctype.is_move_only(c, prev.ty) {
+        if slot.avail != avail.LIVE || slot.moved_fields != prev.moved_fields {
+            return diag.fail(c.pending, checkdiag.moved_in_loop(slot));
+        }
+    }
+    live_now := avail.is_live(&slot);
+    live_prev := avail.is_live(&prev);
+    linear_any := (live_prev && ctype.is_linear(c, prev.ty)) || (live_now && ctype.is_linear(c, slot.ty));
+    if prev.drop_flag is None && linear_any {
+        if live_now != live_prev || (live_now && slot.moved_fields != prev.moved_fields) {
+            if live_now && !live_prev {
+                at := slot.init_at;
+                if at.end == 0 {
+                    at = slot.name;
+                }
+                return diag.fail(c.pending, checkdiag.initialized_in_loop(slot, at));
+            }
+            return diag.fail(c.pending, checkdiag.moved_in_loop(slot));
+        }
+    }
+}
+
+// The next iteration needs the entry ownership state. Breaks join into the
+// post-loop exit state. Comptime unrolls join continues at each iteration boundary.
+pub fun check_path_to(c: &!Checker, target_idx: usize, is_break: bool) -> void ! Fail {
+    ctx := c.loops[target_idx];
+    if is_break {
+        for i in 0..ctx.outer_count {
+            exit_idx := ctx.moves_start + ctx.outer_count + i;
+            if ctx.has_exit {
+                a := checkcache.at[LocalSlot](c.loop_moves, exit_idx);
+                c.loop_moves[exit_idx] = avail.join_slot(c, a, checkcache.at[LocalSlot](c.locals, i))?;
+            } else {
+                c.loop_moves[exit_idx] = c.locals[i];
+            }
+        }
+        ctx.has_exit = true;
+        c.loops[target_idx] = ctx;
+        return;
+    }
+    if ctx.is_comptime {
+        for i in 0..ctx.outer_count {
+            cont_idx := ctx.moves_start + ctx.outer_count * 2 + i;
+            if ctx.has_continue {
+                a := checkcache.at[LocalSlot](c.loop_moves, cont_idx);
+                c.loop_moves[cont_idx] = avail.join_slot(c, a, checkcache.at[LocalSlot](c.locals, i))?;
+            } else {
+                c.loop_moves[cont_idx] = c.locals[i];
+            }
+        }
+        ctx.has_continue = true;
+        c.loops[target_idx] = ctx;
+        return;
+    }
+    for i in 0..ctx.outer_count {
+        slot := c.locals[i];
+        check_back_edge_slot(c, c.loop_moves[ctx.moves_start + i], slot)?;
+        if !ctx.is_while {
+            exit_idx := ctx.moves_start + ctx.outer_count + i;
+            c.loop_moves[exit_idx] = avail.join_slot(c, checkcache.at[LocalSlot](c.loop_moves, exit_idx), &slot)?;
+        }
+    }
+}
+
+pub fun join_cond_exit(c: &!Checker, fail_joined: &Slice[LocalSlot]) -> void ! Fail {
+    idx := c.loop_count - 1;
+    ctx := c.loops[idx];
+    for i in 0..ctx.outer_count {
+        exit_idx := ctx.moves_start + ctx.outer_count + i;
+        if ctx.has_exit {
+            a := checkcache.at[LocalSlot](c.loop_moves, exit_idx);
+            c.loop_moves[exit_idx] = avail.join_slot(c, a, &fail_joined[i])?;
+        } else {
+            c.loop_moves[exit_idx] = fail_joined[i];
+        }
+    }
+    ctx.has_exit = true;
+    c.loops[idx] = ctx;
+}
+
+pub fun join_comptime_iter(c: &!Checker, target_loop: usize, returned: bool) -> bool ! Fail {
+    ctx := c.loops[target_loop];
+    if !returned {
+        if ctx.has_continue {
+            for i in 0..ctx.outer_count {
+                cont_idx := ctx.moves_start + ctx.outer_count * 2 + i;
+                a := checkcache.at[LocalSlot](c.loop_moves, cont_idx);
+                c.locals[i] = avail.join_slot(c, a, checkcache.at[LocalSlot](c.locals, i))?;
+            }
+            ctx.has_continue = false;
+            c.loops[target_loop] = ctx;
+        }
+        return false;
+    }
+    if ctx.has_continue {
+        for i in 0..ctx.outer_count {
+            c.locals[i] = c.loop_moves[ctx.moves_start + ctx.outer_count * 2 + i];
+        }
+        ctx.has_continue = false;
+        c.loops[target_loop] = ctx;
+        return false;
+    }
+    return true;
+}
+
+pub fun finish_comptime(c: &!Checker, target_loop: usize, returned: bool) -> bool ! Fail {
+    if !returned {
+        check_path_to(c, target_loop, true)?;
+    }
+    return !c.loops[target_loop].has_exit;
+}
+
+pub fun check_path(c: &!Checker, is_break: bool) -> void ! Fail {
+    return check_path_to(c, c.loop_count - 1, is_break);
+}
+
+// Patches pending `continue` jumps for `target_loop` to `continue_pc`,
+// used between unrolled iterations of a `comptime for`.
+pub fun patch_continues(c: &!Checker, target_loop: usize, continue_pc: usize) {
+    ctx := c.loops[target_loop];
+    kept := ctx.jumps_start;
+    for i in ctx.jumps_start..c.jump_count {
+        jump := c.loop_jumps[i];
+        if jump.target_loop == target_loop && !jump.is_break {
+            checkemit.patch_inst(c, jump.inst, checkslots.bare_inst(MirOp.Jump, continue_pc, 0));
+        } else {
+            c.loop_jumps[kept] = jump;
+            kept = kept + 1;
+        }
+    }
+    c.jump_count = kept;
+}
+
+// Pops the innermost loop, restores the joined exit state and
+// patches its pending `break`/`continue` jumps.
+pub fun end(c: &!Checker, continue_pc: usize, exit_pc: usize) {
+    c.loop_count = c.loop_count - 1;
+    idx := c.loop_count;
+    ctx := c.loops[idx];
+    if ctx.has_exit {
+        for i in 0..ctx.outer_count {
+            c.locals[i] = c.loop_moves[ctx.moves_start + ctx.outer_count + i];
+        }
+    }
+    c.loop_move_count = ctx.moves_start;
+    kept := ctx.jumps_start;
+    for i in ctx.jumps_start..c.jump_count {
+        jump := c.loop_jumps[i];
+        if jump.target_loop == idx {
+            target := exit_pc;
+            if !jump.is_break {
+                target = continue_pc;
+            }
+            checkemit.patch_inst(c, jump.inst, checkslots.bare_inst(MirOp.Jump, target, 0));
+        } else {
+            c.loop_jumps[kept] = jump;
+            kept = kept + 1;
+        }
+    }
+    c.jump_count = kept;
+}

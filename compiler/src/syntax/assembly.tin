@@ -1,0 +1,264 @@
+// `asm` blocks at the start of a function body (docs/ASSEMBLY.md). The parser keeps their
+// pieces in order, and the checker reads them against the target's instructions.
+import asmtables "tables/assembly"
+import bytes "std/bytes"
+import diag "diagnostics/diagnostic"
+import num "std/num"
+import parsecursor "syntax/cursor"
+
+// The blocks before the first statement of a function body. `place` is why a block may not be
+// here, or `none`.
+pub fun parse_blocks(p: &!Parser, place: ?DiagCode) -> void ! Fail {
+    for parsecursor.peek_kind(p) == TokenKind.KwAsm {
+        keyword := parsecursor.advance(p);
+        if code := place {
+            return diag.fail(p.pending, diag.at(code, keyword.span));
+        }
+        parse_block(p)?;
+    }
+}
+
+fun push(p: &!Parser, kind: AsmPieceKind, span: Span, value: usize) -> usize {
+    at := p.asm_pieces.len;
+    parsecursor.push_item[AsmPiece](
+        p,
+        p.asm_pieces,
+        AsmPiece {
+            kind,
+            span,
+            value,
+            count = 0,
+        }
+    );
+    return at;
+}
+
+// Sets the number of pieces after the one at `at`.
+fun close(p: &!Parser, at: usize) {
+    if at < p.asm_pieces.len {
+        piece := p.asm_pieces[at];
+        piece.count = p.asm_pieces.len - at - 1;
+        p.asm_pieces[at] = piece;
+    }
+}
+
+fun parse_block(p: &!Parser) -> void ! Fail {
+    block := push(p, AsmPieceKind.Block, parse_target(p)?, 0);
+    if parsecursor.peek_kind(p) == TokenKind.Arrow {
+        _arrow := parsecursor.advance(p);
+        parse_outputs(p)?;
+    }
+    _open := parsecursor.expect(p, TokenKind.LBrace)?;
+    for parsecursor.peek_kind(p) != TokenKind.RBrace {
+        if parsecursor.peek_kind(p) == TokenKind.Eof {
+            return diag.fail(p.pending, diag.expected(parsecursor.peek(p), TokenKind.RBrace, Expectation.Token));
+        }
+        parse_line(p)?;
+    }
+    _shut := parsecursor.advance(p);
+    close(p, block);
+}
+
+// `macos-arm64`: names joined by `-`.
+fun parse_target(p: &!Parser) -> Span ! Fail {
+    first := parsecursor.expect(p, TokenKind.Ident)?;
+    end := first.span.end;
+    for parsecursor.peek(p).kind == TokenKind.Minus && parsecursor.peek(p).span.start == end {
+        _minus := parsecursor.advance_as(p, FormatRole.Joined);
+        part := parsecursor.expect(p, TokenKind.Ident)?;
+        end = part.span.end;
+    }
+    return Span {
+        start = first.span.start,
+        end,
+    };
+}
+
+fun parse_outputs(p: &!Parser) -> void ! Fail {
+    if parsecursor.peek(p).kind != TokenKind.LParen {
+        name := parsecursor.expect(p, TokenKind.Ident)?;
+        _out := push(p, AsmPieceKind.Output, name.span, 0);
+        return;
+    }
+    _open := parsecursor.advance(p);
+    for parsecursor.peek(p).kind != TokenKind.RParen {
+        name := parsecursor.expect(p, TokenKind.Ident)?;
+        _out := push(p, AsmPieceKind.Output, name.span, 0);
+        if parsecursor.peek(p).kind != TokenKind.Comma {
+            break;
+        }
+        _comma := parsecursor.advance_as(p, FormatRole.AssignComma);
+    }
+    _shut := parsecursor.expect(p, TokenKind.RParen)?;
+}
+
+// A name or a keyword: instructions such as x86-64 `or` are spelled like keywords.
+fun expect_word(p: &!Parser) -> Token ! Fail {
+    tok := parsecursor.peek(p);
+    is_word := tok.span.start < p.source.len && bytes.is_ident_start(p.source[tok.span.start]);
+    if tok.kind != TokenKind.Ident && is_word {
+        return parsecursor.advance(p);
+    }
+    return parsecursor.expect(p, TokenKind.Ident);
+}
+
+// A label, or an instruction and its operands up to `;`.
+fun parse_line(p: &!Parser) -> void ! Fail {
+    first := expect_word(p)?;
+    if parsecursor.peek(p).kind == TokenKind.Colon {
+        _colon := parsecursor.advance_as(p, FormatRole.LabelColon);
+        _label := push(p, AsmPieceKind.Label, first.span, 0);
+        return;
+    }
+    // `b.ne`: a mnemonic may have dots.
+    end := first.span.end;
+    for parsecursor.peek(p).kind == TokenKind.Dot && parsecursor.peek(p).span.start == end {
+        _dot := parsecursor.advance(p);
+        part := expect_word(p)?;
+        end = part.span.end;
+    }
+    line := push(
+        p,
+        AsmPieceKind.Instruction,
+        Span {
+            start = first.span.start,
+            end,
+        },
+        0
+    );
+    for parsecursor.peek(p).kind != TokenKind.Semi {
+        parse_operand(p)?;
+        if parsecursor.peek(p).kind != TokenKind.Comma {
+            break;
+        }
+        _comma := parsecursor.advance_as(p, FormatRole.AssignComma);
+    }
+    _semi := parsecursor.expect(p, TokenKind.Semi)?;
+    close(p, line);
+}
+
+fun parse_operand(p: &!Parser) -> void ! Fail {
+    tok := parsecursor.peek(p);
+    if tok.kind == TokenKind.LBracket {
+        return parse_address(p);
+    }
+    if tok.kind is Integer | Minus {
+        return parse_number(p);
+    }
+    name := parsecursor.expect(p, TokenKind.Ident)?;
+    if parsecursor.peek(p).kind != TokenKind.Dot {
+        _name := push(p, AsmPieceKind.Name, name.span, 0);
+        return;
+    }
+    dot := parsecursor.advance(p);
+    field := parsecursor.expect(p, TokenKind.Ident)?;
+    field_text := p.source[field.span.start..field.span.end];
+    if bytes.same[u8](field_text, p.names.len_field) {
+        _length := push(p, AsmPieceKind.Length, name.span, 0);
+        return;
+    }
+    arr := asmtables.find_arrangement(field_text);
+    if arr != 0 && dot.span.start == name.span.end && field.span.start == dot.span.end {
+        name_len := name.span.end - name.span.start;
+        _vec := push(
+            p,
+            AsmPieceKind.Vector,
+            Span {
+                start = name.span.start,
+                end = field.span.end,
+            },
+            (name_len << 3) | arr
+        );
+        return;
+    }
+    return diag.fail(p.pending, diag.named(DiagCode.AsmUnknownName, field.span));
+}
+
+// `-8`, `16` or `0xff`.
+fun parse_number(p: &!Parser) -> void ! Fail {
+    start := parsecursor.peek(p).span.start;
+    negative := parsecursor.peek(p).kind == TokenKind.Minus;
+    if negative {
+        _minus := parsecursor.advance_as(p, FormatRole.Prefix);
+    }
+    tok := parsecursor.expect(p, TokenKind.Integer)?;
+    value := number_value(p.source[tok.span.start..tok.span.end]) or {
+        return diag.fail(p.pending, diag.at(DiagCode.LexInvalidInteger, tok.span));
+    };
+    // A number is a signed 64-bit value: from -2^63 to 2^63 - 1.
+    top: usize = 1 << 63;
+    if value > top || value == top && !negative {
+        return diag.fail(p.pending, diag.named(DiagCode.AsmImmediate, tok.span));
+    }
+    if negative {
+        value = num.wrapping_sub[usize](0, value);
+    }
+    _number := push(
+        p,
+        AsmPieceKind.Number,
+        Span {
+            start,
+            end = tok.span.end,
+        },
+        value
+    );
+}
+
+fun number_value(text: &Slice[u8]) -> ?usize {
+    if text.len > 2 && text[1] == b'x' {
+        return num.parse_uint[usize](text[2..text.len], 16);
+    }
+    return num.parse_uint[usize](text, 10);
+}
+
+// What an address's `value` records: `!` after it, and the separators in it.
+pub const ADDRESS_BANG: usize = 1;
+
+pub const ADDRESS_COMMA: usize = 2;
+
+pub const ADDRESS_PLUS: usize = 4;
+
+// `[b]`, `[b, 8]`, `[b, 8]!`, `[b + 8]`, `[b + rcx*8 + 8]`.
+fun parse_address(p: &!Parser) -> void ! Fail {
+    open := parsecursor.advance_as(p, FormatRole.AsmAddress);
+    address := push(p, AsmPieceKind.Address, open.span, 0);
+    base := parsecursor.expect(p, TokenKind.Ident)?;
+    _base := push(p, AsmPieceKind.Name, base.span, 0);
+    marks: usize = 0;
+    for parsecursor.peek(p).kind is Comma | Plus {
+        if parsecursor.peek(p).kind == TokenKind.Comma {
+            _comma := parsecursor.advance_as(p, FormatRole.AssignComma);
+            marks = marks | ADDRESS_COMMA;
+        } else {
+            _plus := parsecursor.advance(p);
+            marks = marks | ADDRESS_PLUS;
+        }
+        if parsecursor.peek(p).kind is Integer | Minus {
+            parse_number(p)?;
+            continue;
+        }
+        index := parsecursor.expect(p, TokenKind.Ident)?;
+        scale: usize = 1;
+        if parsecursor.peek(p).kind == TokenKind.Star {
+            _star := parsecursor.advance(p);
+            amount := parsecursor.expect(p, TokenKind.Integer)?;
+            scale = num.parse_uint[usize](p.source[amount.span.start..amount.span.end], 10) or {
+                return diag.fail(p.pending, diag.at(DiagCode.LexInvalidInteger, amount.span));
+            };
+        }
+        _index := push(p, AsmPieceKind.Index, index.span, scale);
+    }
+    shut := parsecursor.expect(p, TokenKind.RBracket)?;
+    piece := p.asm_pieces[address];
+    piece.value = marks;
+    piece.span = Span {
+        start = open.span.start,
+        end = shut.span.end,
+    };
+    if parsecursor.peek(p).kind == TokenKind.Bang {
+        _bang := parsecursor.advance_as(p, FormatRole.Postfix);
+        piece.value = marks | ADDRESS_BANG;
+    }
+    p.asm_pieces[address] = piece;
+    close(p, address);
+}

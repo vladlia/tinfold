@@ -1,0 +1,622 @@
+// Escape checks for calls, stores, and thread boundaries.
+import bounds "borrow/bounds"
+import diag "diagnostics/diagnostic"
+import vec "std/vec"
+import mir "mir"
+import specialize "mir/specialize"
+import facts "borrow/facts"
+import borrowcontext "borrow/context"
+import borrowlifetime "borrow/lifetimes"
+import borrowstores "borrow/stores"
+import borrowreturn "borrow/returns"
+import captures "borrow/captures"
+
+fun fn_returns_thread_arena(f: &!BorrowFn, fidx: usize) -> bool {
+    if fidx >= f.program.funs.len {
+        return false;
+    }
+    mf := f.program.funs[fidx];
+    rcur := facts.row_head(f.summaries.rets, fidx);
+    for rcur != 0 {
+        rnode := facts.row_node(f.summaries.rets, rcur);
+        r := rnode.val;
+        rcur = rnode.next;
+        if facts.reg_kind(r) == 3 || facts.is_out_region(mf, r) {
+            return true;
+        }
+    }
+    scur := facts.row_head(f.summaries.stores, fidx);
+    for scur != 0 {
+        snode := facts.row_node(f.summaries.stores, scur);
+        st := snode.val;
+        scur = snode.next;
+        if facts.store_source(st) == facts.thread_store_source() || facts.store_source(st) == mf.params_len - 1 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun any_addr_taken_returns_thread(f: &!BorrowFn) -> bool {
+    for i in 0..f.program.funs.len {
+        if f.program.funs[i].addr_taken && fn_returns_thread_arena(f, i) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun any_addr_taken_sends(f: &!BorrowFn) -> bool {
+    for i in 0..f.program.funs.len {
+        if f.program.funs[i].addr_taken && f.summaries.send_masks[i] != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun const_fun_at(f: &!BorrowFn, off: usize) -> ?usize {
+    cur := off;
+    for step in 0..4 {
+        for p in 0..f.function.params_len {
+            if f.program.params[f.function.params_start + p].offset == cur {
+                return none;
+            }
+        }
+        moved := false;
+        for i in 0..f.function.insts_len {
+            ins := mir.unpack(f.program.insts[f.function.insts_start + i]);
+            if ins.op == MirOp.FunAddr && ins.imm == 0 && ins.dst_off == cur {
+                return ins.callee;
+            }
+            if ins.op == MirOp.Copy && ins.dst_off == cur {
+                cur = ins.lhs_off;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            return none;
+        }
+    }
+    return none;
+}
+
+fun is_param_off(f: &!BorrowFn, off: usize) -> bool {
+    cur := off;
+    for step in 0..4 {
+        for p in 0..f.function.params_len {
+            if f.program.params[f.function.params_start + p].offset == cur {
+                return true;
+            }
+        }
+        moved := false;
+        for i in 0..f.function.insts_len {
+            ins := mir.unpack(f.program.insts[f.function.insts_start + i]);
+            if ins.op == MirOp.Copy && ins.dst_off == cur {
+                cur = ins.lhs_off;
+                moved = true;
+                break;
+            }
+        }
+        if !moved {
+            return false;
+        }
+    }
+    return false;
+}
+
+fun check_thread_work(f: &!BorrowFn, point: BorrowPoint, off: usize) -> void ! Fail {
+    if is_param_off(f, off) {
+        return;
+    }
+    bad := false;
+    if fidx := const_fun_at(f, off) {
+        bad = fn_returns_thread_arena(f, fidx);
+    } else {
+        bad = any_addr_taken_returns_thread(f);
+    }
+    if bad {
+        d := diag.at(DiagCode.NotSendableValue, point.span);
+        d.a = borrowcontext.slot_name(f, borrowcontext.point_slot(f, off), point.span);
+        return diag.fail(f.program.pending, d);
+    }
+}
+
+fun check_sendable_slot(f: &!BorrowFn, point: BorrowPoint, slot: usize) -> void ! Fail {
+    if slot >= f.function.slots_len {
+        return;
+    }
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if !facts.is_param(r) || borrowlifetime.is_out_param_region(f.function, r) {
+            d := diag.at(DiagCode.NotSendableValue, point.span);
+            d.a = borrowcontext.slot_name(f, slot, point.span);
+            span := f.regions.spans[slot];
+            if span.end > span.start {
+                return diag.fail(f.program.pending, diag.with_sec(d, span));
+            }
+            return diag.fail(f.program.pending, d);
+        }
+    }
+}
+
+fun work_sends_arg(f: &!BorrowFn, off: usize) -> bool {
+    if is_param_off(f, off) {
+        return false;
+    }
+    if fidx := const_fun_at(f, off) {
+        return fidx < f.program.funs.len && f.summaries.send_masks[fidx] != 0;
+    }
+    return any_addr_taken_sends(f);
+}
+
+fun check_scoped_work_sends(f: &!BorrowFn, point: BorrowPoint, call: MirInst, work_off: usize) -> void ! Fail {
+    amask := f.summaries.spawn_in_args[call.callee];
+    if amask == 0 || !work_sends_arg(f, work_off) {
+        return;
+    }
+    for j in 0..call.args_len {
+        if j >= 64 {
+            break;
+        }
+        if ((amask >> j) & 1) != 0 {
+            check_sendable_slot(f, point, borrowcontext.arg_slot(f, call, j))?;
+        }
+    }
+}
+
+// The one `AddrOf` that defines argument slot `slot`, when its place width is known
+// and no other instruction writes to or takes a mutable address of `slot`.
+fun single_address(f: &!BorrowFn, slot: usize) -> ?MirInst {
+    mf := f.function;
+    found: ?MirInst = none;
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(f.program.insts[mf.insts_start + pc]);
+        if inst.op == MirOp.AddrOf && inst.imm != 0 && borrowcontext.point_slot(f, inst.lhs_off) == slot {
+            return none;
+        }
+        if inst.dst_width == 0 || borrowcontext.point_slot(f, inst.dst_off) != slot {
+            continue;
+        }
+        if inst.op != MirOp.AddrOf {
+            return none;
+        }
+        if _seen := found {
+            return none;
+        }
+        found = inst;
+    }
+    inst := found?;
+    if inst.rhs_off == 0 {
+        return none;
+    }
+    return inst;
+}
+
+// Two `&!` arguments that address non-overlapping places of one local do not alias.
+fun disjoint_places(f: &!BorrowFn, s1: usize, s2: usize) -> bool {
+    a := single_address(f, s1) or {
+        return false;
+    };
+    b := single_address(f, s2) or {
+        return false;
+    };
+    if borrowcontext.point_slot(f, a.lhs_off) != borrowcontext.point_slot(f, b.lhs_off) {
+        return false;
+    }
+    return a.lhs_off + a.rhs_off <= b.lhs_off || b.lhs_off + b.rhs_off <= a.lhs_off;
+}
+
+fun aliased_mut_regions(f: &!BorrowFn, s1: usize, s2: usize) -> ?usize {
+    mf := f.function;
+    if s1 >= mf.slots_len || s2 >= mf.slots_len {
+        return none;
+    }
+    c1 := facts.row_head(f.regions.table, s1);
+    for c1 != 0 {
+        n1 := facts.row_node(f.regions.table, c1);
+        r1 := n1.val;
+        c1 = n1.next;
+        if facts.reg_held(r1) != 0 || facts.reg_excl(r1) == 0 {
+            continue;
+        }
+        if !facts.is_local(r1) && !facts.is_param(r1) {
+            continue;
+        }
+        if facts.is_local(r1) {
+            rsl := mir.unpack_slot(f.program.slots[mf.slots_start + facts.reg_id(r1)]);
+            if rsl.is_scope || rsl.is_arena {
+                continue;
+            }
+        }
+        c2 := facts.row_head(f.regions.table, s2);
+        for c2 != 0 {
+            n2 := facts.row_node(f.regions.table, c2);
+            r2 := n2.val;
+            c2 = n2.next;
+            if facts.reg_held(r2) != 0 || facts.reg_excl(r2) == 0 {
+                continue;
+            }
+            if facts.reg_kind(r1) != facts.reg_kind(r2) || facts.reg_id(r1) != facts.reg_id(r2) {
+                continue;
+            }
+            if facts.is_param(r1) && facts.reg_field(r1) != facts.reg_field(r2) {
+                continue;
+            }
+            if facts.is_local(r1) && disjoint_places(f, s1, s2) {
+                continue;
+            }
+            return r1;
+        }
+    }
+    return none;
+}
+
+fun aliased_root_slot(f: &!BorrowFn, r: usize) -> usize {
+    if facts.is_local(r) {
+        return facts.reg_id(r);
+    }
+    mf := f.function;
+    off := f.program.params[mf.params_start + facts.reg_id(r)].offset;
+    return facts.slot_at(f.program.slots, mf.slots_start, mf.slots_len, off);
+}
+
+fun call_param_is_mut(f: &!BorrowFn, call: MirInst, idx: usize) -> bool {
+    if call.op != MirOp.Call {
+        s := borrowcontext.arg_slot(f, call, idx);
+        return s < f.function.slots_len && mir.unpack_slot(f.program.slots[f.function.slots_start + s]).is_mut_borrow;
+    }
+    callee := f.program.funs[call.callee];
+    if idx >= callee.params_len {
+        return false;
+    }
+    poff := f.program.params[callee.params_start + idx].offset;
+    pslot := facts.slot_at(f.program.slots, callee.slots_start, callee.slots_len, poff);
+    return pslot < callee.slots_len && mir.unpack_slot(f.program.slots[callee.slots_start + pslot]).is_mut_borrow;
+}
+
+fun check_aliased_mut_args(f: &!BorrowFn, point: BorrowPoint, text: &!VecBuffer[u8]) -> void ! Fail {
+    call := point.inst;
+    if call.args_len < 3 {
+        return;
+    }
+    n := call.args_len - 1;
+    for i in 0..n {
+        if !call_param_is_mut(f, call, i) {
+            continue;
+        }
+        s1 := borrowcontext.arg_slot(f, call, i);
+        for j in (i + 1)..n {
+            if !call_param_is_mut(f, call, j) {
+                continue;
+            }
+            s2 := borrowcontext.arg_slot(f, call, j);
+            if r := aliased_mut_regions(f, s1, s2) {
+                d := diag.at(DiagCode.BorrowInvalidated, point.span);
+                d.a = borrowcontext.slot_name(f, aliased_root_slot(f, r), point.span);
+                start := text.len;
+                vec.extend[u8](text, b"aliased mutable borrow") or (err) {
+                    return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+                };
+                d.t = diag.range(start, text.len);
+                return diag.fail(f.program.pending, d);
+            }
+        }
+    }
+}
+
+fun indirect_spawn_arg_mask(f: &!BorrowFn, call: MirInst, masks: &!Slice[usize]) -> usize {
+    if call.args_len <= 2 {
+        return 0;
+    }
+    mask: usize = 0;
+    for i in 0..f.program.funs.len {
+        mf := f.program.funs[i];
+        m := masks[i];
+        if !mf.addr_taken || m == 0 {
+            continue;
+        }
+        if !specialize.sig_matches(mf, f.program.params, f.program.slots, f.function, call, f.program.call_args) {
+            continue;
+        }
+        if mf.has_env {
+            mask = mask | m;
+        } else {
+            mask = mask | (m << 1);
+        }
+    }
+    return mask;
+}
+
+fun emit_shared_spawn_diag(f: &!BorrowFn, point: BorrowPoint, r: usize, text: &!VecBuffer[u8]) -> void ! Fail {
+    d := diag.at(DiagCode.ScopedThreadConflict, point.span);
+    d.a = borrowcontext.slot_name(f, aliased_root_slot(f, r), point.span);
+    start := text.len;
+    vec.extend[u8](text, b"mutable borrow") or (_err) {
+        return diag.fail(f.program.pending, diag.bare(DiagCode.Internal));
+    };
+    d.t = diag.range(start, text.len);
+    return diag.fail(f.program.pending, d);
+}
+
+fun check_shared_spawn_slot(f: &!BorrowFn, point: BorrowPoint, slot: usize, param_mut: bool, text: &!VecBuffer[u8]) -> void ! Fail {
+    if slot >= f.function.slots_len {
+        return;
+    }
+    sl := mir.unpack_slot(f.program.slots[f.function.slots_start + slot]);
+    outer_mut := param_mut || sl.is_mut_borrow || sl.is_ptr;
+    cur := facts.row_head(f.regions.table, slot);
+    for cur != 0 {
+        node := facts.row_node(f.regions.table, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_excl(r) == 0 {
+            continue;
+        }
+        if outer_mut && facts.reg_held(r) == 0 {
+            continue;
+        }
+        return emit_shared_spawn_diag(f, point, r, text);
+    }
+}
+
+fun check_concurrent_spawn_pair(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    s1: usize,
+    m1: bool,
+    s2: usize,
+    m2: bool,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if s1 >= f.function.slots_len || s2 >= f.function.slots_len {
+        return;
+    }
+    sl1 := mir.unpack_slot(f.program.slots[f.function.slots_start + s1]);
+    sl2 := mir.unpack_slot(f.program.slots[f.function.slots_start + s2]);
+    outer1 := m1 || sl1.is_mut_borrow || sl1.is_ptr;
+    outer2 := m2 || sl2.is_mut_borrow || sl2.is_ptr;
+    c1 := facts.row_head(f.regions.table, s1);
+    for c1 != 0 {
+        n1 := facts.row_node(f.regions.table, c1);
+        r1 := n1.val;
+        c1 = n1.next;
+        if facts.reg_excl(r1) == 0 || (outer1 && facts.reg_held(r1) == 0) {
+            continue;
+        }
+        k1 := facts.reg_kind(r1);
+        id1 := facts.reg_id(r1);
+        c2 := facts.row_head(f.regions.table, s2);
+        for c2 != 0 {
+            n2 := facts.row_node(f.regions.table, c2);
+            r2 := n2.val;
+            c2 = n2.next;
+            if facts.reg_excl(r2) == 0 || (outer2 && facts.reg_held(r2) == 0) {
+                continue;
+            }
+            if facts.reg_kind(r2) == k1 && facts.reg_id(r2) == id1 {
+                return emit_shared_spawn_diag(f, point, r1, text);
+            }
+        }
+    }
+}
+
+fun check_concurrent_spawn_args(
+    f: &!BorrowFn,
+    point: BorrowPoint,
+    call: MirInst,
+    ccmask: usize,
+    first: usize,
+    limit: usize,
+    text: &!VecBuffer[u8]
+) -> void ! Fail {
+    if ccmask == 0 {
+        return;
+    }
+    for i in first..limit {
+        if i >= 64 || ((ccmask >> i) & 1) == 0 {
+            continue;
+        }
+        s1 := borrowcontext.arg_slot(f, call, i);
+        m1 := call_param_is_mut(f, call, i);
+        for j in (i + 1)..limit {
+            if j >= 64 || ((ccmask >> j) & 1) == 0 {
+                continue;
+            }
+            check_concurrent_spawn_pair(
+                f,
+                point,
+                s1,
+                m1,
+                borrowcontext.arg_slot(f, call, j),
+                call_param_is_mut(f, call, j),
+                text
+            )?;
+        }
+    }
+}
+
+fun check_call_escapes(f: &!BorrowFn, point: BorrowPoint, proven_mask: usize, text: &!VecBuffer[u8]) -> void ! Fail {
+    check_aliased_mut_args(f, point, text)?;
+    call := point.inst;
+    if call.op == MirOp.CallIndirect {
+        check_sends := any_addr_taken_sends(f);
+        shared_mask := indirect_spawn_arg_mask(f, call, f.summaries.spawn_shared_args);
+        cc_mask := indirect_spawn_arg_mask(f, call, f.summaries.spawn_concurrent_args);
+        // Argument 0 is the callable object, which its body can't name, so it
+        // never escapes. What it captured can: `captures` checks that. The last
+        // argument is the result's allocation scope.
+        for i in 1..(call.args_len - 1) {
+            slot := borrowcontext.arg_slot(f, call, i);
+            borrowreturn.check_out_escape(f, point, slot)?;
+            borrowreturn.check_escape(f, point, slot, DiagCode.BorrowEscape, true)?;
+            if check_sends {
+                check_sendable_slot(f, point, slot)?;
+            }
+            if i < 64 && ((shared_mask >> i) & 1) != 0 {
+                check_shared_spawn_slot(f, point, slot, call_param_is_mut(f, call, i), text)?;
+            }
+        }
+        check_concurrent_spawn_args(f, point, call, cc_mask, 1, call.args_len - 1, text)?;
+        return;
+    }
+    callee := f.program.funs[call.callee];
+    if bound := callee.named_scope {
+        bounds.check_named_bound(f, point, bound, proven_mask)?;
+    }
+    bounds.check_element_bound_arguments(f, point, facts.static_region(), callee.elements.static_params, proven_mask)?;
+    bounds.check_element_bounds(f, point, callee.element_outlives, proven_mask)?;
+    scur := facts.row_head(f.summaries.stores, call.callee);
+    for scur != 0 {
+        snode := facts.row_node(f.summaries.stores, scur);
+        st := snode.val;
+        scur = snode.next;
+        if facts.store_source(st) == facts.thread_store_source() {
+            continue;
+        }
+        dst := borrowcontext.arg_slot(f, call, facts.store_target(st));
+        src := borrowcontext.arg_slot(f, call, facts.store_source(st));
+        if facts.store_elem_only(st) || facts.store_pointee_only(st) {
+            borrowstores.check_extend_store(f, point, dst, src, proven_mask)?;
+        } else {
+            borrowstores.check_store(f, point, dst, src, proven_mask)?;
+        }
+    }
+    send_mask := f.summaries.send_masks[call.callee];
+    work_mask := f.summaries.work_masks[call.callee];
+    shared_mask := f.summaries.spawn_shared_args[call.callee];
+    if send_mask != 0 || work_mask != 0 || shared_mask != 0 {
+        for i in 0..call.args_len {
+            if i >= 64 {
+                break;
+            }
+            if ((send_mask >> i) & 1) != 0 {
+                check_sendable_slot(f, point, borrowcontext.arg_slot(f, call, i))?;
+            }
+            if ((work_mask >> i) & 1) != 0 {
+                woff := f.program.call_args[call.args_start + i].offset;
+                check_thread_work(f, point, woff)?;
+                check_scoped_work_sends(f, point, call, woff)?;
+            }
+            if ((shared_mask >> i) & 1) != 0 {
+                check_shared_spawn_slot(
+                    f,
+                    point,
+                    borrowcontext.arg_slot(f, call, i),
+                    call_param_is_mut(f, call, i),
+                    text
+                )?;
+            }
+        }
+    }
+    check_concurrent_spawn_args(
+        f,
+        point,
+        call,
+        f.summaries.spawn_concurrent_args[call.callee],
+        0,
+        call.args_len,
+        text
+    )?;
+}
+
+pub fun check_escapes(f: &!BorrowFn, proof: ?ReturnProof, text: &!VecBuffer[u8]) -> void ! Fail {
+    proven_mask: usize = 0;
+    if tagged := proof {
+        proven_mask = tagged.proven_out_mask;
+    }
+    for pc in 0..f.function.insts_len {
+        if tagged := proof {
+            if tagged.reachable.len > 0 && !tagged.reachable[pc] {
+                continue;
+            }
+        }
+        at := f.function.insts_start + pc;
+        inst := mir.unpack(f.program.insts[at]);
+        point := BorrowPoint {
+            pc,
+            span = f.program.spans[at],
+            inst,
+        };
+        captures.check(f, point, proven_mask)?;
+        match inst.op {
+            BorrowReturn -> {
+                slot := borrowcontext.point_slot(f, inst.lhs_off);
+                if tagged := proof {
+                    borrowreturn.check_tagged_return(f, point, slot, tagged)?;
+                } else {
+                    borrowreturn.check_escape(f, point, slot, DiagCode.BorrowReturn, false)?;
+                }
+            }
+            ArenaCopy -> {
+                borrowstores.check_arena_slice_copy(f, point, inst, proven_mask)?;
+            }
+            ArenaBox -> {
+                borrowstores.check_arena_box_store(f, point, inst, proven_mask)?;
+            }
+            HeapPush -> {
+                borrowstores.check_store(
+                    f,
+                    point,
+                    borrowcontext.point_slot(f, inst.lhs_off),
+                    borrowcontext.point_slot(f, inst.rhs_off),
+                    proven_mask
+                )?;
+            }
+            HeapExtend -> {
+                if inst.imm != mir.copy_without_borrows() {
+                    borrowstores.check_extend_store(
+                        f,
+                        point,
+                        borrowcontext.point_slot(f, inst.lhs_off),
+                        borrowcontext.point_slot(f, inst.rhs_off),
+                        proven_mask
+                    )?;
+                }
+            }
+            SliceStore -> {
+                borrowstores.check_store(
+                    f,
+                    point,
+                    borrowcontext.point_slot(f, inst.lhs_off),
+                    borrowcontext.point_slot(f, inst.callee),
+                    proven_mask
+                )?;
+            }
+            StorePtr -> {
+                borrowstores.check_store(
+                    f,
+                    point,
+                    borrowcontext.point_slot(f, inst.dst_off),
+                    borrowcontext.point_slot(f, inst.lhs_off),
+                    proven_mask
+                )?;
+            }
+            Call | CallIndirect -> {
+                check_call_escapes(f, point, proven_mask, text)?;
+            }
+            ThreadSpawn -> {
+                if inst.args_start > 0 {
+                    check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.lhs_off))?;
+                }
+                check_thread_work(f, point, inst.rhs_off)?;
+            }
+            ThreadSpawnIn -> {
+                check_thread_work(f, point, inst.rhs_off)?;
+                if inst.args_start > 0 && work_sends_arg(f, inst.rhs_off) {
+                    check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.lhs_off))?;
+                }
+            }
+            ChanSend -> {
+                if inst.args_start > 0 {
+                    check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.rhs_off))?;
+                }
+            }
+            _ -> {}
+        }
+    }
+}

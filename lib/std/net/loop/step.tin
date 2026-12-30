@@ -1,0 +1,404 @@
+// Turn execution (`wait` / `poll` / `next`) shared by Loop and server accept loop.
+enable @internals
+
+import bytes "std/bytes"
+import api "std/net/loop/api"
+import atomic "std/atomic"
+import chans "std/net/loop/chans"
+import ctl "std/net/loop/ctl"
+import direct_mod "std/net/loop/direct"
+import io "std/net/loop/io"
+import process "std/process"
+import reg "std/net/loop/reg"
+import ring "std/ring"
+import timers "std/net/loop/timers"
+import turn_mod "std/net/loop/turn"
+import ty "std/net/loop/types"
+
+const RELEASE_BATCH: usize = 16;
+
+fun release_wake_set(l: &LoopState) -> bool {
+    if flag := l.handover.rel_wake {
+        return atomic.load[bool](flag);
+    }
+    return true;
+}
+
+fun should_flush_releases(l: &LoopState) -> bool {
+    if l.handover.pending_releases == 0 {
+        return false;
+    }
+    if l.handover.pending_releases >= RELEASE_BATCH {
+        return true;
+    }
+    return l.handover.stop_sent || release_wake_set(l);
+}
+
+// Returns: 0 = committed, 1 = full (release wake armed), 2 = closed.
+fun commit_releases_tx(tx: &!ring.RingSender, pending: usize, was_blocked: bool) -> u8 {
+    opt := ring.reserve(tx, 8) or (_e) {
+        if was_blocked {
+            ring.set_release_wake_needed(tx, false);
+        }
+        return 2;
+    };
+    if slot := opt {
+        bytes.write_u64_le(slot, 0, pending);
+        ring.commit(tx);
+        if was_blocked {
+            ring.set_release_wake_needed(tx, false);
+        }
+        return 0;
+    }
+    if !was_blocked {
+        ring.set_release_wake_needed(tx, true);
+        // Retry once after arming so a concurrent release before sleep is not missed.
+        retry := ring.reserve(tx, 8) or (_e) {
+            ring.set_release_wake_needed(tx, false);
+            return 2;
+        };
+        if slot2 := retry {
+            bytes.write_u64_le(slot2, 0, pending);
+            ring.commit(tx);
+            ring.set_release_wake_needed(tx, false);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+@internal
+fun try_commit_releases(l: &!LoopState) -> bool {
+    pending := l.handover.pending_releases;
+    if pending == 0 {
+        return true;
+    }
+    was_blocked := l.handover.up_release_blocked;
+    status: u8 = 2;
+    if tx := @opt_borrow(&!l.handover.up_tx) {
+        status = commit_releases_tx(tx, pending, was_blocked);
+    }
+    if status == 0 {
+        l.handover.pending_releases = 0;
+        l.handover.up_release_blocked = false;
+        return true;
+    }
+    l.handover.up_release_blocked = status == 1;
+    return false;
+}
+
+// Tells the main thread how many clients were closed. Batches releases unless main asks to wake.
+@internal
+pub fun flush_worker_releases(l: &!LoopState) {
+    if !l.handover.is_worker || l.handover.pending_releases == 0 {
+        return;
+    }
+    if !l.handover.up_release_blocked && !should_flush_releases(l) {
+        return;
+    }
+    _ok := try_commit_releases(l);
+}
+
+// Whether the main thread sent something, or there is something to tell it.
+@internal
+pub fun worker_has_news(l: &LoopState) -> bool {
+    if !l.handover.is_worker {
+        return false;
+    }
+    if !l.handover.stop_sent {
+        if rx := @opt_borrow(&l.handover.down_rx) {
+            if ring.has_message(rx) || ring.is_sender_closed(rx) {
+                return true;
+            }
+        }
+        if tx := @opt_borrow(&l.handover.up_tx) {
+            if ring.is_receiver_closed(tx) {
+                return true;
+            }
+            want_flush := l.handover.pending_releases > 0 && (
+                l.handover.up_release_blocked || should_flush_releases(l)
+            );
+            if want_flush && ring.can_reserve(tx, 8) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Takes the clients that the main thread handed over.
+@internal
+pub fun drain_worker_inbox(l: &!LoopState) {
+    if !l.handover.is_worker {
+        return;
+    }
+    flush_worker_releases(l);
+    if rx := @opt_borrow(&!l.handover.down_rx) {
+        for ty.has_event_room(l, 1) {
+            msg := ring.receive(rx) or {
+                break;
+            };
+            if msg.len < ty.handed_record() {
+                main_seen := l.handover.closed_total;
+                has_seen := msg.len >= 8;
+                seen := if has_seen {
+                    bytes.read_u64_le(msg, 0)
+                } else {
+                    main_seen
+                };
+                ring.release(rx);
+                // Ignore only ask records issued before our latest closes; newer ones must fire.
+                if seen < l.handover.closed_total {
+                    if l.handover.pending_releases > 0 {
+                        _ok := try_commit_releases(l);
+                    }
+                    continue;
+                }
+                _ok := ty.enqueue_event(l, api.Event.Crowded);
+                continue;
+            }
+            seq := bytes.read_u64_le(msg, 0);
+            fd := bytes.read_u64_le(msg, 8);
+            ring.release(rx);
+            if conn := io.insert_handed_fd_mode(l, fd, false) {
+                if taken := l.handover.taken_seq {
+                    atomic.store[usize](taken, seq + 1);
+                }
+                _ok := ty.enqueue_event(l, api.Event.Opened(conn));
+                turn_mod.drain_handed_read(l, conn.slot);
+            } else {
+                @sys_close(fd);
+                if taken := l.handover.taken_seq {
+                    atomic.store[usize](taken, seq + 1);
+                }
+                l.handover.pending_releases = l.handover.pending_releases + 1;
+                l.handover.closed_total = l.handover.closed_total + 1;
+                flush_worker_releases(l);
+            }
+        }
+    }
+    if !l.handover.stop_sent {
+        should_stop := false;
+        if rx := @opt_borrow(&l.handover.down_rx) {
+            if ring.is_sender_closed(rx) && !ring.has_message(rx) {
+                should_stop = true;
+            }
+        }
+        if tx := @opt_borrow(&l.handover.up_tx) {
+            if ring.is_receiver_closed(tx) {
+                should_stop = true;
+            }
+        }
+        if should_stop {
+            l.handover.stop_sent = true;
+            if !l.stop_reported {
+                l.stop_pending = true;
+            }
+        }
+    }
+}
+
+fun earliest_deadline(s: &LoopState, now_ms: usize) -> i64 {
+    best: ?usize = timers.earliest_ms(s);
+    if rest := timers.earliest_rest_ms(s) {
+        if cur := best {
+            if rest < cur {
+                best = rest;
+            }
+        } else {
+            best = rest;
+        }
+    }
+    if drest := direct_mod.earliest_rest_ms(s) {
+        if cur := best {
+            if drest < cur {
+                best = drest;
+            }
+        } else {
+            best = drest;
+        }
+    }
+    at := best or {
+        return -1;
+    };
+    if at <= now_ms {
+        return 0;
+    }
+    return @cast(i64, at - now_ms);
+}
+
+@internal
+fun compute_timeout(s: &!LoopState, chans_buf: &VecBuffer[ChanSlot], may_block: bool, now_ms: usize) -> i64 {
+    if !may_block {
+        return 0;
+    }
+    has_local := turn_mod.has_work(s) || direct_mod.has_work(s) || timers.has_expired(s, now_ms);
+    if has_local || chans.has_chan_news(chans_buf) {
+        return 0;
+    }
+    if worker_has_news(s) {
+        return 0;
+    }
+    if s.stop_watched && !s.stop_reported && @sys_loop_stop_received() {
+        s.stop_pending = true;
+        return 0;
+    }
+    if s.handover.is_worker && s.handover.pending_releases > 0 {
+        _flushed := try_commit_releases(s);
+    }
+    // 3-step sequentially consistent sleep protocol (docs/NET.md §6).
+    atomic.store[bool](s.sleeping, true);
+    if chans.has_chan_news(chans_buf) || worker_has_news(s) || direct_mod.has_work(s) || (
+        s.stop_watched && !s.stop_reported && @sys_loop_stop_received()
+    ) {
+        atomic.store[bool](s.sleeping, false);
+        return 0;
+    }
+    t := earliest_deadline(s, now_ms);
+    if t == 0 {
+        atomic.store[bool](s.sleeping, false);
+    }
+    return t;
+}
+
+fun drain_pending_closed(l: &!LoopState) {
+    if l.pending_closed_len == 0 {
+        return;
+    }
+    sent: usize = 0;
+    for sent < l.pending_closed_len {
+        item := l.pending_closed[sent];
+        if item.emit_open {
+            if !ty.has_event_room(l, 2) {
+                break;
+            }
+            _o := ty.enqueue_event(l, api.Event.Opened(item.ev.conn));
+            _c := ty.enqueue_event(l, api.Event.Closed(item.ev));
+        } else if !ty.enqueue_event(l, api.Event.Closed(item.ev)) {
+            break;
+        }
+        sent = sent + 1;
+    }
+    if sent == 0 {
+        return;
+    }
+    rem := l.pending_closed_len - sent;
+    pc := &!l.pending_closed;
+    for i in 0..rem {
+        pc[i] = pc[sent + i];
+    }
+    l.pending_closed_len = rem;
+}
+
+@internal
+fun check_stop(s: &!LoopState) {
+    if s.stop_watched && !s.stop_reported && @sys_loop_stop_received() {
+        s.stop_pending = true;
+    }
+    if s.stop_pending {
+        direct_mod.close_all(s);
+    }
+}
+
+// Defers lazy socket requeue until after event handling so closing connections avoid `remove_rr`.
+fun requeue_surviving_lazy(s: &!LoopState) {
+    if s.lazy_len == 0 || s.event_len == 0 {
+        return;
+    }
+    blocked := ty.flag_paused() | ty.flag_finishing() | ty.flag_read_eof();
+    for i in 0..s.event_len {
+        match s.events[i] {
+            api.Event.Received(r) -> {
+                idx := r.conn.slot;
+                slot := s.slots[idx];
+                if slot.kind != ty.kind_free() && @cast(usize, slot.gen) == r.conn.gen {
+                    is_lazy := (slot.reg & reg.REG_LAZY) != 0;
+                    ready := (slot.flags & ty.flag_readable()) != 0 && (slot.flags & blocked) == 0;
+                    if is_lazy && ready {
+                        io.push_rr(s, idx);
+                    }
+                }
+            }
+            _ -> {}
+        }
+    }
+}
+
+// Runs one turn of the loop: sends, waits if `may_block` is set, reads and collects events.
+//
+// - **Errors:** `OpenFailed` if the system can't wait.
+@internal
+pub fun do_wait_state(s: &!LoopState, chans_buf: &!VecBuffer[ChanSlot], may_block: bool) -> void ! LoopErr {
+    if s.event_head < s.event_len {
+        return;
+    }
+    requeue_surviving_lazy(s);
+    s.turn = s.turn + 1;
+    s.recv_used = 0;
+    s.event_head = 0;
+    s.event_len = 0;
+    drain_pending_closed(s);
+    ctl.drain_pending_opens(s);
+    ctl.drain_exits(s);
+    turn_mod.drain_writes(s);
+    flush_worker_releases(s);
+    // Lazy sockets sit in `rr`; poll kernel fds on explicit `poll`, due deadlines, and every 8th `wait`.
+    eager_pending := s.lazy_len > 0 && s.rr_len > 0;
+    now_ms := process.clock_ms();
+    s.now_ms = now_ms;
+    skip_wait := may_block && eager_pending && (s.turn & 7) != 0 && !timers.has_expired(s, now_ms);
+    timers.check_resting_timers(s, now_ms);
+    direct_mod.check_resting(s, now_ms);
+    timeout_ms: i64 = 0;
+    if !skip_wait {
+        if eager_pending {
+            timeout_ms = 0;
+        } else {
+            timeout_ms = compute_timeout(s, chans_buf, may_block, now_ms);
+        }
+        fds := (s.loop_fd & 4294967295) | (s.wake_fd << 32);
+        raw_ev: &!Slice[u8] = &!s.raw_events;
+        n := @sys_loop_wait(fds, timeout_ms, raw_ev);
+        if timeout_ms != 0 {
+            atomic.store[bool](s.sleeping, false);
+        }
+        if n < 0 {
+            return LoopErr.OpenFailed;
+        }
+        if n > 0 {
+            turn_mod.process_kernel_events(s, @cast(usize, n));
+        }
+    }
+    check_stop(s);
+    turn_mod.drain_reads(s);
+    after_ms := now_ms;
+    if !skip_wait && timeout_ms != 0 {
+        after_ms = process.clock_ms();
+        s.now_ms = after_ms;
+    }
+    timers.drain_expired(s, after_ms);
+    drain_worker_inbox(s);
+    chans.emit_chan_events(s, chans_buf);
+    ctl.drain_exits(s);
+    drain_pending_closed(s);
+    ctl.drain_pending_opens(s);
+    direct_mod.promote_pending(s);
+    direct_mod.drain(s);
+    direct_mod.check_drained(s);
+    check_stop(s);
+    if s.stop_pending && !s.stop_reported && ty.has_event_room(s, 1) {
+        s.stop_pending = false;
+        s.stop_reported = true;
+        _ok := ty.enqueue_event(s, api.Event.Stop);
+    }
+}
+
+// The next event of this turn.
+pub fun next_state(s: &!LoopState) -> ?api.Event {
+    if s.event_head >= s.event_len {
+        return none;
+    }
+    ev := s.events[s.event_head];
+    s.event_head = s.event_head + 1;
+    return ev;
+}

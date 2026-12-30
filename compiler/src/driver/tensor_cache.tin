@@ -1,0 +1,203 @@
+// Compiles the native runtime's sources once and reuses them across builds.
+import bytes "std/bytes"
+import cachekey "driver/cache_key"
+import workfiles "driver/cgu_cache"
+import fmt "std/fmt"
+import fs "std/fs"
+import process "std/process"
+import tensorwords "tables/tensor"
+import vec "std/vec"
+import _tables "tables"
+import _toolchain "driver/toolchain"
+
+// A compiled runtime file. `temporary` when no cache could hold it, so the
+// caller removes it after linking.
+pub type RuntimePart struct {
+    path: &Slice[u8];
+    temporary: bool;
+}
+
+// A source to compile: `command` applies to the preprocessor and the compiler,
+// and `flags` to the compiler only.
+pub type RuntimeSource struct {
+    command: &Slice[u8];
+    flags: &Slice[u8];
+    source: &Slice[u8];
+    // Starts and ends the cache entry's name.
+    leaf: &Slice[u8];
+    suffix: &Slice[u8];
+}
+
+fun remove(path: &Slice[u8], t: Tables) {
+    list := vec.new[u8]();
+    workfiles.push_arg(&!list, path);
+    workfiles.remove_files(&list, t);
+}
+
+// Appends `command` with `extra` flags on `source`, writing `out`.
+fun push_command(argv: &!VecBuffer[u8], command: &Slice[u8], extra: &Slice[u8], source: &Slice[u8], out: &Slice[u8]) {
+    fmt.push_slice[u8](argv, command);
+    fmt.push_slice[u8](argv, extra);
+    workfiles.push_arg(argv, tensorwords.output_flag());
+    workfiles.push_arg(argv, out);
+    workfiles.push_arg(argv, source);
+}
+
+fun compile_text(src: RuntimeSource, text: &Slice[u8], out: &Slice[u8]) -> bool {
+    argv := vec.new[u8]();
+    push_command(&!argv, src.command, src.flags, text, out);
+    return workfiles.run(&argv);
+}
+
+// Starts writing the preprocessed source to `text`. It keeps its macros and
+// expands its modules, so it holds every included file, the SDK, the target
+// and the tool's version. Returns a handle for `process.wait`.
+pub fun start(src: RuntimeSource, text: &Slice[u8]) -> ?usize {
+    expand := vec.new[u8]();
+    workfiles.push_arg(&!expand, tensorwords.preprocess());
+    workfiles.push_arg(&!expand, tensorwords.keep_macros());
+    argv := vec.new[u8]();
+    push_command(&!argv, src.command, &expand, src.source, text);
+    return process.spawn_start(&argv);
+}
+
+fun part(path: &Slice[u8], temporary: bool) -> RuntimePart {
+    return RuntimePart {
+        path,
+        temporary,
+    };
+}
+
+// Whether a line of preprocessed text defines or removes a macro.
+fun is_macro_line(line: &Slice[u8]) -> bool {
+    return bytes.starts_with[u8](line, tensorwords.define_line()) || bytes.starts_with[u8](
+        line,
+        tensorwords.undef_line()
+    );
+}
+
+// Rewrites the file `text` as `body` without its macros. The compiler would
+// expand them a second time, which breaks one named after what it expands to.
+// Each leaves an empty line, so messages keep their line numbers.
+fun write_expanded(body: &Slice[u8], text: &Slice[u8]) -> bool {
+    out := vec.with_cap[u8](body.len) or (err) {
+        return false;
+    };
+    start: usize = 0;
+    for at in 0..body.len {
+        if body[at] == b'\n' {
+            line := body[start..at];
+            if !is_macro_line(line) {
+                fmt.push_slice[u8](&!out, line);
+            }
+            fmt.push_byte(&!out, b'\n');
+            start = at + 1;
+        }
+    }
+    fmt.push_slice[u8](&!out, body[start..body.len]);
+    return workfiles.write_file_ok(text, &out);
+}
+
+// Compiles `text` into the file `path`, which no cache holds.
+fun compile_temporary(src: RuntimeSource, text: &Slice[u8], path: &Slice[u8], t: Tables) -> ?RuntimePart {
+    if compile_text(src, text, path) {
+        return part(path, true);
+    }
+    remove(path, t);
+    return none;
+}
+
+// Sets `path` to the entry for the preprocessed `body`. False when there is no
+// cache directory.
+fun entry_path(
+    src: RuntimeSource,
+    body: &Slice[u8],
+    library: &Slice[u8],
+    path: &!VecBuffer[u8],
+    tool: &Toolchain,
+    t: Tables
+) -> bool {
+    workfiles.find_cache_dir(tool, library, path, t);
+    if path.len == 0 {
+        return false;
+    }
+    key := cachekey.add_field(cachekey.new_key(), tool.target.name);
+    key = cachekey.add_field(key, src.command);
+    key = cachekey.add_field(key, src.flags);
+    key = cachekey.add_field(key, body);
+    fmt.push_slice[u8](path, src.leaf);
+    cachekey.push_key(path, key);
+    fmt.push_slice[u8](path, src.suffix);
+    return true;
+}
+
+// Finds or compiles the entry for the preprocessed `body`, held in the file
+// `text`. The compiler reads the same text that gives the key, so an edit
+// during the build can't store a wrong result. A new entry is compiled beside
+// its final name and renamed, so no build sees a partial or failed file. When
+// the cache is missing or read-only, the result is a temporary file. `path`
+// receives the result's name.
+pub fun place(
+    src: RuntimeSource,
+    body: &Slice[u8],
+    text: &Slice[u8],
+    library: &Slice[u8],
+    path: &!VecBuffer[u8],
+    tool: &Toolchain,
+    t: Tables
+) -> ?RuntimePart {
+    has_cache := entry_path(src, body, library, path, tool, t);
+    if has_cache && fs.exists(&path) {
+        return part(&path, false);
+    }
+    if !write_expanded(body, text) {
+        return none;
+    }
+    if has_cache {
+        partial := vec.new[u8]();
+        workfiles.partial_path(&!partial, &path);
+        if workfiles.write_file_ok(&partial, b"") {
+            if !compile_text(src, text, &partial) {
+                remove(&partial, t);
+                return none;
+            }
+            if workfiles.move_file(&partial, &path, t) {
+                return part(&path, false);
+            }
+            vec.clear[u8](path);
+            fmt.push_slice[u8](path, &partial);
+            return part(&path, true);
+        }
+    }
+    vec.clear[u8](path);
+    workfiles.temp_path(path, tool, src.leaf[1..src.leaf.len]);
+    fmt.push_slice[u8](path, src.suffix);
+    return compile_temporary(src, text, &path, t);
+}
+
+// Compiles `src`, or finds the result of an earlier build. `out` receives the
+// result's name.
+pub fun compile(src: RuntimeSource, lib: &Slice[u8], out: &!VecBuffer[u8], tool: &Toolchain, t: Tables) -> ?RuntimePart {
+    text := vec.new[u8]();
+    workfiles.temp_path(&!text, tool, tensorwords.preprocessed_suffix());
+    pid := start(src, &text) or {
+        return none;
+    };
+    status := process.wait(pid) or 1;
+    result: ?RuntimePart = none;
+    if status == 0 {
+        body := fs.read_file(&text) or (err) {
+            return none;
+        };
+        result = place(src, &body, &text, lib, out, tool, t);
+    }
+    remove(&text, t);
+    return result;
+}
+
+// Removes a part that no cache holds.
+pub fun release(part: RuntimePart, t: Tables) {
+    if part.temporary {
+        remove(part.path, t);
+    }
+}

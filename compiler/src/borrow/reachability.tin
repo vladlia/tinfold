@@ -1,0 +1,305 @@
+// Fast replacement reachability for `borrow/check.tin` with one reused scratch
+// arena across all functions and fast paths for straight-line / non-const-bool fns.
+import bslots "borrow/slots"
+import diag "diagnostics/diagnostic"
+import facts "borrow/facts"
+import mir "mir"
+import vec "std/vec"
+
+type ConstBool enum[u8] {
+    Unknown = 0;
+    False = 1;
+    True = 2;
+}
+
+fun is_proven_op(op: MirOp) -> bool {
+    return op is ProvenEq | ProvenOutlives;
+}
+
+fun writes_slot(cell: MirCell) -> bool {
+    if cell.dst_width == 0 {
+        return false;
+    }
+    return !(cell.op is StorePtr | SliceStore | Jump | BranchFalse | Return);
+}
+
+fun count_slot_writes(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    params: &Slice[MirPlace],
+    mf: &MirFun,
+    insts: &Slice[MirCell],
+    writes: &!Slice[u32]
+) {
+    for i in 0..mf.slots_len {
+        writes[i] = 0;
+    }
+    for i in 0..mf.params_len {
+        param := params[mf.params_start + i];
+        if param.width == 0 {
+            continue;
+        }
+        s := bslots.at_fast(slots, offsets, mf.slots_start, mf.slots_len, param.offset);
+        if s < mf.slots_len {
+            writes[s] = writes[s] + 1;
+        }
+    }
+    for pc in 0..mf.insts_len {
+        cell := insts[mf.insts_start + pc];
+        if cell.op == MirOp.AddrOf && cell.imm != 0 {
+            s := bslots.at_fast(slots, offsets, mf.slots_start, mf.slots_len, @cast(usize, cell.lhs_off));
+            if s < mf.slots_len {
+                writes[s] = writes[s] + 2;
+            }
+        }
+        if writes_slot(cell) {
+            dst := bslots.at_fast(slots, offsets, mf.slots_start, mf.slots_len, @cast(usize, cell.dst_off));
+            if dst < mf.slots_len {
+                writes[dst] = writes[dst] + 1;
+            }
+        }
+    }
+}
+
+fun invert_const(v: ConstBool) -> ConstBool {
+    match v {
+        True -> {
+            return ConstBool.False;
+        }
+        False -> {
+            return ConstBool.True;
+        }
+        Unknown -> {
+            return ConstBool.Unknown;
+        }
+    }
+}
+
+fun eval_bool(s: &Slice[SlotCell], offs: &Slice[u32], mf: &MirFun, c: MirCell, kn: &Slice[ConstBool]) -> ConstBool {
+    if c.op == MirOp.StoreConst && c.dst_width == 1 {
+        if c.imm == 0 {
+            return ConstBool.False;
+        }
+        if c.imm == 1 {
+            return ConstBool.True;
+        }
+        return ConstBool.Unknown;
+    }
+    if c.op == MirOp.Not {
+        lhs := bslots.at_fast(s, offs, mf.slots_start, mf.slots_len, @cast(usize, c.lhs_off));
+        if lhs < mf.slots_len {
+            return invert_const(kn[lhs]);
+        }
+        return ConstBool.Unknown;
+    }
+    if c.op == MirOp.Copy && c.dst_width == 1 {
+        lhs := bslots.at_fast(s, offs, mf.slots_start, mf.slots_len, @cast(usize, c.lhs_off));
+        if lhs < mf.slots_len {
+            return kn[lhs];
+        }
+    }
+    return ConstBool.Unknown;
+}
+
+fun propagate_bools(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: &MirFun,
+    insts: &Slice[MirCell],
+    writes: &Slice[u32],
+    const_val: &!Slice[ConstBool]
+) {
+    for i in 0..mf.slots_len {
+        const_val[i] = ConstBool.Unknown;
+    }
+    for true {
+        changed := false;
+        for pc in 0..mf.insts_len {
+            cell := insts[mf.insts_start + pc];
+            if !(cell.op is StoreConst | Not | Copy) || cell.dst_width != 1 {
+                continue;
+            }
+            dst := bslots.at_fast(slots, offsets, mf.slots_start, mf.slots_len, @cast(usize, cell.dst_off));
+            if dst >= mf.slots_len || writes[dst] != 1 || const_val[dst] != ConstBool.Unknown {
+                continue;
+            }
+            val := eval_bool(slots, offsets, mf, cell, const_val[0..mf.slots_len]);
+            if val != ConstBool.Unknown {
+                const_val[dst] = val;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+@inline
+fun enqueue_pc(q: &!Slice[u32], tail: usize, live: &!Slice[bool], base: usize, pc: usize, limit: usize) -> usize {
+    if pc >= limit || live[base + pc] {
+        return tail;
+    }
+    live[base + pc] = true;
+    q[tail] = @cast(u32, pc);
+    return tail + 1;
+}
+
+fun mark_bfs_plain(mf: &MirFun, insts: &Slice[MirCell], q: &!Slice[u32], live: &!Slice[bool]) {
+    n := mf.insts_len;
+    base := mf.insts_start;
+    head: usize = 0;
+    tail := enqueue_pc(q, 0, live, base, 0, n);
+    for head < tail {
+        pc := @cast(usize, q[head]);
+        head = head + 1;
+        cell := insts[base + pc];
+        if cell.op == MirOp.Return {
+            continue;
+        }
+        if cell.op == MirOp.Jump {
+            tail = enqueue_pc(q, tail, live, base, cell.imm, n);
+            continue;
+        }
+        if cell.op == MirOp.BranchFalse {
+            tail = enqueue_pc(q, tail, live, base, pc + 1, n);
+            tail = enqueue_pc(q, tail, live, base, cell.imm, n);
+            continue;
+        }
+        tail = enqueue_pc(q, tail, live, base, pc + 1, n);
+    }
+}
+
+fun mark_bfs_const(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: &MirFun,
+    insts: &Slice[MirCell],
+    const_val: &Slice[ConstBool],
+    q: &!Slice[u32],
+    live: &!Slice[bool]
+) {
+    n := mf.insts_len;
+    base := mf.insts_start;
+    head: usize = 0;
+    tail := enqueue_pc(q, 0, live, base, 0, n);
+    for head < tail {
+        pc := @cast(usize, q[head]);
+        head = head + 1;
+        cell := insts[base + pc];
+        if cell.op == MirOp.Return {
+            continue;
+        }
+        if cell.op == MirOp.Jump {
+            tail = enqueue_pc(q, tail, live, base, cell.imm, n);
+            continue;
+        }
+        if cell.op == MirOp.BranchFalse {
+            lhs := bslots.at_fast(slots, offsets, mf.slots_start, mf.slots_len, @cast(usize, cell.lhs_off));
+            v := ConstBool.Unknown;
+            if lhs < mf.slots_len {
+                v = const_val[lhs];
+            }
+            if v != ConstBool.False {
+                tail = enqueue_pc(q, tail, live, base, pc + 1, n);
+            }
+            if v != ConstBool.True {
+                tail = enqueue_pc(q, tail, live, base, cell.imm, n);
+            }
+            continue;
+        }
+        tail = enqueue_pc(q, tail, live, base, pc + 1, n);
+    }
+}
+
+type FnScan struct {
+    has_proven: bool;
+    has_ctrl: bool;
+    has_branch: bool;
+    has_bool_const: bool;
+}
+
+fun scan_fn(insts: &Slice[MirCell], base: usize, n: usize) -> FnScan {
+    res := FnScan {
+        has_proven = false,
+        has_ctrl = false,
+        has_branch = false,
+        has_bool_const = false,
+    };
+    for pc in 0..n {
+        cell := insts[base + pc];
+        if is_proven_op(cell.op) && cell.imm < 32 {
+            res.has_proven = true;
+            return res;
+        }
+        if cell.op == MirOp.BranchFalse {
+            res.has_branch = true;
+            res.has_ctrl = true;
+        } else if cell.op == MirOp.Jump || (cell.op == MirOp.Return && pc + 1 < n) {
+            res.has_ctrl = true;
+        } else if cell.op == MirOp.StoreConst && cell.dst_width == 1 {
+            res.has_bool_const = true;
+        }
+    }
+    return res;
+}
+
+fun mark_fn(
+    prog: &!BorrowProgram,
+    offs: &Slice[u32],
+    mf: &MirFun,
+    writes: &!Slice[u32],
+    const_val: &!Slice[ConstBool],
+    q: &!Slice[u32],
+    live: &!Slice[bool]
+) {
+    n := mf.insts_len;
+    if n == 0 {
+        return;
+    }
+    base := mf.insts_start;
+    scan := scan_fn(prog.insts, base, n);
+    if scan.has_proven || !scan.has_ctrl {
+        for pc in 0..n {
+            live[base + pc] = true;
+        }
+        return;
+    }
+    if !scan.has_branch || !scan.has_bool_const {
+        mark_bfs_plain(mf, prog.insts, q, live);
+        return;
+    }
+    count_slot_writes(prog.slots, offs, prog.params, mf, prog.insts, writes);
+    propagate_bools(prog.slots, offs, mf, prog.insts, writes[0..writes.len], const_val);
+    mark_bfs_const(prog.slots, offs, mf, prog.insts, const_val[0..const_val.len], q, live);
+}
+
+// Marks `live[inst_idx]` for every instruction reachable in each function
+// under `mask == 0` (keeping all instructions of functions with `proven` ops).
+pub fun mark(program: &!BorrowProgram, offsets: &Slice[u32], live: &!Slice[bool]) -> void ! Fail {
+    max_insts: usize = 1;
+    max_slots: usize = 1;
+    for fi in 0..program.funs.len {
+        mf := &program.funs[fi];
+        if mf.insts_len > max_insts {
+            max_insts = mf.insts_len;
+        }
+        if mf.slots_len > max_slots {
+            max_slots = mf.slots_len;
+        }
+    }
+    with arena scratch {
+        writes := vec.alloc[u32](max_slots + 1) or (_err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        const_val := vec.alloc[ConstBool](max_slots + 1) or (_err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        q := vec.alloc[u32](max_insts + 1) or (_err) {
+            return diag.fail(program.pending, diag.bare(DiagCode.Internal));
+        };
+        for fi in 0..program.funs.len {
+            mark_fn(program, offsets, &program.funs[fi], &!writes, &!const_val, &!q, live);
+        }
+    }
+}

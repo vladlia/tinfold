@@ -1,0 +1,166 @@
+
+// One token or attention row. Callers own the scratch and rotation tables.
+import t "ml/tensor"
+import _packed "ml/tensor/packed"
+import blocked "ml/tensor/blocked"
+import norm "ml/tensor/normalize"
+import simd "std/simd"
+
+fun check(dst: &!Slice[f32], x: &Slice[f32]) -> void ! TensorErr {
+    if dst.len != x.len {
+        return TensorErr.ShapeMismatch;
+    }
+    t.disjoint(t.readonly(dst), x, true)?;
+}
+
+pub fun rms_norm_into(x: &Slice[f32], gain: &Slice[f32], epsilon: f32, dst: &!Slice[f32]) -> void ! TensorErr {
+    check(dst, x)?;
+    check(dst, gain)?;
+    if x.len == 0 {
+        return TensorErr.EmptyReduction;
+    }
+    sum: f32 = 0.0;
+    for i in 0..x.len {
+        sum = t.fused(x[i], x[i], sum);
+    }
+    scale: f32 = 1.0 / t.root(sum / @cast(f32, x.len) + epsilon);
+    for i in 0..x.len {
+        dst[i] = (x[i] * scale) * gain[i];
+    }
+}
+
+pub fun softmax_into(x: &Slice[f32], dst: &!Slice[f32]) -> void ! TensorErr {
+    check(dst, x)?;
+    if x.len == 0 {
+        return TensorErr.EmptyReduction;
+    }
+    hi := x[0];
+    for i in 1..x.len {
+        hi = t.maximum(hi, x[i]);
+    }
+    sum: f32 = 0.0;
+    for i in 0..x.len {
+        e := norm.exp(x[i] - hi);
+        dst[i] = e;
+        sum = sum + e;
+    }
+    for i in 0..x.len {
+        dst[i] = dst[i] / sum;
+    }
+}
+
+@inline
+fun silu(x: f32) -> f32 {
+    if x < 0.0 {
+        e := norm.exp(x);
+        return x * e / (@cast(f32, 1.0) + e);
+    }
+    return x / (@cast(f32, 1.0) + norm.exp(-x));
+}
+
+pub fun silu_into(x: &Slice[f32], dst: &!Slice[f32]) -> void ! TensorErr {
+    check(dst, x)?;
+    for i in 0..x.len {
+        dst[i] = silu(x[i]);
+    }
+}
+
+pub fun swiglu_into(gate: &Slice[f32], up: &Slice[f32], dst: &!Slice[f32]) -> void ! TensorErr {
+    check(dst, gate)?;
+    check(dst, up)?;
+    for i in 0..gate.len {
+        dst[i] = silu(gate[i]) * up[i];
+    }
+}
+
+// Split-half RoPE for a single head. Pass only the rotated prefix.
+pub fun rope_into(x: &Slice[f32], cos: &Slice[f32], sin: &Slice[f32], dst: &!Slice[f32]) -> void ! TensorErr {
+    check(dst, x)?;
+    half := x.len / 2;
+    if x.len % 2 != 0 || cos.len != half || sin.len != half {
+        return TensorErr.ShapeMismatch;
+    }
+    t.disjoint(t.readonly(dst), cos, false)?;
+    t.disjoint(t.readonly(dst), sin, false)?;
+    for i in 0..half {
+        a := x[i];
+        b := x[i + half];
+        dst[i] = a * cos[i] - b * sin[i];
+        dst[i + half] = b * cos[i] + a * sin[i];
+    }
+}
+
+// Project the active prefix of two reusable contiguous buffers. The RHS
+// supplies both feature widths. Trailing rows in dst are left untouched.
+pub fun project_rows[W: RightInput](
+    rows: usize, x: &Slice[f32], weights: &W, dst: &!Slice[f32]
+) -> void ! TensorErr {
+    shape := W.rhs_shape(weights);
+    a := t.row_major[f32](x, rows, shape[0])?;
+    c := t.row_major_mut[f32](dst, rows, shape[1])?;
+    blocked.product(c, &a, weights, [], 0, [0;5])?;
+}
+
+// Borrow a prepared RHS. Matrix views wrap the caller's storage without copying.
+pub fun gemv[W: RightInput](x: &Slice[f32], weights: &W, dst: &!Slice[f32]) -> void ! TensorErr {
+    a := t.row_major[f32](x, 1, x.len)?;
+    n := dst.len;
+    c := t.row_major_mut[f32](dst, 1, n)?;
+    blocked.product(c, &a, weights, [], 0, [0;5])?;
+}
+
+// Reduce 1+x to m*2^k near one. Recover the rounding lost in the
+// addition before evaluating log(m) = 2*atanh((m-1)/(m+1)).
+pub fun log1p(x: f32) -> f32 {
+    if x != x || x == 0.0 { return x; }
+    if x < -1.0 { return simd.to_array(simd.from_bits([0x7fc00000;4]))[0]; }
+    if x == -1.0 { return simd.to_array(simd.from_bits([0xff800000;4]))[0]; }
+    if x > 3.4028234e38 { return x; }
+    y: f32 = 1.0 + x;
+    bits := simd.to_bits(simd.splat(y))[0];
+    k := @cast(i32, bits >> 23) - 127;
+    m := simd.to_array(simd.from_bits([(bits & 0x7fffff) | 0x3f800000;4]))[0];
+    if m > 1.41421356 {
+        m = m * 0.5;
+        k = k + 1;
+    }
+    a := @cast(f64,m);
+    z := (a - 1.0) / (a + 1.0);
+    u := z*z;
+    p: f64 = 1.0/11.0;
+    p = 1.0/9.0 + u*p;
+    p = 1.0/7.0 + u*p;
+    p = 1.0/5.0 + u*p;
+    p = 1.0/3.0 + u*p;
+    correction := ((@cast(f64,x) - @cast(f64,y)) + 1.0) / @cast(f64,y);
+    if y == 1.0 { return x; }
+    return @cast(f32, @cast(f64,k)*0.6931471805599453 + (2.0*z)*(1.0+u*p) + correction);
+}
+
+pub fun sigmoid(x: f32) -> f32 {
+    if x < 0.0 {
+        e := norm.exp(x);
+        return e / (@cast(f32,1.0) + e);
+    }
+    return @cast(f32,1.0) / (@cast(f32,1.0) + norm.exp(-x));
+}
+
+pub fun softplus(x: f32) -> f32 {
+    if x > 0.0 { return x + log1p(norm.exp(-x)); }
+    return log1p(norm.exp(x));
+}
+
+pub fun sigmoid_into(x: &Slice[f32], dst: &!Slice[f32]) -> void ! TensorErr {
+    check(dst,x)?;
+    for i in 0..x.len { dst[i] = sigmoid(x[i]); }
+}
+
+pub fun softplus_into(x: &Slice[f32], dst: &!Slice[f32]) -> void ! TensorErr {
+    check(dst,x)?;
+    for i in 0..x.len { dst[i] = softplus(x[i]); }
+}
+
+pub fun log1p_into(x: &Slice[f32], dst: &!Slice[f32]) -> void ! TensorErr {
+    check(dst,x)?;
+    for i in 0..x.len { dst[i] = log1p(x[i]); }
+}

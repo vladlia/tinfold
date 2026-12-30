@@ -1,0 +1,499 @@
+import shapes_model "ide/shape_model"
+// Compiler-derived canonical type shapes, editable ranges, and borrow capabilities for IDE queries.
+import chunked "std/chunked"
+import vec "std/vec"
+import astdecl "syntax/astdecl"
+import _ast "syntax/ast"
+import ctype "check/properties"
+import checklookup "check/lookup"
+import _checktypes "check/state"
+import ide_index "ide/index"
+import _mir "mir"
+import _span "span"
+
+const MAX_SHAPE_DEPTH: usize = 24;
+
+// A single instantiation does not describe every caller of a generic body.
+// Keep hover text, but do not offer calls based on an instance-specific type.
+fun in_generic_body(c: &Checker) -> bool {
+    if f := astdecl.current_fun_at(c.funs, c.traits.impl_funs, c.current_fun) {
+        return f.tparams_len != 0;
+    }
+    return false;
+}
+
+fun empty_span() -> Span {
+    return Span {
+        start = 0,
+        end = 0,
+    };
+}
+
+fun is_ident_start(b: u8) -> bool {
+    return (b is b'a'..=b'z' | b'A'..=b'Z') || b == b'_';
+}
+
+// Records a canonical `ShapeNode` graph in `idx` for checker type `ty`.
+pub fun record_shape<s>(c: &!Checker, idx: &!IdeIndex<s>, ty: TypeId, depth: usize) -> u32 {
+    // A callback's void result participates in signature equality.
+    if ty.kind == TypeKind.Void && depth > 0 {
+        return simple(idx, IdeShapeKind.Prim, @cast(u8, TypeKind.Void), 0, 0);
+    }
+    if depth >= MAX_SHAPE_DEPTH || ty.kind is Poison | Void {
+        return shapes_model.NO_SHAPE;
+    }
+    if depth == 0 && in_generic_body(c) {
+        return shapes_model.NO_SHAPE;
+    }
+    id := shape_of(c, idx, ty, depth);
+    if id != shapes_model.NO_SHAPE {
+        nodes := &!idx.type_shapes;
+        node := &!nodes[@cast(usize, id)];
+        node.copyable = !ctype.is_linear(c, ty) && !ctype.is_move_only(c, ty);
+    }
+    return id;
+}
+
+fun shape_of<s>(c: &!Checker, idx: &!IdeIndex<s>, ty: TypeId, depth: usize) -> u32 {
+    k := ty.kind;
+    if k is U8 | U16 | U32 | U64 | Usize | I8 | I16 | I32 | I64 | Isize | F32 | F64 | Bool | Char | Str | Any | Scope {
+        return simple(idx, IdeShapeKind.Prim, @cast(u8, k), 0, 0);
+    }
+    if k == TypeKind.ConstUsize {
+        return simple(idx, IdeShapeKind.ConstUsize, 0, @cast(u32, ty.id), 0);
+    }
+    if k is Ref | MutRef | SliceU8 | MutSlice | Buffer | Array | Optional | Result {
+        return container_shape(c, idx, ty, depth);
+    }
+    return named_shape(c, idx, ty, depth);
+}
+
+fun simple<s>(idx: &!IdeIndex<s>, kind: IdeShapeKind, tag: u8, a: u32, b: u32) -> u32 {
+    return ide_index.add_shape(
+        idx,
+        ShapeNode {
+            copyable = false,
+            kind,
+            tag,
+            a,
+            b,
+            mod_path = empty_span(),
+            decl_name = empty_span(),
+        }
+    );
+}
+
+fun unary_shape<s>(
+    c: &!Checker,
+    idx: &!IdeIndex<s>,
+    k: IdeShapeKind,
+    xs: &!VecBuffer[TypeId],
+    id: usize,
+    d: usize
+) -> u32 {
+    if id >= xs.len {
+        return shapes_model.NO_SHAPE;
+    }
+    return simple(idx, k, 0, record_shape(c, idx, xs[id], d + 1), 0);
+}
+
+fun container_shape<s>(c: &!Checker, idx: &!IdeIndex<s>, ty: TypeId, depth: usize) -> u32 {
+    match ty.kind {
+        Ref -> {
+            return unary_shape(c, idx, IdeShapeKind.Ref, c.refs, ty.id, depth);
+        }
+        MutRef -> {
+            return unary_shape(c, idx, IdeShapeKind.MutRef, c.mut_refs, ty.id, depth);
+        }
+        SliceU8 -> {
+            return unary_shape(c, idx, IdeShapeKind.Slice, c.slices, ty.id, depth);
+        }
+        MutSlice -> {
+            return unary_shape(c, idx, IdeShapeKind.MutSlice, c.slices, ty.id, depth);
+        }
+        Buffer -> {
+            return unary_shape(c, idx, IdeShapeKind.Buffer, c.buffers, ty.id, depth);
+        }
+        Array -> {
+            if ty.id < c.array_defs.len {
+                ad := c.array_defs[ty.id];
+                elem := record_shape(c, idx, ad.elem, depth + 1);
+                return simple(idx, IdeShapeKind.Array, 0, elem, @cast(u32, ad.len));
+            }
+        }
+        Optional -> {
+            return unary_shape(c, idx, IdeShapeKind.Optional, c.optionals, ty.id, depth);
+        }
+        Result -> {
+            if ty.id < c.result_defs.len {
+                rd := c.result_defs[ty.id];
+                ok_s := record_shape(c, idx, rd.ok, depth + 1);
+                err_s := record_shape(c, idx, rd.err, depth + 1);
+                return simple(idx, IdeShapeKind.Result, 0, ok_s, err_s);
+            }
+        }
+        _ -> {}
+    }
+    return shapes_model.NO_SHAPE;
+}
+
+fun named_shape<s>(c: &!Checker, idx: &!IdeIndex<s>, ty: TypeId, depth: usize) -> u32 {
+    k := ty.kind;
+    match k {
+        Struct -> {
+            if ty.id < c.struct_defs.len {
+                return record_struct_shape(c, idx, c.struct_defs[ty.id], depth);
+            }
+        }
+        Enum | PayloadEnum -> {
+            if ty.id < c.enum_defs.len {
+                ed := c.enum_defs[ty.id];
+                return record_nominal(c, idx, ed.name, ed.args_start, ed.args_len, depth);
+            }
+        }
+        Error -> {
+            if ty.id < c.error_defs.len {
+                ed := c.error_defs[ty.id];
+                return record_nominal(c, idx, ed.name, 0, 0, depth);
+            }
+        }
+        Thread -> {
+            if ty.id < c.threads.len {
+                return record_builtin1(c, idx, k, c.threads[ty.id], depth);
+            }
+        }
+        Scoped -> {
+            if ty.id < c.scoped_threads.len {
+                return record_builtin1(c, idx, k, c.scoped_threads[ty.id], depth);
+            }
+        }
+        Atomic | Channel | Sender | Receiver | Mutex | Guard -> {
+            if ty.id < c.sync_elems.len {
+                return record_builtin1(c, idx, k, c.sync_elems[ty.id], depth);
+            }
+        }
+        Fun | FunRef | FunHeap -> {
+            if ty.id < c.fun_types.len {
+                return record_callable(c, idx, k, ty.id, depth);
+            }
+        }
+        _ -> {}
+    }
+    return shapes_model.NO_SHAPE;
+}
+
+fun record_builtin1<s>(c: &!Checker, idx: &!IdeIndex<s>, k: TypeKind, elem_ty: TypeId, depth: usize) -> u32 {
+    return simple(idx, IdeShapeKind.Builtin1, @cast(u8, k), record_shape(c, idx, elem_ty, depth + 1), 0);
+}
+
+fun record_callable<s>(c: &!Checker, idx: &!IdeIndex<s>, k: TypeKind, ft_id: usize, depth: usize) -> u32 {
+    ft := c.fun_types[ft_id];
+    count := ft.params_len + 1;
+    start := reserve_args(idx, count) or {
+        return shapes_model.NO_SHAPE;
+    };
+    ret := record_shape(c, idx, ft.ret, depth + 1);
+    set_arg(idx, start, ret);
+    for i in 0..ft.params_len {
+        if ft.params_start + i < c.sig_params.len {
+            arg := record_shape(c, idx, c.sig_params[ft.params_start + i], depth + 1);
+            set_arg(idx, start + 1 + i, arg);
+        }
+    }
+    return simple(idx, IdeShapeKind.Callable, @cast(u8, k), @cast(u32, start), @cast(u32, count));
+}
+
+// Allocate the parent range first. Recursive calls can then append their
+// children without moving the parent's argument offsets or needing a copy.
+fun reserve_args<s>(idx: &!IdeIndex<s>, count: usize) -> ?usize {
+    args := &idx.shape_args;
+    start := args.len;
+    vec.fill[u32](&!idx.shape_args, shapes_model.NO_SHAPE, count) or (_err) {
+        return none;
+    };
+    return start;
+}
+
+fun set_arg<s>(idx: &!IdeIndex<s>, at: usize, arg: u32) {
+    ide_index.set_shape(&!idx.shape_args, at, arg);
+}
+
+fun record_struct_shape<s>(c: &!Checker, idx: &!IdeIndex<s>, sd: StructDef, depth: usize) -> u32 {
+    if sd.is_tuple {
+        start := reserve_args(idx, sd.fields_len) or {
+            return shapes_model.NO_SHAPE;
+        };
+        for i in 0..sd.fields_len {
+            if sd.fields_start + i < c.struct_fdefs.len {
+                arg := record_shape(c, idx, c.struct_fdefs[sd.fields_start + i].ty, depth + 1);
+                set_arg(idx, start + i, arg);
+            }
+        }
+        return simple(idx, IdeShapeKind.Tuple, 0, @cast(u32, start), @cast(u32, sd.fields_len));
+    }
+    return record_nominal(c, idx, sd.name, sd.args_start, sd.args_len, depth);
+}
+
+fun record_nominal<s>(
+    c: &!Checker,
+    idx: &!IdeIndex<s>,
+    name_span: Span,
+    args_start: usize,
+    args_len: usize,
+    depth: usize
+) -> u32 {
+    if name_span.end <= name_span.start || name_span.end > c.source.len {
+        return shapes_model.NO_SHAPE;
+    }
+    fid := ide_index.file_for_offset(idx, name_span.start);
+    mod_path := empty_span();
+    if fid < ide_index.files_len(idx) {
+        mod_path = ide_index.get_file(idx, fid).path;
+    }
+    dname := ide_index.push_str(idx, c.source[name_span.start..name_span.end]);
+    base := reserve_args(idx, args_len) or {
+        return shapes_model.NO_SHAPE;
+    };
+    for i in 0..args_len {
+        if args_start + i < c.inst_args.len {
+            arg := record_shape(c, idx, c.inst_args[args_start + i], depth + 1);
+            set_arg(idx, base + i, arg);
+        }
+    }
+    return ide_index.add_shape(
+        idx,
+        ShapeNode {
+            copyable = false,
+            kind = IdeShapeKind.Nominal,
+            tag = 0,
+            a = @cast(u32, base),
+            b = @cast(u32, args_len),
+            mod_path,
+            decl_name = dname,
+        }
+    );
+}
+
+// Returns the full editable global range for `expr_id`, or `none` if synthetic/unrecorded.
+pub fun editable_span(c: &Checker, expr_id: usize) -> ?Span {
+    ranges := c.expr_ranges?;
+    if expr_id >= ranges.len {
+        return none;
+    }
+    sp := ranges[expr_id];
+    if sp.end <= sp.start || sp.end > c.root_len {
+        return none;
+    }
+    return sp;
+}
+
+// Explicit borrow flags directly from the AST node.
+pub fun expr_borrow_flags(c: &Checker, expr_id: usize) -> u8 {
+    if expr_id >= chunked.len[Expr](c.exprs) {
+        return shapes_model.EXPR_IS_SYNTHETIC;
+    }
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Borrow(_) -> {
+            return shapes_model.EXPR_IS_EXPLICIT_BORROW;
+        }
+        BorrowMut(_) -> {
+            return shapes_model.EXPR_EXPLICIT_MUT_BORROW | shapes_model.EXPR_IS_EXPLICIT_BORROW;
+        }
+        PlaceBorrow(pb) -> {
+            if pb.is_mut {
+                return shapes_model.EXPR_EXPLICIT_MUT_BORROW | shapes_model.EXPR_IS_EXPLICIT_BORROW;
+            }
+            return shapes_model.EXPR_IS_EXPLICIT_BORROW;
+        }
+        ElemBorrow(eb) -> {
+            if eb.is_mut {
+                return shapes_model.EXPR_EXPLICIT_MUT_BORROW | shapes_model.EXPR_IS_EXPLICIT_BORROW;
+            }
+            return shapes_model.EXPR_IS_EXPLICIT_BORROW;
+        }
+        Slice(sl) -> {
+            if sl.is_mut {
+                return shapes_model.EXPR_EXPLICIT_MUT_BORROW | shapes_model.EXPR_IS_EXPLICIT_BORROW;
+            }
+            return 0;
+        }
+        ArrayLit(_) -> {
+            return shapes_model.EXPR_ARRAY_LITERAL;
+        }
+        _ -> {
+            return 0;
+        }
+    }
+}
+
+// Computes compiler-valid `BorrowForms` for the exact editable text at `edit_span`.
+pub fun borrow_forms_of(c: &!Checker, expr_id: usize, edit_span: Span) -> BorrowForms {
+    if edit_span.end <= edit_span.start || edit_span.start >= c.source.len {
+        return BorrowForms.Neither;
+    }
+    // Grouped `(x)` cannot be prefixed with `&` or `&!` under `syntax/borrows.tin`.
+    if c.source[edit_span.start] == b'(' {
+        return BorrowForms.Neither;
+    }
+    if expr_id >= chunked.len[Expr](c.exprs) {
+        return BorrowForms.Neither;
+    }
+    return classify_expr_borrow(c, expr_id, edit_span, 0);
+}
+
+fun classify_expr_borrow(c: &!Checker, expr_id: usize, edit_span: Span, depth: usize) -> BorrowForms {
+    if depth >= 32 {
+        return BorrowForms.Neither;
+    }
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Var(name) -> {
+            idx := checklookup.find_local(c, name) or {
+                return BorrowForms.Neither;
+            };
+            slot := c.locals[idx];
+            if slot.ty.kind is Ref | MutRef | SliceU8 | MutSlice {
+                return BorrowForms.Shared;
+            }
+            return BorrowForms.SharedAndMutable;
+        }
+        Field(fe) -> {
+            return classify_projected_borrow(c, fe.target, edit_span, depth + 1);
+        }
+        Index(ix) -> {
+            return classify_projected_borrow(c, ix.target, edit_span, depth + 1);
+        }
+        Call(_) | QualCall(_) -> {
+            if is_ident_start(c.source[edit_span.start]) {
+                return BorrowForms.Shared;
+            }
+            return BorrowForms.Neither;
+        }
+        Try(u) -> {
+            if is_call_root(c, u.operand, 0) && is_ident_start(c.source[edit_span.start]) {
+                return BorrowForms.Shared;
+            }
+            return BorrowForms.Neither;
+        }
+        Must(u) -> {
+            if is_call_root(c, u.operand, 0) && is_ident_start(c.source[edit_span.start]) {
+                return BorrowForms.Shared;
+            }
+            return BorrowForms.Neither;
+        }
+        _ -> {
+            return BorrowForms.Neither;
+        }
+    }
+}
+
+fun classify_projected_borrow(c: &!Checker, target: usize, edit_span: Span, depth: usize) -> BorrowForms {
+    if depth >= 32 {
+        return BorrowForms.Neither;
+    }
+    match chunked.at[Expr](c.exprs, target) {
+        Var(name) -> {
+            idx := checklookup.find_local(c, name) or {
+                return BorrowForms.Neither;
+            };
+            slot := c.locals[idx];
+            if slot.ty.kind is Ref | SliceU8 {
+                return BorrowForms.Shared;
+            }
+            return BorrowForms.SharedAndMutable;
+        }
+        Field(fe) -> {
+            return classify_projected_borrow(c, fe.target, edit_span, depth + 1);
+        }
+        // The borrow parser stops at the first closing bracket.
+        Index(_) -> {
+            return BorrowForms.Neither;
+        }
+        Call(_) | QualCall(_) -> {
+            if is_ident_start(c.source[edit_span.start]) {
+                return BorrowForms.Shared;
+            }
+            return BorrowForms.Neither;
+        }
+        Try(u) -> {
+            if is_call_root(c, u.operand, 0) && is_ident_start(c.source[edit_span.start]) {
+                return BorrowForms.Shared;
+            }
+            return BorrowForms.Neither;
+        }
+        Must(u) -> {
+            if is_call_root(c, u.operand, 0) && is_ident_start(c.source[edit_span.start]) {
+                return BorrowForms.Shared;
+            }
+            return BorrowForms.Neither;
+        }
+        _ -> {
+            return BorrowForms.Neither;
+        }
+    }
+}
+
+fun is_call_root(c: &Checker, expr_id: usize, depth: usize) -> bool {
+    if depth >= 32 || expr_id >= chunked.len[Expr](c.exprs) {
+        return false;
+    }
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Call(_) | QualCall(_) -> {
+            return true;
+        }
+        Field(fe) -> {
+            return is_call_root(c, fe.target, depth + 1);
+        }
+        Index(ix) -> {
+            return is_call_root(c, ix.target, depth + 1);
+        }
+        Try(u) -> {
+            return is_call_root(c, u.operand, depth + 1);
+        }
+        Must(u) -> {
+            return is_call_root(c, u.operand, depth + 1);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun unwrap_nominal(c: &!Checker, ty: TypeId) -> TypeId {
+    cur := ty;
+    for _step in 0..4 {
+        if cur.kind == TypeKind.Ref {
+            cur = c.refs[cur.id];
+        } else if cur.kind == TypeKind.MutRef {
+            cur = c.mut_refs[cur.id];
+        } else if cur.kind == TypeKind.Optional {
+            cur = c.optionals[cur.id];
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
+
+pub fun nominal_name_span(c: &!Checker, ty: TypeId) -> ?Span {
+    base := unwrap_nominal(c, ty);
+    if base.kind == TypeKind.Struct && base.id < c.struct_defs.len && !c.struct_defs[base.id].is_tuple {
+        return c.struct_defs[base.id].name;
+    }
+    if base.kind is Enum | PayloadEnum && base.id < c.enum_defs.len {
+        return c.enum_defs[base.id].name;
+    }
+    if base.kind == TypeKind.Error && base.id < c.error_defs.len {
+        sp := c.error_defs[base.id].name;
+        if sp.end > sp.start {
+            return sp;
+        }
+    }
+    return none;
+}
+
+pub fun resolve_type_def(c: &!Checker, idx: &IdeIndex, ty: TypeId) -> ?usize {
+    nsp := nominal_name_span(c, ty)?;
+    fid := ide_index.file_for_offset(idx, nsp.start);
+    local := ide_index.to_local_span(idx, fid, nsp);
+    return ide_index.find_def_by_name_span(idx, fid, local);
+}

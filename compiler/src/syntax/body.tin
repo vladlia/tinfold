@@ -1,0 +1,1511 @@
+import fieldsyntax "syntax/field_bounds"
+import ranges "syntax/edit_ranges"
+import fusion "syntax/tensor_fusion"
+import tensorparse "syntax/tensor_parse"
+import chunked "std/chunked"
+import namepath "syntax/namepath"
+import operators "syntax/operators"
+import asttype "syntax/asttype"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import parsecursor "syntax/cursor"
+import scratch "syntax/scratch"
+import parseborrows "syntax/borrows"
+import parsetype "syntax/types"
+import parseunpack "syntax/unpack"
+import _grammar "syntax/grammar"
+import arguments "syntax/arguments"
+import literals "syntax/literal_expr"
+import branches "syntax/branches"
+
+type Body struct {}
+
+impl BodyGrammar for Body {
+    fun postfix(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+        return parse_postfix(p, sc);
+    }
+    fun unary(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+        return parse_unary(p, sc);
+    }
+    fun expression(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+        return parse_expr(p, sc);
+    }
+    fun block(p: &!Parser, sc: &!ParseScratch) -> BlockRange ! Fail {
+        return parse_block(p, sc);
+    }
+}
+
+fun is_unambiguous_type_args(p: &Parser, targs: BlockRange) -> bool {
+    if targs.len != 1 {
+        return true;
+    }
+    match p.type_refs[targs.start] {
+        TypeRef.Bare | TypeRef.ConstExpr -> {
+            return false;
+        }
+        TypeRef.Path(path) -> {
+            return namepath.unambiguous(p, path.args_start, path.args_len, path.assoc);
+        }
+        _ -> {
+            return true;
+        }
+    }
+}
+
+fun try_unambiguous_type_inst(p: &!Parser, sc: &!ParseScratch) -> ?BlockRange {
+    saved := p.pos;
+    maybe := parsetype.try_type_args(p, sc, TokenKind.Dot) or {
+        return none;
+    };
+    targs := maybe?;
+    if !is_unambiguous_type_args(p, targs) {
+        p.pos = saved;
+        return none;
+    }
+    return targs;
+}
+
+fun expr_path_span(p: &Parser, target: usize, leaf: Span) -> ?Span {
+    match chunked.at[Expr](p.exprs, target) {
+        Var(s) -> {
+            return diag.range(s.start, leaf.end);
+        }
+        Field(fe) -> {
+            if base := expr_path_span(p, fe.target, fe.field) {
+                return diag.range(base.start, leaf.end);
+            }
+            return none;
+        }
+        _ -> {
+            return none;
+        }
+    }
+}
+
+fun expect_member_tok(p: &!Parser) -> Token ! Fail {
+    if parsecursor.peek_kind(p) is Ident | Integer | KwError {
+        return parsecursor.advance(p);
+    }
+    if p.suppress_errors {
+        return Fail.Failed;
+    }
+    return diag.fail(p.pending, diag.expected(parsecursor.peek(p), TokenKind.Ident, Expectation.Token));
+}
+
+fun parse_primary(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    id := parse_primary_inner(p, sc)?;
+    ranges.record_expr_range(p, id, start);
+    return id;
+}
+
+fun parse_primary_inner(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    tok := parsecursor.peek(p);
+    if _roles := p.format_roles {
+        if fusion.starts(p) {
+            fusion.format_region(p)?;
+            return parsecursor.push_bool(p, true, tok.span);
+        }
+        if tensorparse.starts(p) {
+            args := vec.new[TensorAccess]();
+            _header := tensorparse.parse(p, &!args)?;
+            return parsecursor.push_bool(p, true, tok.span);
+        }
+    }
+    if lit := literals.try_aggregate[Body](p, sc, tok)? {
+        return lit;
+    }
+    match tok.kind {
+        Integer -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_expr(p, Expr.Int(tok.span));
+        }
+        ByteLiteral -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_expr(p, Expr.Byte(tok.span));
+        }
+        CharLiteral -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_expr(p, Expr.Char(tok.span));
+        }
+        ByteString -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_expr(p, Expr.ByteString(tok.span));
+        }
+        RawString -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_expr(p, Expr.RawString(tok.span));
+        }
+        LexemeLiteral -> {
+            return parsecursor.parse_lexeme_literal(p);
+        }
+        String -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_expr(p, Expr.String(tok.span));
+        }
+        KwTrue | KwFalse -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_bool(p, tok.kind == TokenKind.KwTrue, tok.span);
+        }
+        KwNone -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_expr(p, Expr.NoneVal(tok.span));
+        }
+        Float -> {
+            _t := parsecursor.advance(p);
+            return parsecursor.push_expr(p, Expr.Float(tok.span));
+        }
+        AtCast -> {
+            return literals.parse_cast_expr[Body](p, sc);
+        }
+        AtHasFeature -> {
+            value := parsecursor.feature_query(p)?;
+            return parsecursor.push_bool(p, value, tok.span);
+        }
+        AtIntrinsic -> {
+            return arguments.parse_intrinsic[Body](p, sc, tok);
+        }
+        Amp -> {
+            _a := parsecursor.advance_as(p, FormatRole.Prefix);
+            is_mut := false;
+            if parsecursor.peek_kind(p) == TokenKind.Bang {
+                _b := parsecursor.advance_as(p, FormatRole.Prefix);
+                is_mut = true;
+            }
+            return parse_borrow_expr(p, sc, tok, is_mut);
+        }
+        _ -> {}
+    }
+    if p.allow_struct_lit && tok.kind is Dot | Ident {
+        saved := p.pos;
+        if path := namepath.try_dotted(p) {
+            if init := literals.try_struct_init[Body](p, sc, path)? {
+                return init;
+            }
+            p.pos = saved;
+        }
+    }
+    if tok.kind == TokenKind.Dot {
+        return namepath.absolute_expr(p);
+    }
+    if tok.kind == TokenKind.Ident {
+        _t := parsecursor.advance(p);
+        if targs := parsetype.try_type_args(p, sc, TokenKind.LParen)? {
+            args := arguments.parse_arg_list[Body](p, sc)?;
+            return parsecursor.push_expr(
+                p,
+                Expr.Call(
+                    CallExpr {
+                        callee = tok.span,
+                        targs_start = targs.start,
+                        targs_len = targs.len,
+                        args_start = args.start,
+                        args_len = args.len,
+                        span = tok.span,
+                    }
+                )
+            );
+        }
+        if p.allow_struct_lit {
+            if init := literals.try_struct_init[Body](p, sc, tok.span)? {
+                return init;
+            }
+        }
+        if targs := try_unambiguous_type_inst(p, sc) {
+            return parsecursor.push_expr(
+                p,
+                Expr.TypeInst(
+                    TypeInstExpr {
+                        name = tok.span,
+                        targs_start = targs.start,
+                        targs_len = targs.len,
+                        span = tok.span,
+                    }
+                )
+            );
+        }
+        if parsecursor.starts_call(parsecursor.peek_kind(p)) {
+            if parsecursor.peek_kind(p) == TokenKind.LParen && parsecursor.is_name(p, tok, p.names.proven_word) {
+                return fieldsyntax.proven_expr(p, tok.span);
+            }
+            args := arguments.parse_arg_list[Body](p, sc)?;
+            return parsecursor.push_expr(
+                p,
+                Expr.Call(
+                    CallExpr {
+                        callee = tok.span,
+                        targs_start = 0,
+                        targs_len = 0,
+                        args_start = args.start,
+                        args_len = args.len,
+                        span = tok.span,
+                    }
+                )
+            );
+        }
+        return parsecursor.push_expr(p, Expr.Var(tok.span));
+    }
+    if tok.kind is Pipe | OrOr {
+        return arguments.parse_closure[Body](p, sc);
+    }
+    if tok.kind == TokenKind.KwIf {
+        return branches.parse_if_expr[Body](p, sc);
+    }
+    if tok.kind == TokenKind.KwMatch {
+        ms := branches.parse_match_core[Body](p, sc, true)?;
+        return parsecursor.push_expr(p, Expr.MatchExpr(ms));
+    }
+    if tok.kind == TokenKind.LParen {
+        lp := parsecursor.advance(p);
+        prev := p.allow_struct_lit;
+        p.allow_struct_lit = true;
+        inner_span := parsecursor.peek(p).span;
+        inner := parse_expr(p, sc) or (err) {
+            if !p.recover {
+                p.allow_struct_lit = prev;
+                return err;
+            }
+            parsecursor.record_error(p, p.pending.diag);
+            parsecursor.sync_list(p, TokenKind.RParen);
+            p.allow_struct_lit = prev;
+            _rp := parsecursor.expect_close(p, TokenKind.RParen)?;
+            return parsecursor.push_expr(p, Expr.Error(inner_span));
+        };
+        if parsecursor.peek_kind(p) == TokenKind.Comma {
+            base := sc.args.len;
+            parsecursor.push_item[usize](p, sc.args, inner);
+            for parsecursor.peek_kind(p) == TokenKind.Comma {
+                _cm := parsecursor.advance(p);
+                if parsecursor.peek_kind(p) == TokenKind.RParen {
+                    break;
+                }
+                if parsecursor.ends_open_list(p) {
+                    break;
+                }
+                elem := parse_expr(p, sc) or (err) {
+                    p.allow_struct_lit = prev;
+                    vec.truncate[usize](sc.args, base);
+                    return err;
+                };
+                parsecursor.push_item[usize](p, sc.args, elem);
+            }
+            p.allow_struct_lit = prev;
+            rp := parsecursor.expect_close(p, TokenKind.RParen) or (err) {
+                vec.truncate[usize](sc.args, base);
+                return err;
+            };
+            elems := scratch.flush_args(p, sc, base);
+            return parsecursor.push_expr(
+                p,
+                Expr.TupleLit(
+                    ArrayLitExpr {
+                        annotation = none,
+                        is_map = false,
+                        scope = none,
+                        elems_start = elems.start,
+                        elems_len = elems.len,
+                        span = diag.range(lp.span.start, rp.span.end),
+                    }
+                )
+            );
+        }
+        p.allow_struct_lit = prev;
+        _rp := parsecursor.expect_close(p, TokenKind.RParen)?;
+        return inner;
+    }
+    if p.suppress_errors {
+        return Fail.Failed;
+    }
+    return diag.fail(p.pending, diag.expected(tok, TokenKind.Eof, Expectation.Expression));
+}
+
+// `&name`, `&!name`, `&name[i]`, `&!name[i]`, `&!name[lo..hi]`, `&name.f.g`, `&!name.f.g`, or `&!name.f.g[lo..hi]`.
+fun parse_borrow_expr(p: &!Parser, sc: &!ParseScratch, amp: Token, is_mut: bool) -> usize ! Fail {
+    return parseborrows.borrow[Body](p, sc, amp, is_mut);
+}
+
+fun parse_dot_postfix(p: &!Parser, sc: &!ParseScratch, target: usize) -> usize ! Fail {
+    _d := parsecursor.advance(p);
+    field := expect_member_tok(p)?;
+    targs := BlockRange {
+        start = 0,
+        len = 0,
+    };
+    if field.kind == TokenKind.Ident {
+        if parsed := parsetype.try_type_args(p, sc, TokenKind.LParen)? {
+            targs = parsed;
+        }
+    }
+    if parsecursor.starts_call(parsecursor.peek_kind(p)) {
+        args := arguments.parse_arg_list[Body](p, sc)?;
+        target = parsecursor.push_expr(
+            p,
+            Expr.QualCall(
+                QualCallExpr {
+                    target,
+                    member = field.span,
+                    targs_start = targs.start,
+                    targs_len = targs.len,
+                    args_start = args.start,
+                    args_len = args.len,
+                    span = field.span,
+                }
+            )
+        );
+    } else {
+        if field.kind == TokenKind.Ident && targs.len == 0 {
+            if utargs := try_unambiguous_type_inst(p, sc) {
+                if qpath := expr_path_span(p, target, field.span) {
+                    target = parsecursor.push_expr(
+                        p,
+                        Expr.TypeInst(
+                            TypeInstExpr {
+                                name = qpath,
+                                targs_start = utargs.start,
+                                targs_len = utargs.len,
+                                span = qpath,
+                            }
+                        )
+                    );
+                    return target;
+                }
+            }
+        }
+        target = parsecursor.push_expr(
+            p,
+            Expr.Field(
+                FieldExpr {
+                    target,
+                    field = field.span,
+                    span = field.span,
+                }
+            )
+        );
+    }
+    return target;
+}
+
+pub fun parse_postfix(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    first := parsecursor.peek(p);
+    start := ranges.editable_start(p);
+    target := parse_primary(p, sc)?;
+    start = ranges.expr_range_start(p, target, start);
+    for true {
+        match parsecursor.peek_kind(p) {
+            Dot -> {
+                target = parse_dot_postfix(p, sc, target)?;
+                ranges.record_expr_range(p, target, start);
+            }
+            LBracket -> {
+                target = parseborrows.bracket_postfix[Body](p, sc, target, parsecursor.peek(p).span, first)?;
+                ranges.record_expr_range(p, target, start);
+            }
+            Question -> {
+                q := parsecursor.advance_as(p, FormatRole.Postfix);
+                target = parsecursor.push_expr(
+                    p,
+                    Expr.Try(
+                        UnaryExpr {
+                            operand = target,
+                            span = q.span,
+                        }
+                    )
+                );
+                ranges.record_expr_range(p, target, start);
+            }
+            Bang -> {
+                b := parsecursor.advance_as(p, FormatRole.Postfix);
+                target = parsecursor.push_expr(
+                    p,
+                    Expr.Must(
+                        UnaryExpr {
+                            operand = target,
+                            span = b.span,
+                        }
+                    )
+                );
+                ranges.record_expr_range(p, target, start);
+            }
+            _ -> {
+                break;
+            }
+        }
+    }
+    return target;
+}
+
+pub fun parse_unary(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    id := parse_unary_inner(p, sc)?;
+    ranges.record_expr_range(p, id, start);
+    return id;
+}
+
+fun parse_unary_inner(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    pk := parsecursor.peek_kind(p);
+    if pk == TokenKind.KwComptime {
+        if parsecursor.peek2_kind(p) == TokenKind.KwIf {
+            return branches.parse_comptime_if_expr[Body](p, sc);
+        }
+        tok := parsecursor.advance(p);
+        operand := parse_unary(p, sc)?;
+        return parsecursor.push_expr(
+            p,
+            Expr.Comptime(
+                UnaryExpr {
+                    operand,
+                    span = tok.span,
+                }
+            )
+        );
+    }
+    if pk is Bang | Star | Minus | Tilde {
+        tok := parsecursor.advance_as(p, FormatRole.Prefix);
+        u := UnaryExpr {
+            operand = parse_unary(p, sc)?,
+            span = tok.span,
+        };
+        if pk == TokenKind.Bang {
+            return parsecursor.push_expr(p, Expr.Not(u));
+        }
+        if pk == TokenKind.Star {
+            return parsecursor.push_expr(p, Expr.Deref(u));
+        }
+        if pk == TokenKind.Minus {
+            return parsecursor.push_expr(p, Expr.Neg(u));
+        }
+        return parsecursor.push_expr(p, Expr.BitNot(u));
+    }
+    return parse_postfix(p, sc);
+}
+
+fun parse_mul(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_unary(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    done := false;
+    for !done {
+        if op := operators.mul_op(parsecursor.peek_kind(p)) {
+            tok := parsecursor.advance(p);
+            rhs := parse_unary(p, sc)?;
+            lhs = parsecursor.push_expr(
+                p,
+                Expr.Binary(
+                    BinExpr {
+                        op,
+                        left = lhs,
+                        right = rhs,
+                        span = tok.span,
+                    }
+                )
+            );
+            ranges.record_expr_range(p, lhs, start);
+        } else {
+            done = true;
+        }
+    }
+    return lhs;
+}
+
+fun parse_add(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_mul(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    done := false;
+    for !done {
+        if op := operators.add_op(parsecursor.peek_kind(p)) {
+            tok := parsecursor.advance(p);
+            rhs := parse_mul(p, sc)?;
+            lhs = parsecursor.push_expr(
+                p,
+                Expr.Binary(
+                    BinExpr {
+                        op,
+                        left = lhs,
+                        right = rhs,
+                        span = tok.span,
+                    }
+                )
+            );
+            ranges.record_expr_range(p, lhs, start);
+        } else {
+            done = true;
+        }
+    }
+    return lhs;
+}
+
+fun shift_op(kind: TokenKind) -> ?BinOp {
+    if kind == TokenKind.Shl {
+        return BinOp.Shl;
+    }
+    if kind == TokenKind.Shr {
+        return BinOp.Shr;
+    }
+    return none;
+}
+
+fun parse_shift(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_add(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    done := false;
+    for !done {
+        if op := shift_op(parsecursor.peek_kind(p)) {
+            tok := parsecursor.advance(p);
+            rhs := parse_add(p, sc)?;
+            lhs = parsecursor.push_expr(
+                p,
+                Expr.Binary(
+                    BinExpr {
+                        op,
+                        left = lhs,
+                        right = rhs,
+                        span = tok.span,
+                    }
+                )
+            );
+            ranges.record_expr_range(p, lhs, start);
+        } else {
+            done = true;
+        }
+    }
+    return lhs;
+}
+
+fun parse_bit_and(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_shift(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    for parsecursor.peek_kind(p) == TokenKind.Amp {
+        tok := parsecursor.advance(p);
+        rhs := parse_shift(p, sc)?;
+        lhs = parsecursor.push_expr(
+            p,
+            Expr.Binary(
+                BinExpr {
+                    op = BinOp.BitAnd,
+                    left = lhs,
+                    right = rhs,
+                    span = tok.span,
+                }
+            )
+        );
+        ranges.record_expr_range(p, lhs, start);
+    }
+    return lhs;
+}
+
+fun parse_bit_xor(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_bit_and(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    for parsecursor.peek_kind(p) == TokenKind.Caret {
+        tok := parsecursor.advance(p);
+        rhs := parse_bit_and(p, sc)?;
+        lhs = parsecursor.push_expr(
+            p,
+            Expr.Binary(
+                BinExpr {
+                    op = BinOp.BitXor,
+                    left = lhs,
+                    right = rhs,
+                    span = tok.span,
+                }
+            )
+        );
+        ranges.record_expr_range(p, lhs, start);
+    }
+    return lhs;
+}
+
+fun parse_bit_or(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_bit_xor(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    for parsecursor.peek_kind(p) == TokenKind.Pipe {
+        tok := parsecursor.advance(p);
+        rhs := parse_bit_xor(p, sc)?;
+        lhs = parsecursor.push_expr(
+            p,
+            Expr.Binary(
+                BinExpr {
+                    op = BinOp.BitOr,
+                    left = lhs,
+                    right = rhs,
+                    span = tok.span,
+                }
+            )
+        );
+        ranges.record_expr_range(p, lhs, start);
+    }
+    return lhs;
+}
+
+fun parse_is_tail(p: &!Parser, sc: &!ParseScratch, lhs: usize) -> usize ! Fail {
+    kw := parsecursor.advance(p);
+    grouped := parsecursor.peek_kind(p) == TokenKind.LParen;
+    if grouped {
+        _lp := parsecursor.advance(p);
+    }
+    base := sc.arms.len;
+    first := parseunpack.parse_match_pat(p, sc, grouped) or (err) {
+        vec.truncate[MatchArm](sc.arms, base);
+        return err;
+    };
+    parsecursor.push_item[MatchArm](p, sc.arms, first);
+    for parsecursor.peek_kind(p) == TokenKind.Pipe {
+        _bar := parsecursor.advance(p);
+        pat := parseunpack.parse_match_pat(p, sc, grouped) or (err) {
+            vec.truncate[MatchArm](sc.arms, base);
+            return err;
+        };
+        parsecursor.push_item[MatchArm](p, sc.arms, pat);
+    }
+    if grouped {
+        _rp := parsecursor.expect(p, TokenKind.RParen) or (err) {
+            vec.truncate[MatchArm](sc.arms, base);
+            return err;
+        };
+    }
+    pats := scratch.flush_arms(p, sc, base);
+    return parsecursor.push_expr(
+        p,
+        Expr.Is(
+            IsExpr {
+                scrutinee = lhs,
+                pats_start = pats.start,
+                pats_len = pats.len,
+                span = kw.span,
+            }
+        )
+    );
+}
+
+fun parse_cmp(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_bit_or(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    if parsecursor.peek_kind(p) == TokenKind.KwIs {
+        id := parse_is_tail(p, sc, lhs)?;
+        ranges.record_expr_range(p, id, start);
+        return id;
+    }
+    done := false;
+    for !done {
+        if op := operators.cmp_op(parsecursor.peek_kind(p)) {
+            tok := parsecursor.advance(p);
+            rhs := parse_bit_or(p, sc)?;
+            lhs = parsecursor.push_expr(
+                p,
+                Expr.Binary(
+                    BinExpr {
+                        op,
+                        left = lhs,
+                        right = rhs,
+                        span = tok.span,
+                    }
+                )
+            );
+            ranges.record_expr_range(p, lhs, start);
+        } else {
+            done = true;
+        }
+    }
+    return lhs;
+}
+
+fun parse_and(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_cmp(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    for parsecursor.peek_kind(p) == TokenKind.AndAnd {
+        tok := parsecursor.advance(p);
+        rhs := parse_cmp(p, sc)?;
+        lhs = parsecursor.push_expr(
+            p,
+            Expr.Binary(
+                BinExpr {
+                    op = BinOp.And,
+                    left = lhs,
+                    right = rhs,
+                    span = tok.span,
+                }
+            )
+        );
+        ranges.record_expr_range(p, lhs, start);
+    }
+    return lhs;
+}
+
+fun parse_logic_or(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_and(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    for parsecursor.peek_kind(p) == TokenKind.OrOr {
+        tok := parsecursor.advance(p);
+        rhs := parse_and(p, sc)?;
+        lhs = parsecursor.push_expr(
+            p,
+            Expr.Binary(
+                BinExpr {
+                    op = BinOp.Or,
+                    left = lhs,
+                    right = rhs,
+                    span = tok.span,
+                }
+            )
+        );
+        ranges.record_expr_range(p, lhs, start);
+    }
+    return lhs;
+}
+
+fun is_atom_start(k: TokenKind) -> bool {
+    if k is Integer | ByteLiteral | CharLiteral | String | ByteString | RawString | LexemeLiteral | Float | Ident {
+        return true;
+    }
+    return k is KwTrue | KwFalse | KwNone | AtCast | AtIntrinsic | AtHasFeature;
+}
+
+fun is_or_bind_fallback_start(k: TokenKind) -> bool {
+    if is_atom_start(k) {
+        return true;
+    }
+    return k is LParen | KwIf | KwMatch | Tilde;
+}
+
+fun is_or_binding_header(p: &Parser) -> bool {
+    if p.pos + 2 >= p.tokens.len {
+        return false;
+    }
+    return p.tokens[p.pos].kind == TokenKind.LParen && p.tokens[p.pos + 1].kind == TokenKind.Ident && p.tokens[
+        p.pos + 2
+    ].kind == TokenKind.RParen;
+}
+
+fun parse_or_tail(p: &!Parser, sc: &!ParseScratch, lhs: usize, allow_value: bool) -> usize ! Fail {
+    kw := parsecursor.advance(p);
+    zero := Span {
+        start = 0,
+        end = 0,
+    };
+    pk := parsecursor.peek_kind(p);
+    if pk == TokenKind.LBrace {
+        body := parse_block(p, sc)?;
+        return parsecursor.push_expr(
+            p,
+            Expr.OrBlock(
+                OrBlockExpr {
+                    expr = lhs,
+                    has_binding = false,
+                    binding = zero,
+                    body_start = body.start,
+                    body_len = body.len,
+                    span = kw.span,
+                }
+            )
+        );
+    }
+    if pk == TokenKind.LParen && is_or_binding_header(p) {
+        after := TokenKind.Eof;
+        if p.pos + 3 < p.tokens.len {
+            after = p.tokens[p.pos + 3].kind;
+        }
+        if after == TokenKind.LBrace || !allow_value {
+            _lp := parsecursor.advance(p);
+            bt := parsecursor.expect(p, TokenKind.Ident)?;
+            _rp := parsecursor.expect(p, TokenKind.RParen)?;
+            body := parse_block(p, sc)?;
+            return parsecursor.push_expr(
+                p,
+                Expr.OrBlock(
+                    OrBlockExpr {
+                        expr = lhs,
+                        has_binding = true,
+                        binding = bt.span,
+                        body_start = body.start,
+                        body_len = body.len,
+                        span = kw.span,
+                    }
+                )
+            );
+        }
+        if is_or_bind_fallback_start(after) {
+            _lp := parsecursor.advance(p);
+            bt := parsecursor.expect(p, TokenKind.Ident)?;
+            _rp := parsecursor.expect(p, TokenKind.RParen)?;
+            fb := parse_expr(p, sc)?;
+            return parsecursor.push_expr(
+                p,
+                Expr.OrValue(
+                    OrValueExpr {
+                        expr = lhs,
+                        has_binding = true,
+                        binding = bt.span,
+                        fallback = fb,
+                        span = kw.span,
+                    }
+                )
+            );
+        }
+    }
+    if allow_value {
+        fb := parse_expr(p, sc)?;
+        return parsecursor.push_expr(
+            p,
+            Expr.OrValue(
+                OrValueExpr {
+                    expr = lhs,
+                    has_binding = false,
+                    binding = zero,
+                    fallback = fb,
+                    span = kw.span,
+                }
+            )
+        );
+    }
+    body := parse_block(p, sc)?;
+    return parsecursor.push_expr(
+        p,
+        Expr.OrBlock(
+            OrBlockExpr {
+                expr = lhs,
+                has_binding = false,
+                binding = zero,
+                body_start = body.start,
+                body_len = body.len,
+                span = kw.span,
+            }
+        )
+    );
+}
+
+pub fun parse_expr(p: &!Parser, sc: &!ParseScratch) -> usize ! Fail {
+    start := ranges.editable_start(p);
+    lhs := parse_logic_or(p, sc)?;
+    start = ranges.expr_range_start(p, lhs, start);
+    if parsecursor.peek_kind(p) == TokenKind.KwOr {
+        id := parse_or_tail(p, sc, lhs, true)?;
+        ranges.record_expr_range(p, id, start);
+        return id;
+    }
+    return lhs;
+}
+
+fun push_local_stmt(p: &!Parser, out: &!VecBuffer[Stmt], name: Span, has_ty: bool, ty: TypeRef, expr: ?usize) {
+    parsecursor.push_item[Stmt](
+        p,
+        out,
+        Stmt.Local(
+            LocalStmt {
+                name,
+                has_ty,
+                ty,
+                expr,
+            }
+        )
+    );
+}
+
+fun parse_local_stmt(p: &!Parser, sc: &!ParseScratch, name: Span, inferred: bool, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    ty_ref := asttype.empty_type_ref();
+    if inferred {
+        _ce := parsecursor.expect(p, TokenKind.ColonEqual)?;
+    } else {
+        _colon := parsecursor.expect(p, TokenKind.Colon)?;
+        ty_ref = parsetype.parse_type_ref(p, sc)?;
+        if parsecursor.peek_kind(p) == TokenKind.Semi {
+            _semi := parsecursor.advance(p);
+            push_local_stmt(p, out, name, true, ty_ref, none);
+            return;
+        }
+        _eq := parsecursor.expect(p, TokenKind.Equal)?;
+    }
+    rhs_span := parsecursor.peek(p).span;
+    expr_id := parse_expr(p, sc) or (err) {
+        if !p.recover {
+            return err;
+        }
+        parsecursor.record_error(p, p.pending.diag);
+        parsecursor.sync_stmt(p);
+        push_local_stmt(p, out, name, !inferred, ty_ref, parsecursor.push_expr(p, Expr.Error(rhs_span)));
+        return;
+    };
+    parsetype.mark_repeat(p, ty_ref, expr_id);
+    _semi := parsecursor.expect_semi(p)?;
+    push_local_stmt(p, out, name, !inferred, ty_ref, expr_id);
+}
+
+fun finish_fallible_stmt(p: &!Parser, sc: &!ParseScratch, eid: usize) -> usize ! Fail {
+    start := ranges.expr_range_start_at_cursor(p, eid);
+    pk := parsecursor.peek_kind(p);
+    if pk == TokenKind.Question {
+        q := parsecursor.advance_as(p, FormatRole.Postfix);
+        id := parsecursor.push_expr(
+            p,
+            Expr.Try(
+                UnaryExpr {
+                    operand = eid,
+                    span = q.span,
+                }
+            )
+        );
+        ranges.record_expr_range(p, id, start);
+        return id;
+    }
+    if pk == TokenKind.Bang {
+        b := parsecursor.advance_as(p, FormatRole.Postfix);
+        id := parsecursor.push_expr(
+            p,
+            Expr.Must(
+                UnaryExpr {
+                    operand = eid,
+                    span = b.span,
+                }
+            )
+        );
+        ranges.record_expr_range(p, id, start);
+        return id;
+    }
+    if pk == TokenKind.KwOr {
+        id := parse_or_tail(p, sc, eid, false)?;
+        ranges.record_expr_range(p, id, start);
+        return id;
+    }
+    return eid;
+}
+
+fun parse_place_assign_stmt(p: &!Parser, sc: &!ParseScratch, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    start := parsecursor.peek(p).span;
+    lhs := parse_unary(p, sc)?;
+    nk := parsecursor.peek_kind(p);
+    if nk == TokenKind.Comma {
+        return arguments.parallel[Body](p, sc, lhs, start, out);
+    }
+    assign_op := operators.compound_assign_op(nk);
+    is_assign := nk == TokenKind.Equal;
+    if _op := assign_op {
+        is_assign = true;
+    }
+    if is_assign {
+        _tok := parsecursor.advance(p);
+        rhs := parse_expr(p, sc)?;
+        _semi := parsecursor.expect_semi(p)?;
+        parsecursor.push_item[Stmt](
+            p,
+            out,
+            Stmt.PlaceAssign(
+                PlaceAssignStmt {
+                    target = lhs,
+                    op = assign_op,
+                    expr = rhs,
+                    span = start,
+                }
+            )
+        );
+        return;
+    }
+    fid := finish_fallible_stmt(p, sc, lhs)?;
+    _semi := parsecursor.expect_semi(p)?;
+    parsecursor.push_item[Stmt](p, out, Stmt.ExprStmt(fid));
+}
+
+fun parse_dot_stmt(p: &!Parser, sc: &!ParseScratch, module: Span, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    saved_pos := p.pos - 1;
+    _dot := parsecursor.expect(p, TokenKind.Dot)?;
+    member := expect_member_tok(p)?;
+    pk := parsecursor.peek_kind(p);
+    if pk is Dot | Comma {
+        p.pos = saved_pos;
+        return parse_place_assign_stmt(p, sc, out);
+    }
+    if _op := operators.compound_assign_op(pk) {
+        p.pos = saved_pos;
+        return parse_place_assign_stmt(p, sc, out);
+    }
+    if pk == TokenKind.Equal {
+        _eq := parsecursor.advance(p);
+        expr_id := parse_expr(p, sc)?;
+        _semi := parsecursor.expect(p, TokenKind.Semi)?;
+        parsecursor.push_item[Stmt](
+            p,
+            out,
+            Stmt.FieldAssign(
+                FieldAssignStmt {
+                    target = module,
+                    field = member.span,
+                    expr = expr_id,
+                }
+            )
+        );
+        return;
+    }
+    targs := BlockRange {
+        start = 0,
+        len = 0,
+    };
+    if pk == TokenKind.LBracket {
+        if parsed := parsetype.try_type_args(p, sc, TokenKind.LParen)? {
+            targs = parsed;
+        } else {
+            _lb2 := parsecursor.advance(p);
+            idx := parse_expr(p, sc)?;
+            _rb := parsecursor.expect(p, TokenKind.RBracket)?;
+            if parsecursor.peek_kind(p) != TokenKind.Equal {
+                p.pos = saved_pos;
+                return parse_place_assign_stmt(p, sc, out);
+            }
+            _eq := parsecursor.advance(p);
+            val := parse_expr(p, sc)?;
+            _semi := parsecursor.expect(p, TokenKind.Semi)?;
+            base_var := parsecursor.push_expr(p, Expr.Var(module));
+            ranges.set_expr_range(p, base_var, module);
+            tid := parsecursor.push_expr(
+                p,
+                Expr.Field(
+                    FieldExpr {
+                        target = base_var,
+                        field = member.span,
+                        span = member.span,
+                    }
+                )
+            );
+            ranges.set_expr_range(
+                p,
+                tid,
+                Span {
+                    start = module.start,
+                    end = member.span.end,
+                }
+            );
+            parsecursor.push_item[Stmt](
+                p,
+                out,
+                Stmt.IndexAssign(
+                    IndexAssignStmt {
+                        target = tid,
+                        index = idx,
+                        expr = val,
+                        span = module,
+                    }
+                )
+            );
+            return;
+        }
+    }
+    args := arguments.parse_arg_list[Body](p, sc)?;
+    base_var := parsecursor.push_expr(p, Expr.Var(module));
+    ranges.set_expr_range(p, base_var, module);
+    qcid := parsecursor.push_expr(
+        p,
+        Expr.QualCall(
+            QualCallExpr {
+                target = base_var,
+                member = member.span,
+                targs_start = targs.start,
+                targs_len = targs.len,
+                args_start = args.start,
+                args_len = args.len,
+                span = member.span,
+            }
+        )
+    );
+    ranges.record_expr_range(p, qcid, module.start);
+    final_id := finish_fallible_stmt(p, sc, qcid)?;
+    _semi := parsecursor.expect_semi(p)?;
+    parsecursor.push_item[Stmt](p, out, Stmt.ExprStmt(final_id));
+}
+
+fun parse_return_stmt(p: &!Parser, sc: &!ParseScratch, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    kw := parsecursor.expect(p, TokenKind.KwReturn)?;
+    if parsecursor.peek_kind(p) == TokenKind.Semi {
+        _semi := parsecursor.advance(p);
+        parsecursor.push_item[Stmt](
+            p,
+            out,
+            Stmt.Return(
+                ReturnStmt {
+                    has_value = false,
+                    expr = 0,
+                    span = kw.span,
+                }
+            )
+        );
+        return;
+    }
+    expr_id := parse_expr(p, sc)?;
+    _semi := parsecursor.expect_semi(p)?;
+    parsecursor.push_item[Stmt](
+        p,
+        out,
+        Stmt.Return(
+            ReturnStmt {
+                has_value = true,
+                expr = expr_id,
+                span = kw.span,
+            }
+        )
+    );
+}
+
+fun parse_intrinsic_stmt(p: &!Parser, sc: &!ParseScratch, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    callee := parsecursor.advance(p);
+    args := arguments.parse_arg_list[Body](p, sc)?;
+    _semi := parsecursor.expect(p, TokenKind.Semi)?;
+    parsecursor.push_item[Stmt](
+        p,
+        out,
+        Stmt.Call(
+            CallExpr {
+                callee = callee.span,
+                targs_start = 0,
+                targs_len = 0,
+                args_start = args.start,
+                args_len = args.len,
+                span = callee.span,
+            }
+        )
+    );
+}
+
+fun parse_arena_scope(p: &!Parser, sc: &!ParseScratch, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    _with := parsecursor.advance(p);
+    kind := parsecursor.expect(p, TokenKind.Ident)?;
+    if parsecursor.is_name(p, kind, p.names.heap_word) {
+        body := parse_block(p, sc)?;
+        parsecursor.push_item[Stmt](
+            p,
+            out,
+            Stmt.HeapScope(
+                HeapScopeStmt {
+                    body_start = body.start,
+                    body_len = body.len,
+                    span = kind.span,
+                }
+            )
+        );
+        return;
+    }
+    if !parsecursor.is_name(p, kind, p.names.arena_word) {
+        return diag.fail(p.pending, diag.named(DiagCode.UnknownName, kind.span));
+    }
+    name := parsecursor.expect(p, TokenKind.Ident)?;
+    chunk_size: ?usize = none;
+    limit: ?usize = none;
+    if parsecursor.peek_kind(p) == TokenKind.LParen {
+        _open := parsecursor.advance_as(p, FormatRole.SuffixOpen);
+        chunk_size = parse_expr(p, sc)?;
+        if parsecursor.peek_kind(p) == TokenKind.Comma {
+            _comma := parsecursor.advance(p);
+            limit = parse_expr(p, sc)?;
+        }
+        _close := parsecursor.expect(p, TokenKind.RParen)?;
+    }
+    body := parse_block(p, sc)?;
+    parsecursor.push_item[Stmt](
+        p,
+        out,
+        Stmt.ArenaScope(
+            ArenaScopeStmt {
+                name = name.span,
+                chunk_size,
+                limit,
+                body_start = body.start,
+                body_len = body.len,
+            }
+        )
+    );
+}
+
+fun parse_defer_stmt(p: &!Parser, sc: &!ParseScratch, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    d := parsecursor.advance(p);
+    start := parsecursor.peek(p);
+    if start.kind == TokenKind.LBrace {
+        b := parse_block(p, sc)?;
+        parsecursor.push_item[Stmt](
+            p,
+            out,
+            Stmt.DeferBlock(
+                BlockStmt {
+                    start = b.start,
+                    len = b.len,
+                    span = d.span,
+                }
+            )
+        );
+        return;
+    }
+    id := parse_postfix(p, sc)?;
+    _semi := parsecursor.expect(p, TokenKind.Semi)?;
+    match chunked.at[Expr](p.exprs, id) {
+        Call(call) -> {
+            parsecursor.push_item[Stmt](p, out, Stmt.DeferCall(call));
+        }
+        QualCall(call) -> {
+            deferred := call;
+            deferred.span = Span {
+                start = start.span.start,
+                end = call.span.end,
+            };
+            parsecursor.push_item[Stmt](p, out, Stmt.DeferQualCall(deferred));
+        }
+        _ -> {
+            return diag.fail(p.pending, diag.expected(start, TokenKind.LParen, Expectation.Token));
+        }
+    }
+}
+
+fun parse_expr_stmt(p: &!Parser, sc: &!ParseScratch, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    id := parse_expr(p, sc)?;
+    _semi := parsecursor.expect_semi(p)?;
+    parsecursor.push_item[Stmt](p, out, Stmt.ExprStmt(id));
+}
+
+fun parse_stmt(p: &!Parser, sc: &!ParseScratch, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    pk := parsecursor.peek_kind(p);
+    match pk {
+        KwAsm -> {
+            return diag.fail(p.pending, diag.at(DiagCode.AsmPlace, parsecursor.peek(p).span));
+        }
+        LBrace -> {
+            sp := parsecursor.peek(p).span;
+            b := parse_block(p, sc)?;
+            parsecursor.push_item[Stmt](
+                p,
+                out,
+                Stmt.Block(
+                    BlockStmt {
+                        start = b.start,
+                        len = b.len,
+                        span = sp,
+                    }
+                )
+            );
+            return;
+        }
+        Label -> {
+            lbl := parsecursor.advance(p);
+            _col := parsecursor.expect(p, TokenKind.Colon)?;
+            if parsecursor.peek_kind(p) == TokenKind.KwComptime {
+                return branches.parse_comptime_for_stmt[Body](p, sc, lbl.span, out);
+            }
+            return branches.parse_for_stmt[Body](p, sc, lbl.span, out);
+        }
+        KwComptime -> {
+            if parsecursor.peek2_kind(p) == TokenKind.KwIf {
+                return branches.parse_comptime_if_stmt[Body](p, sc, out);
+            }
+            if parsecursor.peek2_kind(p) == TokenKind.KwFor {
+                return branches.parse_comptime_for_stmt[Body](p, sc, none, out);
+            }
+            return parse_expr_stmt(p, sc, out);
+        }
+        Star -> {
+            return parse_place_assign_stmt(p, sc, out);
+        }
+        KwWith -> {
+            return parse_arena_scope(p, sc, out);
+        }
+        KwReturn -> {
+            return parse_return_stmt(p, sc, out);
+        }
+        KwIf -> {
+            return branches.parse_if_stmt[Body](p, sc, out);
+        }
+        KwFor -> {
+            return branches.parse_for_stmt[Body](p, sc, none, out);
+        }
+        KwMatch -> {
+            return branches.parse_match_stmt[Body](p, sc, out);
+        }
+        KwLet -> {
+            return parseunpack.parse_stmt(p, out);
+        }
+        KwBreak | KwContinue -> {
+            return parse_loop_control_stmt(p, out);
+        }
+        AtIntrinsic -> {
+            return parse_intrinsic_stmt(p, sc, out);
+        }
+        KwDefer -> {
+            return parse_defer_stmt(p, sc, out);
+        }
+        Dot -> {
+            return parse_expr_stmt(p, sc, out);
+        }
+        _ -> {}
+    }
+    if tensorparse.starts(p) || fusion.starts(p) {
+        return parse_expr_stmt(p, sc, out);
+    }
+    saved_pos := p.pos;
+    first := parsecursor.expect(p, TokenKind.Ident)?;
+    nk := parsecursor.peek_kind(p);
+    if nk == TokenKind.Colon {
+        return parse_local_stmt(p, sc, first.span, false, out);
+    }
+    if nk == TokenKind.ColonEqual {
+        return parse_local_stmt(p, sc, first.span, true, out);
+    }
+    if nk == TokenKind.Comma {
+        p.pos = saved_pos;
+        return parse_place_assign_stmt(p, sc, out);
+    }
+    if nk == TokenKind.Equal {
+        _eq := parsecursor.advance(p);
+        expr_id := parse_expr(p, sc)?;
+        _semi := parsecursor.expect_semi(p)?;
+        parsecursor.push_item[Stmt](
+            p,
+            out,
+            Stmt.Assign(
+                AssignStmt {
+                    name = first.span,
+                    expr = expr_id,
+                }
+            )
+        );
+        return;
+    }
+    if _op := operators.compound_assign_op(nk) {
+        p.pos = saved_pos;
+        return parse_place_assign_stmt(p, sc, out);
+    }
+    if nk == TokenKind.LBracket {
+        if targs := parsetype.try_type_args(p, sc, TokenKind.LParen)? {
+            return parse_call_stmt(p, sc, first, targs, out);
+        }
+        _lb := parsecursor.advance(p);
+        idx := parse_expr(p, sc)?;
+        _rb := parsecursor.expect(p, TokenKind.RBracket)?;
+        if parsecursor.peek_kind(p) != TokenKind.Equal {
+            p.pos = saved_pos;
+            return parse_place_assign_stmt(p, sc, out);
+        }
+        _eq := parsecursor.advance(p);
+        val := parse_expr(p, sc)?;
+        _semi := parsecursor.expect(p, TokenKind.Semi)?;
+        tid := parsecursor.push_expr(p, Expr.Var(first.span));
+        parsecursor.push_item[Stmt](
+            p,
+            out,
+            Stmt.IndexAssign(
+                IndexAssignStmt {
+                    target = tid,
+                    index = idx,
+                    expr = val,
+                    span = first.span,
+                }
+            )
+        );
+        return;
+    }
+    if nk == TokenKind.Dot {
+        return parse_dot_stmt(p, sc, first.span, out);
+    }
+    if parsecursor.starts_call(nk) {
+        return parse_call_stmt(
+            p,
+            sc,
+            first,
+            BlockRange {
+                start = 0,
+                len = 0,
+            },
+            out
+        );
+    }
+    return diag.fail(p.pending, diag.expected(parsecursor.peek(p), TokenKind.Eof, Expectation.StatementTail));
+}
+
+// `callee[T](args);`, or a fallible call ending in `?` or `or`.
+fun parse_call_stmt(p: &!Parser, s: &!ParseScratch, first: Token, targs: BlockRange, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    args := arguments.parse_arg_list[Body](p, s)?;
+    call := CallExpr {
+        callee = first.span,
+        targs_start = targs.start,
+        targs_len = targs.len,
+        args_start = args.start,
+        args_len = args.len,
+        span = first.span,
+    };
+    if parsecursor.peek_kind(p) is Question | Bang | KwOr {
+        cid := parsecursor.push_expr(p, Expr.Call(call));
+        ranges.record_expr_range(p, cid, first.span.start);
+        fid := finish_fallible_stmt(p, s, cid)?;
+        _semi := parsecursor.expect_semi(p)?;
+        parsecursor.push_item[Stmt](p, out, Stmt.ExprStmt(fid));
+        return;
+    }
+    _semi := parsecursor.expect_semi(p)?;
+    parsecursor.push_item[Stmt](p, out, Stmt.Call(call));
+}
+
+fun parse_block_stmt(p: &!Parser, sc: &!ParseScratch, local_stmts: &!VecBuffer[Stmt]) -> void ! Fail {
+    stmt_start := p.pos;
+    stmt_span := parsecursor.peek(p).span;
+    parse_stmt(p, sc, local_stmts) or (err) {
+        if !p.recover {
+            return err;
+        }
+        parsecursor.record_error(p, p.pending.diag);
+        parsecursor.sync_stmt(p);
+        if p.pos == stmt_start && !(parsecursor.peek_kind(p) is RBrace | Eof) {
+            parsecursor.skip_token(p);
+        }
+        parsecursor.push_item[Stmt](p, local_stmts, Stmt.Error(stmt_span));
+        return;
+    };
+}
+
+pub fun parse_block(p: &!Parser, sc: &!ParseScratch) -> BlockRange ! Fail {
+    _lb := parsecursor.expect(p, TokenKind.LBrace)?;
+    return parse_block_rest(p, sc);
+}
+
+// The statements of a block whose `{` was read.
+pub fun parse_block_rest(p: &!Parser, sc: &!ParseScratch) -> BlockRange ! Fail {
+    base := sc.stmts.len;
+    for parsecursor.peek_kind(p) != TokenKind.RBrace {
+        if parsecursor.peek_kind(p) == TokenKind.Eof {
+            if !p.recover {
+                vec.truncate[Stmt](sc.stmts, base);
+                return diag.fail(p.pending, diag.expected(parsecursor.peek(p), TokenKind.RBrace, Expectation.Token));
+            }
+            parsecursor.record_error(p, diag.expected(parsecursor.peek(p), TokenKind.RBrace, Expectation.Token));
+            break;
+        }
+        parse_block_stmt(p, sc, sc.stmts) or (err) {
+            vec.truncate[Stmt](sc.stmts, base);
+            return err;
+        };
+    }
+    if parsecursor.peek_kind(p) == TokenKind.RBrace {
+        _rb := parsecursor.advance(p);
+    } else if !p.recover {
+        _rb := parsecursor.expect(p, TokenKind.RBrace) or (err) {
+            vec.truncate[Stmt](sc.stmts, base);
+            return err;
+        };
+    }
+    return scratch.flush_stmts(p, sc, base);
+}
+
+fun parse_loop_control_stmt(p: &!Parser, out: &!VecBuffer[Stmt]) -> void ! Fail {
+    kw := parsecursor.advance(p);
+    label: ?Span = none;
+    if parsecursor.peek_kind(p) == TokenKind.Label {
+        label = parsecursor.advance(p).span;
+    }
+    _semi := parsecursor.expect_semi(p)?;
+    ctl := LoopControlStmt {
+        span = kw.span,
+        label,
+    };
+    s := Stmt.Continue(ctl);
+    if kw.kind == TokenKind.KwBreak {
+        s = Stmt.Break(ctl);
+    }
+    parsecursor.push_item[Stmt](p, out, s);
+}

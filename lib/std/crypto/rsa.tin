@@ -1,0 +1,158 @@
+// Checks and creates RSA signatures, as in RFC 8017.
+import bytes "std/bytes"
+import digest "std/crypto/digest"
+import modulus "std/crypto/modulus"
+import pkcs8 "std/crypto/pkcs8"
+import rsa_sign "std/crypto/rsa_sign"
+
+pub type PrivateKey = rsa_sign.PrivateKey;
+
+pub type SignErr = rsa_sign.SignErr;
+
+pub fun private_key_from_parts(parts: &pkcs8.RsaParts) -> PrivateKey<out> ! SignErr {
+    return rsa_sign.from_parts(parts)<out>;
+}
+
+pub fun private_key_from_pkcs8_pem(pem: &Slice[u8]) -> PrivateKey<out> ! SignErr {
+    return rsa_sign.from_pkcs8_pem(pem)<out>;
+}
+
+pub fun signature_len(key: &PrivateKey) -> usize {
+    return rsa_sign.signature_len(key);
+}
+
+pub fun sign_pkcs1(key: &PrivateKey, hash: digest.Hash, message: &Slice[u8], out: &!Slice[u8]) -> usize ! SignErr {
+    return rsa_sign.sign_pkcs1(key, hash, message, out);
+}
+
+const DIGITS: usize = modulus.MOST_DIGITS;
+
+const MOST_BYTES: usize = 8 * DIGITS;
+
+// A public key, ready for checking signatures. Create it with `key`.
+pub type Key struct {
+    priv n: modulus.Modulus;
+    priv e: u64;
+}
+
+// A key of 2,048 to 4,096 bits, from its two numbers with the highest byte first.
+// `none` if it is weaker or doesn't make sense. Making one takes longer than a check,
+// so keep it.
+pub fun key(n: &Slice[u8], e: &Slice[u8]) -> ?Key {
+    if n.len < 256 || n[0] < 0x80 || e.len == 0 || e.len > 4 {
+        return none;
+    }
+    exponent := [u64; 1] { 0 };
+    modulus.read(&!exponent[..], e);
+    if exponent[0] < 3 || exponent[0] % 2 == 0 {
+        return none;
+    }
+    m := modulus.new(n) or {
+        return none;
+    };
+    return Key {
+        n = m,
+        e = exponent[0],
+    };
+}
+
+// Whether `signature` is right for `message`, in the older kind, PKCS #1 v1.5: `RS256` in
+// tokens, and most certificates.
+pub fun verify_pkcs1(key: &Key, hash: digest.Hash, message: &Slice[u8], signature: &Slice[u8]) -> bool {
+    room := [u8; _] { 0; MOST_BYTES };
+    opened := open(key, signature, &!room) or {
+        return false;
+    };
+    // There is only one right padding, so we build it and compare. Reading it instead has
+    // let forged signatures through in other libraries.
+    d := digest.of(hash, message);
+    h := digest.view(&d);
+    kind: u8 = 1;
+    if h.len > 32 {
+        kind = @cast(u8, h.len / 16 - 1);
+    }
+    size := @cast(u8, h.len);
+    info := [u8; 20] { 0, 0x30, size + 17, 0x30, 13, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, kind, 5, 0, 4, size };
+    want := [u8; _] { 0xff; MOST_BYTES };
+    want[0] = 0;
+    want[1] = 1;
+    at := opened.len - h.len;
+    bytes.copy[u8](&!want[at - info.len..at], info[..]);
+    bytes.copy[u8](&!want[at..opened.len], h);
+    return bytes.same[u8](opened, want[..opened.len]);
+}
+
+// Whether `signature` is right for `message`, in the newer kind, PSS, with a salt as long as
+// the hash: `PS256` in tokens, and TLS 1.3.
+pub fun verify_pss(key: &Key, hash: digest.Hash, message: &Slice[u8], signature: &Slice[u8]) -> bool {
+    room := [u8; _] { 0; MOST_BYTES };
+    _opened := open(key, signature, &!room) or {
+        return false;
+    };
+    // It is masked data, a hash, and 0xbc. The data is zeros, 1, and the salt.
+    end := signature.len - 1;
+    if room[end] != 0xbc || room[0] >= 0x80 {
+        return false;
+    }
+    d := digest.of(hash, message);
+    h := digest.view(&d);
+    size := end - h.len;
+    seed := [u8; _] { 0; 64 };
+    bytes.copy[u8](&!seed[..h.len], room[size..end]);
+    data := &!room[..size];
+    unmask(hash, data, seed[..h.len]);
+    data[0] = data[0] & 0x7f;
+    salt := size - h.len;
+    for i in 0..salt - 1 {
+        if data[i] != 0 {
+            return false;
+        }
+    }
+    // Eight zeros, the message's hash, and the salt.
+    all := [u8; _] { 0; 136 };
+    bytes.copy[u8](&!all[8..8 + h.len], h);
+    bytes.copy[u8](&!all[8 + h.len..8 + 2 * h.len], data[salt..size]);
+    again := digest.of(hash, all[..8 + 2 * h.len]);
+    return data[salt - 1] == 1 && bytes.same[u8](digest.view(&again), seed[..h.len]);
+}
+
+// The number that was signed, written into `room`.
+fun open(
+    key: &Key,
+    signature: &Slice[u8],
+    room: &![
+        u8;
+        MOST_BYTES
+    ]
+) -> ?&Slice[u8] {
+    len := key.n.len;
+    s := [u64; _] { 0; DIGITS };
+    if signature.len != key.n.size {
+        return none;
+    }
+    modulus.read(&!s[..len], signature);
+    if !modulus.is_less(s[..len], modulus.digits(&key.n)) {
+        return none;
+    }
+    x := [u64; _] { 0; DIGITS };
+    modulus.power(&!x[..len], s[..len], key.e, &key.n);
+    modulus.write(&!room[..signature.len], x[..len]);
+    return room[..signature.len];
+}
+
+// MGF1: removes a mask that is made of hashes of the seed and a counter.
+fun unmask(hash: digest.Hash, data: &!Slice[u8], seed: &Slice[u8]) {
+    from := [u8; _] { 0; 68 };
+    bytes.copy[u8](&!from[..seed.len], seed);
+    at: usize = 0;
+    for at < data.len {
+        bytes.write_u32_be(&!from[..], seed.len, @cast(u32, at / seed.len));
+        d := digest.of(hash, from[..seed.len + 4]);
+        for x in digest.view(&d) {
+            if at < data.len {
+                data[at] = data[at] ^ x;
+                at = at + 1;
+            }
+        }
+    }
+}

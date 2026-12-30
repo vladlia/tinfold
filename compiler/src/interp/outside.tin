@@ -1,0 +1,239 @@
+// Connections, other processes and Ctrl-C for an interpreted program. As with
+// files, a sandboxed program only has numbers for its connections.
+import _program "driver/native"
+import _mir "mir"
+import _memory "interp/memory"
+import _tables "tables"
+import arena "interp/arena"
+import host_io "interp/host_io"
+import env "std/env"
+import files "interp/files"
+import mem "interp/memory"
+import net "std/net"
+import operands "interp/operands"
+import process "std/process"
+import signal "std/signal"
+import vec "std/vec"
+
+// Leaves nothing of a program that is over.
+pub fun clean_up(w: &!World) {
+    files.close_all(w);
+    forget_sigint(w);
+}
+
+// Whether Ctrl-C was pressed, for a program that asked to hear of it.
+pub fun is_interrupted(w: &World) -> bool {
+    return w.trapped && signal.sigint_received();
+}
+
+// Leaves no Ctrl-C of this program for the next one. The handler stays, since
+// nothing in `std` can give back the one before.
+fun forget_sigint(w: &World) {
+    if w.trapped {
+        signal.reset_sigint();
+    }
+}
+
+fun listen(w: &!World, host: &Slice[u8], port: usize) -> ?usize {
+    l := net.listen(host, port) or (_e) {
+        return none;
+    };
+    return files.keep(w, l.fd);
+}
+
+fun local_port(w: &World, fd: usize) -> ?usize {
+    l := TcpListener {
+        fd = files.real(w, fd)?,
+    };
+    return net.local_port(&l) or (_e) {
+        return none;
+    };
+}
+
+fun accept(w: &!World, fd: usize) -> ?usize {
+    l := TcpListener {
+        fd = files.real(w, fd)?,
+    };
+    s := net.accept(&l) or (_e) {
+        return none;
+    };
+    return files.keep(w, s.fd);
+}
+
+fun connect(w: &!World, host: &Slice[u8], port: usize) -> ?usize {
+    s := net.connect(host, port) or (_e) {
+        return none;
+    };
+    return files.keep(w, s.fd);
+}
+
+// Reads once into the program's buffer at `b`.
+fun receive(m: &!Mem, fd: usize, b: usize) -> ?usize {
+    s := TcpStream {
+        fd = files.real(m.world, fd)?,
+    };
+    room := operands.room(m, b);
+    if room > 65536 {
+        room = 65536;
+    }
+    with arena scratch {
+        part := vec.with_cap[u8](room) or (_e) {
+            return none;
+        };
+        n := net.read(&s, &!part) or (_e) {
+            return none;
+        };
+        operands.append(m, b, part[0..n]);
+        return n;
+    }
+    return none;
+}
+
+fun status_of(status: ?u8) -> ?usize {
+    code := status?;
+    return @cast(usize, code);
+}
+
+// argv_from keeps short commands on the stack. Longer ones need the
+// string terminator, a null pointer sentinel and an 8-byte header per block.
+fun argv_fits(h: &Heap, text: &Slice[u8]) -> bool {
+    limit := h.budget or {
+        return true;
+    };
+    count: usize = 0;
+    for k in 0..text.len {
+        if text[k] != 0 && (k == 0 || text[k - 1] == 0) {
+            count += 1;
+        }
+    }
+    charge: usize = 0;
+    if text.len >= 1024 {
+        charge = text.len + 1 + 8;
+    }
+    if count >= 64 {
+        charge += (count + 1) * 8 + 8;
+    }
+    return charge == 0 || (charge <= limit && h.charged <= limit - charge);
+}
+
+// The calls whose first argument is text: an address or a command.
+fun call_text(m: &!Mem, p: &Program, f: usize, i: MirInst, b: Builtin, text: &Slice[u8]) {
+    if b is SysSpawn | SysSpawnStart | SysExec && !argv_fits(m.heap, text) {
+        if b != Builtin.SysExec {
+            operands.give_optional(m, f, i, none);
+        }
+        return;
+    }
+    match b {
+        SysTcpListen -> {
+            operands.give_optional(m, f, i, listen(m.world, text, operands.argument(m, p, f, i, 1)));
+        }
+        SysTcpConnect -> {
+            operands.give_optional(m, f, i, connect(m.world, text, operands.argument(m, p, f, i, 1)));
+        }
+        SysSpawn -> {
+            operands.give_optional(m, f, i, status_of(process.spawn(text)));
+        }
+        SysSpawnStart -> {
+            operands.give_optional(m, f, i, process.spawn_start(text));
+        }
+        _ -> {
+            // It only returns if that failed.
+            process.exec(text);
+        }
+    }
+}
+
+fun call_number(m: &!Mem, f: usize, i: MirInst, b: Builtin, n: usize) {
+    match b {
+        SysTcpLocalPort -> {
+            operands.give_optional(m, f, i, local_port(m.world, n));
+        }
+        SysTcpAccept -> {
+            operands.give_optional(m, f, i, accept(m.world, n));
+        }
+        SysClose -> {
+            _closed := files.close(m.world, n);
+        }
+        _ -> {
+            operands.give_optional(m, f, i, status_of(process.wait(n)));
+        }
+    }
+}
+
+// Carries out call `b` if it is one of these. Returns whether there was memory
+// for it.
+pub fun call(m: &!Mem, p: &Program, f: usize, i: MirInst, b: Builtin) -> ?bool {
+    match b {
+        SysTcpListen | SysTcpConnect | SysSpawn | SysSpawnStart | SysExec -> {
+            with arena scratch {
+                text := vec.new[u8]();
+                if !operands.bytes(m, p, f, i, 0, &!text) {
+                    return false;
+                }
+                call_text(m, p, f, i, b, &text);
+            }
+        }
+        SysTcpLocalPort | SysTcpAccept | SysClose | SysWait -> {
+            call_number(m, f, i, b, operands.argument(m, p, f, i, 0));
+        }
+        SysTcpRead -> {
+            n := receive(m, operands.argument(m, p, f, i, 0), operands.argument(m, p, f, i, 1));
+            operands.give_optional(m, f, i, n);
+        }
+        SysSigintTrap -> {
+            w := m.world;
+            if !w.trapped {
+                // The handler of an earlier run may have seen one since.
+                signal.reset_sigint();
+                w.trapped = true;
+            }
+            signal.trap_sigint();
+        }
+        SysSigintReceived -> {
+            operands.give_flag(m, f, i, is_interrupted(m.world));
+        }
+        SysSigintReset -> {
+            forget_sigint(m.world);
+        }
+        // Interpreted code is never profiled, so there is nothing to switch.
+        SysProfileCopies -> {}
+        SysPageSize -> {
+            operands.give(m, f, i, arena.page_size());
+        }
+        // VM buffers have no mapped pages to advise the host about.
+        SysPagesDiscard -> {}
+        SysLimitMemory -> {
+            limit := operands.argument(m, p, f, i, 0);
+            h := m.heap;
+            h.budget = limit;
+        }
+        SysDieAfter -> {
+            if m.world.sandbox {
+                return none;
+            }
+            process.die_after(operands.argument(m, p, f, i, 0));
+        }
+        SysHostTarget -> {
+            operands.give(m, f, i, env.host_target());
+        }
+        SysCpuCount -> {
+            // A sandboxed program runs the same everywhere, on one processor.
+            count: usize = 1;
+            if !m.world.sandbox {
+                count = env.cpu_count();
+            }
+            operands.give(m, f, i, count);
+        }
+        SysCpuFeatures -> {
+            operands.give(m, f, i, env.cpu_features());
+        }
+        _ -> {
+            with arena scratch {
+                return host_io.call(m, p, f, i, b);
+            }
+            return none;
+        }
+    }
+    return true;
+}

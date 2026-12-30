@@ -1,0 +1,434 @@
+// Reusable block-level liveness solver with u32 block indices, dense offset
+// lookups, direct MirCell CFG inspection, and single-block fast path.
+import bitset "std/bitset"
+import bslots "borrow/slots"
+import cells "mir/cells"
+import facts "borrow/facts"
+import flow "borrow/flow"
+import mir "mir"
+import vec "std/vec"
+
+pub type LivenessScratch<s> struct {
+    leaders: VecBuffer[u8]<s>;
+    block_of: VecBuffer[u32]<s>;
+    blk_start: VecBuffer[u32]<s>;
+    blk_end: VecBuffer[u32]<s>;
+    blk_use: VecBuffer[usize]<s>;
+    blk_def: VecBuffer[usize]<s>;
+    blk_in: VecBuffer[usize]<s>;
+    blk_out: VecBuffer[usize]<s>;
+    cur: VecBuffer[usize]<s>;
+}
+
+pub fun new_scratch() -> LivenessScratch<out> {
+    return LivenessScratch {
+        leaders = vec.new[u8]()<out>,
+        block_of = vec.new[u32]()<out>,
+        blk_start = vec.new[u32]()<out>,
+        blk_end = vec.new[u32]()<out>,
+        blk_use = vec.new[usize]()<out>,
+        blk_def = vec.new[usize]()<out>,
+        blk_in = vec.new[usize]()<out>,
+        blk_out = vec.new[usize]()<out>,
+        cur = vec.new[usize]()<out>,
+    };
+}
+
+@inline
+pub fun cell_explicit_target(cell: MirCell) -> ?usize {
+    if cell.op is Jump | BranchFalse || (cell.op == MirOp.UnwindCheck && cell.callee == 1) {
+        return cell.imm;
+    }
+    return none;
+}
+
+@inline
+pub fun cell_successors(cell: MirCell, pc: usize, end: usize) -> Edges {
+    if target := cell_explicit_target(cell) {
+        if cell.op == MirOp.Jump {
+            return Edges {
+                first = target,
+                second = end,
+            };
+        }
+        return Edges {
+            first = target,
+            second = pc + 1,
+        };
+    }
+    if cell.op == MirOp.UnwindCheck {
+        return Edges {
+            first = end,
+            second = pc + 1,
+        };
+    }
+    if cell.op is Return | UnwindLeave {
+        return Edges {
+            first = end,
+            second = end,
+        };
+    }
+    return Edges {
+        first = pc + 1,
+        second = end,
+    };
+}
+
+@inline
+fun is_terminator(op: MirOp) -> bool {
+    return op is Jump | BranchFalse | UnwindCheck | Return | UnwindLeave;
+}
+
+@inline
+fun bit_set(bits: &!Slice[usize], base: usize, bit: usize) {
+    if bit != facts.no_slot() {
+        bitset.set(bits, base, bit);
+    }
+}
+
+@inline
+fun bit_clear(bits: &!Slice[usize], base: usize, bit: usize) {
+    if bit != facts.no_slot() {
+        bitset.clear(bits, base, bit);
+    }
+}
+
+@inline
+fun slot_of_off(slots: &Slice[SlotCell], offsets: &Slice[u32], ss: usize, sl: usize, off: usize) -> usize {
+    return bslots.at_fast(slots, offsets, ss, sl, off);
+}
+
+fun written_width(cell: MirCell) -> usize {
+    if cell.op == MirOp.SubSlice {
+        return mir.slice_width();
+    }
+    return @cast(usize, cell.dst_width);
+}
+
+fun full_def_slot_cell(slots: &Slice[SlotCell], offsets: &Slice[u32], mf: &MirFun, cell: MirCell) -> usize {
+    if !flow.is_def_op(cell.op) {
+        return facts.no_slot();
+    }
+    ds := slot_of_off(slots, offsets, mf.slots_start, mf.slots_len, @cast(usize, cell.dst_off));
+    if ds >= mf.slots_len {
+        return facts.no_slot();
+    }
+    sc := slots[mf.slots_start + ds];
+    if cell.op == MirOp.WrapSome && cells.slot_has_closure(sc) {
+        return facts.no_slot();
+    }
+    if cell.op is AddrOf | Copy && (@cast(usize, cell.callee) & mir.addr_defines_slot()) != 0 {
+        return ds;
+    }
+    if cell.dst_off == sc.offset && written_width(cell) == @cast(usize, sc.width) {
+        return ds;
+    }
+    return facts.no_slot();
+}
+
+@inline
+fun is_lhs_use_op(op: MirOp) -> bool {
+    if op is Copy | SliceIndex | SliceElemAddr | SliceLen | BufferAsSlice | PtrOffset | LoadPtr {
+        return true;
+    }
+    if op is WrapSome | UnwrapSome | HeapGrow | ClosureHeap | ClosureFree | HeapPop | BufClear {
+        return true;
+    }
+    return op is BorrowReturn | PrintBytes | Panic | MetaError;
+}
+
+fun mark_cell_uses(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: &MirFun,
+    call_args: &Slice[MirPlace],
+    cell: MirCell,
+    uses: &!Slice[usize],
+    base: usize
+) {
+    ss := mf.slots_start;
+    sl := mf.slots_len;
+    if is_lhs_use_op(cell.op) {
+        bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.lhs_off)));
+        return;
+    }
+    match cell.op {
+        AddrOf -> {
+            if (@cast(usize, cell.callee) & mir.addr_reads_value()) != 0 {
+                bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.lhs_off)));
+            }
+        }
+        SubSlice -> {
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.lhs_off)));
+            if cell.args_start != 0 {
+                bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.args_start) - 1));
+            }
+        }
+        SliceStore -> {
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.lhs_off)));
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.callee)));
+        }
+        StorePtr -> {
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.dst_off)));
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.lhs_off)));
+        }
+        ArenaCopy | ArenaBox -> {
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.rhs_off)));
+        }
+        HeapPush | HeapExtend -> {
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.lhs_off)));
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.rhs_off)));
+        }
+        Return -> {
+            if cell.dst_width > 0 {
+                bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.lhs_off)));
+            }
+        }
+        Call | Sys -> {
+            start := @cast(usize, cell.args_start);
+            for i in 0..@cast(usize, cell.args_len) {
+                ap := call_args[start + i];
+                if ap.width > 0 {
+                    bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, ap.offset));
+                }
+            }
+        }
+        CallIndirect -> {
+            bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, @cast(usize, cell.lhs_off)));
+            start := @cast(usize, cell.args_start);
+            for i in 0..@cast(usize, cell.args_len) {
+                ap := call_args[start + i];
+                if ap.width > 0 {
+                    bit_set(uses, base, slot_of_off(slots, offsets, ss, sl, ap.offset));
+                }
+            }
+        }
+        _ -> {
+            flow.mark_concurrency_uses(slots, ss, sl, mir.unpack(cell), uses, base);
+        }
+    }
+}
+
+fun build_blocks(mf: &MirFun, insts: &Slice[MirCell], sc: &!LivenessScratch) -> usize ! AllocErr {
+    n := mf.insts_len;
+    bslots.reset[u8](&!sc.leaders, n, 0)?;
+    bslots.grow[u32](&!sc.block_of, n, 0)?;
+    bslots.grow[u32](&!sc.blk_start, n, 0)?;
+    bslots.grow[u32](&!sc.blk_end, n, 0)?;
+    leaders := &!sc.leaders;
+    leaders[0] = 1;
+    for pc in 0..n {
+        cell := insts[mf.insts_start + pc];
+        if is_terminator(cell.op) {
+            edges := cell_successors(cell, pc, n);
+            if edges.first < n {
+                leaders[edges.first] = 1;
+            }
+            if edges.second < n {
+                leaders[edges.second] = 1;
+            }
+            if pc + 1 < n {
+                leaders[pc + 1] = 1;
+            }
+        }
+    }
+    nb: usize = 0;
+    blk_start := &!sc.blk_start;
+    blk_end := &!sc.blk_end;
+    block_of := &!sc.block_of;
+    for pc in 0..n {
+        if leaders[pc] != 0 {
+            if nb > 0 {
+                blk_end[nb - 1] = @cast(u32, pc);
+            }
+            blk_start[nb] = @cast(u32, pc);
+            nb = nb + 1;
+        }
+        block_of[pc] = @cast(u32, nb - 1);
+    }
+    if nb > 0 {
+        blk_end[nb - 1] = @cast(u32, n);
+    }
+    return nb;
+}
+
+fun summarize_blocks(
+    mf: &MirFun,
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    nb: usize,
+    words: usize,
+    sc: &!LivenessScratch
+) {
+    blk_start := &sc.blk_start;
+    blk_end := &sc.blk_end;
+    blk_use := &!sc.blk_use;
+    blk_def := &!sc.blk_def;
+    for b in 0..nb {
+        bbase := b * words;
+        start := @cast(usize, blk_start[b]);
+        pc := @cast(usize, blk_end[b]);
+        for pc > start {
+            pc = pc - 1;
+            cell := insts[mf.insts_start + pc];
+            ds := full_def_slot_cell(slots, offsets, mf, cell);
+            if ds != facts.no_slot() {
+                bit_clear(&!blk_use[0..blk_use.len], bbase, ds);
+                bit_set(&!blk_def[0..blk_def.len], bbase, ds);
+            }
+            mark_cell_uses(slots, offsets, mf, call_args, cell, &!blk_use[0..blk_use.len], bbase);
+        }
+    }
+}
+
+fun solve_blocks(mf: &MirFun, insts: &Slice[MirCell], nb: usize, words: usize, sc: &!LivenessScratch) {
+    n := mf.insts_len;
+    block_of := &sc.block_of;
+    blk_end := &sc.blk_end;
+    blk_use := &sc.blk_use;
+    blk_def := &sc.blk_def;
+    blk_in := &!sc.blk_in;
+    blk_out := &!sc.blk_out;
+    for true {
+        changed := false;
+        b := nb;
+        for b > 0 {
+            b = b - 1;
+            bbase := b * words;
+            last := @cast(usize, blk_end[b]) - 1;
+            edges := cell_successors(insts[mf.insts_start + last], last, n);
+            if edges.first < n {
+                dst := @cast(usize, block_of[edges.first]) * words;
+                if bitset.or_into_mut(&!blk_out[0..blk_out.len], bbase, &!blk_in[0..blk_in.len], dst, words) {
+                    changed = true;
+                }
+            }
+            if edges.second < n {
+                dst := @cast(usize, block_of[edges.second]) * words;
+                if bitset.or_into_mut(&!blk_out[0..blk_out.len], bbase, &!blk_in[0..blk_in.len], dst, words) {
+                    changed = true;
+                }
+            }
+            if bitset.and_not_or_mut(
+                &!blk_in[0..blk_in.len],
+                bbase,
+                blk_use[0..blk_use.len],
+                bbase,
+                &!blk_out[0..blk_out.len],
+                bbase,
+                blk_def[0..blk_def.len],
+                bbase,
+                words
+            ) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+@inline
+fun copy_mut(dst: &!Slice[usize], dbase: usize, src: &!Slice[usize], sbase: usize, words: usize) {
+    for w in 0..words {
+        dst[dbase + w] = src[sbase + w];
+    }
+}
+
+fun expand_blocks(
+    mf: &MirFun,
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    nb: usize,
+    words: usize,
+    sc: &!LivenessScratch,
+    live_out: &!Slice[usize]
+) {
+    blk_start := &sc.blk_start;
+    blk_end := &sc.blk_end;
+    blk_out := &sc.blk_out;
+    cur := &!sc.cur;
+    for b in 0..nb {
+        bbase := b * words;
+        bitset.copy_words(&!cur[0..cur.len], 0, blk_out[0..blk_out.len], bbase, words);
+        start := @cast(usize, blk_start[b]);
+        pc := @cast(usize, blk_end[b]);
+        for pc > start {
+            pc = pc - 1;
+            copy_mut(live_out, pc * words, &!cur[0..cur.len], 0, words);
+            if pc > start {
+                cell := insts[mf.insts_start + pc];
+                ds := full_def_slot_cell(slots, offsets, mf, cell);
+                if ds != facts.no_slot() {
+                    bit_clear(&!cur[0..cur.len], 0, ds);
+                }
+                mark_cell_uses(slots, offsets, mf, call_args, cell, &!cur[0..cur.len], 0);
+            }
+        }
+    }
+}
+
+// Single-block fast path: skips block use/def/in/out tables and fixpoint.
+fun compute_single_block(
+    mf: &MirFun,
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    words: usize,
+    cur: &!Slice[usize],
+    live_out: &!Slice[usize]
+) {
+    pc := mf.insts_len;
+    for pc > 0 {
+        pc = pc - 1;
+        copy_mut(live_out, pc * words, cur, 0, words);
+        if pc > 0 {
+            cell := insts[mf.insts_start + pc];
+            ds := full_def_slot_cell(slots, offsets, mf, cell);
+            if ds != facts.no_slot() {
+                bit_clear(cur, 0, ds);
+            }
+            mark_cell_uses(slots, offsets, mf, call_args, cell, cur, 0);
+        }
+    }
+}
+
+pub fun compute(
+    mf: &MirFun,
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    insts: &Slice[MirCell],
+    call_args: &Slice[MirPlace],
+    words: usize,
+    live_out: &!Slice[usize],
+    sc: &!LivenessScratch
+) -> void ! AllocErr {
+    n := mf.insts_len;
+    if n == 0 || words == 0 {
+        return;
+    }
+    if n > 0xffffffff {
+        return AllocErr.OutOfMemory;
+    }
+    nb := build_blocks(mf, insts, sc)?;
+    bslots.reset[usize](&!sc.cur, words, 0)?;
+    if nb == 1 {
+        cur := &!sc.cur;
+        compute_single_block(mf, slots, offsets, insts, call_args, words, &!cur[0..cur.len], live_out);
+        return;
+    }
+    total := nb * words;
+    bslots.reset[usize](&!sc.blk_use, total, 0)?;
+    bslots.reset[usize](&!sc.blk_def, total, 0)?;
+    bslots.reset[usize](&!sc.blk_in, total, 0)?;
+    bslots.reset[usize](&!sc.blk_out, total, 0)?;
+    summarize_blocks(mf, slots, offsets, insts, call_args, nb, words, sc);
+    solve_blocks(mf, insts, nb, words, sc);
+    expand_blocks(mf, slots, offsets, insts, call_args, nb, words, sc, live_out);
+}

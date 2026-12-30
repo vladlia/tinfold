@@ -1,0 +1,597 @@
+// Single-threaded nonblocking event loop with fixed upfront memory (docs/NET.md).
+enable @internals
+
+import bytes "std/bytes"
+import _accept "std/net/loop/accept"
+import alloc_mod "std/net/loop/alloc"
+import api "std/net/loop/api"
+import arena "std/arena"
+import atomic "std/atomic"
+import chans "std/net/loop/chans"
+import ctl "std/net/loop/ctl"
+import io "std/net/loop/io"
+import process "std/process"
+import ring "std/ring"
+import sending "std/net/loop/sending"
+import serve_mod "std/net/loop/server"
+import thread "std/thread"
+import timers "std/net/loop/timers"
+import ty "std/net/loop/types"
+import vec "std/vec"
+import wait_mod "std/net/loop/step"
+
+// Why a loop operation failed.
+pub type LoopErr = api.LoopErr;
+
+// Why nothing was sent. `Full` means to try again after `Room`, and `TooLarge` that the data
+// can never fit.
+pub type SendErr = api.SendErr;
+
+// Why a connection closed.
+pub type CloseReason = api.CloseReason;
+
+// Whether the loop reads from an adopted descriptor, writes to it, or both.
+pub type AdoptMode = api.AdoptMode;
+
+// The size of a loop: its connections, the receive buffer and the send buffer of each
+// connection.
+pub type Config = api.Config;
+
+// The address, threads and sizes for `serve`.
+pub type ServeConfig = api.ServeConfig;
+
+// How `serve_on` runs its network threads.
+pub type ServeOn = api.ServeOn;
+
+// Names a connection. An old one never reaches another connection.
+pub type Conn = api.Conn;
+
+// Names a timer.
+pub type Timer = api.Timer;
+
+// Names a child process that the loop watches.
+pub type Watch = api.Watch;
+
+// Names one end of a channel that the loop watches.
+pub type Chan = api.Chan;
+
+// A client that no loop has yet. Pass it to `hand_over`, `adopt` or `close_accepted`.
+pub type AcceptedConn = api.AcceptedConn;
+
+// Names bytes that arrived. View them with `received`.
+pub type Received = api.Received;
+
+// Which connection closed, and why.
+pub type ClosedEvent = api.ClosedEvent;
+
+// The connection or the timer whose time is over.
+pub type ExpiredEvent = api.ExpiredEvent;
+
+// What `next` reports.
+pub type Event = api.Event;
+
+// The two ends of a pipe, which the caller owns.
+pub type Pipe = api.Pipe;
+
+// Two connected sockets, which the caller owns.
+pub type SocketPair = api.SocketPair;
+
+// What a network thread needs to start. Pass it to `join`.
+pub type Seat = ty.Seat;
+
+// Hands accepted clients to another thread's loop.
+pub type Handover = serve_mod.Handover;
+
+// Public linear handle wrapping internal LoopState. Forgetting `close(l)` is E0415.
+pub type Loop struct {
+    priv s: LoopState;
+    priv chans: VecBuffer[ChanSlot];
+    priv must_close: ?Thread[u8];
+}
+
+@internal
+fun open_with_sleeping(cfg: Config, sleeping: &Atomic[bool], bare: bool) -> Loop ! LoopErr {
+    s := alloc_mod.open_raw(cfg, sleeping, bare)?;
+    chans_buf := alloc_mod.init_chans(&!s, bare, cfg.connections)?;
+    return Loop {
+        s,
+        chans = chans_buf,
+        must_close = none,
+    };
+}
+
+// Opens a loop and reserves all its memory. Release it with `close`.
+//
+// - **Errors:** `InvalidConfig`, `OutOfMemory` or `OpenFailed`.
+//
+// ```tinfold
+// l := loop.open(loop.Config { connections = 64, receive = 65536, send = 16384 })?;
+// defer loop.close(l);
+// ```
+@internal
+pub fun open(cfg: Config) -> Loop ! LoopErr {
+    sleeping := arena.box(atomic.new[bool](false)) or (_e) {
+        return LoopErr.OutOfMemory;
+    };
+    return open_with_sleeping(cfg, sleeping, false);
+}
+
+// Opens the loop of a network thread that `serve` started.
+//
+// - **Errors:** as `open`.
+@internal
+pub fun join[App](seat: Seat[App]) -> Loop ! LoopErr {
+    return finish_join(alloc_mod.open_seat(ty.take_seat[App](seat))?, false);
+}
+
+@internal
+pub fun join_bare[App](seat: Seat[App]) -> Loop ! LoopErr {
+    return finish_join(alloc_mod.open_seat_bare(ty.take_seat[App](seat))?, true);
+}
+
+fun finish_join(s: LoopState, bare: bool) -> Loop ! LoopErr {
+    chans_buf := alloc_mod.init_chans(&!s, bare, s.max_conns)?;
+    return Loop {
+        s,
+        chans = chans_buf,
+        must_close = none,
+    };
+}
+
+// What the program gave to `serve` as `app`.
+pub fun seat_app[App](seat: &Seat[App]) -> &App {
+    return serve_mod.seat_app[App](seat);
+}
+
+// Closes the loop with all its connections and channels.
+pub fun close(l: Loop) {
+    let Loop{s, chans, must_close} = l;
+    chans.drain_and_close_chans(&!chans);
+    alloc_mod.close_state(&!s);
+    alloc_mod.join_dummy_thread(must_close);
+}
+
+// Waits for events. Returns at once if `next` still has some from before.
+//
+// It ends the borrows of received bytes.
+//
+// - **Errors:** `OpenFailed` if the system can't wait.
+@internal
+pub fun wait(l: &!Loop) -> void ! LoopErr {
+    // Undelivered events keep the previous turn's bytes intact (docs/NET.md §3).
+    if l.s.event_head < l.s.event_len {
+        return;
+    }
+    @borrow_end(l);
+    wait_mod.do_wait_state(&!l.s, &!l.chans, true)?;
+}
+
+// Like `wait`, but never blocks.
+@internal
+pub fun poll(l: &!Loop) -> void ! LoopErr {
+    if l.s.event_head < l.s.event_len {
+        return;
+    }
+    @borrow_end(l);
+    wait_mod.do_wait_state(&!l.s, &!l.chans, false)?;
+}
+
+// The next event, or `none` when it is time to `wait` again.
+pub fun next(l: &!Loop) -> ?Event {
+    return wait_mod.next_state(&!l.s);
+}
+
+// The connection that an event is about.
+pub fun conn_of(ev: Event) -> ?Conn {
+    match ev {
+        Event.Opened(c) | Event.Room(c) | Event.Ended(c) -> {
+            return c;
+        }
+        Event.Received(r) -> {
+            return r.conn;
+        }
+        Event.Closed(c) -> {
+            return c.conn;
+        }
+        Event.Expired(e) -> {
+            if e.is_conn {
+                return e.conn;
+            }
+        }
+        _ -> {}
+    }
+    return none;
+}
+
+// The bytes of a `Received` event. Panics if a new turn began since then.
+pub fun received(l: &Loop, r: Received) -> &Slice[u8] {
+    if r.turn != l.s.turn {
+        @panic("received event is from an older turn");
+    }
+    rb: &Slice[u8] = &l.s.recv_buf;
+    return rb[r.offset..(r.offset + r.len)];
+}
+
+// Overwrites a `Received` event's bytes, which may hold a password, if its turn is current.
+pub fun wipe_received(l: &!Loop, r: Received) {
+    io.wipe_received(&!l.s, r);
+}
+
+// Accepts clients on an IPv4 address. Each one is reported as `Opened`.
+//
+// - **Errors:** `Full`, `BindFailed` or `OpenFailed`.
+pub fun listen(l: &!Loop, host: &Slice[u8], port: usize) -> Conn ! LoopErr {
+    return io.listen(&!l.s, host, port);
+}
+
+// Accepts clients for other loops. Each one is reported as `Accepted`, and the program owns
+// it.
+//
+// - **Errors:** as `listen`.
+pub fun accept_for(l: &!Loop, host: &Slice[u8], port: usize) -> Conn ! LoopErr {
+    return io.accept_for(&!l.s, host, port);
+}
+
+// The port that a connection or listener uses.
+//
+// - **Errors:** `Closed` or `InvalidHandle`.
+pub fun local_port(l: &Loop, conn: Conn) -> usize ! LoopErr {
+    return ctl.local_port(&l.s, conn);
+}
+
+// Starts to connect to an IPv4 address. `Opened` or `Closed` reports how it went.
+//
+// - **Errors:** `Full` or `ConnectFailed`.
+pub fun connect(l: &!Loop, host: &Slice[u8], port: usize) -> Conn ! LoopErr {
+    return io.connect(&!l.s, host, port);
+}
+
+// Starts to connect to the Unix socket at `path`. See `connect`.
+pub fun connect_unix(l: &!Loop, path: &Slice[u8]) -> Conn ! LoopErr {
+    return io.connect_unix(&!l.s, path);
+}
+
+// Starts an asynchronous IPv4 DNS lookup for `host`; delivers `[status, count, addrs...]` then `Ended`.
+pub fun resolve(l: &!Loop, host: &Slice[u8]) -> Conn ! LoopErr {
+    return io.resolve(&!l.s, host);
+}
+
+// Adds a pipe or socket that is open already. The loop closes it from then on. After an error
+// it still belongs to the caller.
+//
+// - **Errors:** `Full` or `AdoptFailed`.
+pub fun adopt(l: &!Loop, fd: usize, mode: AdoptMode) -> Conn ! LoopErr {
+    return io.adopt(&!l.s, fd, mode);
+}
+
+// Sends `data`, and queues a copy of what the system doesn't take now.
+//
+// - **Errors:** `Full`, `TooLarge` or `Closed`. Except for `Closed`, nothing was sent.
+pub fun send(l: &!Loop, conn: Conn, data: &Slice[u8]) -> void ! SendErr {
+    return sending.send(&!l.s, conn, data);
+}
+
+// Sends what the system takes at once, without a copy, and returns how much that was.
+// If bytes are left, the caller sends them after `Room`.
+pub fun send_some(l: &!Loop, conn: Conn, data: &Slice[u8]) -> usize ! SendErr {
+    return sending.send_some(&!l.s, conn, data);
+}
+
+pub fun id(l: &Loop) -> usize {
+    return l.s.loop_fd;
+}
+
+pub fun now_ms(l: &Loop) -> usize {
+    return l.s.now_ms;
+}
+
+// Whether `serve` handed over this connection, so it isn't one of the program's own.
+pub fun is_client(l: &Loop, conn: Conn) -> bool {
+    return io.is_client(&l.s, conn);
+}
+
+// Whether the other side sends nothing more. It is true before the loop reports `Ended`.
+pub fun is_ended(l: &Loop, conn: Conn) -> bool {
+    return io.is_ended(&l.s, conn);
+}
+
+// How many queued bytes the system hasn't taken yet.
+pub fun unsent(l: &Loop, conn: Conn) -> usize {
+    return ctl.unsent(&l.s, conn);
+}
+
+// Stops reading from a connection. Sending goes on.
+pub fun pause(l: &!Loop, conn: Conn) {
+    ctl.pause(&!l.s, conn);
+}
+
+// Reads from a paused connection again.
+pub fun resume(l: &!Loop, conn: Conn) {
+    ctl.resume(&!l.s, conn);
+}
+
+// Closes a connection once its queued bytes were sent. `Closed` follows.
+pub fun finish(l: &!Loop, conn: Conn) {
+    ctl.finish(&!l.s, conn);
+}
+
+// Closes a connection at once and drops its queued bytes. `Closed` follows.
+pub fun abort(l: &!Loop, conn: Conn) {
+    ctl.abort(&!l.s, conn);
+}
+
+// Reports `Expired` for the connection at `at_ms`, on the clock of `process.clock_ms`. It
+// replaces an earlier deadline.
+pub fun set_deadline(l: &!Loop, conn: Conn, at_ms: usize) {
+    ctl.set_deadline(&!l.s, conn, at_ms);
+}
+
+// Removes the deadline of a connection.
+pub fun clear_deadline(l: &!Loop, conn: Conn) {
+    ctl.clear_deadline(&!l.s, conn);
+}
+
+// Reports `Expired` once at `at_ms`, on the clock of `process.clock_ms`.
+//
+// - **Errors:** `Full`.
+pub fun start_timer(l: &!Loop, at_ms: usize) -> Timer ! LoopErr {
+    return timers.start_timer(&!l.s, at_ms);
+}
+
+// Stops a timer. Does nothing if it has expired already.
+pub fun stop_timer(l: &!Loop, timer: Timer) {
+    timers.stop_timer(&!l.s, timer);
+}
+
+// Reports `Exited` when the child process `pid` ends, also if it has ended already.
+//
+// - **Errors:** `Full` or `WatchFailed`.
+pub fun watch(l: &!Loop, pid: usize) -> Watch ! LoopErr {
+    return ctl.watch(&!l.s, pid);
+}
+
+type ChildWatcher struct {
+    loop: &!Loop;
+    watch: ?Watch;
+}
+
+impl ProcessWatcher for ChildWatcher {
+    fun watch_process(self: &!Self, pid: usize) -> bool {
+        self.watch = watch(self.loop, pid) or (_e) {
+            return false;
+        };
+        return true;
+    }
+}
+
+// Starts a program. `Exited` with the watch in `watched` says when to `reap` it.
+pub fun start(l: &!Loop, command: &process.Command, watched: &!?Watch) -> Child ! process.ProcessErr {
+    watcher := ChildWatcher {
+        loop = l,
+        watch = none,
+    };
+    child := process.start(&!watcher, command)?;
+    *watched = watcher.watch;
+    return child;
+}
+
+// What another thread's end of a channel needs to wake this loop.
+pub fun loop_wakeup(l: &Loop) -> ring.Wakeup {
+    return chans.loop_wakeup(&l.s);
+}
+
+// Watches the sending end of a channel, and takes it over. `Message` reports room after a full
+// `chan_reserve`, and that the other end closed.
+//
+// - **Errors:** `Full`.
+pub fun add_sender(l: &!Loop, tx: ring.RingSender) -> Chan ! LoopErr {
+    return chans.alloc_chan_slot(&!l.chans, chans.make_sender_slot(tx));
+}
+
+// Watches the receiving end of a channel, and takes it over. `Message` reports records, and
+// that the other end closed.
+//
+// - **Errors:** `Full`.
+pub fun add_receiver(l: &!Loop, rx: ring.RingReceiver) -> Chan ! LoopErr {
+    return chans.alloc_chan_slot(&!l.chans, chans.make_receiver_slot(rx));
+}
+
+// Room for a record of `len` bytes, which `chan_commit` sends. Returns `none` if the channel
+// is full. Then `Message` says when to try again.
+//
+// - **Errors:** `Closed` or `TooLarge`.
+pub fun chan_reserve(l: &!Loop, ch: Chan, len: usize) -> ?&!Slice[u8] ! ring.RingErr {
+    return chans.chan_reserve(&!l.chans, ch, len);
+}
+
+// Sends the record that `chan_reserve` made room for.
+pub fun chan_commit(l: &!Loop, ch: Chan) {
+    chans.chan_commit(&!l.chans, ch);
+}
+
+// The next record, or `none`. Release it with `chan_release`.
+pub fun chan_receive(l: &!Loop, ch: Chan) -> ?&Slice[u8] {
+    return chans.chan_receive(&!l.chans, ch);
+}
+
+// Gives back the room of the record from `chan_receive`.
+pub fun chan_release(l: &!Loop, ch: Chan) {
+    chans.chan_release(&!l.chans, ch);
+}
+
+// Whether the sending end is closed. Records may still be left.
+pub fun chan_is_sender_closed(l: &Loop, ch: Chan) -> bool {
+    return chans.chan_is_sender_closed(&l.chans, ch);
+}
+
+// Whether the receiving end is closed.
+pub fun chan_is_receiver_closed(l: &Loop, ch: Chan) -> bool {
+    return chans.chan_is_receiver_closed(&l.chans, ch);
+}
+
+// Closes the loop's end of a channel.
+pub fun close_chan(l: &!Loop, ch: Chan) {
+    chans.close_chan(&!l.chans, ch);
+}
+
+// Creates a handover to the loop that receives from `tx`, for at most `max_conns` clients at a
+// time.
+//
+// - **Errors:** `OutOfMemory`.
+pub fun handover_open(tx: ring.RingSender, max_conns: usize) -> Handover ! LoopErr {
+    return serve_mod.handover_open(tx, max_conns);
+}
+
+// Hands a client to another thread. If this returns `false`, the client still belongs to the
+// caller.
+pub fun hand_over(l: &!Loop, conn: AcceptedConn, to: &!Handover) -> bool {
+    return serve_mod.hand_over(&!l.s, conn, to);
+}
+
+// Counts one client less, after the other thread closed it.
+pub fun handover_release(to: &!Handover) {
+    serve_mod.handover_release(to);
+}
+
+// Closes a client that no loop has.
+@internal
+pub fun close_accepted(a: AcceptedConn) {
+    @sys_close(a.fd);
+}
+
+// Creates a pipe.
+//
+// - **Errors:** `OpenFailed` or `OutOfMemory`.
+@internal
+pub fun pipe() -> Pipe ! LoopErr {
+    with arena tmp(128) {
+        raw := vec.alloc[u8](16)<tmp> or (_e) {
+            return LoopErr.OutOfMemory;
+        };
+        if !@sys_loop_pipe(&!raw[0..16]) {
+            return LoopErr.OpenFailed;
+        }
+        return Pipe {
+            read_fd = bytes.read_u64_le(&raw, 0),
+            write_fd = bytes.read_u64_le(&raw, 8),
+        };
+    }
+}
+
+// Creates two connected sockets.
+//
+// - **Errors:** `OpenFailed` or `OutOfMemory`.
+@internal
+pub fun socketpair() -> SocketPair ! LoopErr {
+    with arena tmp(128) {
+        raw := vec.alloc[u8](16)<tmp> or (_e) {
+            return LoopErr.OutOfMemory;
+        };
+        if !@sys_loop_socketpair(&!raw[0..16]) {
+            return LoopErr.OpenFailed;
+        }
+        return SocketPair {
+            a_fd = bytes.read_u64_le(&raw, 0),
+            b_fd = bytes.read_u64_le(&raw, 8),
+        };
+    }
+}
+
+// Accepts clients on an address and spreads them over network threads, which run `work`.
+// Returns when all threads have ended.
+//
+// `work` calls `join` first and returns 0 for success.
+//
+// - **Errors:** `LoopErr` if the address can't be opened, the settings make no sense, or a
+//   thread fails.
+@internal
+pub fun serve[App](cfg: ServeConfig, app: &App, work: fun(Seat[App]) -> usize) -> void ! LoopErr {
+    on := ServeOn {
+        threads = cfg.threads,
+        clients = cfg.connections,
+        accepts = 0,
+        loop = Config {
+            connections = cfg.connections,
+            receive = cfg.receive,
+            send = cfg.send,
+        },
+    };
+    serve_mod.check_serve(on)?;
+    if on.threads == 1 {
+        fd := @sys_loop_listen(cfg.host, cfg.port) or {
+            return LoopErr.BindFailed;
+        };
+        serve_mod.run_direct[App](fd, on, app, work)?;
+        return;
+    }
+    main_loop := open_main()?;
+    defer close(main_loop);
+    listener := accept_for(&!main_loop, cfg.host, cfg.port)?;
+    run_serve[App](&!main_loop, listener, on, app, work)?;
+}
+
+// Like `serve`, for a listener that is open already, so its port is known before.
+@internal
+pub fun serve_on[App](from: TcpListener, on: ServeOn, app: &App, work: fun(Seat[App]) -> usize) -> void ! LoopErr {
+    fd := from.fd;
+    serve_mod.check_serve(on) or (err) {
+        @sys_close(fd);
+        return err;
+    };
+    if on.threads == 1 {
+        serve_mod.run_direct[App](fd, on, app, work)?;
+        return;
+    }
+    main_loop := open_main() or (err) {
+        @sys_close(fd);
+        return err;
+    };
+    defer close(main_loop);
+    listener := io.adopt_listener(&!main_loop.s, fd) or (err) {
+        @sys_close(fd);
+        return err;
+    };
+    run_serve[App](&!main_loop, listener, on, app, work)?;
+}
+
+fun open_main() -> Loop ! LoopErr {
+    sleeping := arena.box(atomic.new[bool](false)) or (_e) {
+        return LoopErr.OutOfMemory;
+    };
+    return open_with_sleeping(serve_mod.main_config(), sleeping, true);
+}
+
+fun run_serve[App](main: &!Loop, from: Conn, on: ServeOn, app: &App, work: fun(Seat[App]) -> usize) -> void ! LoopErr {
+    main_wake := chans.loop_wakeup(&main.s);
+    plan := AcceptPlan {
+        listener = from,
+        clients = on.clients,
+        accepts = on.accepts,
+    };
+    failure: ?LoopErr = none;
+    rings_chunk := serve_mod.rings_arena_chunk(on.threads, on.loop.connections);
+    with arena rings(rings_chunk) {
+        release_wake := arena.box(atomic.new[bool](false))<rings> or (_e) {
+            return LoopErr.OutOfMemory;
+        };
+        scope := thread.scope();
+        defer thread.join_all(scope);
+        failure = serve_mod.spawn_workers[App](
+            on.threads,
+            on.threads,
+            on.loop,
+            app,
+            &!main.s,
+            &!main.chans,
+            main_wake,
+            plan,
+            &!scope,
+            none,
+            release_wake,
+            work
+        )<rings>;
+    }
+    if err := failure {
+        return err;
+    }
+}

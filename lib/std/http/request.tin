@@ -1,0 +1,313 @@
+// One request at the start of a client's bytes: reads it and runs its handler
+// (docs/HTTP.md).
+import pat "std/http/pattern"
+import reply "std/http/reply"
+import router "std/http/router"
+import screen "std/http/screen"
+import shares "std/http/shares"
+import wire "std/http/proto"
+import ht "std/http/types"
+import vec "std/vec"
+
+// What has to happen next for a client.
+pub type StepKind enum[u8] {
+    NeedHead = 0;
+    NeedBody = 1;
+    // The body is missing, and the client waits for permission to send it.
+    NeedPermission = 2;
+    Keep = 3;
+    Close = 4;
+    Later = 5;
+    // The request has to wait until another one has ended.
+    NeedPlace = 6;
+}
+
+// The result of `take_step`.
+pub type Step struct {
+    kind: StepKind;
+    // The size of the request, if known.
+    size: usize;
+    body_at: usize;
+    tag: usize;
+    http10: bool;
+    head_only: bool;
+    keep: bool;
+    // The request has just been given `owner`, and `claims` if it stays in progress.
+    screened: bool;
+    claims: bool;
+    owner: u64;
+    chunked: bool;
+}
+
+fun step_of(kind: StepKind, size: usize) -> Step {
+    return Step {
+        kind,
+        size,
+        body_at = 0,
+        tag = 0,
+        http10 = false,
+        head_only = false,
+        keep = false,
+        screened = false,
+        claims = false,
+        owner = 0,
+        chunked = false,
+    };
+}
+
+// What is at the start of a client's bytes. `head` is there once it can be read.
+pub type Checked struct {
+    // `Keep` means that the whole request is there. With `Close`, the refusal is in `out`.
+    kind: StepKind;
+    size: usize;
+    head: ?wire.RequestHead;
+}
+
+fun checked(kind: StepKind, size: usize, head: ?wire.RequestHead) -> Checked {
+    return Checked {
+        kind,
+        size,
+        head,
+    };
+}
+
+// The shape of the last reply to a request.
+fun shape_of(head: &wire.RequestHead) -> reply.Shape {
+    return reply.Shape {
+        version = head.version,
+        keep = false,
+        head_only = head.method == wire.Method.Head,
+    };
+}
+
+fun refuse(out: &!ht.Reply, head: &wire.RequestHead, status: wire.Status) -> Checked {
+    reply.build_status(out, shape_of(head), status);
+    return checked(StepKind.Close, 0, none);
+}
+
+// Checks limits and completeness. Uses caller's `space`; returns `none` on `TooManyHeaders` if `retry`.
+fun check_in(
+    cfg: &ht.Limits,
+    out: &!ht.Reply,
+    data: &Slice[u8],
+    space: &!Slice[wire.Header],
+    retry: bool,
+    allow_chunked: bool
+) -> ?Checked {
+    parsed := wire.parse_request_head_expect(data, cfg.max_header_bytes, space) or (err) {
+        if err == wire.ProtoErr.TooManyHeaders && retry {
+            return none;
+        }
+        if err == wire.ProtoErr.Incomplete {
+            return checked(StepKind.NeedHead, 0, none);
+        }
+        reply.build_parse_error(out, data, err);
+        return checked(StepKind.Close, 0, none);
+    };
+    head := parsed.head;
+    if head.content_length > cfg.max_body_bytes {
+        return refuse(out, &head, wire.Status.PayloadTooLarge);
+    }
+    if parsed.expect == 2 {
+        return refuse(out, &head, wire.Status.BadRequest);
+    }
+    waits := parsed.expect == 1 && head.version == wire.Version.Http11;
+    if head.chunked {
+        if !allow_chunked {
+            return refuse(out, &head, wire.Status.NotImplemented);
+        }
+        return checked(
+            if waits {
+                StepKind.NeedPermission
+            } else {
+                StepKind.NeedBody
+            },
+            head.body_offset,
+            head
+        );
+    }
+    size := head.body_offset + head.content_length;
+    if size <= data.len {
+        return checked(StepKind.Keep, size, head);
+    }
+    return checked(
+        if waits {
+            StepKind.NeedPermission
+        } else {
+            StepKind.NeedBody
+        },
+        size,
+        head
+    );
+}
+
+// Checks the limits and whether the request is complete. Its headers go to `space`.
+// Synchronous callers that don't run the server chunked decoder reject chunked requests with 501.
+pub fun check(cfg: &ht.Limits, out: &!ht.Reply, data: &Slice[u8], space: &!Slice[wire.Header]) -> Checked {
+    return check_in(cfg, out, data, space, false, false) or checked(StepKind.Close, 0, none);
+}
+
+// What the client's state means for its next request.
+pub type Turn struct {
+    served: usize;
+    can_start: bool;
+    // Whether the request already has its owner.
+    owned: bool;
+    // The clients whose requests count for the same owners. None without other clients.
+    others: ?shares.Others;
+}
+
+// The reply of a light request has nowhere to wait.
+fun limit_light(out: &!ht.Reply, head: &wire.RequestHead, step: Step) -> Step {
+    if step.kind != StepKind.Later && out.rest_at == vec.len[u8](&out.body) {
+        return step;
+    }
+    return step_of(refuse(out, head, wire.Status.InternalServerError).kind, step.size);
+}
+
+fun run_checked_step(
+    r: &router.Router,
+    cfg: &ht.Limits,
+    out: &!ht.Reply,
+    data: &Slice[u8],
+    turn: Turn,
+    found: Checked,
+    headers: &Slice[wire.Header]
+) -> Step {
+    head := found.head or {
+        return step_of(found.kind, found.size);
+    };
+    body: &Slice[u8] = b"";
+    if found.kind == StepKind.Keep {
+        body = data[head.body_offset..found.size];
+    }
+    find_owner := !turn.owned && router.owner_hooks(r).len > 0;
+    screened := screen.screen(r, &head, headers, body, out, find_owner);
+    if status := screened.refused {
+        return step_of(refuse(out, &head, status).kind, 0);
+    }
+    if screened.replied {
+        bad_conn := screened.reply_has_conn && !screened.reply_close_requested;
+        ok := !bad_conn
+            && reply.finish(out, shape_of(&head), screened.reply_status, !screened.reply_has_conn)
+            && out.rest_at == vec.len[u8](&out.body);
+        if !ok {
+            reply.build_status(out, shape_of(&head), wire.Status.InternalServerError);
+        }
+        return step_of(StepKind.Close, 0);
+    }
+    is_light := router.is_light(r, head.path);
+    if is_light && (head.content_length > 0 || head.chunked) {
+        return step_of(refuse(out, &head, wire.Status.PayloadTooLarge).kind, 0);
+    }
+    if !find_owner {
+        return run_owned_step(r, cfg, out, turn, found, &head, headers, body, is_light);
+    }
+    owner := screened.owner;
+    most := router.owner_limit(r);
+    if others := turn.others {
+        if owner != 0 && most > 0 && shares.in_progress(others, owner) >= most {
+            reply.build_retry(out, shape_of(&head), wire.Status.TooManyRequests);
+            return step_of(StepKind.Close, 0);
+        }
+    }
+    step := run_owned_step(r, cfg, out, turn, found, &head, headers, body, is_light);
+    // A request answered at once is no longer in progress, so it isn't counted. Its owner is
+    // kept all the same, for a place that its reply may still hold.
+    step.screened = true;
+    step.claims = step.kind != StepKind.Keep && step.kind != StepKind.Close;
+    step.owner = owner;
+    return step;
+}
+
+fun run_owned_step(
+    r: &router.Router,
+    cfg: &ht.Limits,
+    out: &!ht.Reply,
+    turn: Turn,
+    found: Checked,
+    head: &wire.RequestHead,
+    headers: &Slice[wire.Header],
+    body: &Slice[u8],
+    is_light: bool
+) -> Step {
+    if !is_light && !turn.can_start {
+        return step_of(StepKind.NeedPlace, 0);
+    }
+    if found.kind != StepKind.Keep {
+        step := step_of(found.kind, found.size);
+        if head.chunked {
+            step.chunked = true;
+            step.body_at = head.body_offset;
+            step.head_only = head.method == wire.Method.Head;
+        }
+        return step;
+    }
+    keep := head.keep_alive && turn.served + 1 < cfg.max_keepalive_requests;
+    step := step_of(StepKind.Close, found.size);
+    match router.dispatch(r, head, headers, body, keep, out) {
+        router.Outcome.Ready(stays) -> {
+            if stays {
+                step.kind = StepKind.Keep;
+            }
+        }
+        router.Outcome.Later(tag) -> {
+            step.kind = StepKind.Later;
+            step.tag = tag;
+            step.body_at = head.body_offset;
+            step.http10 = head.version == wire.Version.Http10;
+            step.head_only = head.method == wire.Method.Head;
+            step.keep = keep;
+        }
+    }
+    if is_light {
+        return limit_light(out, head, step);
+    }
+    return step;
+}
+
+@cold
+fun take_step_many(r: &router.Router, cfg: &ht.Limits, out: &!ht.Reply, data: &Slice[u8], turn: Turn) -> Step {
+    space := pat.empty_headers();
+    found := check_in(cfg, out, data, &!space[0..space.len], false, true) or checked(StepKind.Close, 0, none);
+    count: usize = 0;
+    if head := found.head {
+        count = head.header_count;
+    }
+    return run_checked_step(r, cfg, out, data, turn, found, space[0..count]);
+}
+
+// Dispatches a chunked request whose decoded body is already in `data[head.body_offset..data.len]`.
+pub fun take_chunked_ready(
+    r: &router.Router,
+    cfg: &ht.Limits,
+    out: &!ht.Reply,
+    data: &Slice[u8],
+    turn: Turn
+) -> Step {
+    space := pat.empty_headers();
+    parsed := wire.parse_request_head_expect(data, cfg.max_header_bytes, &!space[0..space.len]) or (err) {
+        reply.build_parse_error(out, data, err);
+        return step_of(StepKind.Close, 0);
+    };
+    found := checked(StepKind.Keep, data.len, parsed.head);
+    return run_checked_step(r, cfg, out, data, turn, found, space[0..parsed.head.header_count]);
+}
+
+// Handles the request at the start of `data`, if all of it is there.
+// Uses an 8-header stack buffer first to avoid zeroing 2 KiB on typical requests.
+pub fun take_step(r: &router.Router, cfg: &ht.Limits, out: &!ht.Reply, data: &Slice[u8], turn: Turn) -> Step {
+    empty := wire.Header {
+        name = b"",
+        value = b"",
+    };
+    small := [wire.Header; _] { empty; 8 };
+    if found := check_in(cfg, out, data, &!small[0..small.len], true, true) {
+        count: usize = 0;
+        if head := found.head {
+            count = head.header_count;
+        }
+        return run_checked_step(r, cfg, out, data, turn, found, small[0..count]);
+    }
+    return take_step_many(r, cfg, out, data, turn);
+}

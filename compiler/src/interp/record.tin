@@ -1,0 +1,479 @@
+// Records the steps of a run (docs/INTERPRETER.md §7). The loop calls `report`
+// when it has something to look at, and all events come from comparing the
+// program with what the earlier ones said.
+import mir "mir"
+import _native "driver/native"
+import _code "interp/code"
+import _loop "interp/loop"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _recorder "interp/recorder"
+import _recording "interp/recording"
+import _settings "interp/settings"
+import _shown "interp/shown"
+import machine "interp/machine"
+import diag "diagnostics/diagnostic"
+import events "interp/events"
+import hash "std/hash"
+import inspect "interp/inspect"
+import mir_probes "mir/probes"
+import run_state "interp/run_state"
+import shown "interp/shown"
+import vec "std/vec"
+
+fun add_output(x: &!Machine) -> void ! AllocErr {
+    out := x.m.world.out.len;
+    err := x.m.world.err.len;
+    rec := x.rec;
+    if out > rec.out {
+        events.add(x, EventKind.Output, diag.range(rec.out, out), 1, 0)?;
+        rec.out = out;
+    }
+    if err > rec.err {
+        events.add(x, EventKind.Output, diag.range(rec.err, err), 2, 0)?;
+        rec.err = err;
+    }
+}
+
+fun enter(x: &!Machine, level: usize, s: usize) -> void ! AllocErr {
+    rec := x.rec;
+    f := x.map.funs[s];
+    vec.push[Open](
+        rec.open,
+        Open {
+            level,
+            shown = s,
+            pending = 0,
+            returns = none,
+            known = rec.known.len,
+        }
+    )?;
+    for _n in 0..f.count {
+        vec.push[Known](
+            rec.known,
+            Known {
+                has = false,
+                value = 0,
+            }
+        )?;
+    }
+    return events.add(x, EventKind.Enter, events.relative(x, x.p.functions.names[f.f]), 0, 0);
+}
+
+// Whether the last function is over when the program is at `level`. Another one
+// may have a frame at the same level by then. If that is the same function again,
+// its start has said so.
+fun has_ended(x: &Machine, o: Open, level: usize) -> bool {
+    if o.level > level {
+        return true;
+    }
+    s := shown.find(x.map, events.at_level(x, o.level)) or {
+        return true;
+    };
+    return s != o.shown;
+}
+
+// Closes the functions that have returned or were left by a panic.
+fun close(x: &!Machine, level: usize) -> void ! AllocErr {
+    rec := x.rec;
+    for rec.open.len > 0 && has_ended(x, rec.open[rec.open.len - 1], level) {
+        o := vec.pop[Open](rec.open) or {
+            return;
+        };
+        for rec.known.len > o.known {
+            _k := vec.pop[Known](rec.known);
+        }
+        if got := o.returns {
+            events.add_value(x, EventKind.Leave, diag.none_span(), 1, got)?;
+        } else {
+            events.add(x, EventKind.Leave, diag.none_span(), 0, 0)?;
+        }
+    }
+}
+
+// Adds what the last step of the current function computed.
+fun add_result(x: &!Machine, k: usize) -> void ! AllocErr {
+    rec := x.rec;
+    o := rec.open[k];
+    if o.pending == 0 {
+        return;
+    }
+    at := o.pending - 1;
+    i := mir.unpack(x.p.code.insts[at]);
+    about := events.relative(x, x.p.code.spans[at]);
+    o.pending = 0;
+    opens := rec.open;
+    opens[k] = o;
+    if !mir_probes.completes(i.op) {
+        return;
+    }
+    got := events.slot_value(x, o, i.dst_off, mir_probes.result_width(i));
+    return events.add_value_at(x, EventKind.Result, about, @cast(usize, i.op), got, at);
+}
+
+// Adds what changed in the variables of the running function `k`. Those of a
+// function that waits for another one change only through an address.
+fun add_changes(x: &!Machine, k: usize, exposed_only: bool) -> void ! AllocErr {
+    rec := x.rec;
+    o := rec.open[k];
+    f := x.map.funs[o.shown];
+    at := events.at_level(x, o.level);
+    base := events.base_of(x, o.level);
+    known := rec.known;
+    for n in 0..f.count {
+        v := x.map.variables[f.variables + n];
+        if exposed_only && !v.exposed {
+            continue;
+        }
+        old := known[o.known + n];
+        now := Known {
+            has = shown.has_value(x.map, f, at, n),
+            value = 0,
+        };
+        if o.level != machine.depth(x) {
+            now.has = shown.keeps_value(x.map, &x.p, f, at, n);
+        }
+        p := base + v.offset;
+        plain := events.is_plain(x, v);
+        got := events.no_value(0);
+        if now.has && plain {
+            now.value = events.value_at(x, p, v.width);
+        } else if now.has {
+            got = events.value_of(x, p, v.width, v.shape);
+            now.value = events.hash_of(x, got.text);
+        }
+        if now.has == old.has && now.value == old.value {
+            events.drop_text(x, got.text);
+            continue;
+        }
+        known[o.known + n] = now;
+        if !now.has {
+            events.add(x, EventKind.Gone, events.relative(x, v.name), k, 0)?;
+            continue;
+        }
+        if plain {
+            got = events.value_of(x, p, v.width, v.shape);
+        }
+        events.add_value(x, EventKind.Variable, events.relative(x, v.name), k, got)?;
+    }
+}
+
+// Adds what changed in all running functions. When the last one has just
+// `entered`, its caller can have moved any of its variables into the call.
+fun add_all_changes(x: &!Machine, entered: bool) -> void ! AllocErr {
+    rec := x.rec;
+    count := rec.open.len;
+    for k in 0..count {
+        o := rec.open[k];
+        exposed_only := o.level != machine.depth(x) && !(entered && k + 2 == count);
+        rec.compared = rec.compared + 1;
+        if !exposed_only || x.map.funs[o.shown].exposed {
+            rec.compared = rec.compared + x.map.funs[o.shown].count;
+            add_changes(x, k, exposed_only)?;
+        }
+    }
+}
+
+// Says which thread the next events are about, if that is another one.
+fun tell_thread(x: &!Machine) -> void ! AllocErr {
+    rec := x.rec;
+    now := x.threads.current;
+    if rec.thread == now {
+        return;
+    }
+    rec.thread = now;
+    return events.add(x, EventKind.Thread, diag.none_span(), rec.open.len, now);
+}
+
+// Records what the running thread printed. This has to happen before another
+// one runs, or it would look like that one's. The way to a breakpoint counts,
+// but a look at one variable has no output.
+pub fun flush(x: &!Machine) -> void ! AllocErr {
+    how := x.record or {
+        return;
+    };
+    w := x.m.world;
+    if !x.rec.arrived || how.inspect.len > 0 || (w.out.len == x.rec.out && w.err.len == x.rec.err) {
+        return;
+    }
+    tell_thread(x)?;
+    return add_output(x);
+}
+
+// Starts to record at the current step.
+fun begin(x: &!Machine) -> void ! AllocErr {
+    rec := x.rec;
+    rec.live = true;
+    rec.first = x.r.shown - 1;
+    r := x.r;
+    r.wake = 0;
+    tell_thread(x)?;
+    return show_thread(x);
+}
+
+// Shows where the running thread is: its functions with their variables.
+fun show_thread(x: &!Machine) -> void ! AllocErr {
+    rec := x.rec;
+    all := x.threads.all;
+    t := &!all[x.threads.current];
+    t.seen = true;
+    for level in 1..machine.depth(x) + 1 {
+        at := events.at_level(x, level);
+        s := shown.find(x.map, at) or {
+            continue;
+        };
+        enter(x, level, s)?;
+        opens := rec.open;
+        o := opens[opens.len - 1];
+        add_changes(x, opens.len - 1, false)?;
+        if level != machine.depth(x) && shown.is_step(x.map, &x.p, at) {
+            o.pending = at + 1;
+            opens[opens.len - 1] = o;
+        }
+    }
+}
+
+// Remembers what the current function is about to return.
+fun note_return(x: &!Machine, i: MirInst) {
+    opens := x.rec.open;
+    o := opens[opens.len - 1];
+    o.returns = events.slot_value(x, o, i.lhs_off, i.dst_width);
+    opens[opens.len - 1] = o;
+}
+
+fun add_step(x: &!Machine, at: usize) -> void ! AllocErr {
+    rec := x.rec;
+    i := mir.unpack(x.p.code.insts[at]);
+    opens := rec.open;
+    o := opens[opens.len - 1];
+    o.pending = at + 1;
+    opens[opens.len - 1] = o;
+    if i.op == MirOp.Return {
+        note_return(x, i);
+    }
+    about := events.relative(x, x.p.code.spans[at]);
+    return events.add_at(x, EventKind.Step, about, @cast(usize, i.op), x.r.shown - 1, at);
+}
+
+// How many steps have started when `step` is the last of them.
+fun count_at(step: usize) -> usize {
+    if step == 0xffffffffffffffff {
+        return step;
+    }
+    return step + 1;
+}
+
+// Prepares a run. Without a recording no instruction reports anything.
+pub fun start(x: &!Machine) {
+    how := x.record or {
+        return;
+    };
+    r := x.r;
+    r.wake = count_at(how.from);
+}
+
+pub fun new(
+    events: &!VecBuffer[Event],
+    open: &!VecBuffer[Open],
+    known: &!VecBuffer[Known],
+    // The events refer to spans in this shared text buffer.
+    text: &!VecBuffer[u8]
+) -> Recorder {
+    return Recorder {
+        events,
+        open,
+        known,
+        text,
+        live = false,
+        first = 0,
+        compared = 0,
+        arrived = false,
+        thread = 0,
+        out = 0,
+        err = 0,
+        origin = 0,
+        state = 0,
+    };
+}
+
+// A hash of what a run starts with.
+pub fun origin(sources: &Slice[u8], input: &Slice[u8], memory: usize, file: Span) -> usize {
+    h := run_state.mixed(hash.fnv1a(sources), hash.fnv1a(input));
+    return run_state.mixed(run_state.mixed(h, memory), file.start);
+}
+
+// The program is at step `Recording.from`. Returns how the run ends if its
+// state is wrong.
+fun arrive(x: &!Machine, how: Recording) -> ?End {
+    rec := x.rec;
+    rec.arrived = true;
+    if how.from > 0 {
+        // A caller has what was written before from an earlier recording.
+        rec.out = x.m.world.out.len;
+        rec.err = x.m.world.err.len;
+    }
+    if expected := how.expect {
+        if run_state.state(x) != expected {
+            return End.Diverged;
+        }
+    }
+    if how.until.len > 0 {
+        r := x.r;
+        r.wake = 0xffffffffffffffff;
+        r.awaiting = true;
+    }
+    return none;
+}
+
+// Shows only the variable `name`.
+fun look(x: &!Machine, name: &Slice[u8]) -> ?End ! AllocErr {
+    begin(x)?;
+    rec := x.rec;
+    // What the program wrote isn't part of it.
+    rec.live = false;
+    if !inspect.add_variable(x, name)? {
+        return End.Unknown;
+    }
+    return End.Recorded;
+}
+
+// Looks at the program. Returns how the run ends if the recording does.
+pub fun report(x: &!Machine) -> ?End ! AllocErr {
+    how := x.record or {
+        return none;
+    };
+    kind := @cast(u16, x.r.notice);
+    at := x.r.report_at;
+    if !x.rec.arrived {
+        if end := arrive(x, how) {
+            return end;
+        }
+        if how.until.len > 0 && kind != @cast(u16, Notice.Awaited) {
+            return none;
+        }
+    }
+    if how.inspect.len > 0 {
+        return look(x, how.inspect);
+    }
+    if !x.rec.live {
+        flush(x)?;
+        begin(x)?;
+        return more(x, how, at);
+    }
+    flush(x)?;
+    return follow(x, how, kind, at);
+}
+
+// Records a notice of the running thread.
+fun follow(x: &!Machine, how: Recording, kind: u16, at: usize) -> ?End ! AllocErr {
+    tell_thread(x)?;
+    if !x.threads.all[x.threads.current].seen {
+        return meet(x, how, kind, at);
+    }
+    level := machine.depth(x);
+    if kind == @cast(u16, Notice.Enter) {
+        close(x, level - 1)?;
+        s := shown.find(x.map, at) or {
+            return none;
+        };
+        enter(x, level, s)?;
+        add_all_changes(x, true)?;
+        return none;
+    }
+    close(x, level)?;
+    add_result(x, x.rec.open.len - 1)?;
+    if kind == @cast(u16, Notice.After) {
+        return none;
+    }
+    add_all_changes(x, false)?;
+    if kind == @cast(u16, Notice.Leave) {
+        note_return(x, mir.unpack(x.p.code.insts[at]));
+        return none;
+    }
+    return more(x, how, at);
+}
+
+// Records the first notice of a thread since the recording started.
+fun meet(x: &!Machine, how: Recording, kind: u16, at: usize) -> ?End ! AllocErr {
+    show_thread(x)?;
+    if kind == @cast(u16, Notice.Leave) {
+        note_return(x, mir.unpack(x.p.code.insts[at]));
+    }
+    if kind <= @cast(u16, Notice.Awaited) {
+        return more(x, how, at);
+    }
+    return none;
+}
+
+// Closes the functions of the running thread, which is over.
+pub fun leave_thread(x: &!Machine) -> void ! AllocErr {
+    if x.rec.open.len == 0 {
+        return;
+    }
+    flush(x)?;
+    tell_thread(x)?;
+    return close(x, 0);
+}
+
+// Whether the recording ends before the step `n`. Each step of a deep recursion
+// can compare the variables of every call, so many of them end it early, always
+// at the same step. The next recording goes on from there.
+fun is_complete(x: &Machine, how: Recording, n: usize) -> bool {
+    return n - x.rec.first == how.count || (n > x.rec.first && x.rec.compared > 40000000);
+}
+
+// Records the step at `at`, or ends the recording before it.
+fun more(x: &!Machine, how: Recording, at: usize) -> ?End ! AllocErr {
+    if is_complete(x, how, x.r.shown - 1) {
+        rec := x.rec;
+        rec.state = run_state.state(x);
+        return End.Recorded;
+    }
+    add_step(x, at)?;
+    return none;
+}
+
+// Called where cleanup starts or a panic was caught. The step that it interrupted
+// in the current function has no result, and the functions above it are over.
+pub fun forget(x: &!Machine) {
+    opens := x.rec.open;
+    for k in 0..opens.len {
+        o := opens[k];
+        if o.level >= machine.depth(x) {
+            o.pending = 0;
+            o.returns = none;
+            opens[k] = o;
+        }
+    }
+}
+
+// Whether the program ended before the step whose state the recording expects.
+pub fun missed(x: &Machine) -> ?usize {
+    how := x.record?;
+    _expected := how.expect?;
+    if x.rec.arrived {
+        return none;
+    }
+    return how.from;
+}
+
+// Adds how the run ended.
+pub fun finish(x: &!Machine) -> void ! AllocErr {
+    _how := x.record or {
+        return;
+    };
+    end := x.m.world.end;
+    if end != End.Diverged {
+        // Nothing of a run that isn't the expected one counts.
+        flush(x)?;
+    }
+    if x.rec.live && end == End.Returned {
+        leave_thread(x)?;
+    }
+    steps := x.r.shown;
+    if end is Recorded | Unknown || (end == End.Diverged && x.rec.arrived) {
+        // The last one was only about to start.
+        steps = steps - 1;
+    }
+    return events.add(x, EventKind.End, diag.none_span(), @cast(usize, end), steps);
+}

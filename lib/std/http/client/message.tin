@@ -1,0 +1,480 @@
+// The text of requests and replies (docs/HTTP-CLIENT.md, docs/TLS13-SPEC.md §7.3).
+import bytes "std/bytes"
+import mem "std/mem"
+import num "std/num"
+import url "std/url"
+import wire "std/http/proto"
+
+type ProtoErr = wire.ProtoErr;
+
+// How the end of a reply's body is found.
+pub type Framing enum {
+    Empty;
+    Length: usize;
+    Chunked;
+    UntilEnd;
+}
+
+// What the head of a reply says about the reply.
+pub type ResponseHead struct {
+    // Three digits. RFC 9110 lets a client accept codes that it doesn't know.
+    status: u16;
+    framing: Framing;
+    keep_alive: bool;
+}
+
+// A placeholder until a head was parsed.
+pub fun no_head() -> ResponseHead {
+    return ResponseHead {
+        status = 0,
+        framing = Framing.Empty,
+        keep_alive = false,
+    };
+}
+
+// A request to send. The client adds `Host`, `Content-Length` and `Accept-Encoding` itself.
+pub type Request struct {
+    method: wire.Method;
+    url: &Slice[u8];
+    headers: &Slice[wire.Header];
+    body: &Slice[u8];
+    // Instead of the client's own `timeout_ms`.
+    timeout_ms: ?usize;
+}
+
+// How a streaming request body is framed on the wire.
+pub type BodyFraming enum {
+    // Fixed length: emits `Content-Length: <n>` and streams exact `n` bytes.
+    ContentLength: usize;
+    // Unknown length: emits `Transfer-Encoding: chunked` and frames chunks + `0\r\n\r\n`.
+    Chunked;
+}
+
+// Byte offsets inside a serialized request buffer, used to rebuild requests on redirects
+// without reparsing generated headers.
+pub type WrittenRequest struct {
+    size: usize;
+    target_start: usize;
+    target_end: usize;
+    user_hdr_start: usize;
+    user_hdr_end: usize;
+    body_start: usize;
+    body_end: usize;
+}
+
+// --- Requests ---
+type Text struct {
+    to: &!Slice[u8];
+    len: usize;
+    is_full: bool;
+}
+
+fun put(t: &!Text, data: &Slice[u8]) {
+    if data.len > t.to.len - t.len {
+        t.is_full = true;
+        return;
+    }
+    bytes.copy[u8](&!t.to[t.len..(t.len + data.len)], data);
+    t.len = t.len + data.len;
+}
+
+fun put_number(t: &!Text, n: usize) {
+    if n >= 10 {
+        put_number(t, n / 10);
+    }
+    put(t, [b'0' + @cast(u8, n % 10)]);
+}
+
+// `Host`, `Connection` and what describes the body aren't the caller's.
+fun are_allowed(headers: &Slice[wire.Header]) -> bool {
+    wire.validate_headers(headers) or (_e) {
+        return false;
+    };
+    return wire.find_header(headers, b"Host") is None && wire.find_header(headers, b"Connection") is None;
+}
+
+fun put_target(t: &!Text, target: &Slice[u8]) {
+    if target.len == 0 || target[0] != b'/' {
+        put(t, b"/");
+    }
+    put(t, target);
+}
+
+// Writes a whole request and returns its structured offsets, or `none` if it doesn't fit.
+pub fun write_request_meta(to: &!Slice[u8], request: &Request, server: &url.Url) -> ?WrittenRequest ! ProtoErr {
+    if !are_allowed(request.headers) {
+        return ProtoErr.MalformedHeader;
+    }
+    t := Text {
+        to,
+        len = 0,
+        is_full = false,
+    };
+    put(&!t, wire.method_name(request.method));
+    put(&!t, b" ");
+    target_start := t.len;
+    put_target(&!t, server.target);
+    target_end := t.len;
+    put(&!t, b" HTTP/1.1\r\nHost: ");
+    put(&!t, server.host);
+    if server.port != url.default_port(server.scheme) {
+        put(&!t, b":");
+        put_number(&!t, server.port);
+    }
+    if request.body.len > 0 || request.method is Post | Put | Patch {
+        put(&!t, b"\r\nContent-Length: ");
+        put_number(&!t, request.body.len);
+    }
+    // We can't unpack anything else.
+    if wire.find_header(request.headers, b"Accept-Encoding") is None {
+        put(&!t, b"\r\nAccept-Encoding: identity");
+    }
+    user_hdr_start := t.len;
+    for h in request.headers {
+        put(&!t, b"\r\n");
+        put(&!t, h.name);
+        put(&!t, b": ");
+        put(&!t, h.value);
+    }
+    user_hdr_end := t.len;
+    put(&!t, b"\r\n\r\n");
+    body_start := t.len;
+    put(&!t, request.body);
+    body_end := t.len;
+    if t.is_full {
+        // What it wrote may hold a password, and nobody else knows how far it got.
+        mem.wipe(&!t.to[..t.len]);
+        return none;
+    }
+    return WrittenRequest {
+        size = t.len,
+        target_start,
+        target_end,
+        user_hdr_start,
+        user_hdr_end,
+        body_start,
+        body_end,
+    };
+}
+
+// Writes only the HTTP/1.1 head for a streaming request (no body copy). Returns `none` if it doesn't fit.
+pub fun write_stream_head(
+    to: &!Slice[u8],
+    request: &Request,
+    framing: BodyFraming,
+    server: &url.Url
+) -> ?WrittenRequest ! ProtoErr {
+    if request.body.len > 0 || !are_allowed(request.headers) {
+        return ProtoErr.MalformedHeader;
+    }
+    t := Text {
+        to,
+        len = 0,
+        is_full = false,
+    };
+    put(&!t, wire.method_name(request.method));
+    put(&!t, b" ");
+    target_start := t.len;
+    put_target(&!t, server.target);
+    target_end := t.len;
+    put(&!t, b" HTTP/1.1\r\nHost: ");
+    put(&!t, server.host);
+    if server.port != url.default_port(server.scheme) {
+        put(&!t, b":");
+        put_number(&!t, server.port);
+    }
+    match framing {
+        BodyFraming.ContentLength(n) -> {
+            put(&!t, b"\r\nContent-Length: ");
+            put_number(&!t, n);
+        }
+        BodyFraming.Chunked -> {
+            put(&!t, b"\r\nTransfer-Encoding: chunked");
+        }
+    }
+    if wire.find_header(request.headers, b"Accept-Encoding") is None {
+        put(&!t, b"\r\nAccept-Encoding: identity");
+    }
+    user_hdr_start := t.len;
+    for h in request.headers {
+        put(&!t, b"\r\n");
+        put(&!t, h.name);
+        put(&!t, b": ");
+        put(&!t, h.value);
+    }
+    user_hdr_end := t.len;
+    put(&!t, b"\r\n\r\n");
+    if t.is_full {
+        mem.wipe(&!t.to[..t.len]);
+        return none;
+    }
+    return WrittenRequest {
+        size = t.len,
+        target_start,
+        target_end,
+        user_hdr_start,
+        user_hdr_end,
+        body_start = t.len,
+        body_end = t.len,
+    };
+}
+
+// Writes a whole request. Returns its length, or `none` if it doesn't fit.
+pub fun write_request(to: &!Slice[u8], request: &Request, server: &url.Url) -> ?usize ! ProtoErr {
+    w := write_request_meta(to, request, server)?;
+    if written := w {
+        return written.size;
+    }
+    return none;
+}
+
+fun is_cross_origin_safe_header(name: &Slice[u8]) -> bool {
+    if wire.eq_ignore_ascii_case(name, b"Accept") || wire.eq_ignore_ascii_case(name, b"Accept-Language") {
+        return true;
+    }
+    if wire.eq_ignore_ascii_case(name, b"User-Agent") || wire.eq_ignore_ascii_case(name, b"Range") {
+        return true;
+    }
+    return wire.eq_ignore_ascii_case(name, b"If-None-Match") || wire.eq_ignore_ascii_case(name, b"If-Modified-Since");
+}
+
+fun is_body_header(name: &Slice[u8]) -> bool {
+    if wire.eq_ignore_ascii_case(name, b"Content-Type") || wire.eq_ignore_ascii_case(name, b"Content-Length") {
+        return true;
+    }
+    if wire.eq_ignore_ascii_case(name, b"Content-Encoding") || wire.eq_ignore_ascii_case(name, b"Content-Language") {
+        return true;
+    }
+    return wire.eq_ignore_ascii_case(name, b"Content-Location");
+}
+
+fun keep_redirect_header(name: &Slice[u8], cross_origin: bool, drop_body: bool) -> bool {
+    if cross_origin && !is_cross_origin_safe_header(name) {
+        return false;
+    }
+    if drop_body && is_body_header(name) {
+        return false;
+    }
+    return true;
+}
+
+fun has_kept_accept_encoding(user_hdrs: &Slice[u8], cross_origin: bool, drop_body: bool) -> bool {
+    pos: usize = 0;
+    for pos + 2 < user_hdrs.len {
+        pos = pos + 2;
+        eol := wire.find_crlf(user_hdrs, pos, user_hdrs.len) or user_hdrs.len;
+        if colon := bytes.find_byte(user_hdrs[pos..eol], b':') {
+            name := user_hdrs[pos..pos + colon];
+            if keep_redirect_header(name, cross_origin, drop_body) && wire.eq_ignore_ascii_case(
+                name,
+                b"Accept-Encoding"
+            ) {
+                return true;
+            }
+        }
+        pos = eol;
+    }
+    return false;
+}
+
+fun copy_kept_headers(t: &!Text, user_hdrs: &Slice[u8], cross_origin: bool, drop_body: bool) {
+    pos: usize = 0;
+    for pos + 2 < user_hdrs.len {
+        line_start := pos;
+        pos = pos + 2;
+        eol := wire.find_crlf(user_hdrs, pos, user_hdrs.len) or user_hdrs.len;
+        if colon := bytes.find_byte(user_hdrs[pos..eol], b':') {
+            name := user_hdrs[pos..pos + colon];
+            if keep_redirect_header(name, cross_origin, drop_body) {
+                put(t, user_hdrs[line_start..eol]);
+            }
+        }
+        pos = eol;
+    }
+}
+
+// Rebuilds a redirected request into `to` from structured `user_hdrs` (`\r\nName: Value...`)
+// and `body` slices without reparsing generated headers.
+pub fun rewrite_redirect(
+    to: &!Slice[u8],
+    method: wire.Method,
+    server: &url.Url,
+    user_hdrs: &Slice[u8],
+    body: &Slice[u8],
+    cross_origin: bool,
+    drop_body: bool,
+) -> ?WrittenRequest {
+    t := Text {
+        to,
+        len = 0,
+        is_full = false,
+    };
+    put(&!t, wire.method_name(method));
+    put(&!t, b" ");
+    target_start := t.len;
+    put_target(&!t, server.target);
+    target_end := t.len;
+    put(&!t, b" HTTP/1.1\r\nHost: ");
+    put(&!t, server.host);
+    if server.port != url.default_port(server.scheme) {
+        put(&!t, b":");
+        put_number(&!t, server.port);
+    }
+    actual_body := body;
+    if drop_body {
+        actual_body = b"";
+    }
+    if actual_body.len > 0 || method is Post | Put | Patch {
+        put(&!t, b"\r\nContent-Length: ");
+        put_number(&!t, actual_body.len);
+    }
+    if !has_kept_accept_encoding(user_hdrs, cross_origin, drop_body) {
+        put(&!t, b"\r\nAccept-Encoding: identity");
+    }
+    user_hdr_start := t.len;
+    copy_kept_headers(&!t, user_hdrs, cross_origin, drop_body);
+    user_hdr_end := t.len;
+    put(&!t, b"\r\n\r\n");
+    body_start := t.len;
+    put(&!t, actual_body);
+    body_end := t.len;
+    if t.is_full {
+        // What it wrote may hold a password, and nobody else knows how far it got.
+        mem.wipe(&!t.to[..t.len]);
+        return none;
+    }
+    return WrittenRequest {
+        size = t.len,
+        target_start,
+        target_end,
+        user_hdr_start,
+        user_hdr_end,
+        body_start,
+        body_end,
+    };
+}
+
+// --- Replies ---
+// Where a head ends, if it is complete. `from` is how much an earlier call has seen.
+pub fun head_end(raw: &Slice[u8], from: usize) -> ?usize {
+    start: usize = 0;
+    if from > 3 {
+        start = from - 3;
+    }
+    for i in start..raw.len {
+        if raw[i] == b'\r' && bytes.starts_with[u8](raw[i..], b"\r\n\r\n") {
+            return i + 4;
+        }
+    }
+    return none;
+}
+
+fun parse_status(line: &Slice[u8]) -> u16 ! ProtoErr {
+    if line.len < 12 || line[8] != b' ' || (line.len > 12 && line[12] != b' ') || wire.has_ctl(line, true) {
+        return ProtoErr.MalformedStatusLine;
+    }
+    if !bytes.starts_with[u8](line, b"HTTP/1.") || !(line[7] is b'0' | b'1') {
+        return ProtoErr.UnsupportedVersion;
+    }
+    status := num.parse_uint[u16](line[9..12], 10) or 0;
+    if status < 100 {
+        return ProtoErr.MalformedStatusLine;
+    }
+    return status;
+}
+
+fun read_fields(raw: &Slice[u8], from: usize) -> wire.HeaderFlags ! ProtoErr {
+    flags := wire.no_flags();
+    codings: usize = 0;
+    pos := from;
+    for pos < raw.len - 2 {
+        eol := wire.find_crlf(raw, pos, raw.len) or raw.len;
+        field := wire.parse_header_line(raw[pos..eol])?;
+        wire.record_special_header(field.name, field.value, &!flags);
+        if wire.eq_ignore_ascii_case(field.name, b"Transfer-Encoding") {
+            codings = codings + 1;
+            if codings > 1 || !wire.eq_ignore_ascii_case(field.value, b"chunked") {
+                return ProtoErr.UnsupportedTransferEncoding;
+            }
+        }
+        pos = eol + 2;
+    }
+    if flags.cl_count > 1 || flags.bad_length {
+        return ProtoErr.InvalidContentLength;
+    }
+    return flags;
+}
+
+fun framing_of(status: u16, flags: wire.HeaderFlags) -> Framing {
+    if status < 200 || status is 204 | 304 {
+        return Framing.Empty;
+    }
+    if flags.has_coding {
+        return Framing.Chunked;
+    }
+    if flags.cl_count == 1 {
+        return Framing.Length(flags.content_length);
+    }
+    return Framing.UntilEnd;
+}
+
+// Parses a complete head, as `head_end` found it. A reply to `HEAD` never has a body.
+pub fun parse_response_head(raw: &Slice[u8], to_head: bool) -> ResponseHead ! ProtoErr {
+    line_end := wire.find_crlf(raw, 0, raw.len) or raw.len;
+    status := parse_status(raw[..line_end])?;
+    is_new := raw[7] == b'1';
+    flags := read_fields(raw, line_end + 2)?;
+    if flags.has_coding && (flags.cl_count > 0 || !is_new) {
+        return ProtoErr.UnsupportedTransferEncoding;
+    }
+    framing := Framing.Empty;
+    if !to_head {
+        framing = framing_of(status, flags);
+    }
+    stays := !flags.says_close && (is_new || flags.says_keep);
+    return ResponseHead {
+        status,
+        framing,
+        keep_alive = stays && !(framing is UntilEnd),
+    };
+}
+
+// The value of the first header with this name in a parsed head.
+pub fun header_in(raw: &Slice[u8], name: &Slice[u8]) -> ?&Slice[u8] {
+    pos := wire.find_crlf(raw, 0, raw.len)? + 2;
+    for pos + 2 < raw.len {
+        eol := wire.find_crlf(raw, pos, raw.len)?;
+        field := wire.parse_header_line(raw[pos..eol]) or (_e) {
+            return none;
+        };
+        if wire.eq_ignore_ascii_case(field.name, name) {
+            return field.value;
+        }
+        pos = eol + 2;
+    }
+    return none;
+}
+
+// Returns the single `Location` header value, `none` if absent, or `MalformedHeader` if
+// multiple `Location` headers appear.
+pub fun find_location(raw: &Slice[u8]) -> ?&Slice[u8] ! ProtoErr {
+    pos := wire.find_crlf(raw, 0, raw.len) or {
+        return none;
+    };
+    pos = pos + 2;
+    found: ?&Slice[u8] = none;
+    for pos + 2 < raw.len {
+        eol := wire.find_crlf(raw, pos, raw.len) or {
+            break;
+        };
+        field := wire.parse_header_line(raw[pos..eol])?;
+        if wire.eq_ignore_ascii_case(field.name, b"Location") {
+            if found is Some {
+                return ProtoErr.MalformedHeader;
+            }
+            found = field.value;
+        }
+        pos = eol + 2;
+    }
+    return found;
+}

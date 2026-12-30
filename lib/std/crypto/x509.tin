@@ -1,0 +1,484 @@
+// Reads certificates (RFC 5280): X.509 v3 in DER, RSA/ECDSA P-256/P-384, SHA-2.
+import bytes "std/bytes"
+import der "std/crypto/der"
+import pss "std/crypto/x509/pss"
+import digest "std/crypto/digest"
+import ecdsa "std/crypto/ecdsa"
+import rsa "std/crypto/rsa"
+import time "std/time"
+
+// The kinds of public key that certificates here can have.
+pub type KeyKind enum {
+    Rsa;
+    P256;
+    P384;
+}
+
+// How a certificate was signed.
+pub type Signer enum {
+    Rsa;
+    RsaPss;
+    Ecdsa;
+    Unsupported;
+}
+
+// A public key, borrowed: `n` and `e` for RSA, `point` (4, x and y) for ECDSA.
+pub type Key struct {
+    kind: KeyKind;
+    n: &Slice[u8];
+    e: &Slice[u8];
+    point: &Slice[u8];
+}
+
+// A certificate's contents that checking needs.
+pub type Certificate struct {
+    signed: &Slice[u8];
+    signature: &Slice[u8];
+    signer: Signer;
+    hash: digest.Hash;
+    issuer: &Slice[u8];
+    subject: &Slice[u8];
+    not_before: usize;
+    not_after: usize;
+    key: Key;
+    is_authority: bool;
+    path_len: usize;
+    may_sign_certificates: bool;
+    may_sign: bool;
+    for_servers: bool;
+    names: &Slice[u8];
+    has_name_constraints: bool;
+}
+
+// No limit, for `path_len`.
+pub const ANY_LENGTH: usize = 0xffffffffffffffff;
+
+// Whether the DER contents `raw` are the OID written as hex digits in `hex`.
+fun is_oid(raw: &Slice[u8], hex: &Slice[u8]) -> bool {
+    if raw.len * 2 != hex.len {
+        return false;
+    }
+    for i in 0..raw.len {
+        if raw[i] != hex_byte(hex[2 * i]) << 4 | hex_byte(hex[2 * i + 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun hex_byte(digit: u8) -> u8 {
+    if digit >= b'a' {
+        return digit - b'a' + 10;
+    }
+    return digit - b'0';
+}
+
+// The next value with its header, and its contents in `r`'s place.
+fun next_whole(r: &!der.Reader, tag: u8) -> ?&Slice[u8] {
+    before := r.rest;
+    _contents := der.next(r, tag)?;
+    return before[..before.len - r.rest.len];
+}
+
+// The tag of the next value, or 0 at the end.
+fun peek(r: &der.Reader) -> u8 {
+    if r.rest.len == 0 {
+        return 0;
+    }
+    return r.rest[0];
+}
+
+// Reads one certificate. `none` if it isn't version 3, uses a key or signature that isn't
+// supported, has a date outside 1970 to 9999, or breaks DER.
+pub fun read(raw: &Slice[u8]) -> ?Certificate {
+    outer := der.read(raw);
+    whole := der.next_sequence(&!outer)?;
+    if !der.is_done(&outer) {
+        return none;
+    }
+    signed := next_whole(&!whole, 0x30)?;
+    algorithm := der.next(&!whole, 0x30)?;
+    signature := bit_string(der.next(&!whole, 0x03)?)?;
+    if !der.is_done(&whole) {
+        return none;
+    }
+    c := read_signed(signed)?;
+    // The algorithm inside what was signed must be the same as outside.
+    inner := der.read(signed);
+    tbs := der.next_sequence(&!inner)?;
+    _version := der.next(&!tbs, 0xa0)?;
+    _serial := der.next(&!tbs, 0x02)?;
+    if !bytes.same[u8](der.next(&!tbs, 0x30)?, algorithm) {
+        return none;
+    }
+    set_algorithm(&!c, algorithm)?;
+    c.signature = signature;
+    return c;
+}
+
+// The contents of a BIT STRING that has no unused bits.
+fun bit_string(raw: &Slice[u8]) -> ?&Slice[u8] {
+    if raw.len == 0 || raw[0] != 0 {
+        return none;
+    }
+    return raw[1..];
+}
+
+fun set_algorithm(c: &!Certificate, algorithm: &Slice[u8]) -> ?bool {
+    r := der.read(algorithm);
+    oid := der.next(&!r, 0x06)?;
+    // RSA's parameters are NULL, or missing; ECDSA has none.
+    if is_oid(oid, b"2a864886f70d01010b") || is_oid(oid, b"2a864886f70d01010c") || is_oid(oid, b"2a864886f70d01010d") {
+        if !der.is_done(&r) {
+            _null := der.next(&!r, 0x05)?;
+        }
+        c.signer = Signer.Rsa;
+        c.hash = hash_of(oid[8]);
+    } else if is_oid(oid, b"2a864886f70d01010a") {
+        c.signer = Signer.RsaPss;
+        c.hash = pss.read_params(&!r)?;
+    } else if is_oid(oid, b"2a8648ce3d040302") || is_oid(oid, b"2a8648ce3d040303") || is_oid(oid, b"2a8648ce3d040304") {
+        c.signer = Signer.Ecdsa;
+        c.hash = hash_of(oid[7] + 9);
+    } else {
+        c.signer = Signer.Unsupported;
+        return true;
+    }
+    if !der.is_done(&r) {
+        return none;
+    }
+    return true;
+}
+
+// The last byte of the RSA OIDs: 11, 12 and 13 for SHA-256, 384 and 512.
+fun hash_of(last: u8) -> digest.Hash {
+    if last == 12 {
+        return digest.Hash.Sha384;
+    }
+    if last == 13 {
+        return digest.Hash.Sha512;
+    }
+    return digest.Hash.Sha256;
+}
+
+fun read_signed(signed: &Slice[u8]) -> ?Certificate {
+    outer := der.read(signed);
+    tbs := der.next_sequence(&!outer)?;
+    read_version(&!tbs)?;
+    _serial := der.next(&!tbs, 0x02)?;
+    _algorithm := der.next(&!tbs, 0x30)?;
+    issuer := next_whole(&!tbs, 0x30)?;
+    validity := der.next_sequence(&!tbs)?;
+    not_before := read_time(&!validity)?;
+    not_after := read_time(&!validity)?;
+    subject := next_whole(&!tbs, 0x30)?;
+    key := read_key(der.next(&!tbs, 0x30)?)?;
+    if !der.is_done(&validity) {
+        return none;
+    }
+    c := Certificate {
+        signed,
+        signature = signed[..0],
+        signer = Signer.Unsupported,
+        hash = digest.Hash.Sha256,
+        issuer,
+        subject,
+        not_before,
+        not_after,
+        key,
+        is_authority = false,
+        path_len = ANY_LENGTH,
+        may_sign_certificates = true,
+        may_sign = true,
+        for_servers = true,
+        names = signed[..0],
+        has_name_constraints = false,
+    };
+    read_tail(&!c, &!tbs)?;
+    return c;
+}
+
+// Accepts version 3 only.
+fun read_version(tbs: &!der.Reader) -> ?bool {
+    version := der.read(der.next(tbs, 0xa0)?);
+    number := der.next(&!version, 0x02)?;
+    if number.len != 1 || number[0] != 2 || !der.is_done(&version) {
+        return none;
+    }
+    return true;
+}
+
+// What follows the key: the unique identifiers of version 2, which are ignored, and the extensions.
+fun read_tail(c: &!Certificate, tbs: &!der.Reader) -> ?bool {
+    for peek(tbs) == 0x81 || peek(tbs) == 0x82 {
+        _id := der.next(tbs, peek(tbs))?;
+    }
+    if peek(tbs) == 0xa3 {
+        extensions := der.read(der.next(tbs, 0xa3)?);
+        read_extensions(c, der.next(&!extensions, 0x30)?)?;
+        if !der.is_done(&extensions) {
+            return none;
+        }
+    }
+    if !der.is_done(tbs) {
+        return none;
+    }
+    return true;
+}
+
+// UTCTime (`YYMMDDHHMMSSZ`, from 1950 to 2049) or GeneralizedTime (`YYYYMMDDHHMMSSZ`).
+fun read_time(r: &!der.Reader) -> ?usize {
+    tag := peek(r);
+    raw := der.next(r, tag)?;
+    year: usize = 0;
+    at: usize = 0;
+    if tag == 0x17 && raw.len == 13 {
+        year = digits(raw[..2])?;
+        if year < 50 {
+            year += 2000;
+        } else {
+            year += 1900;
+        }
+        at = 2;
+    } else if tag == 0x18 && raw.len == 15 {
+        year = digits(raw[..4])?;
+        at = 4;
+    } else {
+        return none;
+    }
+    if raw[raw.len - 1] != b'Z' {
+        return none;
+    }
+    return time.unix_of(
+        time.Date {
+            year,
+            month = digits(raw[at..at + 2])?,
+            day = digits(raw[at + 2..at + 4])?,
+            hour = digits(raw[at + 4..at + 6])?,
+            minute = digits(raw[at + 6..at + 8])?,
+            second = digits(raw[at + 8..at + 10])?,
+        }
+    );
+}
+
+fun digits(text: &Slice[u8]) -> ?usize {
+    value: usize = 0;
+    for x in text {
+        if x < b'0' || x > b'9' {
+            return none;
+        }
+        value = value * 10 + @cast(usize, x - b'0');
+    }
+    return value;
+}
+
+// `SubjectPublicKeyInfo`: RSA, or ECDSA on P-256 or P-384.
+fun read_key(info: &Slice[u8]) -> ?Key {
+    r := der.read(info);
+    algorithm := der.read(der.next(&!r, 0x30)?);
+    raw := bit_string(der.next(&!r, 0x03)?)?;
+    oid := der.next(&!algorithm, 0x06)?;
+    key := Key {
+        kind = KeyKind.Rsa,
+        n = raw[..0],
+        e = raw[..0],
+        point = raw[..0],
+    };
+    if is_oid(oid, b"2a864886f70d010101") {
+        _null := der.next(&!algorithm, 0x05)?;
+        numbers := der.read(raw);
+        pair := der.next_sequence(&!numbers)?;
+        key.n = der.next_number(&!pair)?;
+        key.e = der.next_number(&!pair)?;
+        if !der.is_done(&pair) || !der.is_done(&numbers) {
+            return none;
+        }
+    } else if is_oid(oid, b"2a8648ce3d0201") {
+        curve := der.next(&!algorithm, 0x06)?;
+        if is_oid(curve, b"2a8648ce3d030107") {
+            key.kind = KeyKind.P256;
+        } else if is_oid(curve, b"2b81040022") {
+            key.kind = KeyKind.P384;
+        } else {
+            return none;
+        }
+        key.point = raw;
+    } else {
+        return none;
+    }
+    if !der.is_done(&algorithm) || !der.is_done(&r) {
+        return none;
+    }
+    return key;
+}
+
+// Each extension once. One that is marked critical must be known.
+fun read_extensions(c: &!Certificate, list: &Slice[u8]) -> ?bool {
+    r := der.read(list);
+    seen: usize = 0;
+    for !der.is_done(&r) {
+        extension := der.next_sequence(&!r)?;
+        oid := der.next(&!extension, 0x06)?;
+        is_critical := false;
+        if peek(&extension) == 0x01 {
+            flag := der.next(&!extension, 0x01)?;
+            // DER leaves out FALSE, the default.
+            if flag.len != 1 || flag[0] != 0xff {
+                return none;
+            }
+            is_critical = true;
+        }
+        value := der.next(&!extension, 0x04)?;
+        if !der.is_done(&extension) {
+            return none;
+        }
+        bit := read_extension(c, oid, value)?;
+        if bit == 0 && is_critical || seen & bit != 0 {
+            return none;
+        }
+        seen = seen | bit;
+    }
+    return true;
+}
+
+// A bit for each known extension, or 0 for one that is ignored.
+fun read_extension(c: &!Certificate, oid: &Slice[u8], value: &Slice[u8]) -> ?usize {
+    if is_oid(oid, b"551d13") {
+        read_basic_constraints(c, value)?;
+        return 1;
+    }
+    if is_oid(oid, b"551d0f") {
+        bits := der.read(value);
+        usage := der.next(&!bits, 0x03)?;
+        if usage.len < 2 || !der.is_done(&bits) {
+            return none;
+        }
+        // digitalSignature is the highest bit, keyCertSign the sixth.
+        c.may_sign = usage[1] & 0x80 != 0;
+        c.may_sign_certificates = usage[1] & 0x04 != 0;
+        return 2;
+    }
+    if is_oid(oid, b"551d25") {
+        c.for_servers = has_server_purpose(value)?;
+        return 4;
+    }
+    if is_oid(oid, b"551d11") {
+        names := der.read(value);
+        c.names = der.next(&!names, 0x30)?;
+        if !der.is_done(&names) {
+            return none;
+        }
+        return 8;
+    }
+    if is_oid(oid, b"551d1e") {
+        c.has_name_constraints = true;
+        return 16;
+    }
+    return 0;
+}
+
+fun read_basic_constraints(c: &!Certificate, value: &Slice[u8]) -> ?bool {
+    outer := der.read(value);
+    r := der.next_sequence(&!outer)?;
+    if peek(&r) == 0x01 {
+        flag := der.next(&!r, 0x01)?;
+        if flag.len != 1 || flag[0] != 0xff {
+            return none;
+        }
+        c.is_authority = true;
+    }
+    if peek(&r) == 0x02 {
+        number := der.next_number(&!r)?;
+        if !c.is_authority {
+            return none;
+        }
+        // A limit above 255 is as good as none: a chain has at most six certificates.
+        c.path_len = 0;
+        if number.len == 1 {
+            c.path_len = @cast(usize, number[0]);
+        } else if number.len > 1 {
+            c.path_len = ANY_LENGTH;
+        }
+    }
+    if !der.is_done(&r) || !der.is_done(&outer) {
+        return none;
+    }
+    return true;
+}
+
+// `serverAuth` or `anyExtendedKeyUsage` among the purposes.
+fun has_server_purpose(value: &Slice[u8]) -> ?bool {
+    outer := der.read(value);
+    r := der.next_sequence(&!outer)?;
+    found := false;
+    for !der.is_done(&r) {
+        oid := der.next(&!r, 0x06)?;
+        if is_oid(oid, b"2b06010505070301") || is_oid(oid, b"551d2500") {
+            found = true;
+        }
+    }
+    if !der.is_done(&outer) {
+        return none;
+    }
+    return found;
+}
+
+// A public key ready to check signatures without re-parsing or precomputing `rsa.Key`.
+pub type PreparedKey enum {
+    Rsa: rsa.Key;
+    P256: [
+        u8;
+        65
+    ];
+    P384: [
+        u8;
+        97
+    ];
+}
+
+// Prepares a borrowed `Key` for repeated signature verification.
+pub fun prepare_key(k: &Key) -> ?PreparedKey {
+    if k.kind == KeyKind.Rsa {
+        return PreparedKey.Rsa(rsa.key(k.n, k.e)?);
+    }
+    if k.kind == KeyKind.P256 {
+        if k.point.len != 65 || k.point[0] != 4 {
+            return none;
+        }
+        buf := [u8; _] { 0; 65 };
+        bytes.copy[u8](&!buf[..], k.point);
+        return PreparedKey.P256(buf);
+    }
+    if k.point.len != 97 || k.point[0] != 4 {
+        return none;
+    }
+    buf := [u8; _] { 0; 97 };
+    bytes.copy[u8](&!buf[..], k.point);
+    return PreparedKey.P384(buf);
+}
+
+// Whether `issuer`'s prepared key made `c`'s signature.
+pub fun is_signed_by_prepared(c: &Certificate, issuer: &PreparedKey) -> bool {
+    match issuer {
+        Rsa(rk) -> {
+            if c.signer == Signer.RsaPss {
+                return rsa.verify_pss(rk, c.hash, c.signed, c.signature);
+            }
+            return c.signer == Signer.Rsa && rsa.verify_pkcs1(rk, c.hash, c.signed, c.signature);
+        }
+        P256(pt) -> {
+            return c.signer == Signer.Ecdsa && ecdsa.verify(ecdsa.Curve.P256, pt[..], c.hash, c.signed, c.signature);
+        }
+        P384(pt) -> {
+            return c.signer == Signer.Ecdsa && ecdsa.verify(ecdsa.Curve.P384, pt[..], c.hash, c.signed, c.signature);
+        }
+    }
+}
+
+// Whether `issuer`'s key made `c`'s signature.
+pub fun is_signed_by(c: &Certificate, issuer: &Key) -> bool {
+    prepared := prepare_key(issuer) or {
+        return false;
+    };
+    return is_signed_by_prepared(c, &prepared);
+}

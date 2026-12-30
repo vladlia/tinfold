@@ -1,0 +1,247 @@
+// How a type reaches `&str` (docs/MEMORY.md §5). Both answers are cached per
+// type, so types too large for the capability walk stay exact.
+import map "std/map"
+import mir "mir"
+import symbols "symbols"
+import vec "std/vec"
+import _state "check/state"
+
+type Reach enum[usize] {
+    No = 0;
+    Yes = 1;
+    // On the current search path or left undecided by an earlier one.
+    Open = 2;
+    Undecided = 3;
+}
+
+const DIRECT: usize = 1;
+
+const OWNED: usize = 2;
+
+const BORROWED: usize = 4;
+
+const OTHER: usize = 8;
+
+fun cached(c: &!Checker, table: TypeTable, ty: TypeId) -> ?usize {
+    return map.get[TypeKey, usize](c.interned, symbols.type_key(table, ty, ty));
+}
+
+fun remember(c: &!Checker, table: TypeTable, ty: TypeId, value: usize) {
+    _old := map.insert[TypeKey, usize](c.interned, symbols.type_key(table, ty, ty), value) or {
+        c.alloc_failed = true;
+        return;
+    };
+}
+
+fun is_plain(ty: TypeId) -> bool {
+    return mir.is_ordinal(ty) || mir.is_float(ty) || ty.kind is Bool | Enum | Error | Void;
+}
+
+fun any_field(c: &!Checker, id: usize, seen: &!VecBuffer[TypeId]) -> bool {
+    sd := c.struct_defs[id];
+    if sd.fields_len == 0 {
+        // Behind a pointer the fields may not be known yet.
+        return true;
+    }
+    for i in 0..sd.fields_len {
+        if search(c, c.struct_fdefs[sd.fields_start + i].ty, seen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun any_payload(c: &!Checker, id: usize, seen: &!VecBuffer[TypeId]) -> bool {
+    def := c.enum_defs[id];
+    if def.variants_len == 0 {
+        return true;
+    }
+    for i in 0..def.variants_len {
+        v := c.enum_vdefs[def.variants_start + i];
+        if v.has_payload && search(c, v.payload, seen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun search_parts(c: &!Checker, ty: TypeId, seen: &!VecBuffer[TypeId]) -> bool {
+    match ty.kind {
+        Str | FunRef | FunHeap | Any -> {
+            return true;
+        }
+        SliceU8 | MutSlice -> {
+            return search(c, c.slices[ty.id], seen);
+        }
+        Ref -> {
+            return search(c, c.refs[ty.id], seen);
+        }
+        MutRef -> {
+            return search(c, c.mut_refs[ty.id], seen);
+        }
+        Buffer -> {
+            return search(c, c.buffers[ty.id], seen);
+        }
+        Mutex | Guard | Channel | Sender | Receiver -> {
+            return search(c, c.sync_elems[ty.id], seen);
+        }
+        Array -> {
+            return search(c, c.array_defs[ty.id].elem, seen);
+        }
+        Optional -> {
+            return search(c, c.optionals[ty.id], seen);
+        }
+        Result -> {
+            return search(c, c.result_defs[ty.id].ok, seen);
+        }
+        Struct -> {
+            return any_field(c, ty.id, seen);
+        }
+        PayloadEnum -> {
+            return any_payload(c, ty.id, seen);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+// Depth-first search. A type on the current path adds nothing new, so its
+// repeat counts as `false` until the whole search ends.
+fun search(c: &!Checker, ty: TypeId, seen: &!VecBuffer[TypeId]) -> bool {
+    if is_plain(ty) {
+        return false;
+    }
+    if known := cached(c, TypeTable.TextReach, ty) {
+        if known != @cast(usize, Reach.Undecided) {
+            return known == @cast(usize, Reach.Yes);
+        }
+    }
+    remember(c, TypeTable.TextReach, ty, @cast(usize, Reach.Open));
+    if search_parts(c, ty, seen) {
+        remember(c, TypeTable.TextReach, ty, @cast(usize, Reach.Yes));
+        return true;
+    }
+    vec.push[TypeId](seen, ty) or {
+        c.alloc_failed = true;
+        return false;
+    };
+    return false;
+}
+
+fun reaches_text(c: &!Checker, ty: TypeId) -> bool {
+    seen := vec.new[TypeId]();
+    found := search(c, ty, &!seen);
+    // Only a search that found nothing decides the types it passed: after a
+    // hit, one of them may reach text through a type that was still open.
+    rest := Reach.No;
+    if found {
+        rest = Reach.Undecided;
+    }
+    for i in 0..seen.len {
+        remember(c, TypeTable.TextReach, seen[i], @cast(usize, rest));
+    }
+    return found;
+}
+
+fun behind(c: &!Checker, inner: TypeId, reach: usize) -> usize {
+    if reaches_text(c, inner) {
+        return OTHER | reach;
+    }
+    return OTHER;
+}
+
+fun struct_mask(c: &!Checker, id: usize) -> usize {
+    sd := c.struct_defs[id];
+    mask: usize = 0;
+    for i in 0..sd.fields_len {
+        mask = mask | text_mask(c, c.struct_fdefs[sd.fields_start + i].ty);
+    }
+    return mask;
+}
+
+fun payload_mask(c: &!Checker, id: usize) -> usize {
+    def := c.enum_defs[id];
+    mask: usize = 0;
+    for i in 0..def.variants_len {
+        v := c.enum_vdefs[def.variants_start + i];
+        if v.has_payload {
+            mask = mask | text_mask(c, v.payload);
+        }
+    }
+    return mask;
+}
+
+fun find_mask(c: &!Checker, ty: TypeId) -> usize {
+    match ty.kind {
+        Str -> {
+            return DIRECT;
+        }
+        FunRef | Any -> {
+            return OTHER | BORROWED;
+        }
+        FunHeap -> {
+            // Its captures have left the frame, so nothing records their types.
+            return OTHER | BORROWED | DIRECT;
+        }
+        SliceU8 | MutSlice -> {
+            elem := c.slices[ty.id];
+            if elem.kind == TypeKind.Str {
+                return DIRECT;
+            }
+            return behind(c, elem, BORROWED);
+        }
+        Ref -> {
+            return behind(c, c.refs[ty.id], BORROWED);
+        }
+        MutRef -> {
+            return behind(c, c.mut_refs[ty.id], BORROWED);
+        }
+        Buffer -> {
+            return behind(c, c.buffers[ty.id], OWNED);
+        }
+        Mutex | Guard | Channel | Sender | Receiver -> {
+            return behind(c, c.sync_elems[ty.id], OWNED);
+        }
+        Array -> {
+            return text_mask(c, c.array_defs[ty.id].elem);
+        }
+        Optional -> {
+            return text_mask(c, c.optionals[ty.id]);
+        }
+        Result -> {
+            return text_mask(c, c.result_defs[ty.id].ok);
+        }
+        Struct -> {
+            return struct_mask(c, ty.id);
+        }
+        PayloadEnum -> {
+            return payload_mask(c, ty.id);
+        }
+        _ -> {
+            return 0;
+        }
+    }
+}
+
+fun text_mask(c: &!Checker, ty: TypeId) -> usize {
+    if is_plain(ty) {
+        return 0;
+    }
+    if mask := cached(c, TypeTable.TextHold, ty) {
+        return mask;
+    }
+    mask := find_mask(c, ty);
+    remember(c, TypeTable.TextHold, ty, mask);
+    return mask;
+}
+
+pub fun hold(c: &!Checker, ty: TypeId) -> TextHold {
+    mask := text_mask(c, ty);
+    return TextHold {
+        direct = (mask & DIRECT) != 0,
+        owned = (mask & OWNED) != 0,
+        borrowed = (mask & BORROWED) != 0,
+        only = mask == DIRECT,
+    };
+}

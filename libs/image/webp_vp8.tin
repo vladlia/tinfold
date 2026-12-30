@@ -1,0 +1,463 @@
+// Pure-Tinfold WebP VP8 (lossy keyframe, RFC 6386) decoder.
+import _drop "std/drop"
+import it "image/types"
+import num "std/num"
+import vp "image/webp_vp8_pred"
+import vt "image/webp_vp8_tables"
+import vec "std/vec"
+
+pub type ImageErr = it.ImageErr;
+
+type Dq struct {
+    y1_dc: i32;
+    y1_ac: i32;
+    y2_dc: i32;
+    y2_ac: i32;
+    uv_dc: i32;
+    uv_ac: i32;
+}
+
+type FrameHdr struct {
+    w: usize;
+    h: usize;
+    mb_w: usize;
+    mb_h: usize;
+    seg_enabled: bool;
+    seg_update_map: bool;
+    seg_probs: [u8; 3];
+    dq: [Dq; 4];
+    num_parts: usize;
+    skip_enabled: bool;
+    prob_skip: u8;
+}
+
+fun clamp_q(v: i32) -> usize {
+    if v < 0 { return 0; }
+    if v > 127 { return 127; }
+    return @cast(usize, v);
+}
+
+fun make_dq(q: i32, y1_dc_d: i32, y2_dc_d: i32, y2_ac_d: i32, uv_dc_d: i32, uv_ac_d: i32) -> Dq {
+    y2_ac_raw := (vt.AC_QLOOKUP[clamp_q(q + y2_ac_d)] * 155) / 100;
+    uv_dc_raw := vt.DC_QLOOKUP[clamp_q(q + uv_dc_d)];
+    return Dq {
+        y1_dc = vt.DC_QLOOKUP[clamp_q(q + y1_dc_d)],
+        y1_ac = vt.AC_QLOOKUP[clamp_q(q)],
+        y2_dc = vt.DC_QLOOKUP[clamp_q(q + y2_dc_d)] * 2,
+        y2_ac = if y2_ac_raw < 8 { 8 } else { y2_ac_raw },
+        uv_dc = if uv_dc_raw > 132 { 132 } else { uv_dc_raw },
+        uv_ac = vt.AC_QLOOKUP[clamp_q(q + uv_ac_d)],
+    };
+}
+
+fun opt_delta(bd: &!vt.BoolDec, bits: usize) -> i32 {
+    return if vt.bd_bit(bd, 128) == 1 { vt.bd_signed(bd, bits) } else { 0 };
+}
+
+fun parse_frame_hdr(
+    bd: &!vt.BoolDec,
+    w: usize,
+    h: usize,
+    coef_probs: &!VecBuffer[u8]
+) -> FrameHdr ! ImageErr {
+    _cs := vt.bd_bit(bd, 128);
+    _cl := vt.bd_bit(bd, 128);
+    seg_enabled := vt.bd_bit(bd, 128) == 1;
+    seg_update_map := false;
+    seg_abs := false;
+    seg_q := [i32; 4] { 0, 0, 0, 0 };
+    seg_probs := [u8; 3] { 255, 255, 255 };
+    if seg_enabled {
+        seg_update_map = vt.bd_bit(bd, 128) == 1;
+        if vt.bd_bit(bd, 128) == 1 {
+            seg_abs = vt.bd_bit(bd, 128) == 1;
+            for i in 0..4 { seg_q[i] = opt_delta(bd, 7); }
+            for _i in 0..4 { _lf := opt_delta(bd, 6); }
+        }
+        if seg_update_map {
+            for i in 0..3 {
+                if vt.bd_bit(bd, 128) == 1 { seg_probs[i] = @cast(u8, vt.bd_lit(bd, 8)); }
+            }
+        }
+    }
+    _ft := vt.bd_bit(bd, 128);
+    _ll := vt.bd_lit(bd, 6);
+    _sh := vt.bd_lit(bd, 3);
+    if vt.bd_bit(bd, 128) == 1 && vt.bd_bit(bd, 128) == 1 {
+        for _i in 0..8 { _d := opt_delta(bd, 6); }
+    }
+    num_parts: usize = 1 << vt.bd_lit(bd, 2);
+    base_q := @cast(i32, vt.bd_lit(bd, 7));
+    y1_dc_d := opt_delta(bd, 4);
+    y2_dc_d := opt_delta(bd, 4);
+    y2_ac_d := opt_delta(bd, 4);
+    uv_dc_d := opt_delta(bd, 4);
+    uv_ac_d := opt_delta(bd, 4);
+    dq0 := make_dq(base_q, y1_dc_d, y2_dc_d, y2_ac_d, uv_dc_d, uv_ac_d);
+    dq := [Dq; 4] { dq0, dq0, dq0, dq0 };
+    if seg_enabled {
+        for i in 0..4 {
+            qi := if seg_abs { seg_q[i] } else { base_q + seg_q[i] };
+            dq[i] = make_dq(qi, y1_dc_d, y2_dc_d, y2_ac_d, uv_dc_d, uv_ac_d);
+        }
+    }
+    _ref := vt.bd_bit(bd, 128);
+    vec.extend[u8](coef_probs, vt.DEFAULT_COEF_PROBS[..]) or (_e) { return ImageErr.OutOfMemory; };
+    for i in 0..1056 {
+        if vt.bd_bit(bd, vt.COEF_UPDATE_PROBS[i]) == 1 {
+            coef_probs[i] = @cast(u8, vt.bd_lit(bd, 8));
+        }
+    }
+    skip_enabled := vt.bd_bit(bd, 128) == 1;
+    prob_skip: u8 = if skip_enabled { @cast(u8, vt.bd_lit(bd, 8)) } else { 0 };
+    return FrameHdr {
+        w, h, mb_w = (w + 15) >> 4, mb_h = (h + 15) >> 4,
+        seg_enabled, seg_update_map, seg_probs, dq, num_parts, skip_enabled, prob_skip,
+    };
+}
+
+fun read_extra(bd: &!vt.BoolDec, probs: &Slice[u8], base: i32) -> i32 {
+    v: i32 = 0;
+    for p in probs {
+        v = (v << 1) | @cast(i32, vt.bd_bit(bd, p));
+    }
+    return base + v;
+}
+
+fun decode_token_mag(bd: &!vt.BoolDec, tok: usize) -> i32 {
+    if tok <= 4 { return @cast(i32, tok); }
+    if tok == 5 { return read_extra(bd, vt.CAT1_PROBS[..], 5); }
+    if tok == 6 { return read_extra(bd, vt.CAT2_PROBS[..], 7); }
+    if tok == 7 { return read_extra(bd, vt.CAT3_PROBS[..], 11); }
+    if tok == 8 { return read_extra(bd, vt.CAT4_PROBS[..], 19); }
+    if tok == 9 { return read_extra(bd, vt.CAT5_PROBS[..], 35); }
+    return read_extra(bd, vt.CAT6_PROBS[..], 67);
+}
+
+// Decodes a 4x4 residual block into `coef[0..16]`. Returns `1` if any non-zero coefficient was decoded.
+fun decode_block(
+    bd: &!vt.BoolDec,
+    probs: &Slice[u8],
+    ptype: usize,
+    first: usize,
+    ctx_in: usize,
+    dc_q: i32,
+    ac_q: i32,
+    coef: &!Slice[i32]
+) -> u8 {
+    buf := bd.buf;
+    pos := bd.pos;
+    value := bd.value;
+    range := bd.range;
+    bit_count := bd.bit_count;
+    overrun := bd.overrun;
+    ctx := ctx_in;
+    skip_eob := false;
+    has_nz: u8 = 0;
+    pbase := ptype * 8;
+    for i in first..16 {
+        band := vt.COEF_BANDS[i];
+        pc := num.wrapping_add[usize](num.wrapping_mul[usize](num.wrapping_add[usize](pbase, band), 3), ctx);
+        poff := num.wrapping_mul[usize](pc, 11);
+        p0 := probs[poff];
+        if !skip_eob && vt.bd_bit_local(buf, &!pos, &!value, &!range, &!bit_count, &!overrun, p0) == 0 {
+            break;
+        }
+        p1 := probs[num.wrapping_add[usize](poff, 1)];
+        if vt.bd_bit_local(buf, &!pos, &!value, &!range, &!bit_count, &!overrun, p1) == 0 {
+            ctx = 0;
+            skip_eob = true;
+            continue;
+        }
+        skip_eob = false;
+        idx: usize = 4;
+        tok: usize = 1;
+        for true {
+            pn := probs[num.wrapping_add[usize](poff, idx >> 1)];
+            b := vt.bd_bit_local(buf, &!pos, &!value, &!range, &!bit_count, &!overrun, pn);
+            next := vt.COEF_TREE[num.wrapping_add[usize](idx, b)];
+            if next <= 0 {
+                tok = @cast(usize, num.wrapping_sub[i8](0, next));
+                break;
+            }
+            idx = @cast(usize, next);
+        }
+        mag: i32 = @cast(i32, tok);
+        if tok > 4 {
+            bd.pos = pos; bd.value = value; bd.range = range; bd.bit_count = bit_count; bd.overrun = overrun;
+            mag = decode_token_mag(bd, tok);
+            pos = bd.pos; value = bd.value; range = bd.range; bit_count = bd.bit_count; overrun = bd.overrun;
+        }
+        val := if vt.bd_bit_local(buf, &!pos, &!value, &!range, &!bit_count, &!overrun, 128) == 1 {
+            num.wrapping_sub[i32](0, mag)
+        } else {
+            mag
+        };
+        q := if i == 0 { dc_q } else { ac_q };
+        coef[vt.ZIGZAG[i]] = num.wrapping_mul[i32](val, q);
+        has_nz = 1;
+        ctx = if tok == 1 { 1 } else { 2 };
+    }
+    bd.pos = pos;
+    bd.value = value;
+    bd.range = range;
+    bd.bit_count = bit_count;
+    bd.overrun = overrun;
+    return has_nz;
+}
+
+type MbCtx struct {
+    above_bmode: VecBuffer[u8];
+    left_bmode: [u8; 4];
+    above_y: VecBuffer[u8];
+    above_u: VecBuffer[u8];
+    above_v: VecBuffer[u8];
+    above_y2: VecBuffer[u8];
+    left_y: [u8; 4];
+    left_u: [u8; 2];
+    left_v: [u8; 2];
+    left_y2: u8;
+}
+
+fun reset_row_ctx(c: &!MbCtx) {
+    for i in 0..4 { c.left_bmode[i] = 0; c.left_y[i] = 0; }
+    c.left_u[0] = 0; c.left_u[1] = 0;
+    c.left_v[0] = 0; c.left_v[1] = 0;
+    c.left_y2 = 0;
+}
+
+fun clear_mb_nz(c: &!MbCtx, mb_x: usize, has_y2: bool) {
+    for i in 0..4 { c.above_y[mb_x * 4 + i] = 0; c.left_y[i] = 0; }
+    for i in 0..2 {
+        c.above_u[mb_x * 2 + i] = 0; c.left_u[i] = 0;
+        c.above_v[mb_x * 2 + i] = 0; c.left_v[i] = 0;
+    }
+    if has_y2 { c.above_y2[mb_x] = 0; c.left_y2 = 0; }
+}
+
+fun ymode_to_bmode(ym: usize) -> u8 {
+    if ym == 1 { return 2; }
+    if ym == 2 { return 3; }
+    if ym == 3 { return 1; }
+    return 0;
+}
+
+fun decode_mb_bpred(
+    hdr_bd: &!vt.BoolDec,
+    tok_bd: &!vt.BoolDec,
+    probs: &Slice[u8],
+    dq: &Dq,
+    skip: bool,
+    mb_x: usize,
+    mb_y: usize,
+    yp: &!Slice[u8],
+    ys: usize,
+    ctx: &!MbCtx
+) {
+    bmodes := [u8; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    for r in 0..4 {
+        for c in 0..4 {
+            ab := if r == 0 { ctx.above_bmode[mb_x * 4 + c] } else { bmodes[(r - 1) * 4 + c] };
+            lf := if c == 0 { ctx.left_bmode[r] } else { bmodes[r * 4 + c - 1] };
+            poff := (@cast(usize, ab) * 10 + @cast(usize, lf)) * 9;
+            bmodes[r * 4 + c] = @cast(u8, vt.bd_tree(hdr_bd, vt.BMODE_TREE[..], vt.KF_BMODE_PROBS[..], poff));
+        }
+    }
+    for i in 0..4 {
+        ctx.above_bmode[mb_x * 4 + i] = bmodes[12 + i];
+        ctx.left_bmode[i] = bmodes[i * 4 + 3];
+    }
+    for r in 0..4 {
+        for c in 0..4 {
+            x0 := mb_x * 16 + c * 4;
+            y0 := mb_y * 16 + r * 4;
+            vp.pred_b4(yp, ys, x0, y0, @cast(usize, bmodes[r * 4 + c]));
+            if !skip {
+                coef := [i32; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                nc := @cast(usize, ctx.above_y[mb_x * 4 + c]) + @cast(usize, ctx.left_y[r]);
+                nz := decode_block(tok_bd, probs, 3, 0, nc, dq.y1_dc, dq.y1_ac, &!coef[..]);
+                ctx.above_y[mb_x * 4 + c] = nz;
+                ctx.left_y[r] = nz;
+                if nz != 0 { vp.idct4x4_add(coef[..], yp, ys, x0, y0); }
+            }
+        }
+    }
+}
+
+fun decode_mb_y16(
+    tok_bd: &!vt.BoolDec,
+    probs: &Slice[u8],
+    dq: &Dq,
+    ymode: usize,
+    skip: bool,
+    mb_x: usize,
+    mb_y: usize,
+    yp: &!Slice[u8],
+    ys: usize,
+    ctx: &!MbCtx
+) {
+    bm := ymode_to_bmode(ymode);
+    for i in 0..4 { ctx.above_bmode[mb_x * 4 + i] = bm; ctx.left_bmode[i] = bm; }
+    vp.pred_mb(yp, ys, mb_x * 16, mb_y * 16, 16, ymode);
+    if skip { return; }
+    y2 := [i32; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    c2 := @cast(usize, ctx.above_y2[mb_x]) + @cast(usize, ctx.left_y2);
+    nz2 := decode_block(tok_bd, probs, 1, 0, c2, dq.y2_dc, dq.y2_ac, &!y2[..]);
+    ctx.above_y2[mb_x] = nz2;
+    ctx.left_y2 = nz2;
+    if nz2 != 0 { vp.iwht4x4(&!y2[..]); }
+    for r in 0..4 {
+        for c in 0..4 {
+            coef := [i32; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            nc := @cast(usize, ctx.above_y[mb_x * 4 + c]) + @cast(usize, ctx.left_y[r]);
+            nz := decode_block(tok_bd, probs, 0, 1, nc, dq.y1_dc, dq.y1_ac, &!coef[..]);
+            ctx.above_y[mb_x * 4 + c] = nz;
+            ctx.left_y[r] = nz;
+            coef[0] = y2[r * 4 + c];
+            if nz != 0 || coef[0] != 0 {
+                vp.idct4x4_add(coef[..], yp, ys, mb_x * 16 + c * 4, mb_y * 16 + r * 4);
+            }
+        }
+    }
+}
+
+fun decode_mb_chroma(
+    tok_bd: &!vt.BoolDec,
+    probs: &Slice[u8],
+    dq: &Dq,
+    uv_mode: usize,
+    skip: bool,
+    mb_x: usize,
+    mb_y: usize,
+    plane: &!Slice[u8],
+    stride: usize,
+    above: &!Slice[u8],
+    left: &!Slice[u8]
+) {
+    vp.pred_mb(plane, stride, mb_x * 8, mb_y * 8, 8, uv_mode);
+    if skip { return; }
+    for r in 0..2 {
+        for c in 0..2 {
+            coef := [i32; 16] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            nc := @cast(usize, above[mb_x * 2 + c]) + @cast(usize, left[r]);
+            nz := decode_block(tok_bd, probs, 2, 0, nc, dq.uv_dc, dq.uv_ac, &!coef[..]);
+            above[mb_x * 2 + c] = nz;
+            left[r] = nz;
+            if nz != 0 { vp.idct4x4_add(coef[..], plane, stride, mb_x * 8 + c * 4, mb_y * 8 + r * 4); }
+        }
+    }
+}
+
+fun open_partitions(
+    data: &Slice[u8],
+    part0_end: usize,
+    num_parts: usize,
+    parts: &!VecBuffer[vt.BoolDec]
+) -> void ! ImageErr {
+    sizes_len := (num_parts - 1) * 3;
+    if part0_end + sizes_len > data.len { return ImageErr.Corrupt; }
+    off := part0_end + sizes_len;
+    for i in 0..num_parts {
+        plen: usize = 0;
+        if i + 1 < num_parts {
+            s := part0_end + i * 3;
+            plen = @cast(usize, data[s]) | (@cast(usize, data[s + 1]) << 8) | (@cast(usize, data[s + 2]) << 16);
+            if plen > data.len - off { return ImageErr.Corrupt; }
+        } else {
+            plen = data.len - off;
+        }
+        bd := vt.bd_new(data[off..off + plen])?;
+        vec.push[vt.BoolDec](parts, bd) or (_e) { return ImageErr.OutOfMemory; };
+        off = off + plen;
+    }
+}
+
+// Decodes a VP8 keyframe chunk payload into an RGBA8 `Image` (`A = 255`).
+pub fun decode_vp8_chunk(data: &Slice[u8], lim: &it.Limits) -> it.Image<out> ! ImageErr {
+    if data.len < 10 { return ImageErr.InvalidHeader; }
+    tag := @cast(usize, data[0]) | (@cast(usize, data[1]) << 8) | (@cast(usize, data[2]) << 16);
+    if (tag & 1) != 0 || data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a {
+        return ImageErr.InvalidHeader;
+    }
+    first_part := tag >> 5;
+    if 10 + first_part > data.len { return ImageErr.Corrupt; }
+    w := (@cast(usize, data[6]) | (@cast(usize, data[7]) << 8)) & 0x3fff;
+    h := (@cast(usize, data[8]) | (@cast(usize, data[9]) << 8)) & 0x3fff;
+    _npix := it.check_dims(w, h, lim)?;
+    with arena scratch {
+        hdr_bd := vt.bd_new(data[10..10 + first_part])?;
+        coef_probs := vec.new[u8]();
+        fh := parse_frame_hdr(&!hdr_bd, w, h, &!coef_probs)?;
+        parts := vec.new[vt.BoolDec]();
+        open_partitions(data, 10 + first_part, fh.num_parts, &!parts)?;
+        ys := fh.mb_w * 16;
+        uvs := fh.mb_w * 8;
+        yp := vec.raw_bytes(ys * fh.mb_h * 16) or (_e) { return ImageErr.OutOfMemory; };
+        up := vec.raw_bytes(uvs * fh.mb_h * 8) or (_e) { return ImageErr.OutOfMemory; };
+        vp_buf := vec.raw_bytes(uvs * fh.mb_h * 8) or (_e) { return ImageErr.OutOfMemory; };
+        ctx := make_mb_ctx(fh.mb_w)?;
+        decode_all_mbs(&fh, &!hdr_bd, &!parts[..], &coef_probs, &!yp[..], &!up[..], &!vp_buf[..], ys, uvs, &!ctx);
+        if hdr_bd.overrun > 4 { return ImageErr.Corrupt; }
+        for i in 0..parts.len {
+            if parts[i].overrun > 4 { return ImageErr.Corrupt; }
+        }
+        rgba := vp.yuv420_to_rgba(&yp, &up, &vp_buf, ys, uvs, w, h)<out>?;
+        return it.Image { width = w, height = h, pixels = rgba };
+    }
+}
+
+fun make_mb_ctx(mb_w: usize) -> MbCtx<out> ! ImageErr {
+    above_bmode := vec.new[u8]()<out>;
+    above_y := vec.new[u8]()<out>;
+    above_u := vec.new[u8]()<out>;
+    above_v := vec.new[u8]()<out>;
+    above_y2 := vec.new[u8]()<out>;
+    vec.fill[u8](&!above_bmode, 0, mb_w * 4) or (_e) { return ImageErr.OutOfMemory; };
+    vec.fill[u8](&!above_y, 0, mb_w * 4) or (_e) { return ImageErr.OutOfMemory; };
+    vec.fill[u8](&!above_u, 0, mb_w * 2) or (_e) { return ImageErr.OutOfMemory; };
+    vec.fill[u8](&!above_v, 0, mb_w * 2) or (_e) { return ImageErr.OutOfMemory; };
+    vec.fill[u8](&!above_y2, 0, mb_w) or (_e) { return ImageErr.OutOfMemory; };
+    return MbCtx {
+        above_bmode, left_bmode = [u8; 4] { 0, 0, 0, 0 },
+        above_y, above_u, above_v, above_y2,
+        left_y = [u8; 4] { 0, 0, 0, 0 }, left_u = [u8; 2] { 0, 0 }, left_v = [u8; 2] { 0, 0 }, left_y2 = 0,
+    };
+}
+
+fun decode_all_mbs(
+    fh: &FrameHdr,
+    hdr_bd: &!vt.BoolDec,
+    parts: &!Slice[vt.BoolDec],
+    probs: &Slice[u8],
+    yp: &!Slice[u8],
+    up: &!Slice[u8],
+    vp_buf: &!Slice[u8],
+    ys: usize,
+    uvs: usize,
+    ctx: &!MbCtx
+) {
+    for mb_y in 0..fh.mb_h {
+        reset_row_ctx(ctx);
+        pidx := mb_y & (fh.num_parts - 1);
+        for mb_x in 0..fh.mb_w {
+            seg: usize = 0;
+            if fh.seg_enabled && fh.seg_update_map {
+                seg = vt.bd_tree(hdr_bd, vt.SEG_TREE[..], fh.seg_probs[..], 0);
+            }
+            skip := fh.skip_enabled && vt.bd_bit(hdr_bd, fh.prob_skip) == 1;
+            ymode := vt.bd_tree(hdr_bd, vt.KF_YMODE_TREE[..], vt.KF_YMODE_PROBS[..], 0);
+            dq := &fh.dq[seg];
+            if ymode == 4 {
+                decode_mb_bpred(hdr_bd, &!parts[pidx], probs, dq, skip, mb_x, mb_y, yp, ys, ctx);
+            } else {
+                decode_mb_y16(&!parts[pidx], probs, dq, ymode, skip, mb_x, mb_y, yp, ys, ctx);
+            }
+            uv_mode := vt.bd_tree(hdr_bd, vt.UVMODE_TREE[..], vt.KF_UVMODE_PROBS[..], 0);
+            decode_mb_chroma(&!parts[pidx], probs, dq, uv_mode, skip, mb_x, mb_y,
+                up, uvs, &!ctx.above_u[..], &!ctx.left_u[..]);
+            decode_mb_chroma(&!parts[pidx], probs, dq, uv_mode, skip, mb_x, mb_y,
+                vp_buf, uvs, &!ctx.above_v[..], &!ctx.left_v[..]);
+            if skip { clear_mb_nz(ctx, mb_x, ymode != 4); }
+        }
+    }
+}

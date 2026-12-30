@@ -1,0 +1,364 @@
+// Google OAuth 2.0 for web servers with PKCE and OpenID Connect ID token validation
+// (docs/FIREBASE.md, docs/TINSTUDY-SIGN-IN.md). Builds the authorization address and token
+// exchange request, and checks the ID token's claims (`iss`, `aud`, `exp`, `nonce`) after a
+// direct `https` exchange with Google (OIDC Core §3.1.3.7).
+import _drop "std/drop"
+import base64 "std/base64"
+import bytes "std/bytes"
+import host "std/crypto/host"
+import client "std/http/client"
+import json "std/json"
+import mem "std/mem"
+import meta "std/meta"
+import sha256 "std/sha256"
+import url "std/url"
+import vec "std/vec"
+
+pub const AUTH_URL: &Slice[u8] = b"https://accounts.google.com/o/oauth2/v2/auth";
+
+pub const TOKEN_URL: &Slice[u8] = b"https://oauth2.googleapis.com/token";
+
+const ISSUER: &Slice[u8] = b"https://accounts.google.com";
+
+const ALT_ISSUER: &Slice[u8] = b"accounts.google.com";
+
+const THIS_MACHINE: &Slice[u8] = b"localhost";
+
+// Clocks may differ by 60 seconds, matching `firebase/auth`.
+const CLOCK_SKEW: usize = 60;
+
+// Fixed bytes of the form-encoded token exchange body besides parameter values.
+const FORM_FRAME: usize = 128;
+
+const FORM_HEADERS: &<static>Slice[client.Header] = meta.publish_slice[client.Header](
+    [
+        client.Header {
+            name = b"Content-Type",
+            value = b"application/x-www-form-urlencoded",
+        },
+    ],
+);
+
+pub type Config struct {
+    auth_url: &Slice[u8];
+    token_url: &Slice[u8];
+    client_id: &Slice[u8];
+    client_secret: &Slice[u8];
+    redirect_uri: &Slice[u8];
+}
+
+pub type TokenErr error {
+    Refused;
+    Malformed;
+    InsecureAddress;
+    BadIssuer;
+    BadAudience;
+    Expired;
+    BadNonce;
+    OutOfMemory;
+}
+
+// Verified Google ID token returned by `read_id_token`.
+pub type IdToken struct {
+    raw: VecBuffer[u8];
+    email: VecBuffer[u8];
+    email_verified: bool;
+}
+
+pub fun wipe_token(t: &!IdToken) {
+    mem.wipe(&!t.raw[..]);
+    mem.wipe(&!t.email[..]);
+}
+
+// A prepared token exchange request. Call `wipe` after sending to overwrite the client secret,
+// authorization code and PKCE verifier.
+pub type CodeExchange struct {
+    url: VecBuffer[u8];
+    body: VecBuffer[u8];
+}
+
+pub fun request(c: &CodeExchange) -> client.Request {
+    r := client.request(client.Method.Post, c.url[..]);
+    r.headers = FORM_HEADERS;
+    r.body = c.body[..];
+    return r;
+}
+
+pub fun wipe(c: &!CodeExchange) {
+    mem.wipe(&!c.body[..]);
+}
+
+// Builds Google's authorization page URL with PKCE (S256), `state` and `nonce`.
+pub fun authorize_url(
+    cfg: &Config,
+    state: &Slice[u8],
+    nonce: &Slice[u8],
+    verifier: &Slice[u8]
+) -> VecBuffer[u8]<out> ! TokenErr {
+    if !is_safe_endpoint(cfg.auth_url) {
+        return TokenErr.InsecureAddress;
+    }
+    digest := sha256.hash(verifier);
+    challenge_buf := [u8; _] { 0; 64 };
+    challenge_len := base64.encode(&!challenge_buf[..], digest[..], base64.Alphabet.Url);
+    challenge := challenge_buf[..challenge_len];
+    vals := cfg.client_id.len + cfg.redirect_uri.len + state.len + nonce.len + challenge.len;
+    cap := cfg.auth_url.len + 200 + 3 * vals;
+    out := vec.with_cap[u8](cap)<out> or (_e) {
+        return TokenErr.OutOfMemory;
+    };
+    push_bytes(&!out, cfg.auth_url)?;
+    push_bytes(&!out, b"?client_id=")?;
+    push_encoded(&!out, cfg.client_id)?;
+    push_bytes(&!out, b"&redirect_uri=")?;
+    push_encoded(&!out, cfg.redirect_uri)?;
+    push_bytes(&!out, b"&response_type=code&scope=openid%20email&state=")?;
+    push_encoded(&!out, state)?;
+    push_bytes(&!out, b"&nonce=")?;
+    push_encoded(&!out, nonce)?;
+    push_bytes(&!out, b"&code_challenge=")?;
+    push_encoded(&!out, challenge)?;
+    push_bytes(&!out, b"&code_challenge_method=S256")?;
+    return out;
+}
+
+// Prepares the `POST` to Google's token endpoint with the authorization code, client secret and
+// PKCE verifier. Pre-sizes `body` so secrets never move to another allocation before `wipe`.
+pub fun exchange_code(cfg: &Config, code: &Slice[u8], verifier: &Slice[u8]) -> CodeExchange<out> ! TokenErr {
+    if !is_safe_endpoint(cfg.token_url) {
+        return TokenErr.InsecureAddress;
+    }
+    target := vec.from[u8](cfg.token_url)<out> or (_e) {
+        return TokenErr.OutOfMemory;
+    };
+    values := code.len + cfg.client_id.len + cfg.client_secret.len + cfg.redirect_uri.len + verifier.len;
+    body := vec.with_cap[u8](FORM_FRAME + 3 * values)<out> or (_e) {
+        return TokenErr.OutOfMemory;
+    };
+    push_bytes(&!body, b"grant_type=authorization_code&code=")?;
+    push_encoded(&!body, code)?;
+    push_bytes(&!body, b"&client_id=")?;
+    push_encoded(&!body, cfg.client_id)?;
+    push_bytes(&!body, b"&client_secret=")?;
+    push_encoded(&!body, cfg.client_secret)?;
+    push_bytes(&!body, b"&redirect_uri=")?;
+    push_encoded(&!body, cfg.redirect_uri)?;
+    push_bytes(&!body, b"&code_verifier=")?;
+    push_encoded(&!body, verifier)?;
+    return CodeExchange {
+        url = target,
+        body,
+    };
+}
+
+// Reads Google's token reply and checks the ID token's `iss`, `aud`, `exp` and `nonce` claims.
+// Signature verification is omitted because the token came directly from Google's token endpoint
+// over `https` (OIDC Core §3.1.3.7). Returns the raw ID token plus `email` and `email_verified`
+// so callers can check an allowlist before calling Firebase `accounts:signInWithIdp`.
+pub fun read_id_token(
+    status: u16,
+    body: &Slice[u8],
+    client_id: &Slice[u8],
+    nonce: &Slice[u8],
+    now: usize
+) -> IdToken<out> ! TokenErr {
+    if status != 200 {
+        return TokenErr.Refused;
+    }
+    with arena scratch {
+        doc := json.parse(body)<scratch> or (err) {
+            if err == json.JsonErr.AllocFailed {
+                return TokenErr.OutOfMemory;
+            }
+            return TokenErr.Malformed;
+        };
+        id_val := json.object_get(&doc, json.root(&doc), b"id_token") or {
+            return TokenErr.Malformed;
+        };
+        id_token := json.as_str(&doc, id_val) or {
+            return TokenErr.Malformed;
+        };
+        return verify_claims(id_token, client_id, nonce, now)<out>;
+    }
+}
+
+fun is_base64url(text: &Slice[u8]) -> bool {
+    for b in text {
+        if !(bytes.is_alpha(b) || bytes.is_digit(b) || b is b'-' | b'_') {
+            return false;
+        }
+    }
+    return text.len > 0;
+}
+
+fun split_payload(id_token: &Slice[u8]) -> &Slice[u8] ! TokenErr {
+    dot1 := bytes.find_byte(id_token, b'.') or {
+        return TokenErr.Malformed;
+    };
+    rest := id_token[dot1 + 1..];
+    dot2 := bytes.find_byte(rest, b'.') or {
+        return TokenErr.Malformed;
+    };
+    if !is_base64url(id_token[..dot1]) || !is_base64url(rest[..dot2]) || !is_base64url(rest[dot2 + 1..]) {
+        return TokenErr.Malformed;
+    }
+    return rest[..dot2];
+}
+
+fun verify_claims(
+    id_token: &Slice[u8],
+    client_id: &Slice[u8],
+    nonce: &Slice[u8],
+    now: usize
+) -> IdToken<out> ! TokenErr {
+    payload_b64 := split_payload(id_token)?;
+    with arena scratch {
+        room := vec.alloc[u8](base64.decoded_len(payload_b64.len) + 2)<scratch> or (_e) {
+            return TokenErr.OutOfMemory;
+        };
+        size := base64.decode(&!room[..], payload_b64, base64.Alphabet.Url) or {
+            return TokenErr.Malformed;
+        };
+        doc := json.parse(room[..size])<scratch> or (err) {
+            if err == json.JsonErr.AllocFailed {
+                return TokenErr.OutOfMemory;
+            }
+            return TokenErr.Malformed;
+        };
+        top := json.root(&doc);
+        check_core_claims(&doc, top, client_id, nonce, now)?;
+        email_buf := claim_opt_copy(&doc, top, b"email")<out>?;
+        verified := claim_opt_bool(&doc, top, b"email_verified")?;
+        raw := vec.from[u8](id_token)<out> or (_e) {
+            return TokenErr.OutOfMemory;
+        };
+        return IdToken {
+            raw,
+            email = email_buf,
+            email_verified = verified,
+        };
+    }
+}
+
+fun check_core_claims(
+    doc: &json.JsonDoc,
+    top: json.JsonVal,
+    client_id: &Slice[u8],
+    nonce: &Slice[u8],
+    now: usize
+) -> void ! TokenErr {
+    iss := claim_str(doc, top, b"iss")?;
+    if !bytes.same[u8](iss, ISSUER) && !bytes.same[u8](iss, ALT_ISSUER) {
+        return TokenErr.BadIssuer;
+    }
+    aud := claim_str(doc, top, b"aud")?;
+    if !bytes.same[u8](aud, client_id) {
+        return TokenErr.BadAudience;
+    }
+    exp := claim_uint(doc, top, b"exp")?;
+    if exp + CLOCK_SKEW < now {
+        return TokenErr.Expired;
+    }
+    got_nonce := claim_str(doc, top, b"nonce") or (_e) {
+        return TokenErr.BadNonce;
+    };
+    if !bytes.same_constant_time(got_nonce, nonce) {
+        return TokenErr.BadNonce;
+    }
+}
+
+fun claim_opt_copy(doc: &json.JsonDoc, top: json.JsonVal, name: &Slice[u8]) -> VecBuffer[u8]<out> ! TokenErr {
+    val := json.object_get(doc, top, name) or {
+        return vec.new[u8]()<out>;
+    };
+    text := json.as_str(doc, val) or {
+        return TokenErr.Malformed;
+    };
+    return vec.from[u8](text)<out> or (_e) {
+        return TokenErr.OutOfMemory;
+    };
+}
+
+fun claim_opt_bool(doc: &json.JsonDoc, top: json.JsonVal, name: &Slice[u8]) -> bool ! TokenErr {
+    val := json.object_get(doc, top, name) or {
+        return false;
+    };
+    return json.as_bool(doc, val) or {
+        return TokenErr.Malformed;
+    };
+}
+
+fun claim_str<owner>(doc: &<owner>json.JsonDoc, top: json.JsonVal, name: &Slice[u8]) -> &<owner>Slice[u8] ! TokenErr {
+    val := json.object_get(doc, top, name) or {
+        return TokenErr.Malformed;
+    };
+    return json.as_str(doc, val) or {
+        return TokenErr.Malformed;
+    };
+}
+
+fun claim_uint(doc: &json.JsonDoc, top: json.JsonVal, name: &Slice[u8]) -> usize ! TokenErr {
+    val := json.object_get(doc, top, name) or {
+        return TokenErr.Malformed;
+    };
+    n := json.as_i64(doc, val) or {
+        return TokenErr.Malformed;
+    };
+    if n < 0 {
+        return TokenErr.Malformed;
+    }
+    return @cast(usize, n);
+}
+
+// Accepts `https://` to any host, or plain `http://` only to `localhost` / `127.x.x.x`.
+fun is_safe_endpoint(endpoint: &Slice[u8]) -> bool {
+    if endpoint.len == 0 || has_byte(endpoint, b'?') || has_byte(endpoint, b'#') {
+        return false;
+    }
+    to := url.parse(endpoint) or (_e) {
+        return false;
+    };
+    if to.scheme == url.Scheme.Https {
+        return true;
+    }
+    if bytes.same[u8](to.host, THIS_MACHINE) {
+        return true;
+    }
+    return host.is_ipv4_literal(to.host) && to.host.len > 4 && bytes.same[u8](to.host[..4], b"127.");
+}
+
+fun has_byte(text: &Slice[u8], x: u8) -> bool {
+    if _at := bytes.find_byte(text, x) {
+        return true;
+    }
+    return false;
+}
+
+fun push_bytes(out: &!VecBuffer[u8], text: &Slice[u8]) -> void ! TokenErr {
+    vec.extend[u8](out, text) or (_e) {
+        return TokenErr.OutOfMemory;
+    };
+}
+
+const HEX: &Slice[u8] = b"0123456789ABCDEF";
+
+fun is_unreserved(b: u8) -> bool {
+    return bytes.is_alpha(b) || bytes.is_digit(b) || b is b'-' | b'.' | b'_' | b'~';
+}
+
+fun push_encoded(out: &!VecBuffer[u8], text: &Slice[u8]) -> void ! TokenErr {
+    for b in text {
+        if is_unreserved(b) {
+            vec.push[u8](out, b) or (_e) {
+                return TokenErr.OutOfMemory;
+            };
+        } else {
+            hi := @cast(usize, b >> 4);
+            lo := @cast(usize, b & 0x0f);
+            esc := [u8; 3] { b'%', HEX[hi], HEX[lo] };
+            vec.extend[u8](out, esc[..]) or (_e) {
+                return TokenErr.OutOfMemory;
+            };
+        }
+    }
+}

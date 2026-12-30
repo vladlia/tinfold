@@ -1,0 +1,120 @@
+
+// FP32 residual-stream prefill with a shared rotated key/value cache.
+// Resident snapshots own weights only. Each call supplies fresh host state.
+import tensor_rt "std/tensor_rt"
+import r "ml/tensor/resident"
+import t "ml/tensor"
+import vec "std/vec"
+import simd "std/simd"
+import num "std/num"
+import batch "ml/tensor/batch"
+
+// Both descriptors need resident, panel and chain kernels even when
+// callers supply only ordinary FP32 matrices. Retain all three families.
+const PLAN: usize = 335;
+const RUN: usize = 336;
+
+pub type Shape struct {
+    width: usize;
+    hidden: usize;
+    heads: usize;
+    head_dim: usize;
+    layers: usize;
+    experts: usize;
+    epsilon: f32;
+}
+
+pub type Layer struct {
+    input_gain: r.Matrix;
+    post_gain: r.Matrix;
+    attn_mix: r.Matrix;
+    attn_scale: r.Matrix;
+    attn_base: r.Matrix;
+    ffn_mix: r.Matrix;
+    ffn_scale: r.Matrix;
+    ffn_base: r.Matrix;
+    q_gain: r.Matrix;
+    kv_gain: r.Matrix;
+    q_a: r.Matrix;
+    q_b: r.Matrix;
+    kv: r.Matrix;
+    o_a0: r.Matrix;
+    o_a1: r.Matrix;
+    o_b: r.Matrix;
+    router: r.Matrix;
+    bias: r.Matrix;
+    gates: r.Matrix;
+    ups: r.Matrix;
+    downs: r.Matrix;
+}
+
+pub type Stack<s> struct {
+    layers: VecBuffer[Layer]<s>;
+    mix: r.Matrix;
+    scale: r.Matrix;
+    base: r.Matrix;
+    gain: r.Matrix;
+}
+
+// The runtime can recommend a prefix shorter than the prompt. A zero
+// result leaves the caller on its portable path without uploading weights.
+pub fun prefill_rows(s: Shape, prompt: usize, capacity: usize, warm: bool) -> usize {
+    cached: usize = 0;
+    if warm { cached = 1; }
+    d := [usize; 10] { prompt, s.width, s.hidden, s.heads, s.head_dim, capacity, PLAN, s.layers, s.experts, cached };
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { empty, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    return tensor_rt.product(args, dst, d);
+}
+
+// Handles are opaque 64-bit words. Preserve both halves without FP conversion.
+fun encode(ids: &Slice[usize], dst: &!Slice[f32], offset: usize) {
+    pair := [f32; _] { 0.0; 4 };
+    for i in 0..ids.len {
+        lo := @cast(u32, ids[i] & 0xffffffff);
+        hi := @cast(u32, ids[i] >> 32);
+        pair = simd.to_array(simd.from_bits([lo,hi,0,0]));
+        dst[offset + i * 2] = pair[0];
+        dst[offset + i * 2 + 1] = pair[1];
+    }
+}
+
+fun describe(w: &Stack) -> VecBuffer[f32]<out> ! t.TensorErr {
+    layers: &Slice[Layer] = &w.layers;
+    n := num.checked_mul[usize](layers.len, 42) or { return t.TensorErr.Overflow; };
+    count := num.checked_add[usize](n, 8) or { return t.TensorErr.Overflow; };
+    data := vec.alloc[f32](count)<out> or (err) { return t.TensorErr.OutOfMemory; };
+    for i in 0..layers.len {
+        l := &layers[i];
+        encode([
+            r.id(&l.input_gain),r.id(&l.post_gain),
+            r.id(&l.attn_mix),r.id(&l.attn_scale),r.id(&l.attn_base),
+            r.id(&l.ffn_mix),r.id(&l.ffn_scale),r.id(&l.ffn_base),
+            r.id(&l.q_gain),r.id(&l.kv_gain),r.id(&l.q_a),r.id(&l.q_b),r.id(&l.kv),
+            r.id(&l.o_a0),r.id(&l.o_a1),r.id(&l.o_b),r.id(&l.router),r.id(&l.bias),
+            r.id(&l.gates),r.id(&l.ups),r.id(&l.downs)
+        ], &!data, i * 42);
+    }
+    encode([r.id(&w.mix),r.id(&w.scale),r.id(&w.base),r.id(&w.gain)], &!data, n);
+    return data;
+}
+
+// Angles store cosine rows followed by sine rows. On success dst holds
+// [layers,capacity,head_dim] shared KV followed by the final normalized row.
+// The caller can resume on the host at the first unconsumed position.
+pub fun prefill(
+    w: &Stack, s: Shape, rows: usize, capacity: usize,
+    x: &Slice[f32], angles: &Slice[f32], dst: &!Slice[f32]
+) -> void ! t.TensorErr {
+    layers: &Slice[Layer] = &w.layers;
+    if rows == 0 || rows > capacity || s.layers != layers.len { return t.TensorErr.ShapeMismatch; }
+    data := describe(w)?;
+    bits := @cast(usize, simd.to_bits(simd.splat(s.epsilon))[0]);
+    d := [usize; 10] { rows, s.width, s.hidden, s.heads, s.head_dim, capacity, RUN, s.layers, s.experts, bits };
+    args := [&Slice[f32]; 3] { &data, x, angles };
+    status := tensor_rt.product(args, dst, d);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+}

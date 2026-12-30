@@ -1,0 +1,500 @@
+// Runs checked MIR, switching between fast dispatch and machine operations.
+import code "interp/code"
+import _mir "mir"
+import _code "interp/code"
+import _diag "diagnostics/codes"
+import _loop "interp/loop"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _native "driver/native"
+import _panics "interp/panics"
+import _problem "interp/problem"
+import _recorder "interp/recorder"
+import _render "diagnostics/render"
+import _settings "interp/settings"
+import _tables "tables"
+import _thread "interp/thread"
+import _waiting "interp/waiting"
+import endings "interp/endings"
+import fmt "std/fmt"
+import load "interp/load"
+import loop "interp/loop"
+import machine "interp/machine"
+import mem "interp/memory"
+import memory "std/mem"
+import mir "mir"
+import mirpanics "mir/panics"
+import operands "interp/operands"
+import panics "interp/panics"
+import process "std/process"
+import record "interp/record"
+import render "diagnostics/render"
+import report "interp/report"
+import reporter "interp/reporter"
+import simd "interp/simd"
+import slow "interp/slow"
+import sync "interp/sync"
+import system "interp/system"
+import tensors "interp/tensors"
+import thread_ops "interp/thread_ops"
+import threads "interp/threads"
+import unwind "interp/unwind"
+import vec "std/vec"
+import waiting "interp/waiting"
+
+// Adds a line about something that the interpreter can't do.
+fun fail(m: &!Mem, text: &Slice[u8]) -> u8 {
+    out := vec.new[u8]();
+    fmt.push_slice[u8](&!out, b"interpreter: ");
+    fmt.push_slice[u8](&!out, text);
+    fmt.push_byte(&!out, b'\n');
+    system.say(m, &out);
+    w := m.world;
+    w.end = End.Unsupported;
+    return 3;
+}
+
+pub fun note(verbose: bool, name: &Slice[u8], n: usize) {
+    if verbose {
+        out := vec.new[u8]();
+        fmt.push_slice[u8](&!out, b"interp: ");
+        fmt.push_slice[u8](&!out, name);
+        fmt.push_byte(&!out, b' ');
+        fmt.push_dec[usize](&!out, n);
+        fmt.push_byte(&!out, b'\n');
+        _ok := system.put(2, &out);
+    }
+}
+
+// Makes room for the frame of `main`. Returns the exit status if there is none.
+fun enter_main(x: &!Machine) -> ?u8 {
+    words := x.r.base + x.r.size;
+    if !mem.grow_stack(x.m, words) {
+        if words <= mem.stack_words() {
+            return fail(x.m, b"out of memory");
+        }
+        state := x.panic;
+        state.boundary = machine.depth(x);
+        state.overflowed = x.p.entry + 1;
+        report.build(x, DiagCode.PanicStack);
+        text := x.reports.text;
+        _ok := system.write(x.m, 2, &text);
+        return 3;
+    }
+    entry := x.p.functions.items[x.p.entry];
+    if entry.params_len > 0 {
+        last := x.p.params[entry.params_start + entry.params_len - 1];
+        mem.store(x.m, mem.make(x.m.own, x.r.base * 8 + last.offset), 8, x.main_arena);
+    }
+    return none;
+}
+
+// Says what the interpreter lacks.
+fun missing(x: &!Machine, text: &Slice[u8]) -> u8 {
+    status := fail(x.m, text);
+    at := machine.current(x);
+    out := vec.new[u8]();
+    fmt.push_slice[u8](&!out, b"interpreter: MIR operation ");
+    fmt.push_dec[usize](&!out, @cast(usize, x.p.code.insts[at].op));
+    render.push_location(&!out, x.src, @cast(usize, x.p.code.spans[at].start));
+    fmt.push_byte(&!out, b'\n');
+    system.say(x.m, &out);
+    return status;
+}
+
+fun stop_code(why: Stop) -> DiagCode {
+    match why {
+        Overflow -> {
+            return DiagCode.PanicOverflow;
+        }
+        _ -> {
+            return DiagCode.PanicStack;
+        }
+    }
+}
+
+// Starts the program's own reporter. `reported` goes on after it.
+fun call_reporter(x: &!Machine) -> ?u8 {
+    state := x.panic;
+    if !reporter.has_room(x) {
+        // The reporter's own overflow is a second panic.
+        state.in_report = true;
+        state.boundary = machine.depth(x);
+        end := unwind.prepare(x, DiagCode.PanicStack, mem.function_at(x.reports.reporter) + 1)?;
+        return end.status;
+    }
+    if !reporter.enter(x) {
+        return missing(x, b"no memory for the panic report");
+    }
+    r := x.r;
+    state.outer_floor = r.floor;
+    state.outer_boundary = state.boundary;
+    state.in_report = true;
+    r.floor = machine.depth(x) - 1;
+    state.boundary = r.floor;
+    reports := x.reports;
+    reports.by = x.threads.current;
+    return none;
+}
+
+fun reported(x: &!Machine) -> ?u8 {
+    state := x.panic;
+    state.in_report = false;
+    state.boundary = state.outer_boundary;
+    r := x.r;
+    r.floor = state.outer_floor;
+    reports := x.reports;
+    reports.by = none;
+    return clean_up(x);
+}
+
+// One more than the first function of the running thread, if that has no room.
+fun no_room(x: &Machine) -> usize {
+    return @cast(usize, x.threads.all[x.threads.current].no_room);
+}
+
+// Starts the cleanup of a panic whose report is done.
+fun clean_up(x: &!Machine) -> ?u8 {
+    if no_room(x) != 0 {
+        // It never ran, so it has none.
+        state := x.panic;
+        state.panicking = true;
+        return thread_over(x);
+    }
+    ended := unwind.start(x);
+    record.forget(x);
+    return after(x, ended?);
+}
+
+fun start_panic(x: &!Machine, code: DiagCode) -> ?u8 {
+    if threads.must_wait(x) {
+        return after(x, threads.wait_for(x, ThreadStatus.Report));
+    }
+    overflowed: usize = 0;
+    if code == DiagCode.PanicStack {
+        overflowed = unwind.callee(x, mir.unpack(x.p.code.insts[machine.current(x)])) + 1;
+    }
+    return tell(x, code, overflowed);
+}
+
+// Ends a thread whose first function has no room.
+fun overflow_at_start(x: &!Machine) -> ?u8 {
+    if threads.must_wait(x) {
+        _wait := threads.wait_for(x, ThreadStatus.Report);
+        return take_turns(x);
+    }
+    state := x.panic;
+    state.boundary = machine.depth(x);
+    return tell(x, DiagCode.PanicStack, no_room(x));
+}
+
+// Reports a panic, and goes on with its cleanup.
+fun tell(x: &!Machine, code: DiagCode, overflowed: usize) -> ?u8 {
+    if end := unwind.prepare(x, code, overflowed) {
+        return end.status;
+    }
+    // Building the report is work too.
+    r := x.r;
+    r.steps = x.r.steps + x.reports.text.len * 8;
+    if x.reports.reporter != 0 {
+        return call_reporter(x);
+    }
+    text := x.reports.text;
+    _ok := system.write(x.m, 2, &text);
+    return clean_up(x);
+}
+
+// Lets another thread run, or this one again.
+fun take_turns(x: &!Machine) -> ?u8 {
+    record.flush(x) or (_e) {
+        return fail(x.m, b"out of memory");
+    };
+    found := threads.choose(x) or (_e) {
+        return fail(x.m, b"out of memory");
+    };
+    if found {
+        if no_room(x) != 0 && !x.panic.in_report {
+            return overflow_at_start(x);
+        }
+        return none;
+    }
+    if x.r.steps > x.threads.limit {
+        return endings.stopped(x, End.StepLimit, DiagCode.StepLimit, x.threads.limit);
+    }
+    return endings.stopped(x, End.Deadlock, DiagCode.RunDeadlock, x.threads.active);
+}
+
+// The first function of the running thread returned, or nothing caught its
+// panic. The program ends with the main thread.
+fun thread_over(x: &!Machine) -> ?u8 {
+    if x.threads.current == 0 {
+        if x.panic.panicking {
+            return 3;
+        }
+        w := x.m.world;
+        w.end = End.Returned;
+        return 0;
+    }
+    record.leave_thread(x) or (_e) {
+        return fail(x.m, b"out of memory");
+    };
+    threads.finish(x);
+    return take_turns(x);
+}
+
+fun outside_loop(x: &!Machine, i: MirInst) -> ?Problem {
+    if thread_ops.is_thread_op(i.op) {
+        return thread_ops.step(x, i);
+    }
+    if sync.is_sync_op(i.op) {
+        return sync.step(x, i);
+    }
+    if i.op == MirOp.Sys {
+        b := x.t.builtins[i.callee].op;
+        if b is SysLoopWait | SysProcWatchWait && !x.m.world.sandbox {
+            return waiting.events(x, i, b);
+        }
+        if b == Builtin.StackCapture {
+            return reporter.capture_into(x, i);
+        }
+        if simd.is_simd_op(b) {
+            return simd.call(x.m, &x.p, machine.frame_address(x), i, b);
+        }
+        if tensors.is_tensor_op(b) {
+            return tensors.call(x, i, b);
+        }
+        now := waiting.ready(x, i);
+        if now == Ready.Later {
+            return waiting.wait(x, i);
+        }
+        if now == Ready.Ends {
+            operands.give(x.m, machine.frame_address(x), i, 0);
+            return none;
+        }
+    }
+    return slow.step(x.m, &x.p, &x.t, i, machine.frame_address(x), x.main_arena);
+}
+
+fun step(x: &!Machine, i: MirInst) -> ?Problem {
+    if unwind.is_panic_op(i.op) {
+        found := unwind.step(x, i);
+        if i.op == MirOp.UnwindLeave {
+            record.forget(x);
+        }
+        return found;
+    }
+    w := x.m.world;
+    w.steps = x.r.steps;
+    found := outside_loop(x, i);
+    r := x.r;
+    r.steps = x.m.world.steps;
+    return found;
+}
+
+// Carries out the instruction that stopped the loop, or returns the exit status.
+fun help(x: &!Machine) -> ?u8 {
+    return after(x, step(x, mir.unpack(x.p.code.insts[machine.current(x)]))?);
+}
+
+// Goes on after an instruction that didn't just work, or returns the exit status.
+fun after(x: &!Machine, found: Problem) -> ?u8 {
+    match found.why {
+        Panics -> {
+            code := mirpanics.panic_code(mir.unpack(x.p.code.insts[machine.current(x)])) or {
+                return missing(x, b"unexpected panic");
+            };
+            return start_panic(x, code);
+        }
+        Refused -> {
+            return start_panic(x, DiagCode.PanicRefused);
+        }
+        Missing -> {
+            return missing(x, found.text);
+        }
+        Exits -> {
+            return found.status;
+        }
+        Waits -> {
+            threads.rewind(x);
+            return take_turns(x);
+        }
+        Uncaught -> {
+            return thread_over(x);
+        }
+    }
+}
+
+// Lets the recorder look at the program. Returns the exit status when it has
+// seen enough.
+fun show(x: &!Machine) -> ?u8 {
+    found := record.report(x) or (_e) {
+        return fail(x.m, b"out of memory");
+    };
+    end := found?;
+    if end == End.Diverged {
+        return endings.stopped(x, end, DiagCode.RunDiverged, x.r.shown - 1);
+    }
+    if end == End.Unknown {
+        return endings.unknown(x);
+    }
+    w := x.m.world;
+    w.end = end;
+    return 0;
+}
+
+// Goes on after the loop stopped for `why`, or returns the exit status.
+fun resume(x: &!Machine, why: Stop) -> ?u8 {
+    match why {
+        Slow -> {
+            return help(x);
+        }
+        Report -> {
+            return show(x);
+        }
+        StackOverflow -> {
+            // The largest frame is as large as the stack, so this doubles it.
+            if mem.grow_stack(x.m, mem.stack_len(x.m) + 1) {
+                r := x.r;
+                r.pc = x.r.pc - 1;
+                r.steps = r.steps - loop.cost(x.p.code.insts[r.pc]);
+                r.phase = Phase.Execute;
+                return none;
+            }
+        }
+        Steps -> {
+            if x.r.steps > x.threads.limit {
+                return endings.stopped(x, End.StepLimit, DiagCode.StepLimit, x.threads.limit);
+            }
+            return take_turns(x);
+        }
+        Done -> {
+            if x.panic.in_report {
+                return reported(x);
+            }
+            return thread_over(x);
+        }
+        BadCall -> {
+            return missing(x, b"call of something that isn't a function");
+        }
+        _ -> {}
+    }
+    inst := mir.unpack(x.p.code.insts[machine.current(x)]);
+    return start_panic(x, mirpanics.panic_code(inst) or stop_code(why));
+}
+
+// Runs the current thread until the loop stops.
+fun run_loop(x: &!Machine) -> Stop {
+    // The loop gets the stack as a slice, so both can't be in their tables.
+    k := x.threads.current;
+    bufs := x.m.bufs;
+    all := x.threads.frames;
+    stack := memory.replace[VecBuffer[usize]](&!bufs[x.m.own], vec.new[usize]()<heap>);
+    frames := memory.replace[VecBuffer[Frame]](&!all[k], vec.new[Frame]()<heap>);
+    why := loop.fast(&x.p, &x.t, x.constants, x.map, x.main_arena, &!stack, bufs, x.m.own, &!frames, x.r);
+    _no_stack := memory.replace[VecBuffer[usize]](&!bufs[x.m.own], stack);
+    _no_frames := memory.replace[VecBuffer[Frame]](&!all[k], frames);
+    return why;
+}
+
+// Runs the program to its end and returns the exit status.
+fun drive(x: &!Machine) -> u8 {
+    for true {
+        why := run_loop(x);
+        if status := resume(x, why) {
+            return status;
+        }
+        if x.m.world.full {
+            return 3;
+        }
+    }
+    return 3;
+}
+
+// Adds the main thread to the empty `ts`.
+fun add_main(ts: &!Threads, main: MirFun, arena: usize) -> Regs ! AllocErr {
+    // The first 16 words receive the result of `main`.
+    r := threads.registers(main.insts_start, 16, code.words(main));
+    r.limit = ts.limit;
+    _index := threads.add(ts, threads.new_thread(r, arena, mem.main_stack()))?;
+    return r;
+}
+
+// Runs a program whose memory `m` is empty, and returns its exit status.
+pub fun execute(job: &Job, m: &!Mem, rec: &!Recorder) -> u8 {
+    p := job.p;
+    how := job.how;
+    cell := load.program(m, &p) or {
+        return fail(m, b"out of memory");
+    };
+    all := vec.new[ThreadState]()<heap>;
+    their_frames := vec.new[VecBuffer[Frame]]()<heap>;
+    their_open := vec.new[VecBuffer[Open]]()<heap>;
+    their_known := vec.new[VecBuffer[Known]]()<heap>;
+    idle := vec.new[usize]()<heap>;
+    idle_chans := vec.new[usize]()<heap>;
+    chans := vec.new[Chan]()<heap>;
+    ts := Threads {
+        all = &!all,
+        frames = &!their_frames,
+        open = &!their_open,
+        known = &!their_known,
+        idle = &!idle,
+        idle_chans = &!idle_chans,
+        chans = &!chans,
+        current = 0,
+        active = 0,
+        limit = how.limits.steps,
+    };
+    r := add_main(&!ts, p.functions.items[p.entry], cell) or (_e) {
+        return fail(m, b"out of memory");
+    };
+    began := process.clock_us();
+    text := vec.new[u8]();
+    paths := vec.new[usize]();
+    names := vec.new[usize]();
+    state := panics.calm();
+    reports := Reports {
+        by = none,
+        text = &!text,
+        reporter = 0,
+        given = 0,
+        paths = &!paths,
+        names = &!names,
+    };
+    x := Machine {
+        constants = job.constants,
+        p,
+        t = job.t,
+        src = job.src,
+        color = job.color,
+        m,
+        r = &!r,
+        output = how.limits.output,
+        panic = &!state,
+        reports = &!reports,
+        threads = &!ts,
+        main_arena = cell,
+        record = how.record,
+        map = job.shown,
+        rec,
+        tool = job.tool,
+        library = job.library,
+        tensor_test = how.tensor_test,
+    };
+    record.start(&!x);
+    status := enter_main(&!x) or drive(&!x);
+    if x.m.world.full {
+        status = endings.stopped(&!x, End.OutputLimit, DiagCode.OutputLimit, x.output);
+    }
+    if step := record.missed(&x) {
+        status = endings.stopped(&!x, End.Diverged, DiagCode.RunDiverged, step);
+    }
+    record.finish(&!x) or (_e) {
+        return fail(m, b"out of memory");
+    };
+    w := m.world;
+    w.steps = r.steps;
+    note(how.verbose, b"run, us:", process.clock_us() - began);
+    note(how.verbose, b"steps:", r.steps);
+    return status;
+}

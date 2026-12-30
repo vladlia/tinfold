@@ -1,0 +1,643 @@
+// `textDocument/completion` handler for tinfold-lsp.
+// Dispatches import paths, `@` intrinsics/directives, dot members, and
+// context-aware completions (via `context.tin` and `completion_ctx.tin`).
+import assertions "test_completion"
+import _token "syntax/token"
+import tests "test_scope"
+import _drop "std/drop"
+import bytes "std/bytes"
+import json "std/json"
+import ide "ide/index"
+import tables "tables"
+import bits "bit_completion"
+import literals "literal_completion"
+import enums "enum_completion"
+import ctx "context"
+import scan "context_scan"
+import cctx "completion_ctx"
+import dot "dot_completion"
+import imports "imports"
+import mcomp "meta_completion"
+import pos "pos"
+import vfs "vfs"
+
+// If cursor is inside `import alias "<prefix>|"`, returns the prefix slice.
+fun detect_import_prefix(text: &Slice[u8], offset: usize, t: Tables) -> ?&Slice[u8] {
+    line_start := offset;
+    for line_start > 0 && text[line_start - 1] != b'\n' {
+        line_start = line_start - 1;
+    }
+    line := text[line_start..offset];
+    s: usize = 0;
+    for s < line.len && line[s] is b' ' | b'\t' {
+        s = s + 1;
+    }
+    if s < line.len && line[s] == b'@' {
+        for i in 0..t.keywords.len {
+            kw := t.keywords[i];
+            if kw.kind == TokenKind.AtTest && bytes.starts_with[u8](line[s..line.len], kw.word) {
+                s = s + kw.word.len;
+                for s < line.len && line[s] is b' ' | b'\t' {
+                    s = s + 1;
+                }
+                break;
+            }
+        }
+    }
+    trimmed := line[s..line.len];
+    if !bytes.starts_with[u8](trimmed, b"import ") {
+        return none;
+    }
+    q: usize = 7;
+    for q < trimmed.len && trimmed[q] != b'"' {
+        q = q + 1;
+    }
+    if q >= trimmed.len || scan.inside_text(text, line_start + s) {
+        return none;
+    }
+    after := trimmed[q + 1..trimmed.len];
+    for i in 0..after.len {
+        if after[i] == b'"' {
+            return none;
+        }
+    }
+    return after;
+}
+
+fun has_enable_internals(text: &Slice[u8]) -> bool {
+    cur: usize = 0;
+    for cur < text.len {
+        end := cur;
+        for end < text.len && text[end] != b'\n' {
+            end = end + 1;
+        }
+        line := text[cur..end];
+        s: usize = 0;
+        for s < line.len && line[s] is b' ' | b'\t' {
+            s = s + 1;
+        }
+        if bytes.starts_with[u8](line[s..line.len], b"enable @internals") {
+            return true;
+        }
+        if end < text.len {
+            cur = end + 1;
+        } else {
+            break;
+        }
+    }
+    return false;
+}
+
+fun write_pos_obj(w: &!JsonWriter, line: usize, ch: usize) -> void ! JsonErr {
+    json.begin_obj(w)?;
+    json.field_i64(w, b"line", @cast(i64, line))?;
+    json.field_i64(w, b"character", @cast(i64, ch))?;
+    json.end_obj(w)?;
+}
+
+fun write_text_edit_field(w: &!JsonWriter, label: &Slice[u8], sp: pos.LspPos, ep: pos.LspPos) -> void ! JsonErr {
+    json.field_key(w, b"textEdit")?;
+    json.begin_obj(w)?;
+    json.field_key(w, b"range")?;
+    json.begin_obj(w)?;
+    json.field_key(w, b"start")?;
+    write_pos_obj(w, sp.line, sp.character)?;
+    json.field_key(w, b"end")?;
+    write_pos_obj(w, ep.line, ep.character)?;
+    json.end_obj(w)?;
+    json.field_str(w, b"newText", label)?;
+    json.end_obj(w)?;
+}
+
+fun write_at_item(
+    w: &!JsonWriter,
+    dedup: &!dot.Dedup,
+    label: &Slice[u8],
+    kind: i64,
+    detail: &Slice[u8],
+    prefix: &Slice[u8],
+    sp: pos.LspPos,
+    ep: pos.LspPos,
+) -> void ! JsonErr {
+    if label.len == 0 {
+        return;
+    }
+    if prefix.len > 0 && !bytes.starts_with[u8](label, prefix) {
+        return;
+    }
+    if dot.seen_or_add(dedup, label) {
+        return;
+    }
+    json.begin_obj(w)?;
+    json.field_str(w, b"label", label)?;
+    json.field_i64(w, b"kind", kind)?;
+    if detail.len > 0 {
+        json.field_str(w, b"detail", detail)?;
+    }
+    write_text_edit_field(w, label, sp, ep)?;
+    json.end_obj(w)?;
+}
+
+fun emit_at_completions(
+    doc: &vfs.OpenDoc,
+    encoding: pos.PositionEncoding,
+    start_off: usize,
+    end_off: usize,
+    prefix: &Slice[u8],
+    t: Tables,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) -> void ! JsonErr {
+    internals := has_enable_internals(&doc.text);
+    sp := pos.offset_to_pos(&doc.text, &doc.line_starts, start_off, encoding);
+    ep := pos.offset_to_pos(&doc.text, &doc.line_starts, end_off, encoding);
+    for i in 0..t.keywords.len {
+        kw := t.keywords[i].word;
+        if kw.len == 0 || kw[0] != b'@' {
+            continue;
+        }
+        if t.keywords[i].kind == TokenKind.AtTest && ctx.classify(&doc.text, start_off).kind != scan.CtxKind.TopLevel {
+            continue;
+        }
+        detail := if t.keywords[i].kind == TokenKind.AtTest {
+            b"Test-only import or function. Use (comptime) for compile-time tests."
+        } else {
+            b"directive"
+        };
+        write_at_item(w, dedup, kw, 14, detail, prefix, sp, ep)?;
+    }
+    for i in 0..t.builtins.len {
+        b := t.builtins[i];
+        if b.name.len == 0 || b.name[0] != b'@' {
+            continue;
+        }
+        if tables.requires_internal(b) && !internals {
+            continue;
+        }
+        detail := if b.op == Builtin.EnumTag {
+            b"(e: E | &E | &!E) -> repr_ty"
+        } else {
+            b"intrinsic"
+        };
+        write_at_item(w, dedup, b.name, 3, detail, prefix, sp, ep)?;
+    }
+}
+
+fun emit_index_lexical(
+    ix: &IdeIndex,
+    fid: usize,
+    offset: usize,
+    after_comptime: bool,
+    t: Tables,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) -> void ! JsonErr {
+    scopes: &Slice[ScopeLocal] = &ix.scopes;
+    defs: &Slice[DefInfo] = &ix.defs;
+    for i in 0..scopes.len {
+        sc := scopes[i];
+        if sc.file_id == fid && sc.scope_start <= offset && offset <= sc.scope_end && sc.def_id < defs.len {
+            d := defs[sc.def_id];
+            dot.write_item(
+                w,
+                dedup,
+                ide.str_of(ix, d.name),
+                dot.def_kind_to_completion_kind(d.kind),
+                ide.str_of(ix, d.signature),
+                ide.doc_of(ix, d),
+                prefix,
+            )?;
+        }
+    }
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id != fid {
+            continue;
+        }
+        if _p := d.parent {
+            continue;
+        }
+        if d.kind is Local | Param {
+            continue;
+        }
+        if after_comptime && d.kind == DefKind.Import && cctx.is_map_module(ix, d.target_file, t) {
+            cctx.emit_map(prefix, t, dedup, w)?;
+        }
+        dot.write_item(
+            w,
+            dedup,
+            ide.str_of(ix, d.name),
+            dot.def_kind_to_completion_kind(d.kind),
+            ide.str_of(ix, d.signature),
+            ide.doc_of(ix, d),
+            prefix,
+        )?;
+    }
+}
+
+fun handle_dot_completion(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    cached_idx: ?&IdeIndex,
+    dot_pos: usize,
+    cur: usize,
+    is_type_pos: bool,
+    prefix: &Slice[u8],
+    t: Tables,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) {
+    source_file: usize = 0;
+    if ix := cached_idx {
+        source_file = ide.find_file_by_path(ix, &doc.canonical_path) or 0;
+    }
+    if mcomp.emit_descriptor_dot(cached_idx, source_file, &doc.text, dot_pos, is_type_pos, prefix, dedup, w) or (_err) {
+        return;
+    }
+    {
+        return;
+    }
+    emitted := false;
+    if ix := cached_idx {
+        fid := ide.find_file_by_path(ix, &doc.canonical_path) or 0;
+        emitted = dot.emit_dot_from_index(ix, fid, dot_pos, &doc.text, prefix, t, dedup, w) or (_err) {
+            return;
+        };
+    }
+    if !emitted {
+        dot.emit_dot_patched(doc, store, dot_pos, cur, prefix, t, dedup, w) or (_err) {
+            return;
+        };
+    }
+}
+
+fun emit_struct_lit_context(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    cached_idx: ?&IdeIndex,
+    fid: usize,
+    info: scan.CtxInfo,
+    ident_start: usize,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) -> bool ! JsonErr {
+    ctx.mark_initialized_fields(&doc.text, info.brace_pos, ident_start, dedup);
+    emitted := false;
+    if ix := cached_idx {
+        if info.target_start == info.target_end {
+            for i in 0..ix.expr_types.len {
+                e := ix.expr_types[i];
+                if e.file_id == fid && e.span.start == info.brace_pos && e.type_def is Some(owner) {
+                    before := dedup.starts.len;
+                    literals.fields(ix, owner, fid, doc, store, ident_start, prefix, dedup, w)?;
+                    // A partial positional expression can name a local instead of a field.
+                    return prefix.len == 0 || dedup.starts.len > before;
+                }
+            }
+            return false;
+        }
+        if mcomp.emit_payload_fields(ix, fid, &doc.text, info, prefix, dedup, w)? {
+            return true;
+        }
+        if enums.emit_fields(ix, fid, &doc.text, info, ident_start, prefix, dedup, w)? {
+            return true;
+        }
+        emitted = cctx.emit_struct_literal_fields(ix, fid, &doc.text, info, prefix, dedup, w)?;
+    }
+    if !emitted || (prefix.len > 0 && bytes.starts_with[u8](b"comptime", prefix)) {
+        dot.write_item(w, dedup, b"comptime", 14, b"keyword", b"", prefix)?;
+        return true;
+    }
+    return emitted;
+}
+
+// Lowercase relation names are valid in both named atoms and qualified row literals.
+fun emit_row_columns(
+    idx: &IdeIndex,
+    fid: usize,
+    text: &Slice[u8],
+    at: usize,
+    prefix: &Slice[u8],
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) -> bool ! JsonErr {
+    pos := scan.skip_spaces_back(text, at);
+    if pos == 0 || !(text[pos - 1] is b'{' | b',') {
+        return false;
+    }
+    for pos > 0 && text[pos - 1] != b'{' {
+        if text[pos - 1] is b'}' | b';' | b'(' {
+            return false;
+        }
+        pos = pos - 1;
+    }
+    if pos == 0 {
+        return false;
+    }
+    end := scan.skip_spaces_back(text, pos - 1);
+    start := end;
+    for start > 0 && dot.is_ident_byte(text[start - 1]) {
+        start = start - 1;
+    }
+    if start == end {
+        return false;
+    }
+    defs: &Slice[DefInfo] = &idx.defs;
+    for i in 0..defs.len {
+        rid := dot.row_parent(defs, i) or {
+            continue;
+        };
+        row := defs[rid];
+        if !bytes.same[u8](ide.str_of(idx, row.name), text[start..end]) || (row.is_priv && row.file_id != fid) {
+            continue;
+        }
+        parent := row.parent or {
+            continue;
+        };
+        owner := defs[parent];
+        if start > 0 && text[start - 1] == b'.' {
+            finish := scan.skip_brackets_back(text, start - 1);
+            if !scan.prev_word_is(text, finish, ide.str_of(idx, owner.name)) {
+                continue;
+            }
+        } else if owner.file_id != fid || start < owner.decl_span.start || start >= owner.decl_span.end {
+            continue;
+        }
+        ctx.mark_initialized_fields(text, pos - 1, at, dedup);
+        dot.emit_type_members(idx, rid, fid, false, prefix, dedup, w)?;
+        return true;
+    }
+    return false;
+}
+
+fun emit_special_context(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    cached_idx: ?&IdeIndex,
+    fid: usize,
+    info: scan.CtxInfo,
+    ident_start: usize,
+    cur: usize,
+    prefix: &Slice[u8],
+    t: Tables,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) -> bool ! JsonErr {
+    if ix := cached_idx {
+        if emit_row_columns(ix, fid, &doc.text, ident_start, prefix, dedup, w)? {
+            return true;
+        }
+    }
+    if info.kind == scan.CtxKind.StructLitField {
+        return emit_struct_lit_context(doc, store, cached_idx, fid, info, ident_start, prefix, dedup, w);
+    }
+    if info.kind is ErrorType | TypePosition {
+        if info.in_generic_params {
+            dot.write_item(w, dedup, b"const", 14, b"const generic parameter", b"", prefix)?;
+            return true;
+        }
+        cctx.emit_type_completions(
+            cached_idx,
+            fid,
+            info.in_trait_or_impl,
+            info.kind == scan.CtxKind.ErrorType,
+            prefix,
+            t,
+            dedup,
+            w,
+        )?;
+        if info.in_bracket_args && info.kind == scan.CtxKind.TypePosition {
+            mcomp.emit_const_generic_params(&doc.text, cur, prefix, dedup, w)?;
+        }
+        return true;
+    }
+    if info.kind == scan.CtxKind.StorageTag {
+        cctx.emit_storage_completions(cached_idx, fid, cur, prefix, t, dedup, w)?;
+        return true;
+    }
+    if info.kind == scan.CtxKind.DeclName {
+        return true;
+    }
+    if info.kind is TopLevel | AfterPub | AfterTypeName | StructDeclField {
+        cctx.emit_scoped_keywords(info.kind, false, prefix, t, dedup, w)?;
+        return true;
+    }
+    if info.kind == scan.CtxKind.TraitOrImplBody {
+        cctx.emit_trait_impl_completions(cached_idx, &doc.text, info, prefix, t, dedup, w)?;
+        return true;
+    }
+    if info.kind == scan.CtxKind.MatchArm {
+        cctx.emit_match_arm_completions(cached_idx, fid, info, prefix, dedup, w)?;
+        return true;
+    }
+    return false;
+}
+
+fun emit_context_completions(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    cached_idx: ?&IdeIndex,
+    info: scan.CtxInfo,
+    ident_start: usize,
+    cur: usize,
+    prefix: &Slice[u8],
+    t: Tables,
+    dedup: &!dot.Dedup,
+    w: &!JsonWriter,
+) {
+    fid: usize = 0;
+    if ix := cached_idx {
+        if f := ide.find_file_by_path(ix, &doc.canonical_path) {
+            fid = f;
+        }
+    }
+    if info.kind == scan.CtxKind.InCommentOrString {
+        return;
+    }
+    // A typed map has key and value expressions where a struct has field names.
+    if info.kind == scan.CtxKind.StructLitField && info.qual_start == info.qual_end {
+        target := doc.text[info.target_start..info.target_end];
+        if bytes.same[u8](target, t.names.map_type) && cached_idx is Some(ix) && cctx.imports_map(ix, fid, t) {
+            info.kind = scan.CtxKind.ExprValue;
+        }
+    }
+    handled := emit_special_context(doc, store, cached_idx, fid, info, ident_start, cur, prefix, t, dedup, w) or (_err) {
+        return;
+    };
+    if handled {
+        return;
+    }
+    if ix := cached_idx {
+        enums.emit_expected(ix, fid, &doc.text, info, ident_start, prefix, dedup, w) or (_err) {
+            return;
+        };
+        emit_index_lexical(ix, fid, cur, info.after_comptime, t, prefix, dedup, w) or (_err) {
+            return;
+        };
+    }
+    mcomp.emit_comptime_bindings(&doc.text, cur, prefix, dedup, w) or (_err) {
+        return;
+    };
+    cctx.emit_scoped_keywords(info.kind, info.in_loop, prefix, t, dedup, w) or (_err) {
+        return;
+    };
+}
+
+pub fun is_fast_site(text: &Slice[u8], offset: usize) -> bool {
+    if offset == 0 || offset > text.len {
+        return false;
+    }
+    b := text[offset - 1];
+    if b is b'.' | b'@' | b'"' | b'/' {
+        return true;
+    }
+    s := offset;
+    for s > 0 && dot.is_ident_byte(text[s - 1]) {
+        s = s - 1;
+    }
+    if s > 0 && text[s - 1] is b'.' | b'@' {
+        return true;
+    }
+    ls := offset;
+    for ls > 0 && text[ls - 1] != b'\n' {
+        ls = ls - 1;
+    }
+    for ls < offset && text[ls] is b' ' | b'\t' {
+        ls = ls + 1;
+    }
+    return bytes.starts_with[u8](text[ls..offset], b"import ");
+}
+
+// Writes `textDocument/completion` result JSON (`CompletionItem[]`) into `out`.
+pub fun handle_completion(
+    doc: &vfs.OpenDoc,
+    store: &vfs.Vfs,
+    import_cache: &!imports.ImportCache,
+    cached_idx: ?&IdeIndex,
+    test_site: ?tests.TestRegion,
+    offset: usize,
+    t: Tables,
+    out: &!VecBuffer[u8],
+) {
+    text: &Slice[u8] = &doc.text;
+    cur := offset;
+    if cur > text.len {
+        cur = text.len;
+    }
+    w := json.writer(out);
+    json.begin_array(&!w) or (_err) {
+        return;
+    };
+    if imp_prefix := detect_import_prefix(text, cur, t) {
+        imports.write_import_completions(import_cache, store, doc, cur - imp_prefix.len, cur, imp_prefix, &!w,) or (
+            _err
+        ) {
+            return;
+        };
+        json.end_array(&!w) or (_err) {
+            return;
+        };
+        return;
+    }
+    with arena scratch(16384) {
+        dedup := dot.new_dedup()<scratch>;
+        ident_start := cur;
+        for ident_start > 0 && dot.is_ident_byte(text[ident_start - 1]) {
+            ident_start = ident_start - 1;
+        }
+        prefix := text[ident_start..cur];
+        end := scan.ident_end(text, cur);
+        if end > cur {
+            dedup.replacement = pos.LspRange {
+                start = pos.offset_to_pos(text, &doc.line_starts, ident_start, store.encoding),
+                end = pos.offset_to_pos(text, &doc.line_starts, end, store.encoding),
+            };
+        }
+        info := ctx.classify(text, ident_start);
+        if info.kind == scan.CtxKind.InCommentOrString {
+            json.end_array(&!w) or (_err) {
+                return;
+            };
+            return;
+        }
+        fid: usize = 0;
+        if ix := cached_idx {
+            fid = ide.find_file_by_path(ix, &doc.canonical_path) or 0;
+        }
+        if bits.emit(cached_idx, fid, doc, store, ident_start, prefix, t, &!dedup, &!w) or (_err) {
+            return;
+        }
+        {
+            json.end_array(&!w) or (_err) {
+                return;
+            };
+            return;
+        }
+        if enums.emit_repr(cached_idx, fid, text, ident_start, t, prefix, &!dedup, &!w) or (_err) {
+            return;
+        }
+        {
+            json.end_array(&!w) or (_err) {
+                return;
+            };
+            return;
+        }
+        if ix := cached_idx {
+            if enums.emit(ix, fid, doc, store, ident_start, cur, info, &!dedup, &!w) or (_err) {
+                return;
+            }
+            {
+                json.end_array(&!w) or (_err) {
+                    return;
+                };
+                return;
+            }
+        }
+        if r := test_site {
+            if assertions.emit(cached_idx, fid, doc, store, r, ident_start, cur, info.kind, &!dedup, &!w) or (_err) {
+                return;
+            }
+            {
+                json.end_array(&!w) or (_err) {
+                    return;
+                };
+                return;
+            }
+        }
+        if ident_start > 0 && text[ident_start - 1] == b'@' {
+            emit_at_completions(doc, store.encoding, ident_start - 1, cur, text[ident_start - 1..cur], t, &!dedup, &!w,) or (
+                _err
+            ) {
+                return;
+            };
+        } else if ident_start > 0 && text[ident_start - 1] == b'.' {
+            rstart := ident_start - 1;
+            for rstart > 0 && text[rstart - 1] is b' ' | b'\t' {
+                rstart = rstart - 1;
+            }
+            for rstart > 0 && dot.is_ident_byte(text[rstart - 1]) {
+                rstart = rstart - 1;
+            }
+            dot_info := ctx.classify(text, rstart);
+            handle_dot_completion(
+                doc,
+                store,
+                cached_idx,
+                ident_start - 1,
+                cur,
+                dot_info.kind == scan.CtxKind.TypePosition,
+                prefix,
+                t,
+                &!dedup,
+                &!w,
+            );
+        } else {
+            emit_context_completions(doc, store, cached_idx, info, ident_start, cur, prefix, t, &!dedup, &!w);
+        }
+    }
+    json.end_array(&!w) or (_err) {
+        return;
+    };
+}

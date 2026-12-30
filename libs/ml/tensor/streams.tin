@@ -1,0 +1,209 @@
+import tr "ml/tensor/transform"
+// Residual stream mixing for contiguous positions. Stream rows are contiguous.
+// The caller owns projection scratch and keeps old rows until expansion.
+import t "ml/tensor"
+import d "ml/tensor/decoder"
+import norm "ml/tensor/normalize"
+import simd "std/simd"
+
+// The projection contains input gates, output gates and a square matrix.
+// Divide before checking the product so malformed dimensions cannot wrap.
+fun layout(n: usize, len: usize) -> bool {
+    return n > 0 && len % n == 0 && len / n >= 2 && len / n - 2 == n;
+}
+
+fun normalize_line(x: &!Slice[f32], start: usize, stride: usize, n: usize, eps: f32) {
+    sum: f32 = 0.0;
+    for i in 0..n { sum = sum + x[start + i * stride]; }
+    for i in 0..n {
+        k := start + i * stride;
+        x[k] = x[k] / (sum + eps);
+    }
+}
+
+fun sinkhorn(x: &!Slice[f32], offset: usize, n: usize, eps: f32, iterations: usize) {
+    base := offset + n * 2;
+    for row in 0..n {
+        start := base + row * n;
+        peak := x[start];
+        for j in 1..n { peak = t.maximum(peak, x[start + j]); }
+        for j in 0..n { x[start + j] = norm.exp(x[start + j] - peak); }
+        normalize_line(x, start, 1, n, 0.0);
+        for j in 0..n { x[start + j] = x[start + j] + eps; }
+    }
+    for pass in 0..iterations {
+        if pass != 0 {
+            for row in 0..n { normalize_line(x, base + row * n, 1, n, eps); }
+        }
+        for col in 0..n { normalize_line(x, base + col, n, n, eps); }
+    }
+}
+
+fun combine(
+    streams: &Slice[f32], weights: &Slice[f32], width: usize,
+    dst: &!Slice[f32], offset: usize
+) {
+    for j in 0..width / 4 {
+        sum := simd.splat(0.0);
+        for i in 0..weights.len {
+            v := simd.load(streams, i * width + j * 4);
+            sum = simd.add(sum, simd.mul(v, simd.splat(weights[i])));
+        }
+        simd.store(dst, offset + j * 4, sum);
+    }
+    for j in (width / 4 * 4)..width {
+        sum: f32 = 0.0;
+        for i in 0..weights.len { sum = sum + weights[i] * streams[i * width + j]; }
+        dst[offset + j] = sum;
+    }
+}
+
+// Supply the raw linear projection in mix. A final contraction takes
+// only the input gates and a single scale. Otherwise leave the output
+// gates and normalized matrix in mix for expand.
+pub fun reduce(
+    streams: &Slice[f32], mix: &!Slice[f32], scale: &Slice[f32], base: &Slice[f32],
+    eps: f32, iterations: usize, dst: &!Slice[f32]
+) -> void ! TensorErr {
+    if dst.len == 0 || streams.len == 0 || streams.len % dst.len != 0 || base.len != mix.len {
+        return TensorErr.ShapeMismatch;
+    }
+    n := streams.len / dst.len;
+    reduce_rows(1, dst.len, n, streams, mix, scale, base, eps, iterations, dst)?;
+}
+
+// Use only the active prefix of each workspace. The projection bias
+// specifies the per-position stride in mix.
+pub fun reduce_rows(
+    rows: usize, width: usize, n: usize,
+    streams: &Slice[f32], mix: &!Slice[f32], scale: &Slice[f32], base: &Slice[f32],
+    eps: f32, iterations: usize, dst: &!Slice[f32]
+) -> void ! TensorErr {
+    if width == 0 || n == 0 || base.len == 0 || rows > streams.len / width / n ||
+        rows > dst.len / width || rows > mix.len / base.len { return TensorErr.ShapeMismatch; }
+    full := base.len != n;
+    if full && (!layout(n, base.len) || scale.len != 3) || !full && scale.len != 1 {
+        return TensorErr.ShapeMismatch;
+    }
+    if !(eps > 0.0) || (full && iterations == 0) { return TensorErr.InvalidLayout; }
+    check_disjoint(streams, mix, scale, base, dst)?;
+    scales := [f32; _] { 0.0; 4 };
+    for row in 0..rows {
+        start := row * n * width;
+        if row % 4 == 0 && rows - row >= 4 {
+            scales = tr.inverse_four(streams[start..start + 4 * n * width], eps);
+        }
+        inv := scales[row % 4];
+        if row >= rows / 4 * 4 { inv = tr.inverse_rms(streams[start..start + n * width], eps); }
+        project(inv, mix, row * base.len, n, scale, base, eps, iterations);
+        offset := row * base.len;
+        combine(streams[start..start + n * width], mix[offset..offset + n], width, dst, row * width);
+    }
+}
+
+fun check_disjoint(
+    streams: &Slice[f32], mix: &!Slice[f32], scale: &Slice[f32], base: &Slice[f32], dst: &!Slice[f32]
+) -> void ! TensorErr {
+    t.disjoint(t.readonly(mix), streams, false)?;
+    t.disjoint(t.readonly(mix), scale, false)?;
+    t.disjoint(t.readonly(mix), base, false)?;
+    t.disjoint(t.readonly(dst), streams, false)?;
+    t.disjoint(t.readonly(dst), t.readonly(mix), false)?;
+    t.disjoint(t.readonly(dst), scale, false)?;
+    t.disjoint(t.readonly(dst), base, false)?;
+}
+
+fun project(
+    inv: f32, mix: &!Slice[f32], at: usize, n: usize,
+    scale: &Slice[f32], base: &Slice[f32], eps: f32, iterations: usize
+) {
+    for i in 0..n {
+        mix[at + i] = d.sigmoid(mix[at + i] * inv * scale[0] + base[i]) + eps;
+    }
+    if base.len != n {
+        for i in n..n * 2 {
+            mix[at + i] = 2.0 * d.sigmoid(mix[at + i] * inv * scale[1] + base[i]);
+        }
+        for i in (n * 2)..base.len { mix[at + i] = mix[at + i] * inv * scale[2] + base[i]; }
+        sinkhorn(mix, at, n, eps, iterations);
+    }
+}
+
+// Combine the original streams in output-row order, then add the gated
+// sublayer result to every row.
+pub fun expand(
+    streams: &Slice[f32], mix: &Slice[f32], result: &Slice[f32], next: &!Slice[f32]
+) -> void ! TensorErr {
+    width := result.len;
+    if width == 0 || streams.len % width != 0 || next.len != streams.len {
+        return TensorErr.ShapeMismatch;
+    }
+    n := streams.len / width;
+    if !layout(n, mix.len) { return TensorErr.ShapeMismatch; }
+    expand_rows(1, width, n, streams, mix, result, next)?;
+}
+
+pub fun expand_rows(
+    rows: usize, width: usize, n: usize,
+    streams: &Slice[f32], mix: &Slice[f32], result: &Slice[f32], next: &!Slice[f32]
+) -> void ! TensorErr {
+    if width == 0 || n == 0 || n > mix.len || rows > streams.len / width / n || rows > next.len / width / n ||
+        rows > result.len / width || rows > mix.len / n / (n + 2) { return TensorErr.ShapeMismatch; }
+    t.disjoint(t.readonly(next), streams, false)?;
+    t.disjoint(t.readonly(next), mix, false)?;
+    t.disjoint(t.readonly(next), result, false)?;
+    for i in 0..rows {
+        offset := i * n * width;
+        start := i * n * (n + 2);
+        distribute(streams[offset..offset + n * width], mix[start..start + n * (n + 2)],
+            result[i * width..i * width + width], next, offset);
+    }
+}
+
+// Keep four input stripes live across all four outputs. Accumulate in
+// stream order, including the initial zero and final gated residual.
+fun distribute_four(
+    streams: &Slice[f32], mix: &Slice[f32], result: &Slice[f32], next: &!Slice[f32], offset: usize
+) {
+    width := result.len;
+    for j in 0..width / 4 {
+        i := j * 4;
+        a := simd.load(streams, i);
+        b := simd.load(streams, width + i);
+        c := simd.load(streams, 2 * width + i);
+        d := simd.load(streams, 3 * width + i);
+        residual := simd.load(result, i);
+        for row in 0..4 {
+            start := (row + 2) * 4;
+            v := simd.add(simd.splat(0.0), simd.mul(a, simd.splat(mix[start])));
+            v = simd.add(v, simd.mul(b, simd.splat(mix[start + 1])));
+            v = simd.add(v, simd.mul(c, simd.splat(mix[start + 2])));
+            v = simd.add(v, simd.mul(d, simd.splat(mix[start + 3])));
+            v = simd.add(v, simd.mul(simd.splat(mix[4 + row]), residual));
+            simd.store(next, offset + row * width + i, v);
+        }
+    }
+}
+
+fun distribute(
+    streams: &Slice[f32], mix: &Slice[f32], result: &Slice[f32], next: &!Slice[f32], offset: usize
+) {
+    width := result.len;
+    n := streams.len / width;
+    if n == 4 && width % 4 == 0 {
+        distribute_four(streams, mix, result, next, offset);
+        return;
+    }
+    for row in 0..n {
+        start := (row + 2) * n;
+        at := offset + row * width;
+        combine(streams, mix[start..start + n], width, next, at);
+        gate := mix[n + row];
+        for j in 0..width / 4 {
+            i := at + j * 4;
+            v := simd.mul(simd.splat(gate), simd.load(result, j * 4));
+            simd.store(next, i, simd.add(simd.load(next[..], i), v));
+        }
+        for j in (width / 4 * 4)..width { next[at + j] = next[at + j] + gate * result[j]; }
+    }
+}

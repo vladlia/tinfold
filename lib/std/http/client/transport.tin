@@ -1,0 +1,240 @@
+// Drives plain and TLS sends and manages lane reuse/teardown.
+enable @internals
+
+import mem "std/mem"
+import net "std/net/loop"
+import process "std/process"
+import record "std/tls/record"
+import state "std/http/client/state"
+import tls_core "std/tls/core"
+
+type Client = state.Client;
+
+type ClientErr = state.ClientErr;
+
+type LanePhase = state.LanePhase;
+
+const KEPT_BYTES: usize = 65536;
+
+// Maps a TLS error to the HTTP client's `ClientErr`.
+pub fun map_tls_err(e: tls_core.TlsErr) -> ClientErr {
+    match e {
+        tls_core.TlsErr.UnknownAuthority | tls_core.TlsErr.WrongName | tls_core.TlsErr.Expired -> {
+            return ClientErr.TlsCertificate;
+        }
+        tls_core.TlsErr.BadCertificate | tls_core.TlsErr.BadSignature | tls_core.TlsErr.BadTrustStore -> {
+            return ClientErr.TlsCertificate;
+        }
+        tls_core.TlsErr.OutOfMemory -> {
+            return ClientErr.OutOfMemory;
+        }
+        tls_core.TlsErr.CutOff -> {
+            return ClientErr.Closed;
+        }
+        _ -> {
+            return ClientErr.TlsHandshake;
+        }
+    }
+}
+
+fun drain_tls_out(c: &!Client, l: &!net.Loop, at: usize, out_base: usize) -> bool {
+    conn := c.lanes[at].conn;
+    for true {
+        pending := tls_core.outgoing(&c.tls_cores[at], c.tls_steady[out_base..out_base + record.OUT_CAP]);
+        if pending.len == 0 {
+            return true;
+        }
+        n := net.send_some(l, conn, pending) or (_e) 0;
+        if n == 0 {
+            return false;
+        }
+        tls_core.advance_outgoing(&!c.tls_cores[at], &!c.tls_steady[out_base..out_base + record.OUT_CAP], n);
+    }
+    return true;
+}
+
+// Single send driver for plain HTTP and TLS (docs/TLS13-SPEC.md §7.2).
+pub fun drive_send(c: &!Client, l: &!net.Loop, at: usize) {
+    lane := c.lanes[at];
+    if lane.gone {
+        return;
+    }
+    if !lane.is_tls {
+        if !(lane.phase is Head | Body) {
+            return;
+        }
+        call_slot := @cast(usize, lane.call);
+        base := call_slot * c.request_stride;
+        size := c.calls[call_slot].size;
+        if lane.sent < size {
+            n := net.send_some(l, lane.conn, c.requests[(base + lane.sent)..(base + size)]) or (_e) 0;
+            c.lanes[at].sent = c.lanes[at].sent + n;
+        }
+        return;
+    }
+    if !lane.tls_active {
+        return;
+    }
+    out_base := at * record.STEADY_CAP + record.RECV_CAP;
+    if !drain_tls_out(c, l, at, out_base) {
+        return;
+    }
+    if !(lane.phase is Head | Body) {
+        return;
+    }
+    call_slot := @cast(usize, lane.call);
+    base := call_slot * c.request_stride;
+    size := c.calls[call_slot].size;
+    for c.lanes[at].sent < size {
+        if tls_core.has_pending_control(&c.tls_cores[at]) {
+            break;
+        }
+        sent_now := tls_core.send(
+            &!c.tls_cores[at],
+            &!c.tls_steady[out_base..out_base + record.OUT_CAP],
+            c.requests[(base + c.lanes[at].sent)..(base + size)]
+        ) or (_e) 0;
+        if sent_now == 0 {
+            break;
+        }
+        c.lanes[at].sent = c.lanes[at].sent + sent_now;
+        if !drain_tls_out(c, l, at, out_base) {
+            return;
+        }
+    }
+}
+
+// Writes raw streaming body bytes directly to lane `at` (plain or TLS). Returns bytes accepted.
+pub fun write_stream_bytes(c: &!Client, l: &!net.Loop, at: usize, data: &Slice[u8]) -> usize ! ClientErr {
+    lane := c.lanes[at];
+    if lane.gone || !(lane.phase is Head | Body) {
+        return ClientErr.Closed;
+    }
+    if data.len == 0 {
+        return 0;
+    }
+    if !lane.is_tls {
+        n := net.send_some(l, lane.conn, data) or (e) {
+            if e == net.SendErr.Full { return 0; }
+            return ClientErr.Closed;
+        };
+        return n;
+    }
+    if !lane.tls_active {
+        return ClientErr.Closed;
+    }
+    out_base := at * record.STEADY_CAP + record.RECV_CAP;
+    if !drain_tls_out(c, l, at, out_base) || tls_core.has_pending_control(&c.tls_cores[at]) {
+        return 0;
+    }
+    sent_now := tls_core.send(
+        &!c.tls_cores[at],
+        &!c.tls_steady[out_base..out_base + record.OUT_CAP],
+        data
+    ) or (e) {
+        return map_tls_err(e);
+    };
+    if sent_now > 0 {
+        _ok := drain_tls_out(c, l, at, out_base);
+    }
+    return sent_now;
+}
+
+// Atomically writes one complete frame (`frame.len <= 4112` for plain, `<= 16384` for TLS).
+// Returns `false` if the transport buffer is currently full and caller should retry after `Room`.
+pub fun send_stream_frame(c: &!Client, l: &!net.Loop, at: usize, frame: &Slice[u8]) -> bool ! ClientErr {
+    lane := c.lanes[at];
+    if lane.gone || !(lane.phase is Head | Body) {
+        return ClientErr.Closed;
+    }
+    if !lane.is_tls {
+        net.send(l, lane.conn, frame) or (e) {
+            if e == net.SendErr.Full { return false; }
+            return ClientErr.Closed;
+        };
+        return true;
+    }
+    if !lane.tls_active {
+        return ClientErr.Closed;
+    }
+    out_base := at * record.STEADY_CAP + record.RECV_CAP;
+    if !drain_tls_out(c, l, at, out_base) || tls_core.has_pending_control(&c.tls_cores[at]) {
+        return false;
+    }
+    sent_now := tls_core.send(
+        &!c.tls_cores[at],
+        &!c.tls_steady[out_base..out_base + record.OUT_CAP],
+        frame
+    ) or (e) {
+        return map_tls_err(e);
+    };
+    if sent_now < frame.len {
+        return ClientErr.Closed;
+    }
+    _ok := drain_tls_out(c, l, at, out_base);
+    return true;
+}
+
+// Whether lane `at` satisfies the full connection-reuse invariant (docs/TLS13-SPEC.md §7.2).
+pub fun can_reuse_lane(c: &Client, l: &net.Loop, at: usize) -> bool {
+    lane := c.lanes[at];
+    if !lane.keep || lane.gone || net.is_ended(l, lane.conn) {
+        return false;
+    }
+    call := c.calls[@cast(usize, lane.call)];
+    if lane.sent < call.size || (call.streaming && !call.stream_done) {
+        return false;
+    }
+    if lane.is_tls {
+        if !lane.tls_active {
+            return false;
+        }
+        if !tls_core.is_open(&c.tls_cores[at]) || tls_core.is_peer_closed(&c.tls_cores[at]) {
+            return false;
+        }
+        if tls_core.has_pending_control(&c.tls_cores[at]) || state.tls_out_slice(c, at).len > 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+@internal
+pub fun give_back(c: &!Client, at: usize) {
+    // A reply, such as a redirect's Location, may hold credentials, and the next may not cover it.
+    reply := state.reply_memory(c, at);
+    mem.wipe(&!reply[..c.lanes[at].have]);
+    if !c.growable && c.lanes[at].have > KEPT_BYTES {
+        @sys_pages_discard(state.reply_memory(c, at));
+    }
+    c.lanes[at].have = 0;
+}
+
+// Closes the connection of lane `at`, wipes any active TLS state, and forgets its reply.
+pub fun drop_lane(c: &!Client, l: &!net.Loop, at: usize) {
+    give_back(c, at);
+    if c.lanes[at].tls_active {
+        tls_core.wipe(&!c.tls_cores[at]);
+        state.discard_tls_hs(c, at);
+        c.lanes[at].tls_active = false;
+    }
+    if c.lanes[at].gone {
+        c.lanes[at].phase = LanePhase.Free;
+    } else {
+        c.lanes[at].phase = LanePhase.Closing;
+        net.abort(l, c.lanes[at].conn);
+    }
+}
+
+// Releases lane `at` (returning to Idle if `reuse_ok`, else dropping) without releasing its CallSlot.
+pub fun release_lane_keep_call(c: &!Client, l: &!net.Loop, at: usize, reuse_ok: bool) {
+    if !reuse_ok {
+        drop_lane(c, l, at);
+        return;
+    }
+    give_back(c, at);
+    now_ms := process.clock_ms();
+    c.lanes[at].phase = LanePhase.Idle;
+    c.lanes[at].idle_since_ms = now_ms;
+    net.set_deadline(l, c.lanes[at].conn, now_ms + c.cfg.idle_ms);
+}

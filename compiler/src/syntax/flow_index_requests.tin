@@ -1,0 +1,232 @@
+// Replay the join scheduler for every delta pivot. Only values known before
+// entering an atom can constrain the seek into that relation.
+import vec "std/vec"
+import chunked "std/chunked"
+import cursor "syntax/cursor"
+import names "syntax/flow_check_names"
+import expr "syntax/flow_check_expr"
+import ranges "syntax/flow_check_range"
+
+pub fun argument(p: &!Parser, a: FlowAtom, s: StructDecl, col: usize) -> ?FlowArg {
+    if !a.is_named {
+        if col < a.args_len {
+            return p.flow_args[a.args_start + col];
+        }
+        return none;
+    }
+    field := p.struct_fields[s.fields_start + col].name;
+    for i in a.args_start..a.args_start + a.args_len {
+        arg := p.flow_args[i];
+        if names.same(p, field, arg.field_name) {
+            return arg;
+        }
+    }
+    return none;
+}
+
+pub fun key(p: &!Parser, arg: FlowArg) -> ?Span {
+    if arg.term_kind == FlowTermKind.Expr && chunked.at[Expr](p.exprs, arg.expr_id) is Int | Bool | Byte {
+        return arg.span;
+    }
+    return names.variable(p, arg);
+}
+
+pub fun fixed(p: &!Parser, arg: FlowArg, bound: &VecBuffer[Span]) -> bool {
+    if v := names.variable(p, arg) {
+        return expr.known(p, bound, v);
+    }
+    return key(p, arg) is Some;
+}
+
+pub fun choose(p: &!Parser, f: FlowDecl, r: FlowRuleDecl, done: &VecBuffer[bool], bs: &VecBuffer[Span]) -> ?usize {
+    best := r.body_len;
+    longest: usize = 0;
+    for j in 0..r.body_len {
+        if done[j] {
+            continue;
+        }
+        a := p.flow_body[r.body_start + j].atom;
+        if names.rel_index(p, f, a.rel_name) is None {
+            continue;
+        }
+        score: usize = 0;
+        for i in a.args_start..a.args_start + a.args_len {
+            if fixed(p, p.flow_args[i], bs) {
+                score = score + 1;
+            }
+        }
+        if best == r.body_len || score > longest {
+            best = j;
+            longest = score;
+        }
+    }
+    if best == r.body_len {
+        return none;
+    }
+    return best;
+}
+
+fun matches(p: &!Parser, id: usize, name: Span) -> bool {
+    if chunked.at[Expr](p.exprs, id) is Var(v) {
+        return names.same(p, name, v);
+    }
+    return false;
+}
+
+fun constrained(p: &!Parser, id: usize, name: Span, b: &VecBuffer[Span]) -> bool {
+    if chunked.at[Expr](p.exprs, id) is Binary(x) {
+        if x.op == BinOp.And {
+            return constrained(p, x.left, name, b) || constrained(p, x.right, name, b);
+        }
+        if x.op is Lt | Le | Gt | Ge {
+            if matches(p, x.left, name) {
+                return expr.issue(p, x.right, b) is None;
+            }
+            if matches(p, x.right, name) {
+                return expr.issue(p, x.left, b) is None;
+            }
+        }
+    }
+    return false;
+}
+
+fun has_range(p: &!Parser, rule: FlowRuleDecl, arg: FlowArg, b: &VecBuffer[Span]) -> bool {
+    v := names.variable(p, arg) or {
+        return false;
+    };
+    for j in rule.body_start..rule.body_start + rule.body_len {
+        item := p.flow_body[j];
+        if item.kind == FlowBodyKind.Guard && constrained(p, item.guard_expr, v, b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+type Target struct {
+    name: Span;
+    row: StructDecl;
+    reqs: &!VecBuffer[usize];
+}
+
+fun request(p: &!Parser, t: Target, rule: FlowRuleDecl, a: FlowAtom, bs: &VecBuffer[Span]) {
+    if !names.same(p, a.rel_name, t.name) {
+        return;
+    }
+    start := t.reqs.len;
+    cursor.push_item[usize](p, t.reqs, 0);
+    range := t.row.fields_len;
+    for i in 0..t.row.fields_len {
+        arg := argument(p, a, t.row, i) or {
+            continue;
+        };
+        if fixed(p, arg, bs) {
+            cursor.push_item[usize](p, t.reqs, i);
+        } else if range == t.row.fields_len && has_range(p, rule, arg, bs) {
+            range = i;
+        }
+    }
+    if range < t.row.fields_len {
+        cursor.push_item[usize](p, t.reqs, range);
+    }
+    if !p.alloc_failed {
+        t.reqs[start] = t.reqs.len - start - 1;
+    }
+}
+
+fun bind(p: &!Parser, a: FlowAtom, bs: &!VecBuffer[Span]) {
+    for j in a.args_start..a.args_start + a.args_len {
+        if v := names.variable(p, p.flow_args[j]) {
+            cursor.push_item[Span](p, bs, v);
+        }
+    }
+}
+
+fun variant(p: &!Parser, f: FlowDecl, r: FlowRuleDecl, pivot: usize, t: Target) {
+    done := vec.new[bool]();
+    bs := vec.new[Span]();
+    for j in 0..r.body_len {
+        item := p.flow_body[r.body_start + j];
+        cursor.push_item[bool](p, &!done, j == pivot || item.kind != FlowBodyKind.PosAtom);
+    }
+    if p.alloc_failed {
+        return;
+    }
+    if pivot < r.body_len {
+        bind(p, p.flow_body[r.body_start + pivot].atom, &!bs);
+    }
+    for _i in 0..r.body_len {
+        j := choose(p, f, r, &done, &bs) or {
+            break;
+        };
+        done[j] = true;
+        a := p.flow_body[r.body_start + j].atom;
+        request(p, t, r, a, &bs);
+        bind(p, a, &!bs);
+    }
+    if pivot != r.body_len {
+        return;
+    }
+    adds := vec.new[FlowBinding]();
+    ranges.bindings(p, r, &!bs, &!adds);
+    for i in r.body_start..r.body_start + r.body_len {
+        item := p.flow_body[i];
+        if item.kind == FlowBodyKind.NegAtom {
+            request(p, t, r, item.atom, &bs);
+        }
+    }
+}
+
+fun explicit(p: &!Parser, f: FlowDecl, t: Target) {
+    for i in f.indexes_start..f.indexes_start + f.indexes_len {
+        ix := p.flow_indexes[i];
+        if !names.same(p, t.name, ix.rel_name) {
+            continue;
+        }
+        start := t.reqs.len;
+        cursor.push_item[usize](p, t.reqs, 0);
+        for j in ix.cols_start..ix.cols_start + ix.cols_len {
+            name := p.flow_cols[j];
+            for k in 0..t.row.fields_len {
+                if names.same(p, name, p.struct_fields[t.row.fields_start + k].name) {
+                    cursor.push_item[usize](p, t.reqs, k);
+                    break;
+                }
+            }
+        }
+        if !p.alloc_failed {
+            t.reqs[start] = t.reqs.len - start - 1;
+        }
+    }
+}
+
+fun mentions(p: &!Parser, rule: FlowRuleDecl, rel: FlowRelDecl) -> bool {
+    for i in rule.body_start..rule.body_start + rule.body_len {
+        item := p.flow_body[i];
+        if item.kind != FlowBodyKind.Guard && names.same(p, item.atom.rel_name, rel.name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun collect(p: &!Parser, f: FlowDecl, rel: FlowRelDecl, row: StructDecl, reqs: &!VecBuffer[usize]) {
+    t := Target {
+        name = rel.name,
+        row,
+        reqs,
+    };
+    explicit(p, f, t);
+    for i in f.rules_start..f.rules_start + f.rules_len {
+        r := p.flow_rules[i];
+        if !mentions(p, r, rel) {
+            continue;
+        }
+        for j in 0..r.body_len {
+            if p.flow_body[r.body_start + j].kind == FlowBodyKind.PosAtom {
+                variant(p, f, r, j, t);
+            }
+        }
+        variant(p, f, r, r.body_len, t);
+    }
+}

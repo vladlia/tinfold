@@ -1,0 +1,435 @@
+// Offline lockfile validation (`tinfold.lock` / `config.lock`) and cached GitHub snapshot checks.
+import bytes "std/bytes"
+import env "std/env"
+import fs "std/fs"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import rootpaths "driver/paths"
+import mjson "driver/mini_json"
+
+pub type LockedSnapshot struct {
+    rev: VecBuffer[u8];
+    sha256: VecBuffer[u8];
+    lib_dir: VecBuffer[u8];
+}
+
+impl Drop for LockedSnapshot {
+    fun drop(self: Self) {
+        let LockedSnapshot{rev, sha256, lib_dir} = self;
+        Drop.drop(lib_dir);
+        Drop.drop(sha256);
+        Drop.drop(rev);
+    }
+}
+
+fun fail_with(code: DiagCode, msg: &Slice[u8], arena: &!VecBuffer[u8], pending: &!Pending) -> Fail {
+    d := diag.bare(code);
+    start := arena.len;
+    vec.extend[u8](arena, msg) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    d.t = diag.range(start, arena.len);
+    return diag.fail(pending, d);
+}
+
+fun subdir_has_no_skipped_symlinks(skipped_file: &Slice[u8], subdir: &Slice[u8]) -> bool {
+    if !fs.exists(skipped_file) {
+        return true;
+    }
+    data := fs.read_file(skipped_file) or (_err) {
+        return false;
+    };
+    text := &data;
+    start: usize = 0;
+    for start < text.len {
+        end := start;
+        for end < text.len && text[end] != b'\n' {
+            end = end + 1;
+        }
+        line := text[start..end];
+        if line.len > 0 && line[line.len - 1] == b'\r' {
+            line = line[0..line.len - 1];
+        }
+        if line.len > 0 {
+            if subdir.len == 0 || bytes.same[u8](line, subdir) {
+                return false;
+            }
+            if line.len > subdir.len && bytes.starts_with[u8](line, subdir) && line[subdir.len] == b'/' {
+                return false;
+            }
+        }
+        start = end + 1;
+    }
+    return true;
+}
+
+fun build_snap_path(home_dir: &Slice[u8], github: &Slice[u8], rev: &Slice[u8], out: &!VecBuffer[u8], pending: &!Pending) -> void ! Fail {
+    rootpaths.join(home_dir, b"deps", b"", out) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    vec.push[u8](out, b'/') or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    vec.extend[u8](out, github) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    vec.push[u8](out, b'/') or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    vec.extend[u8](out, rev) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+fun verify_cached_dir(
+    name: &Slice[u8],
+    snap_dir: &Slice[u8],
+    subdir: &Slice[u8],
+    lib_dir: &!VecBuffer[u8],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    marker := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    rootpaths.join(snap_dir, b".complete", b"", &!marker) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if !fs.exists(&marker) {
+        return fail_with(DiagCode.OfflineDepMissing, name, arena, pending);
+    }
+    skipped := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    rootpaths.join(snap_dir, b".skipped-symlinks", b"", &!skipped) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if !subdir_has_no_skipped_symlinks(&skipped, subdir) {
+        return fail_with(DiagCode.RemotePathEscape, name, arena, pending);
+    }
+    rootpaths.join(snap_dir, b"src", b"", lib_dir) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if subdir.len > 0 {
+        vec.push[u8](lib_dir, b'/') or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        vec.extend[u8](lib_dir, subdir) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    if !rootpaths.is_dir(&lib_dir) {
+        return fail_with(DiagCode.OfflineDepMissing, name, arena, pending);
+    }
+}
+
+fun load_lock_entry_fields(
+    name: &Slice[u8],
+    lock_path: &Slice[u8],
+    fields: &!VecBuffer[JsonEntry],
+    ftext: &!VecBuffer[u8],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if !fs.exists(lock_path) {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    }
+    lock_data := fs.read_file(lock_path) or (_err) {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    };
+    root_entries := vec.new[JsonEntry]();
+    root_text := vec.new[u8]();
+    if !mjson.parse_object(&lock_data, &!root_entries, &!root_text) {
+        return fail_with(DiagCode.InvalidManifest, lock_path, arena, pending);
+    }
+    deps_raw := mjson.find_obj(&root_entries, &root_text, &lock_data, b"deps") or {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    };
+    dep_entries := vec.new[JsonEntry]();
+    dep_text := vec.new[u8]();
+    if !mjson.parse_object(deps_raw, &!dep_entries, &!dep_text) {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    }
+    entry_raw := mjson.find_obj(&dep_entries, &dep_text, deps_raw, name) or {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    };
+    if !mjson.parse_object(entry_raw, fields, ftext) {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    }
+}
+
+pub fun resolve_locked_github(
+    name: &Slice[u8],
+    github: &Slice[u8],
+    req_ref: &Slice[u8],
+    subdir: &Slice[u8],
+    lock_path: &Slice[u8],
+    home_dir: &Slice[u8],
+    verify_deps: bool,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> LockedSnapshot ! Fail {
+    _vd := verify_deps;
+    fields := vec.new[JsonEntry]();
+    ftext := vec.new[u8]();
+    load_lock_entry_fields(name, lock_path, &!fields, &!ftext, arena, pending)?;
+    l_gh := mjson.find_str(&fields, &ftext, b"github") or {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    };
+    l_ref := mjson.find_str(&fields, &ftext, b"ref") or {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    };
+    l_rev := mjson.find_str(&fields, &ftext, b"rev") or {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    };
+    l_sha := mjson.find_str(&fields, &ftext, b"sha256") or {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    };
+    l_sub := mjson.find_str(&fields, &ftext, b"subdir") or b"";
+    if !bytes.same[u8](l_gh, github) || !bytes.same[u8](l_ref, req_ref) || !bytes.same[u8](l_sub, subdir) {
+        return fail_with(DiagCode.StaleLockfile, name, arena, pending);
+    }
+    snap_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    build_snap_path(home_dir, l_gh, l_rev, &!snap_dir, pending)?;
+    lib_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    verify_cached_dir(name, &snap_dir, subdir, &!lib_dir, arena, pending)?;
+    rev_buf := vec.new[u8]();
+    vec.extend[u8](&!rev_buf, l_rev) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    sha_buf := vec.new[u8]();
+    vec.extend[u8](&!sha_buf, l_sha) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    return LockedSnapshot {
+        rev = rev_buf,
+        sha256 = sha_buf,
+        lib_dir,
+    };
+}
+
+fun dfs_cycle(
+    node: usize,
+    libs: &Slice[ExternalLib],
+    lib_deps: &Slice[usize],
+    text: &Slice[u8],
+    color: &!Slice[u8],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    color[node] = 1;
+    entry := libs[node];
+    for i in 0..entry.dep_count {
+        target := lib_deps[entry.dep_start + i];
+        if target >= libs.len {
+            continue;
+        }
+        st := color[target];
+        if st == 1 {
+            n := libs[target].name;
+            return fail_with(DiagCode.DepCycle, text[n.start..n.end], arena, pending);
+        }
+        if st == 0 {
+            dfs_cycle(target, libs, lib_deps, text, color, arena, pending)?;
+        }
+    }
+    color[node] = 2;
+}
+
+pub fun check_dep_cycles(
+    libs: &Slice[ExternalLib],
+    lib_deps: &Slice[usize],
+    text: &Slice[u8],
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    color := vec.new[u8]();
+    for _i in 0..libs.len {
+        vec.push[u8](&!color, 0) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    c_mut: &!Slice[u8] = &!color;
+    for i in 0..libs.len {
+        if c_mut[i] == 0 {
+            dfs_cycle(i, libs, lib_deps, text, c_mut, arena, pending)?;
+        }
+    }
+}
+
+pub type LocalOverrideEntry struct {
+    name: Span;
+    path: Span;
+}
+
+pub type LocalOverrides struct {
+    items: VecBuffer[LocalOverrideEntry];
+    text: VecBuffer[u8];
+}
+
+pub fun empty_local_overrides() -> LocalOverrides {
+    return LocalOverrides {
+        items = vec.new[LocalOverrideEntry](),
+        text = vec.new[u8](),
+    };
+}
+
+pub fun find_local_override<o>(ov: &<o>LocalOverrides, name: &Slice[u8]) -> ?&<o>Slice[u8] {
+    items: &Slice[LocalOverrideEntry] = &ov.items;
+    text: &<o>Slice[u8] = &ov.text;
+    for i in 0..items.len {
+        it := items[i];
+        if bytes.same[u8](text[it.name.start..it.name.end], name) {
+            return text[it.path.start..it.path.end];
+        }
+    }
+    return none;
+}
+
+fun env_disables_overrides() -> bool {
+    v_res := env.get(b"TINFOLD_NO_OVERRIDES") or (_err) {
+        return false;
+    };
+    if v := v_res {
+        return bytes.same[u8](&v, b"1") || bytes.same[u8](&v, b"true");
+    }
+    return false;
+}
+
+fun push_ov_text(out: &!VecBuffer[u8], s: &Slice[u8]) -> Span ! AllocErr {
+    start := out.len;
+    vec.extend[u8](out, s)?;
+    return diag.range(start, out.len);
+}
+
+fun push_override_entry(
+    key: &Slice[u8],
+    raw_val: &Slice[u8],
+    json_path: &Slice[u8],
+    base_dir: &Slice[u8],
+    ov: &!LocalOverrides,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if _exists := find_local_override(ov, key) {
+        return;
+    }
+    fe := vec.new[JsonEntry]();
+    ft := vec.new[u8]();
+    if !mjson.parse_object(raw_val, &!fe, &!ft) {
+        return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+    }
+    raw_p := mjson.find_str(&fe, &ft, b"path") or {
+        return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+    };
+    resolved := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if raw_p.len > 0 && raw_p[0] == b'/' {
+        vec.extend[u8](&!resolved, raw_p) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    } else {
+        rootpaths.join(base_dir, raw_p, b"", &!resolved) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    canon := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    if !fs.canonical_path(&resolved, &!canon) || !rootpaths.is_dir(&canon) {
+        return fail_with(DiagCode.InvalidLibOverride, raw_p, arena, pending);
+    }
+    nspan := push_ov_text(&!ov.text, key) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    pspan := push_ov_text(&!ov.text, &canon) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    vec.push[LocalOverrideEntry](
+        &!ov.items,
+        LocalOverrideEntry {
+            name = nspan,
+            path = pspan,
+        }
+    ) or (_err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+fun load_override_section(
+    json_path: &Slice[u8],
+    section_key: &Slice[u8],
+    base_dir: &Slice[u8],
+    ov: &!LocalOverrides,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> void ! Fail {
+    if !fs.exists(json_path) {
+        return;
+    }
+    data := fs.read_file(json_path) or (_err) {
+        return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+    };
+    if data.len == 0 {
+        return;
+    }
+    re := vec.new[JsonEntry]();
+    rt := vec.new[u8]();
+    if !mjson.parse_object(&data, &!re, &!rt) {
+        return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+    }
+    sec_raw := mjson.find_obj(&re, &rt, &data, section_key) or {
+        return;
+    };
+    se := vec.new[JsonEntry]();
+    st := vec.new[u8]();
+    if !mjson.parse_object(sec_raw, &!se, &!st) {
+        return fail_with(DiagCode.InvalidManifest, json_path, arena, pending);
+    }
+    se_view: &Slice[JsonEntry] = &se;
+    st_view: &Slice[u8] = &st;
+    for i in 0..se_view.len {
+        e := se_view[i];
+        if e.is_object {
+            k := st_view[e.key.start..e.key.end];
+            push_override_entry(k, sec_raw[e.val.start..e.val.end], json_path, base_dir, ov, arena, pending)?;
+        }
+    }
+}
+
+pub fun load_local_overrides(
+    mdir: &Slice[u8],
+    home_dir: &Slice[u8],
+    no_overrides: bool,
+    arena: &!VecBuffer[u8],
+    pending: &!Pending
+) -> LocalOverrides ! Fail {
+    ov := empty_local_overrides();
+    if no_overrides || env_disables_overrides() {
+        return ov;
+    }
+    if mdir.len > 0 {
+        local_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        rootpaths.join(mdir, b"tinfold.local.json", b"", &!local_path) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        load_override_section(&local_path, b"deps", mdir, &!ov, arena, pending)?;
+    }
+    if home_dir.len > 0 {
+        cfg_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        rootpaths.join(home_dir, b"config.json", b"", &!cfg_path) or (_err) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+        load_override_section(&cfg_path, b"overrides", home_dir, &!ov, arena, pending)?;
+    }
+    return ov;
+}

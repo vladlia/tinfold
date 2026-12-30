@@ -1,0 +1,417 @@
+import r "ml/tensor/resident"
+import p "ml/tensor/packed"
+import t "ml/tensor"
+import cfg "ml/tensor/config"
+import vec "std/vec"
+
+fun filled(rows: usize, cols: usize, value: f32) -> r.Matrix {
+    data := vec.alloc[f32](rows * cols)!;
+    for i in 0..data.len {
+        data[i] = value;
+    }
+    return r.upload(&data, rows, cols)!;
+}
+
+fun diagonal(cols: usize, word: u16, block: bool) -> r.BFloat {
+    data := vec.alloc[u16](64 * cols)!;
+    for i in 0..cols {
+        data[i * 64 + i] = word;
+    }
+    weights := p.projection_bf16(&data, cols, 64)!;
+    if block { return r.upload_block_bf16(&weights, 1, true)!; }
+    return r.upload_bf16(&weights)!;
+}
+
+fun layer(keys: r.Matrix, values: r.Matrix) -> r.DecoderBlock {
+    return r.DecoderBlock {
+        q = diagonal(64, 0, true),
+        k = diagonal(32, 0x4000, true),
+        v = diagonal(32, 0x3f80, true),
+        o = diagonal(64, 0x3f80, true),
+        gate = diagonal(64, 0x4300, true),
+        up = diagonal(64, 0x3f80, true),
+        down = diagonal(64, 0, true),
+        input_gain = filled(1, 64, 1.0),
+        post_gain = filled(1, 64, 1.0),
+        keys,
+        values,
+    };
+}
+
+fun storage() {
+    before := cfg.usage().resident;
+    cache := r.zeros_bf16_cache(128, 32)!;
+    if cfg.usage().resident != before + 128 * 32 * 2 || r.cols(&cache) != 32 {
+        @panic("wrong compact cache allocation");
+    }
+    row := vec.alloc[f32](32)!;
+    r.write_rows(&!cache, 0, &row) or (err) {
+        if err != t.TensorErr.ShapeMismatch {
+            @panic("unexpected cache write failure");
+        }
+        return;
+    };
+    @panic("accepted raw FP32 write to compact cache");
+}
+
+fun check(m: &r.Matrix, start: usize, expected: f32) {
+    n := r.cols(m) * 64;
+    data := vec.alloc[f32](n + 2)!;
+    r.read_rows_into(m, start, 64, &!data, 1)!;
+    if data[0] != 0.0 || data[n + 1] != 0.0 {
+        @panic("cache read crossed destination boundary");
+    }
+    for i in 0..n {
+        if data[i + 1] != expected {
+            @panic("unexpected compact block output");
+        }
+    }
+}
+
+fun reject_mixed(layers: &!Slice[r.DecoderBlock], x: &!r.Matrix, co: &r.Matrix, si: &r.Matrix) {
+    r.blocks_fast(layers, x, co, si, 0, 64, 2, 1, 3.0) or (err) {
+        if err != t.TensorErr.ShapeMismatch {
+            @panic("unexpected mixed cache error");
+        }
+        return;
+    };
+    @panic("FP32 blocks accepted compact cache");
+}
+
+fun reject_gate(layers: &!Slice[r.DecoderBlock], co: &r.Matrix, si: &r.Matrix, rows: usize) {
+    x := filled(64, 64, -100.0);
+    r.blocks_bf16(layers, &!x, co, si, 64, rows, 2, 1, 3.0) or (err) {
+        if err != t.TensorErr.BackendUnavailable {
+            @panic("unexpected compact gate error");
+        }
+        check(&x, 0, -100.0);
+        return;
+    };
+    @panic("accepted out-of-range compact gate");
+}
+
+// Exercise the same head width in both precisions in one process.
+// Reusing the other precision's cached pipelines would corrupt buffers.
+fun float_step() {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push[r.DecoderBlock](&!layers, layer(r.zeros(2, 32)!, r.zeros(2, 32)!))!;
+    co := filled(1, 16, 1.0);
+    si := r.zeros(1, 16)!;
+    x := filled(1, 64, 1.0);
+    r.blocks_fast(&!layers, &!x, &co, &si, 1, 1, 2, 1, 3.0)!;
+    actual := vec.alloc[f32](64)!;
+    r.download(&x, &!actual)!;
+    for v in &actual {
+        if v != 1.25 {
+            @panic("wrong precision after compact step");
+        }
+    }
+}
+
+fun reject_projection(layers: &!Slice[r.DecoderBlock], co: &r.Matrix, si: &r.Matrix) {
+    gain := filled(1, 64, 1.0);
+    weight := diagonal(64, 0x3f80, false);
+    logits := vec.alloc[f32](64)!;
+    failed := filled(1, 64, -100.0);
+    logits[0] = 42.0;
+    r.blocks_logits(layers, &!failed, co, si, 129, 2, 1, 3.0, true, &gain, &weight, &!logits) or (err) {
+        if err != t.TensorErr.BackendUnavailable || logits[0] != 42.0 {
+            @panic("rejected step published logits");
+        }
+        return;
+    };
+    @panic("accepted invalid gate");
+}
+
+fun projected_step(layers: &!Slice[r.DecoderBlock], x: &!r.Matrix, co: &r.Matrix, si: &r.Matrix) {
+    reject_projection(layers, co, si);
+    gain := filled(1, 64, 1.0);
+    weight := diagonal(64, 0x3f80, false);
+    logits := vec.alloc[f32](64)!;
+    r.blocks_logits(layers, x, co, si, 129, 2, 1, 3.0, true, &gain, &weight, &!logits)!;
+    v: f32 = 3.68359375;
+    expected := v * (1.0 / t.root(v * v + 3.0));
+    for value in &logits {
+        if value != expected {
+            @panic("incorrect FP32 final projection");
+        }
+    }
+}
+
+fun shared_head(tie: bool) -> r.BFloat {
+    data := vec.alloc[u16](4100 * 64)!;
+    data[7 * 64] = 0x3f80;
+    data[4099 * 64] = 0x4000;
+    if tie { data[255 * 64] = 0x4000; }
+    weights := p.projection_bf16(&data, 4100, 64)!;
+    original := r.upload_bf16(&weights)!;
+    before := cfg.usage().resident;
+    copy := r.share_bf16(&original)!;
+    if cfg.usage().resident != before { @panic("duplicated shared BF16 storage"); }
+    return copy;
+}
+
+fun greedy_step(layers: &!Slice[r.DecoderBlock], co: &r.Matrix, si: &r.Matrix) {
+    x := filled(1, 64, 1.0);
+    weight := shared_head(false);
+    gain := filled(1, 64, 1.0);
+    token := vec.alloc[f32](1)!;
+    r.blocks_greedy(layers, &!x, co, si, 130, 2, 1, 3.0, true, &gain, &weight, &!token)!;
+    if token[0] != 4099.0 { @panic("compact greedy missed the last logit"); }
+}
+
+fun run() {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    keys := r.zeros_bf16_cache(131, 32)!;
+    values := r.zeros_bf16_cache(131, 32)!;
+    vec.push[r.DecoderBlock](&!layers, layer(keys, values))!;
+    co := filled(64, 16, 1.0);
+    si := r.zeros(64, 16)!;
+    x := filled(64, 64, 1.0);
+    reject_mixed(&!layers, &!x, &co, &si);
+    // Uniform attention over identical values, with zero FFN update.
+    weight := shared_head(false);
+    gain := filled(1, 64, 1.0);
+    token := vec.alloc[f32](1)!;
+    r.prefill_greedy(&!layers, &!x, &co, &si, 0, 2, 1, 3.0, true, &gain, &weight, &!token)!;
+    if token[0] != 4099.0 { @panic("compact greedy prefill missed the last logit"); }
+    check(&x, 0, 1.5);
+    reject_gate(&!layers, &co, &si, 64);
+    reject_gate(&!layers, &co, &si, 1);
+    block := &layers[0];
+    check(&block.keys, 0, 1.0);
+    check(&block.values, 0, 0.5);
+    // Retry one position using the existing prefill buffers. Only
+    // the first activation row may change.
+    step := filled(64, 64, 1.0);
+    r.blocks_bf16(&!layers, &!step, &co, &si, 64, 1, 2, 1, 3.0)!;
+    actual := vec.alloc[f32](128)!;
+    r.read_rows(&step, 0, &!actual)!;
+    for i in 0..64 {
+        if actual[i] != 1.5 || actual[i + 64] != 1.0 {
+            @panic("incorrect compact step extent");
+        }
+    }
+    // Continue with 3 / sqrt(12), rounded to BF16 and widened on read.
+    y := filled(64, 64, 3.0);
+    r.blocks_bf16(&!layers, &!y, &co, &si, 65, 64, 2, 1, 3.0)!;
+    float_step();
+    last := filled(1, 64, 3.0);
+    projected_step(&!layers, &!last, &co, &si);
+    result := vec.alloc[f32](64)!;
+    r.download(&last, &!result)!;
+    // The two sets of 65 values have equal probability. Include the
+    // pending row in the attention result and commit it to the cache.
+    for value in &result {
+        if value != 3.68359375 {
+            @panic("incorrect compact prefix attention");
+        }
+    }
+    second := &layers[0];
+    check(&second.keys, 66, 1.734375);
+    check(&second.values, 66, 0.8671875);
+    greedy_step(&!layers, &co, &si);
+}
+
+fun reject_token(
+    layers: &!Slice[r.DecoderBlock], co: &r.Matrix, si: &r.Matrix, gain: &r.Matrix, head: &r.BFloat
+) {
+    failed := filled(64, 64, -100.0);
+    token := vec.alloc[f32](1)!;
+    token[0] = 42.0;
+    r.blocks_token(layers, &!failed, co, si, 128, 2, 1, 3.0, true, gain, head, &!token) or (err) {
+        if err != t.TensorErr.BackendUnavailable || token[0] != 42.0 { @panic("published rejected token"); }
+        check(&failed, 0, -100.0);
+        return;
+    };
+    @panic("accepted invalid gate in token step");
+}
+
+fun token_step(
+    layers: &!Slice[r.DecoderBlock], co: &r.Matrix, si: &r.Matrix, gain: &r.Matrix, head: &r.BFloat
+) {
+    reject_token(layers, co, si, gain, head);
+    prefix := &layers[0];
+    check(&prefix.keys, 0, 1.0);
+    check(&prefix.values, 0, 0.5);
+    check(&prefix.keys, 64, 1.734375);
+    check(&prefix.values, 64, 0.8671875);
+    // Reuse a full prefill buffer. Only row 128 of each cache may change.
+    x := filled(64, 64, 1.0);
+    token := vec.alloc[f32](1)!;
+    r.blocks_token(layers, &!x, co, si, 128, 2, 1, 3.0, true, gain, head, &!token)!;
+    if token[0] != 255.0 { @panic("incorrect compact token tie break"); }
+    check(&x, 0, 1.0);
+    block := &layers[0];
+    row := vec.alloc[f32](32)!;
+    r.read_rows(&block.keys, 128, &!row)!;
+    for k in &row { if k != 1.0 { @panic("incorrect compact token key"); } }
+    r.read_rows(&block.values, 128, &!row)!;
+    for v in &row { if v != 0.5 { @panic("incorrect compact token value"); } }
+}
+
+fun tokens() {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    keys := r.zeros_bf16_cache(129, 32)!;
+    values := r.zeros_bf16_cache(129, 32)!;
+    vec.push(&!layers, layer(keys, values))!;
+    co := filled(64, 16, 1.0);
+    si := r.zeros(64, 16)!;
+    x := filled(64, 64, 1.0);
+    r.blocks_cache(&!layers, &!x, &co, &si, 0, 64, 2, 1, 3.0, true)!;
+    check(&x, 0, 1.0);
+    gain := filled(1, 64, 1.0);
+    head := shared_head(true);
+    y := filled(64, 64, 3.0);
+    token := vec.alloc[f32](1)!;
+    r.prefill_token(&!layers, &!y, &co, &si, 64, 2, 1, 3.0, true, &gain, &head, &!token)!;
+    if token[0] != 255.0 { @panic("incorrect compact prefill tie break"); }
+    check(&y, 0, 3.0);
+    token_step(&!layers, &co, &si, &gain, &head);
+}
+
+fun window_layers(compact: bool) -> r.DecoderBlock {
+    if compact {
+        return layer(r.zeros_bf16_cache(4, 32)!, r.zeros_bf16_cache(4, 32)!);
+    }
+    return layer(r.zeros(4, 32)!, r.zeros(4, 32)!);
+}
+
+// The seed's tied row contains a single 1. Its winner has a 2 in the
+// same column. Compare the gathered inputs through both KV projections.
+fun window(compact: bool) {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!layers, window_layers(compact))!;
+    serial := vec.with_cap[r.DecoderBlock](1)!;
+    vec.push(&!serial, window_layers(compact))!;
+    weight := shared_head(true);
+    gain := filled(1, 64, 1.0);
+    x := filled(1, 64, 3.0);
+    co := filled(3, 16, 1.0);
+    si := r.zeros(3, 16)!;
+    row := vec.alloc[f32](16)!;
+    for i in 0..16 { row[i] = -1.0; }
+    r.write_rows(&!co, 1, &row)!;
+    ids := vec.alloc[f32](3)!;
+    r.blocks_tokens(&!layers, &!x, &co, &si, 1, 2, 1, 3.0, compact, &gain, &weight, 7, 1, &!ids)!;
+    token := vec.alloc[f32](1)!;
+    input := vec.alloc[f32](64)!;
+    input[0] = 1.0;
+    sine := r.zeros(1, 16)!;
+    for i in 0..3 {
+        step := r.upload(&input, 1, 64)!;
+        cosine := filled(1, 16, 1.0);
+        if i == 1 { r.write_rows(&!cosine, 0, &row)!; }
+        r.blocks_token(&!serial, &!step, &cosine, &sine, i + 1, 2, 1, 3.0, compact, &gain, &weight, &!token)!;
+        if ids[i] != token[0] || ids[i] != 255.0 { @panic("wrong dense continuation"); }
+        input[0] = 2.0;
+    }
+    r.download(&x, &!input)!;
+    for v in &input { if v != 3.0 { @panic("continuation published residual"); } }
+    actual := &layers[0];
+    expected := &serial[0];
+    same_prefix(&actual.keys, &expected.keys);
+    same_prefix(&actual.values, &expected.values);
+}
+
+fun same_prefix(a: &r.Matrix, b: &r.Matrix) {
+    x := vec.alloc[f32](4 * 32)!;
+    y := vec.alloc[f32](4 * 32)!;
+    r.read_rows(a, 0, &!x)!;
+    r.read_rows(b, 0, &!y)!;
+    for i in 0..x.len {
+        if x[i] != y[i] { @panic("continuation changed KV"); }
+    }
+}
+
+fun reject_short_ids(
+    layers: &!Slice[r.DecoderBlock], x: &!r.Matrix, co: &r.Matrix, si: &r.Matrix,
+    compact: bool, gain: &r.Matrix, weight: &r.BFloat
+) {
+    short_ids := vec.alloc[f32](63)!;
+    token := vec.alloc[f32](1)!;
+    r.prefill_token_ids(layers, x, co, si, 0, 2, 1, 3.0, compact, gain, weight, &short_ids, &!token) or (err) {
+        if err != t.TensorErr.ShapeMismatch { @panic("wrong error for short prompt ids"); }
+        return;
+    };
+    @panic("accepted short prompt ids");
+}
+
+fun reject_bad_id(
+    layers: &!Slice[r.DecoderBlock], x: &!r.Matrix, co: &r.Matrix, si: &r.Matrix,
+    compact: bool, gain: &r.Matrix, weight: &r.BFloat, bad_id: f32
+) {
+    bad_ids := vec.alloc[f32](64)!;
+    for i in 0..64 { bad_ids[i] = 7.0; }
+    bad_ids[31] = bad_id;
+    token := vec.alloc[f32](1)!;
+    token[0] = 42.0;
+    r.prefill_token_ids(layers, x, co, si, 0, 2, 1, 3.0, compact, gain, weight, &bad_ids, &!token) or (err) {
+        if err != t.TensorErr.BackendUnavailable || token[0] != 42.0 {
+            @panic("published rejected prompt id");
+        }
+        return;
+    };
+    @panic("accepted invalid prompt id");
+}
+
+fun prefill_ids(compact: bool) {
+    layers := vec.with_cap[r.DecoderBlock](1)!;
+    serial := vec.with_cap[r.DecoderBlock](1)!;
+    if compact {
+        vec.push(&!layers, layer(r.zeros_bf16_cache(64, 32)!, r.zeros_bf16_cache(64, 32)!))!;
+        vec.push(&!serial, layer(r.zeros_bf16_cache(64, 32)!, r.zeros_bf16_cache(64, 32)!))!;
+    } else {
+        vec.push(&!layers, layer(r.zeros(64, 32)!, r.zeros(64, 32)!))!;
+        vec.push(&!serial, layer(r.zeros(64, 32)!, r.zeros(64, 32)!))!;
+    }
+    weight := shared_head(true);
+    gain := filled(1, 64, 1.0);
+    co := filled(64, 16, 1.0);
+    si := r.zeros(64, 16)!;
+    x := filled(64, 64, 3.0);
+    ids := vec.alloc[f32](64)!;
+    for i in 0..64 { ids[i] = 7.0; }
+    token := vec.alloc[f32](1)!;
+    reject_short_ids(&!layers, &!x, &co, &si, compact, &gain, &weight);
+    reject_bad_id(&!layers, &!x, &co, &si, compact, &gain, &weight, -1.0);
+    reject_bad_id(&!layers, &!x, &co, &si, compact, &gain, &weight, 7.5);
+    reject_bad_id(&!layers, &!x, &co, &si, compact, &gain, &weight, 4100.0);
+    // Positive: GPU gather matches host-prepared prefill_token and leaves x intact.
+    r.prefill_token_ids(&!layers, &!x, &co, &si, 0, 2, 1, 3.0, compact, &gain, &weight, &ids, &!token)!;
+    check(&x, 0, 3.0);
+    input := vec.alloc[f32](64 * 64)!;
+    for i in 0..64 { input[i * 64] = 1.0; }
+    expected_x := r.upload(&input, 64, 64)!;
+    expected_tok := vec.alloc[f32](1)!;
+    r.prefill_token(&!serial, &!expected_x, &co, &si, 0, 2, 1, 3.0, compact, &gain, &weight, &!expected_tok)!;
+    if token[0] != expected_tok[0] || token[0] != 255.0 { @panic("wrong prompt id gather token"); }
+    actual := &layers[0];
+    expected := &serial[0];
+    same_prefix(&actual.keys, &expected.keys);
+    same_prefix(&actual.values, &expected.values);
+}
+
+fun main() {
+    before := cfg.usage().resident;
+    storage();
+    cfg.configure([t.Backend.Auto], [t.Backend.Gpu], t.Backend.Auto, cfg.Trace.Off)!;
+    if r.prefill_rows_bf16(1024, 576, 1536, 9, 3, 1024, 1) != 0 {
+        @panic("compact planner ignored GPU mask");
+    }
+    cfg.configure([t.Backend.Auto], [], t.Backend.Gpu, cfg.Trace.Off) or (err) {
+        return;
+    };
+    if r.prefill_rows_bf16(64, 64, 64, 2, 1, 128, 1) != 64 {
+        @panic("compact planner rejected aligned chunk");
+    }
+    run();
+    tokens();
+    window(false);
+    window(true);
+    prefill_ids(false);
+    prefill_ids(true);
+    if cfg.usage().resident != before {
+        @panic("compact cache leak");
+    }
+}

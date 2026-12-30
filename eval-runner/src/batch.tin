@@ -1,0 +1,283 @@
+// Persistent `tinfold batch-check` worker client for `eval-runner`: amortizes compiler
+// process spawn, static table initialization, and toolchain resolution across C0
+// compile-only diagnostic cases while enforcing `--timeout-ms` via `std/stream.poll_read`.
+import _drop "std/drop"
+import bytes "std/bytes"
+import file "std/file"
+import process "std/process"
+import strbuf "std/strbuf"
+import stream "std/stream"
+import vec "std/vec"
+import proc "proc"
+import ty "types"
+
+pub type LiveWorker struct {
+    watcher: process.Watcher;
+    child: process.Child;
+    stdin_f: file.File;
+    out_fd: usize;
+}
+
+impl Drop for LiveWorker {
+    fun drop(self: Self) {
+        let LiveWorker{watcher, child, stdin_f, out_fd} = self;
+        Drop.drop(stdin_f);
+        _cl := file.close(file.adopt(out_fd));
+        _ex := process.reap(child);
+        process.close_watcher(watcher);
+    }
+}
+
+pub type CheckWorker struct {
+    unsupported: bool;
+    live: VecBuffer[LiveWorker];
+}
+
+impl Drop for CheckWorker {
+    fun drop(self: Self) {
+        let CheckWorker{unsupported, live} = self;
+        Drop.drop(live);
+    }
+}
+
+pub fun empty_worker() -> CheckWorker {
+    return CheckWorker {
+        unsupported = false,
+        live = vec.new[LiveWorker](),
+    };
+}
+
+// Whether `c` is a pure C0 compile-only check eligible for the persistent `batch-check` worker.
+pub fun is_batch_checkable(opts: &ty.Options, store: &ty.CaseStore, c: &ty.CaseEntry) -> bool {
+    if opts.isolate || opts.interpret || opts.audit_proofs {
+        return false;
+    }
+    exp := &c.expected;
+    inv := &exp.invocation;
+    if exp.has_same_as || inv.has_toolchain || inv.scratch != ty.Scratch.None || inv.entry_root || inv.env.start != inv.env.end || inv.args.start != inv.args.end || inv.isolate {
+        return false;
+    }
+    if exp.stdout_kind == ty.StdoutKind.Any || ty.span_len(exp.stdout_data) > 0 {
+        return false;
+    }
+    is_exit1 := false;
+    match exp.termination {
+        ty.Termination.Exit(code) -> {
+            is_exit1 = code == 1;
+        }
+        _ -> {}
+    }
+    if !is_exit1 {
+        return false;
+    }
+    if inv.has_command {
+        return bytes.same[u8](ty.span_slice(&store.pool, inv.command), b"check");
+    }
+    cpath := ty.span_slice(&store.pool, c.path);
+    if ty.parent_dir(cpath).len == 0 {
+        return false;
+    }
+    return ty.starts_with(ty.basename(cpath), b"diag_");
+}
+
+// Reads until `dst.len == need` (with `dst` capped at `need`) before `deadline_ms`.
+// Returns 0 on success, 1 on EOF/error, 2 on timeout (stopping the child process).
+fun read_exact_timed(out_fd: usize, child: &process.Child, dst: &!VecBuffer[u8], need: usize, deadline_ms: usize) -> u8 {
+    for dst.len < need {
+        now := process.clock_ms();
+        if now >= deadline_ms {
+            process.stop(child);
+            return 2;
+        }
+        rem := @cast(i64, deadline_ms - now);
+        ready := stream.poll_read(out_fd, rem) or (_e) {
+            return 1;
+        };
+        if !ready {
+            process.stop(child);
+            return 2;
+        }
+        n := stream.read_some(out_fd, dst) or (_e) {
+            return 1;
+        };
+        if n == 0 {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+pub fun start_worker(opts: &ty.Options, benv: &ty.BaseEnv) -> ?LiveWorker {
+    watcher := process.open_watcher() or (_e) {
+        return none;
+    };
+    with arena scratch {
+        args := vec.new[&Slice[u8]]()<scratch>;
+        vec.push[&Slice[u8]](&!args, b"batch-check")!;
+        if opts.release {
+            vec.push[&Slice[u8]](&!args, b"--release")!;
+        }
+        vec.push[&Slice[u8]](&!args, b"--source-root")!;
+        vec.push[&Slice[u8]](&!args, b".")!;
+        env_vars := vec.new[process.EnvVar]()<scratch>;
+        proc.fill_base_env(&!env_vars, benv);
+        proc.env_set(&!env_vars, b"NO_COLOR", b"1");
+        proc.env_set(&!env_vars, b"TINFOLD_JOBS", b"1");
+        cmd := process.Command {
+            program = ty.span_slice(&opts.pool, opts.compiler),
+            args = &args,
+            cwd = ty.span_slice(&opts.pool, opts.suite),
+            env = &env_vars,
+            stdin = process.Stdio.Pipe,
+            stdout = process.Stdio.Pipe,
+            stderr = process.Stdio.Null,
+        };
+        ch := process.start(&!watcher, &cmd) or (_e) {
+            process.close_watcher(watcher);
+            return none;
+        };
+        mut_ch := ch;
+        in_f := process.take_stdin(&!mut_ch) or {
+            process.stop(&mut_ch);
+            _ex := process.reap(mut_ch);
+            process.close_watcher(watcher);
+            return none;
+        };
+        out_f := process.take_stdout(&!mut_ch) or {
+            Drop.drop(in_f);
+            process.stop(&mut_ch);
+            _ex := process.reap(mut_ch);
+            process.close_watcher(watcher);
+            return none;
+        };
+        out_fd := file.release(out_f);
+        magic := vec.with_cap[u8](2)<scratch>!;
+        deadline := process.clock_ms() + opts.timeout_ms;
+        rc := read_exact_timed(out_fd, &mut_ch, &!magic, 2, deadline);
+        if rc != 0 || !bytes.same[u8](&magic, b"OK") {
+            Drop.drop(in_f);
+            _cl := file.close(file.adopt(out_fd));
+            process.stop(&mut_ch);
+            _ex := process.reap(mut_ch);
+            process.close_watcher(watcher);
+            return none;
+        }
+        return LiveWorker {
+            watcher,
+            child = mut_ch,
+            stdin_f = in_f,
+            out_fd,
+        };
+    }
+}
+
+fun make_err(msg: &Slice[u8], timed_out: bool) -> proc.SpawnResult<out> {
+    em := strbuf.new()<out>;
+    strbuf.push(&!em, msg);
+    return proc.SpawnResult {
+        ok = false,
+        timed_out,
+        obs = ty.Observation {
+            status_kind = ty.ChildStatusKind.Unknown,
+            status_code = 0,
+            stdout = vec.new[u8]()<out>,
+            stderr = vec.new[u8]()<out>,
+        },
+        err_msg = em,
+    };
+}
+
+fun make_timeout_err(timeout_ms: usize) -> proc.SpawnResult<out> {
+    em := strbuf.new()<out>;
+    strbuf.push(&!em, b"process exceeded ");
+    strbuf.push_dec[usize](&!em, timeout_ms);
+    strbuf.push(&!em, b" ms");
+    return proc.SpawnResult {
+        ok = false,
+        timed_out = true,
+        obs = ty.Observation {
+            status_kind = ty.ChildStatusKind.Unknown,
+            status_code = 0,
+            stdout = vec.new[u8]()<out>,
+            stderr = vec.new[u8]()<out>,
+        },
+        err_msg = em,
+    };
+}
+
+fun discard_live(w: &!CheckWorker) {
+    if dead := vec.pop[LiveWorker](&!w.live) {
+        Drop.drop(dead);
+    }
+}
+
+pub fun check_one(w: &!CheckWorker, opts: &ty.Options, rel_path: &Slice[u8]) -> proc.SpawnResult<out> {
+    if w.live.len == 0 {
+        return make_err(b"batch-check worker unavailable", false)<out>;
+    }
+    with arena scratch {
+        req := strbuf.new()<scratch>;
+        strbuf.push_byte(&!req, @cast(u8, rel_path.len & 0xff));
+        strbuf.push_byte(&!req, @cast(u8, (rel_path.len >> 8) & 0xff));
+        strbuf.push_byte(&!req, @cast(u8, (rel_path.len >> 16) & 0xff));
+        strbuf.push_byte(&!req, @cast(u8, (rel_path.len >> 24) & 0xff));
+        strbuf.push(&!req, rel_path);
+        wrote := false;
+        {
+            lw := &w.live[0];
+            wrote = file.write(&lw.stdin_f, strbuf.as_slice(&req));
+        }
+        if !wrote {
+            discard_live(w);
+            return make_err(b"batch-check worker write failed", false)<out>;
+        }
+        deadline := process.clock_ms() + opts.timeout_ms;
+        hdr := vec.with_cap[u8](5)<scratch>!;
+        hrc: u8 = 1;
+        {
+            lw := &w.live[0];
+            hrc = read_exact_timed(lw.out_fd, &lw.child, &!hdr, 5, deadline);
+        }
+        if hrc == 2 {
+            discard_live(w);
+            return make_timeout_err(opts.timeout_ms)<out>;
+        }
+        if hrc != 0 {
+            discard_live(w);
+            return make_err(b"batch-check worker closed unexpectedly", false)<out>;
+        }
+        status := @cast(i32, hdr[0]);
+        plen := @cast(usize, hdr[1]) | (@cast(usize, hdr[2]) << 8) | (@cast(usize, hdr[3]) << 16) | (
+            @cast(usize, hdr[4]) << 24
+        );
+        err_bytes := vec.with_cap[u8](plen)<out>!;
+        if plen > 0 {
+            brc: u8 = 1;
+            {
+                lw := &w.live[0];
+                brc = read_exact_timed(lw.out_fd, &lw.child, &!err_bytes, plen, deadline);
+            }
+            if brc == 2 {
+                discard_live(w);
+                Drop.drop(err_bytes);
+                return make_timeout_err(opts.timeout_ms)<out>;
+            }
+            if brc != 0 {
+                discard_live(w);
+                Drop.drop(err_bytes);
+                return make_err(b"batch-check worker truncated response", false)<out>;
+            }
+        }
+        return proc.SpawnResult {
+            ok = true,
+            timed_out = false,
+            obs = ty.Observation {
+                status_kind = ty.ChildStatusKind.Exit,
+                status_code = status,
+                stdout = vec.new[u8]()<out>,
+                stderr = err_bytes,
+            },
+            err_msg = strbuf.new()<out>,
+        };
+    }
+}

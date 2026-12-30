@@ -1,0 +1,273 @@
+// Prototype required by docs/NET.md §6:
+// A runtime-chosen number of workers started recursively as std/http does,
+// with two rings each, bidirectional traffic, bounded arena, custom stack size,
+// and a panic in one worker.
+import fmt "std/fmt"
+import io "std/io"
+import ring "std/ring"
+import thread "std/thread"
+
+fun put_u(n: usize) {
+    b := heap_reserve[u8](32) or (_e) { return; };
+    defer heap_free(b);
+    fmt.push_dec[usize](&!b, n);
+    push_within_cap(&!b, 10);
+    io.write_stdout(&b) or (_e) { return; };
+}
+
+type WorkerArg struct {
+    id: usize;
+    panic_id: usize;
+    from_main: ring.RingReceiver;
+    to_main: ring.RingSender;
+}
+
+type MainNode struct {
+    id: usize;
+    tx: ring.RingSender;
+    rx: ring.RingReceiver;
+    sent: usize;
+    got: usize;
+    dead: bool;
+    next: ?&!MainNode;
+}
+
+fun send_blocking_spin(tx: &!ring.RingSender, payload: &Slice[u8]) -> bool {
+    for true {
+        opt := ring.reserve(tx, payload.len) or (_e) {
+            return false;
+        };
+        if slot := opt {
+            for i in 0..payload.len {
+                slot[i] = payload[i];
+            }
+            ring.commit(tx);
+            return true;
+        }
+    }
+    return false;
+}
+
+fun worker_main(arg: WorkerArg) -> usize {
+    let WorkerArg{id, panic_id, from_main: rx, to_main: tx} = arg;
+    handled: usize = 0;
+    for true {
+        if m := ring.receive(&!rx) {
+            if id == panic_id && handled == 1 {
+                @panic("worker boom");
+            }
+            out_len := m.len;
+            buf := heap_reserve[u8](out_len) or (_e) {
+                ring.release(&!rx);
+                return handled;
+            };
+            defer heap_free(buf);
+            for i in 0..out_len {
+                push_within_cap(&!buf, @cast(u8, (@cast(usize, m[i]) + 1) & 255));
+            }
+            ring.release(&!rx);
+            if !send_blocking_spin(&!tx, &buf) {
+                return handled;
+            }
+            handled = handled + 1;
+            continue;
+        }
+        if ring.is_sender_closed(&rx) {
+            break;
+        }
+    }
+    return handled;
+}
+
+type MainSummary struct {
+    replies: usize;
+    closed_workers: usize;
+    joined_ok: usize;
+    joined_panics: usize;
+    total_handled: usize;
+}
+
+fun empty_summary() -> MainSummary {
+    return MainSummary {
+        replies = 0,
+        closed_workers = 0,
+        joined_ok = 0,
+        joined_panics = 0,
+        total_handled = 0,
+    };
+}
+
+fun try_send_u8(tx: &!ring.RingSender, b: u8) -> u8 {
+    // Returns 1 = sent, 0 = full, 2 = closed.
+    opt := ring.reserve(tx, 1) or (_e) {
+        return 2;
+    };
+    if slot := opt {
+        slot[0] = b;
+        ring.commit(tx);
+        return 1;
+    }
+    return 0;
+}
+
+fun close_chain(head: ?&!MainNode) {
+    if node := head {
+        ring.close_sender(&!node.tx);
+        ring.close_receiver(&!node.rx);
+        close_chain(node.next);
+    }
+}
+
+fun step_node(node: &!MainNode, msgs_per_worker: usize, replies: &!usize, closed: &!usize) -> bool {
+    done := true;
+    if !node.dead && node.sent < msgs_per_worker {
+        done = false;
+        v := node.id + node.sent + 10;
+        st := try_send_u8(&!node.tx, @cast(u8, v));
+        if st == 1 {
+            node.sent = node.sent + 1;
+        } else if st == 2 {
+            node.dead = true;
+            *closed = *closed + 1;
+        }
+    }
+    if m := ring.receive(&!node.rx) {
+        exp := node.id + node.got + 11;
+        if m.len == 1 && m[0] == @cast(u8, exp) {
+            *replies = *replies + 1;
+        }
+        node.got = node.got + 1;
+        ring.release(&!node.rx);
+    } else if !node.dead && ring.is_sender_closed(&node.rx) && !ring.has_message(&node.rx) {
+        node.dead = true;
+        *closed = *closed + 1;
+    }
+    if !node.dead && node.got < msgs_per_worker {
+        done = false;
+    }
+    if next := node.next {
+        if !step_node(next, msgs_per_worker, replies, closed) {
+            done = false;
+        }
+    }
+    return done;
+}
+
+fun run_main_traffic(head: ?&!MainNode, msgs_per_worker: usize) -> MainSummary {
+    replies: usize = 0;
+    closed: usize = 0;
+    for true {
+        if node := head {
+            if step_node(node, msgs_per_worker, &!replies, &!closed) {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    return MainSummary {
+        replies,
+        closed_workers = closed,
+        joined_ok = 0,
+        joined_panics = 0,
+        total_handled = 0,
+    };
+}
+
+fun spawn_workers(
+    remaining: usize,
+    total: usize,
+    panic_id: usize,
+    msgs_per_worker: usize,
+    scope: &!Scope,
+    prev: ?&!MainNode
+) -> MainSummary {
+    if remaining == 0 {
+        summary := run_main_traffic(prev, msgs_per_worker);
+        // Close main thread's ends before unwinding recursion to join workers.
+        close_chain(prev);
+        return summary;
+    }
+    id := total - remaining;
+    down := ring.open(256) or (_e) {
+        close_chain(prev);
+        return empty_summary();
+    };
+    up := ring.open(256) or (_e) {
+        close_chain(prev);
+        return empty_summary();
+    };
+    down_tx := ring.take_sender(&!down) or {
+        close_chain(prev);
+        return empty_summary();
+    };
+    down_rx := ring.take_receiver(&!down) or {
+        close_chain(prev);
+        return empty_summary();
+    };
+    up_tx := ring.take_sender(&!up) or {
+        close_chain(prev);
+        return empty_summary();
+    };
+    up_rx := ring.take_receiver(&!up) or {
+        close_chain(prev);
+        return empty_summary();
+    };
+    node := MainNode {
+        id,
+        tx = down_tx,
+        rx = up_rx,
+        sent = 0,
+        got = 0,
+        dead = false,
+        next = prev,
+    };
+    defer close_chain(&!node);
+    h := thread.spawn_in_with_stack[WorkerArg, usize](
+        scope,
+        WorkerArg {
+            id,
+            panic_id,
+            from_main = down_rx,
+            to_main = up_tx,
+        },
+        thread.min_stack_size(),
+        worker_main
+    ) or (_e) {
+        close_chain(&!node);
+        return empty_summary();
+    };
+    summary := spawn_workers(remaining - 1, total, panic_id, msgs_per_worker, scope, &!node);
+    handled := thread.join_scoped(h) or (_p) {
+        summary.joined_panics = summary.joined_panics + 1;
+        return summary;
+    };
+    summary.joined_ok = summary.joined_ok + 1;
+    summary.total_handled = summary.total_handled + handled;
+    return summary;
+}
+
+fun run_prototype(worker_count: usize, panic_id: usize, msgs_per_worker: usize) {
+    with arena rings(65536, 512 * 1024) {
+        scope := thread.scope();
+        defer thread.join_all(scope);
+        summary := spawn_workers(
+            worker_count,
+            worker_count,
+            panic_id,
+            msgs_per_worker,
+            &!scope,
+            none
+        )<rings>;
+        // 3 healthy workers * 5 msgs + 1 panicked worker * 1 msg = 16 replies.
+        put_u(summary.replies);
+        put_u(summary.closed_workers);
+        put_u(summary.joined_ok);
+        put_u(summary.joined_panics);
+        put_u(summary.total_handled);
+    }
+}
+
+fun main() {
+    run_prototype(4, 1, 5);
+}

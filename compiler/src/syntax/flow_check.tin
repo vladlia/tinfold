@@ -1,0 +1,174 @@
+// Validate declaration-local constraints before expanding a flow into
+// ordinary typed declarations. The normal checker handles expression types.
+import diag "diagnostics/diagnostic"
+import names "syntax/flow_check_names"
+import grounding "syntax/flow_check_range"
+import strata_pass "syntax/flow_check_strata"
+import fmt "std/fmt"
+import tables "tables"
+
+fun resolve(p: &!Parser, f: FlowDecl, name: Span) -> FlowRelDecl ! Fail {
+    if i := names.rel_index(p, f, name) {
+        return p.flow_rels[i];
+    }
+    d := diag.named(DiagCode.FlowUnknownRel, name);
+    d.b = f.name;
+    return diag.fail(p.pending, d);
+}
+
+fun unknown(p: &!Parser, s: StructDecl, name: Span, arena: &!VecBuffer[u8]) -> Fail {
+    d := diag.named(DiagCode.UnknownField, name);
+    start := arena.len;
+    if s.is_inline {
+        parent := s.inline_parent;
+        fmt.push_slice[u8](arena, p.source[parent.start..parent.end]);
+        fmt.push_slice[u8](arena, b".");
+    }
+    fmt.push_slice[u8](arena, p.source[s.name.start..s.name.end]);
+    d.t = diag.range(start, arena.len);
+    return diag.fail(p.pending, d);
+}
+
+fun index_columns(p: &!Parser, f: FlowDecl, ix: FlowIndexDecl, arena: &!VecBuffer[u8]) -> void ! Fail {
+    r := resolve(p, f, ix.rel_name)?;
+    s := names.row(p, r) or {
+        return;
+    };
+    for i in ix.cols_start..ix.cols_start + ix.cols_len {
+        col := p.flow_cols[i];
+        _field := names.field(p, s, col) or {
+            return unknown(p, s, col, arena);
+        };
+        for j in ix.cols_start..i {
+            prev := p.flow_cols[j];
+            if names.same(p, prev, col) {
+                return diag.fail(p.pending, diag.duplicate(DiagCode.FlowIndexDupCol, col, prev));
+            }
+        }
+    }
+}
+
+fun named_arg(p: &!Parser, a: FlowAtom, end: usize, name: Span) -> ?Span {
+    for i in a.args_start..end {
+        other := p.flow_args[i].field_name;
+        if names.same(p, name, other) {
+            return other;
+        }
+    }
+    return none;
+}
+
+fun named_fields(p: &!Parser, s: StructDecl, a: FlowAtom, arena: &!VecBuffer[u8]) -> void ! Fail {
+    end := a.args_start + a.args_len;
+    for i in a.args_start..end {
+        col := p.flow_args[i].field_name;
+        _field := names.field(p, s, col) or {
+            return unknown(p, s, col, arena);
+        };
+        if prev := named_arg(p, a, i, col) {
+            return diag.fail(p.pending, diag.duplicate(DiagCode.DuplicateFieldInit, col, prev));
+        }
+    }
+    if a.has_rest {
+        return;
+    }
+    for i in s.fields_start..s.fields_start + s.fields_len {
+        field := p.struct_fields[i];
+        _arg := named_arg(p, a, end, field.name) or {
+            d := diag.named(DiagCode.MissingField, a.rel_name);
+            d.b = field.name;
+            return diag.fail(p.pending, d);
+        };
+    }
+}
+
+fun atom(p: &!Parser, r: FlowRelDecl, a: FlowAtom, arena: &!VecBuffer[u8]) -> void ! Fail {
+    s := names.row(p, r) or {
+        return;
+    };
+    if a.is_named {
+        named_fields(p, s, a, arena)?;
+    } else if a.args_len != s.fields_len {
+        d := diag.with_sec(diag.named(DiagCode.FlowArity, a.rel_name), r.name);
+        d.n = s.fields_len;
+        d.m = a.args_len;
+        return diag.fail(p.pending, d);
+    }
+}
+
+fun check_head(p: &!Parser, f: FlowDecl, i: usize, arena: &!VecBuffer[u8]) -> void ! Fail {
+    a := p.flow_rules[i].head;
+    r := resolve(p, f, a.rel_name)?;
+    if r.is_in {
+        return diag.fail(p.pending, diag.with_sec(diag.named(DiagCode.FlowRuleWritesIn, a.rel_name), r.name));
+    }
+    if a.has_rest {
+        for j in 0..p.tokens.len {
+            tok := p.tokens[j];
+            if tok.span.start >= a.span.start && tok.span.end <= a.span.end && tok.kind == TokenKind.DotDot {
+                return diag.fail(p.pending, diag.named(DiagCode.FlowHeadWildcard, tok.span));
+            }
+        }
+    }
+    for j in a.args_start..a.args_start + a.args_len {
+        arg := p.flow_args[j];
+        if arg.term_kind == FlowTermKind.Wildcard {
+            return diag.fail(p.pending, diag.named(DiagCode.FlowHeadWildcard, arg.span));
+        }
+    }
+    atom(p, r, a, arena)?;
+    for j in f.rules_start..i {
+        prev := p.flow_rules[j].head;
+        if names.same(p, prev.rel_name, a.rel_name) && (names.aggregate(p, prev) || names.aggregate(p, a)) {
+            return diag.fail(p.pending, diag.duplicate(DiagCode.FlowAggMultiRule, a.rel_name, prev.rel_name));
+        }
+    }
+}
+
+fun check_body(p: &!Parser, f: FlowDecl, rule: FlowRuleDecl, arena: &!VecBuffer[u8]) -> void ! Fail {
+    for i in rule.body_start..rule.body_start + rule.body_len {
+        item := p.flow_body[i];
+        if item.kind == FlowBodyKind.Guard {
+            continue;
+        }
+        a := item.atom;
+        if idx := names.rel_index(p, f, a.rel_name) {
+            atom(p, p.flow_rels[idx], a, arena)?;
+        } else {
+            if !a.is_named {
+                if tables.flow_agg_kind(p.source[a.rel_name.start..a.rel_name.end]) != FlowAggKind.None {
+                    return diag.fail(p.pending, diag.named(DiagCode.FlowAggInBody, a.rel_name));
+                }
+                if _fun := names.helper(p, f.module_id, a.rel_name) {
+                    item.kind = FlowBodyKind.Guard;
+                    p.flow_body[i] = item;
+                    continue;
+                }
+            }
+            _unknown := resolve(p, f, a.rel_name)?;
+        }
+    }
+    grounding.check(p, rule)?;
+}
+
+pub fun validate(p: &!Parser, f: FlowDecl, strata: &!VecBuffer[FlowComponent], arena: &!VecBuffer[u8]) -> void ! Fail {
+    for i in f.rels_start..f.rels_start + f.rels_len {
+        name := p.flow_rels[i].name;
+        first := names.rel_index(p, f, name) or {
+            continue;
+        };
+        if first != i {
+            d := diag.duplicate(DiagCode.FlowDuplicateRel, name, p.flow_rels[first].name);
+            d.b = f.name;
+            return diag.fail(p.pending, d);
+        }
+    }
+    for i in f.indexes_start..f.indexes_start + f.indexes_len {
+        index_columns(p, f, p.flow_indexes[i], arena)?;
+    }
+    for i in f.rules_start..f.rules_start + f.rules_len {
+        check_head(p, f, i, arena)?;
+        check_body(p, f, p.flow_rules[i], arena)?;
+    }
+    strata_pass.stratify(p, f, strata, arena)?;
+}

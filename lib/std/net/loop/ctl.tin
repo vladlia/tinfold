@@ -1,0 +1,225 @@
+// Control helpers for connections and child-process watches in std/net/loop.
+enable @internals
+
+import api "std/net/loop/api"
+import io "std/net/loop/io"
+import reg "std/net/loop/reg"
+import timers "std/net/loop/timers"
+import ty "std/net/loop/types"
+import vec "std/vec"
+
+// The port that a connection or listener uses.
+//
+// - **Errors:** `Closed` or `InvalidHandle`.
+@internal
+pub fun local_port(l: &LoopState, conn: Conn) -> usize ! LoopErr {
+    if !io.valid_slot(l, conn) {
+        return LoopErr.Closed;
+    }
+    fd := @cast(usize, l.slots[conn.slot].fd);
+    return @sys_tcp_local_port(fd) or {
+        return LoopErr.InvalidHandle;
+    };
+}
+
+fun empty_watch_slot() -> WatchSlot {
+    return WatchSlot {
+        pid = 0,
+        handle = 0,
+        gen = 1,
+        active = 0,
+        pad0 = 0,
+        pad1 = 0,
+        pad2 = 0,
+    };
+}
+
+// Reports `Exited` when the child process `pid` ends, also if it has ended already.
+//
+// - **Errors:** `Full`, or `WatchFailed` if it is watched already or the system refuses.
+@internal
+pub fun watch(l: &!LoopState, pid: usize) -> Watch ! LoopErr {
+    if !ty.has_event_room(l, 1) {
+        return LoopErr.Full;
+    }
+    wlen := vec.len[WatchSlot](&l.watches);
+    for j in 0..wlen {
+        if l.watches[j].active == 1 && @cast(usize, l.watches[j].pid) == pid {
+            return LoopErr.WatchFailed;
+        }
+    }
+    found: ?usize = none;
+    for i in 0..wlen {
+        if l.watches[i].active == 0 {
+            found = i;
+            break;
+        }
+    }
+    idx: usize = 0;
+    if i := found {
+        idx = i;
+    } else if wlen < l.watches.cap {
+        @buf_push_unchecked(&!l.watches, empty_watch_slot());
+        idx = wlen;
+    } else {
+        return LoopErr.Full;
+    }
+    gen := @cast(usize, l.watches[idx].gen);
+    tok := ty.pack_token(idx, gen, true);
+    res := @sys_loop_watch_pid(l.loop_fd, pid, tok);
+    if res == -1 {
+        return LoopErr.WatchFailed;
+    }
+    w := Watch {
+        slot = idx,
+        gen,
+    };
+    if res == -2 {
+        // Child already exited (ESRCH on macOS or Linux).
+        l.watches[idx].gen = ty.next_gen(l.watches[idx].gen);
+        _ok := ty.enqueue_event(l, api.Event.Exited(w));
+        return w;
+    }
+    l.watches[idx].pid = @cast(u64, pid);
+    l.watches[idx].handle = @cast(u64, res);
+    l.watches[idx].active = 1;
+    return w;
+}
+
+// How many queued bytes the system hasn't taken yet.
+pub fun unsent(l: &LoopState, conn: Conn) -> usize {
+    if !io.valid_slot(l, conn) {
+        return 0;
+    }
+    return @cast(usize, l.slots[conn.slot].send_len);
+}
+
+// Stops reading from a connection.
+pub fun pause(l: &!LoopState, conn: Conn) {
+    if !io.valid_slot(l, conn) {
+        return;
+    }
+    l.slots[conn.slot].flags = l.slots[conn.slot].flags | ty.flag_paused();
+    _ok := reg.sync_lt_interest(l, conn.slot);
+}
+
+// Reads from a paused connection again.
+pub fun resume(l: &!LoopState, conn: Conn) {
+    if !io.valid_slot(l, conn) {
+        return;
+    }
+    idx := conn.slot;
+    l.slots[idx].flags = l.slots[idx].flags & (255 - ty.flag_paused());
+    if !reg.sync_lt_interest(l, idx) {
+        io.close_slot(l, idx, CloseReason.IoError, true);
+        return;
+    }
+    if (l.slots[idx].flags & ty.flag_readable()) != 0 && (l.slots[idx].flags & ty.flag_read_eof()) == 0 {
+        if (l.slots[idx].extra & (ty.extra_resting() | ty.extra_waiting_slot())) == 0 {
+            io.push_rr(l, idx);
+        }
+    }
+}
+
+// Closes a connection once its queued bytes were sent.
+pub fun finish(l: &!LoopState, conn: Conn) {
+    if !io.valid_slot(l, conn) {
+        return;
+    }
+    idx := conn.slot;
+    if l.slots[idx].send_len == 0 {
+        io.close_slot(l, idx, CloseReason.Finished, true);
+        return;
+    }
+    l.slots[idx].flags = (l.slots[idx].flags | ty.flag_finishing()) & (255 - ty.flag_can_read());
+    _ok := reg.sync_lt_interest(l, idx);
+}
+
+// Closes a connection at once.
+pub fun abort(l: &!LoopState, conn: Conn) {
+    if !io.valid_slot(l, conn) {
+        return;
+    }
+    io.close_slot(l, conn.slot, CloseReason.Aborted, true);
+}
+
+// Sets or replaces the deadline of a connection.
+pub fun set_deadline(l: &!LoopState, conn: Conn, at_ms: usize) {
+    if !io.valid_slot(l, conn) {
+        return;
+    }
+    timers.set_conn_deadline(l, conn.slot, at_ms);
+}
+
+// Removes the deadline of a connection.
+pub fun clear_deadline(l: &!LoopState, conn: Conn) {
+    if !io.valid_slot(l, conn) {
+        return;
+    }
+    timers.clear_conn_deadline(l, conn.slot);
+}
+
+// Queues the `Opened` events that had no room before.
+pub fun drain_pending_opens(l: &!LoopState) {
+    if !l.has_pending_opens {
+        return;
+    }
+    still := false;
+    slen := vec.len[ConnSlot](&l.slots);
+    for i in 0..slen {
+        if l.slots[i].kind != ty.kind_free() && (l.slots[i].extra & ty.extra_pending_open()) != 0 {
+            conn := Conn {
+                slot = i,
+                gen = @cast(usize, l.slots[i].gen),
+            };
+            if ty.enqueue_event(l, api.Event.Opened(conn)) {
+                l.slots[i].extra = l.slots[i].extra & (255 - ty.extra_pending_open());
+            } else {
+                still = true;
+            }
+        }
+    }
+    l.has_pending_opens = still;
+}
+
+// Marks a watched child process as exited after a kernel event.
+@internal
+pub fun handle_watch_event(l: &!LoopState, tok: usize) {
+    raw := tok & (ty.watch_tag() - 1);
+    slot := raw & 4294967295;
+    if slot == 0 {
+        return;
+    }
+    idx := slot - 1;
+    gen := (raw >> 32) & 2147483647;
+    if idx >= vec.len[WatchSlot](&l.watches) || l.watches[idx].active != 1 || @cast(usize, l.watches[idx].gen) != gen {
+        return;
+    }
+    @sys_loop_unwatch(l.loop_fd, @cast(usize, l.watches[idx].pid), @cast(usize, l.watches[idx].handle));
+    l.watches[idx].active = 2;
+    l.has_pending_exits = true;
+}
+
+// Queues `Exited` for the child processes that ended.
+pub fun drain_exits(l: &!LoopState) {
+    if !l.has_pending_exits {
+        return;
+    }
+    still := false;
+    wlen := vec.len[WatchSlot](&l.watches);
+    for i in 0..wlen {
+        if l.watches[i].active == 2 {
+            w := Watch {
+                slot = i,
+                gen = @cast(usize, l.watches[i].gen),
+            };
+            if ty.enqueue_event(l, api.Event.Exited(w)) {
+                l.watches[i].active = 0;
+                l.watches[i].gen = ty.next_gen(l.watches[i].gen);
+            } else {
+                still = true;
+            }
+        }
+    }
+    l.has_pending_exits = still;
+}

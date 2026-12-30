@@ -1,0 +1,668 @@
+// Local scopes and name resolution in the checker.
+import checkcache "check/cache"
+import checkemit "check/emit"
+import localnames "check/local_names"
+import bytes "std/bytes"
+import callscope "check/callscope"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import tables "tables"
+import map "std/map"
+import symbols "symbols"
+import checkslots "check/slots"
+import ctype "check/properties"
+import namespaces "check/namespaces"
+import aliaslookup "check/alias_lookup"
+import barenames "check/bare_names"
+
+// Locals live in the symbol table under their function body's scope, so a
+// generic instance lowered mid-function doesn't see the outer locals. A
+// `x := ...` local can't shadow (E0402), but `if x :=`, `for i in`, match
+// and `or (e)` bindings can: each records the local it shadows, and the end
+// of its scope restores it.
+pub fun find_local(c: &!Checker, name: Span) -> ?usize {
+    idx := callscope.find_local_binding(c, name) or {
+        return capture_local(c, callscope.splice_target(c, name));
+    };
+    if c.locals[idx].is_arena {
+        return none;
+    }
+    return idx;
+}
+
+// The enclosing function's local `name`, as a closure body sees it.
+fun find_outer_local(c: &!Checker, env: ClosureEnv, name: Span) -> ?usize {
+    key := symbols.key(SymKind.Local, env.outer_scope, c.source[name.start..name.end]);
+    idx := map.get[SymKey, usize](c.syms, key)?;
+    if idx >= env.outer_count {
+        return none;
+    }
+    if env.outer_locals[idx].is_arena {
+        return none;
+    }
+    return idx;
+}
+
+// A closure body reading an enclosing local gets a local copy, which the
+// closure's prologue loads from its callable object. Each outer local is
+// captured once; later uses in other scopes reuse its copy.
+fun capture_local(c: &!Checker, name: Span) -> ?usize {
+    env := c.closure?;
+    outer := find_outer_local(c, env, name)?;
+    slot := env.outer_locals[outer];
+    if ctype.is_move_only(c, slot.ty) {
+        return none;
+    }
+    place := slot.place;
+    found := false;
+    for i in env.captures_start..c.captures.len {
+        if c.captures[i].outer == outer {
+            place = c.captures[i].place;
+            found = true;
+        }
+    }
+    if !found {
+        place = checkslots.alloc_slot(c, slot.ty);
+        capture := Capture {
+            outer,
+            name,
+            ty = slot.ty,
+            place,
+            offset = 0,
+        };
+        checkslots.grow_push[Capture](c, c.captures, capture);
+    }
+    push_local(
+        c,
+        LocalSlot {
+            name,
+            ty = slot.ty,
+            declared_ty = slot.declared_ty,
+            declared_stmt = slot.declared_stmt,
+            place,
+            avail = slot.avail,
+            moved_fields = slot.moved_fields,
+            moved_at = slot.moved_at,
+            init_at = slot.init_at,
+            drop_flag = none,
+            shadowed = 0,
+            is_arena = false,
+            fallback_linear = none,
+        }
+    );
+    return c.local_count - 1;
+}
+
+fun add_local(c: &!Checker, slot: LocalSlot) -> bool {
+    added := checkslots.grow_set[LocalSlot](c, c.locals, c.local_count, slot);
+    if added {
+        c.local_count = c.local_count + 1;
+    }
+    return added;
+}
+
+// A local that no code can name. Its `name` is only for messages.
+pub fun push_unnamed(c: &!Checker, slot: LocalSlot) {
+    entry := slot;
+    entry.shadowed = localnames.no_name();
+    _added := add_local(c, entry);
+}
+
+pub fun push_local(c: &!Checker, slot: LocalSlot) {
+    k := symbols.key(SymKind.Local, c.fn_scope, checkslots.span_text(c, slot.name));
+    prev := map.insert[SymKey, usize](c.syms, k, c.local_count) or (alloc_err) {
+        c.alloc_failed = true;
+        return;
+    };
+    entry := slot;
+    entry.shadowed = 0;
+    if outer := prev {
+        if outer < c.local_count {
+            entry.shadowed = outer + 1;
+        }
+    }
+    if !add_local(c, entry) {
+        return;
+    }
+    if entry.place.width > 0 && c.fn_slot_count > 0 {
+        last := c.fn_slot_count - 1;
+        if @cast(usize, c.fn_slots[last].offset) == entry.place.offset {
+            checkemit.set_slot_name(c, last, entry.name);
+        }
+    }
+    if c.debugger && !c.no_emit {
+        checkslots.mark_variable(c, &entry);
+    }
+}
+
+pub fun is_local(c: &!Checker, name: Span) -> bool {
+    if _idx := find_local(c, name) {
+        return true;
+    }
+    return false;
+}
+
+// Ends the scope of every local from `n` on, innermost first, giving each
+// shadowed name back to the local it shadowed.
+pub fun truncate_locals(c: &!Checker, n: usize) {
+    if !c.returned {
+        checkslots.emit_borrow_end(c, n);
+    }
+    for c.local_count > n {
+        c.local_count = c.local_count - 1;
+        localnames.remove(c, c.locals[c.local_count]);
+    }
+}
+
+pub fun find_sym(c: &!Checker, kind: SymKind, scope: usize, text: &Slice[u8]) -> ?usize {
+    return map.get[SymKey, usize](c.syms, symbols.key(kind, scope, text));
+}
+
+// Records a name. The first declaration wins: duplicates are reported by
+// check_declarations.
+pub fun add_sym_text(c: &!Checker, kind: SymKind, scope: usize, text: &Slice[u8], value: usize) -> void ! Fail {
+    k := symbols.key(kind, scope, text);
+    _added := map.insert_if_absent[SymKey, usize](c.syms, k, value) or (alloc_err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+}
+
+pub fun add_sym(c: &!Checker, kind: SymKind, scope: usize, name: Span, value: usize) -> void ! Fail {
+    return add_sym_text(c, kind, scope, checkslots.span_text(c, name), value);
+}
+
+pub fun module_has_path(c: &Checker, owner: usize, path: &Slice[u8]) -> bool {
+    return namespaces.is_std_module(c, owner, path);
+}
+
+pub fun representation_visible(c: &!Checker, struct_id: usize) -> bool {
+    def := checkcache.at[StructDef](c.struct_defs, struct_id);
+    if def.is_tuple {
+        return true;
+    }
+    owner := c.struct_decls[def.decl].module_id;
+    if owner == c.current_mod {
+        return true;
+    }
+    return !checkcache.struct_repr_private(c.cache, &c.t, struct_id, owner, checkslots.span_text(c, def.name));
+}
+
+// Field `name` of struct definition `struct_id` (a declaration or a generic
+// instance), as its index among the struct's fields.
+pub fun find_field(c: &!Checker, struct_id: usize, name: &Slice[u8]) -> ?usize {
+    if !representation_visible(c, struct_id) {
+        return none;
+    }
+    return find_sym(c, SymKind.Field, struct_id, name);
+}
+
+pub fun field_def(c: &!Checker, struct_id: usize, name: &Slice[u8]) -> ?StructFieldDef {
+    j := find_field(c, struct_id, name)?;
+    return c.struct_fdefs[c.struct_defs[struct_id].fields_start + j];
+}
+
+// Variant `name` of an enum or declared error type, as its index.
+pub fun find_variant(c: &!Checker, ty: TypeId, name: &Slice[u8]) -> ?usize {
+    if ty.kind is Enum | PayloadEnum {
+        return find_sym(c, SymKind.EnumVariant, ty.id, name);
+    }
+    if ty.kind == TypeKind.Error {
+        return find_sym(c, SymKind.ErrorVariant, ty.id, name);
+    }
+    return none;
+}
+
+pub fun find_fun(c: &!Checker, mod_id: usize, name: Span) -> ?usize {
+    return find_sym(c, SymKind.Fun, mod_id, checkslots.span_text(c, name));
+}
+
+pub fun find_generic_fun(c: &!Checker, mod_id: usize, name: Span) -> ?usize {
+    return find_sym(c, SymKind.GenericFun, mod_id, checkslots.span_text(c, name));
+}
+
+pub fun add_nominal(c: &!Checker, kind: SymKind, owner: usize, name: Span, index: usize) -> void ! Fail {
+    add_sym(c, kind, owner, name, index)?;
+    if kind != SymKind.Const {
+        add_sym(c, SymKind.AnyType, owner, name, barenames.pack_type_entry(kind, index))?;
+    }
+    // Shared library and compiler sources may use bare names for some nominal types.
+    if c.namespace_files.modules[owner].is_compiler || c.namespace_files.modules[owner].origin != ModuleOrigin.Program {
+        barenames.share_nominal(c, kind, checkslots.span_text(c, name), index)?;
+    }
+}
+
+pub fun private_nominal(c: &!Checker, name: &Slice[u8]) -> ?Span {
+    if priv_alias := namespaces.private_alias_at(c, name, c.current_mod) {
+        return priv_alias;
+    }
+    item := namespaces.member(c, name)?;
+    if item.module_id == c.current_mod {
+        return none;
+    }
+    if i := find_sym(c, SymKind.Struct, item.module_id, item.name) {
+        if !c.struct_decls[i].is_pub {
+            return c.struct_decls[i].name;
+        }
+    }
+    if i := find_sym(c, SymKind.StructTemplate, item.module_id, item.name) {
+        if !c.struct_decls[i].is_pub {
+            return c.struct_decls[i].name;
+        }
+    }
+    kinds := &Slice[SymKind] { SymKind.Enum, SymKind.EnumTemplate, SymKind.PayloadEnum, SymKind.PayloadEnumTemplate };
+    for k in 0..kinds.len {
+        if i := find_sym(c, kinds[k], item.module_id, item.name) {
+            if !c.enum_decls[i].is_pub {
+                return c.enum_decls[i].name;
+            }
+        }
+    }
+    if i := find_sym(c, SymKind.Error, item.module_id, item.name) {
+        decl := c.error_decls[i - c.t.errors.len];
+        if !decl.is_pub {
+            return decl.name;
+        }
+    }
+    if i := find_sym(c, SymKind.Trait, item.module_id, item.name) {
+        if !c.traits.trait_decls[i].is_pub {
+            return c.traits.trait_decls[i].name;
+        }
+    }
+    if i := find_sym(c, SymKind.TypeAlias, item.module_id, item.name) {
+        if !c.traits.type_aliases[i].is_pub {
+            return c.traits.type_aliases[i].name;
+        }
+    }
+    return none;
+}
+
+fun find_declaration(c: &!Checker, kind: SymKind, name: &Slice[u8], depth: usize, legacy: bool) -> ?usize {
+    qualified := namespaces.contains_dot(name);
+    if !qualified {
+        if item := find_sym(c, kind, c.current_mod, name) {
+            return item;
+        }
+    }
+    if c.cache.has_aliases && depth < c.namespace_files.aliases.len {
+        if index := namespaces.alias_at(c, name, c.current_mod) {
+            alias := c.namespace_files.aliases[index];
+            saved := c.current_mod;
+            c.current_mod = alias.module_id;
+            target := c.source[alias.target.start..alias.target.end];
+            result := find_declaration(c, kind, target, depth + 1, false);
+            c.current_mod = saved;
+            return result;
+        }
+    }
+    if qualified {
+        item := namespaces.member(c, name)?;
+        index := find_sym(c, kind, item.module_id, item.name)?;
+        if item.module_id == c.current_mod || barenames.public_nominal(c, kind, index) {
+            return index;
+        }
+        return none;
+    }
+    if legacy && !barenames.declares_type(c, name) {
+        scope := barenames.imported_owner(c, name) or c.namespace_files.modules.len;
+        index := find_sym(c, kind, scope, name)?;
+        if barenames.may_use_bare(c, kind, index) {
+            return index;
+        }
+    }
+    return none;
+}
+
+pub fun find_nominal(c: &!Checker, kind: SymKind, name: &Slice[u8]) -> ?usize {
+    return find_declaration(c, kind, name, 0, true);
+}
+
+pub fun find_aliased_fun(c: &!Checker, kind: SymKind, name: &Slice[u8]) -> ?usize {
+    if _alias := namespaces.alias_at(c, name, c.current_mod) {
+        return find_declaration(c, kind, name, 0, false);
+    }
+    return none;
+}
+
+pub fun standard_print(c: &!Checker, spelling: &Slice[u8], depth: usize) -> bool {
+    if depth < c.namespace_files.aliases.len {
+        if index := namespaces.alias_at(c, spelling, c.current_mod) {
+            alias := c.namespace_files.aliases[index];
+            saved := c.current_mod;
+            c.current_mod = alias.module_id;
+            found := standard_print(c, checkslots.span_text(c, alias.target), depth + 1);
+            c.current_mod = saved;
+            return found;
+        }
+    }
+    if item := namespaces.member(c, spelling) {
+        return namespaces.is_std_module(c, item.module_id, c.t.names.io_module) && bytes.same[u8](
+            item.name,
+            c.t.names.print_bytes
+        );
+    }
+    return false;
+}
+
+pub fun primitive(c: &!Checker, name: &Slice[u8], depth: usize) -> ?TypeKind {
+    if kind := tables.find_prim(c.t.prims, namespaces.builtin_name(c, name)) {
+        return kind;
+    }
+    if depth >= c.namespace_files.aliases.len {
+        return none;
+    }
+    index := namespaces.alias_at(c, name, c.current_mod)?;
+    alias := c.namespace_files.aliases[index];
+    saved := c.current_mod;
+    c.current_mod = alias.module_id;
+    result := primitive(c, checkslots.span_text(c, alias.target), depth + 1);
+    c.current_mod = saved;
+    return result;
+}
+
+pub fun find_unqualified_fun(c: &!Checker, kind: SymKind, name: Span) -> ?usize {
+    spelling := checkslots.span_text(c, name);
+    if local := find_sym(c, kind, c.current_mod, spelling) {
+        return local;
+    }
+    return find_aliased_fun(c, kind, spelling);
+}
+
+pub fun find_trait_at(c: &!Checker, owner: usize, name: &Slice[u8]) -> ?usize {
+    saved := c.current_mod;
+    c.current_mod = owner;
+    result := find_nominal(c, SymKind.Trait, name);
+    c.current_mod = saved;
+    return result;
+}
+
+fun find_any_named_type(c: &!Checker, name: &Slice[u8], depth: usize) -> ?TypeId {
+    qualified := namespaces.contains_dot(name);
+    if !qualified {
+        if packed := find_sym(c, SymKind.AnyType, c.current_mod, name) {
+            if ty := barenames.named_type_from_entry(
+                barenames.unpack_type_kind(packed),
+                barenames.unpack_type_index(packed)
+            ) {
+                return ty;
+            }
+        }
+    }
+    if c.cache.has_aliases && depth < c.namespace_files.aliases.len {
+        if index := namespaces.alias_at(c, name, c.current_mod) {
+            alias := c.namespace_files.aliases[index];
+            saved := c.current_mod;
+            c.current_mod = alias.module_id;
+            target := c.source[alias.target.start..alias.target.end];
+            result := find_any_named_type(c, target, depth + 1);
+            c.current_mod = saved;
+            return result;
+        }
+    }
+    if qualified {
+        item := namespaces.member(c, name)?;
+        packed := find_sym(c, SymKind.AnyType, item.module_id, item.name)?;
+        kind := barenames.unpack_type_kind(packed);
+        index := barenames.unpack_type_index(packed);
+        ty := barenames.named_type_from_entry(kind, index)?;
+        if item.module_id == c.current_mod || barenames.public_nominal(c, kind, index) {
+            return ty;
+        }
+    }
+    return none;
+}
+
+pub fun find_named_type(c: &!Checker, name: &Slice[u8]) -> ?TypeId {
+    if id := tables.find_error(c.t.errors, namespaces.builtin_name(c, name)) {
+        return TypeId {
+            kind = TypeKind.Error,
+            id,
+        };
+    }
+    if item := find_any_named_type(c, name, 0) {
+        return item;
+    }
+    if namespaces.contains_dot(name) {
+        return none;
+    }
+    return barenames.legacy_named_type(c, name);
+}
+
+pub fun find_type_param(c: &!Checker, name: &Slice[u8]) -> ?TypeId {
+    for k in 0..c.tp.count {
+        if !c.decl_param_const[c.tp.start + k] && bytes.same[u8](
+            name,
+            checkslots.span_text(c, c.decl_param_names[c.tp.start + k])
+        ) {
+            return c.inst_args[c.tp.args + k];
+        }
+    }
+    return none;
+}
+
+pub fun find_const_param(c: &!Checker, name: &Slice[u8]) -> ?usize {
+    for k in 0..c.tp.count {
+        if c.decl_param_const[c.tp.start + k] && bytes.same[u8](
+            name,
+            checkslots.span_text(c, c.decl_param_names[c.tp.start + k])
+        ) {
+            return c.inst_args[c.tp.args + k].id;
+        }
+    }
+    return none;
+}
+
+pub fun find_struct_template(c: &!Checker, name: &Slice[u8]) -> ?usize {
+    saved := c.current_mod;
+    cur := name;
+    for _hop in 0..c.traits.type_aliases.len + 1 {
+        if id := find_nominal(c, SymKind.StructTemplate, cur) {
+            c.current_mod = saved;
+            return id;
+        }
+        aid := find_type_alias(c, cur) or {
+            break;
+        };
+        cur = aliaslookup.step(c, aid) or {
+            break;
+        };
+    }
+    c.current_mod = saved;
+    return none;
+}
+
+pub fun find_payload_template(c: &!Checker, name: &Slice[u8]) -> ?usize {
+    return find_nominal(c, SymKind.PayloadEnumTemplate, name);
+}
+
+pub fun find_type_alias(c: &!Checker, name: &Slice[u8]) -> ?usize {
+    return find_nominal(c, SymKind.TypeAlias, name);
+}
+
+pub fun find_const(c: &!Checker, name: &Slice[u8]) -> ?usize {
+    return find_nominal(c, SymKind.Const, name);
+}
+
+pub fun type_head_name(c: &!Checker, ty: TypeId) -> &Slice[u8] {
+    match ty.kind {
+        Struct -> {
+            return checkslots.span_text(c, c.struct_defs[ty.id].name);
+        }
+        Enum -> {
+            return checkslots.span_text(c, c.enum_defs[ty.id].name);
+        }
+        PayloadEnum -> {
+            return checkslots.span_text(c, c.enum_defs[ty.id].name);
+        }
+        Buffer -> {
+            return c.t.names.buffer_type;
+        }
+        SliceU8 -> {
+            if c.slices[ty.id].kind == TypeKind.Str {
+                return type_head_name(c, c.slices[ty.id]);
+            }
+            return c.t.names.slice_type;
+        }
+        MutSlice -> {
+            return c.t.names.slice_type;
+        }
+        _ -> {
+            for i in 0..c.t.prims.len {
+                if c.t.prims[i].kind == ty.kind {
+                    return c.t.prims[i].name;
+                }
+            }
+            return b"";
+        }
+    }
+}
+
+pub fun tparam_index(c: &!Checker, params: BlockRange, name: &Slice[u8]) -> ?usize where result < params.len {
+    for i in 0..params.len {
+        if bytes.same[u8](checkslots.span_text(c, c.decl_param_names[params.start + i]), name) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun find_import_idx(c: &!Checker, alias: &Slice[u8]) -> ?usize {
+    return find_sym(c, SymKind.Import, c.current_mod, alias);
+}
+
+pub fun find_trait(c: &!Checker, name: &Slice[u8]) -> ?usize {
+    return find_nominal(c, SymKind.Trait, name);
+}
+
+fun local_target(c: &!Checker, owner: usize, name: &Slice[u8]) -> bool {
+    kinds := &Slice[SymKind] {
+        SymKind.Enum,
+        SymKind.EnumTemplate,
+        SymKind.Struct,
+        SymKind.StructTemplate,
+        SymKind.PayloadEnum,
+        SymKind.PayloadEnumTemplate,
+        SymKind.Error,
+        SymKind.Trait,
+        SymKind.Fun,
+        SymKind.GenericFun,
+        SymKind.Import
+    };
+    for i in 0..kinds.len {
+        if _index := find_sym(c, kinds[i], owner, name) {
+            return true;
+        }
+    }
+    funs := c.funs;
+    for i in 0..funs.len {
+        decl := &funs[i];
+        if decl.module_id == owner && bytes.same[u8](checkslots.span_text(c, decl.name), name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun alias_edge(c: &!Checker, alias: AliasDecl) -> ?usize {
+    target := c.source[alias.target.start..alias.target.end];
+    if !namespaces.contains_dot(target) && local_target(c, alias.module_id, target) {
+        return none;
+    }
+    return namespaces.alias_at(c, target, alias.module_id);
+}
+
+fun check_alias_chain(c: &!Checker, start: usize) -> void ! Fail {
+    index := start;
+    aliases := c.namespace_files.aliases;
+    for _hop in 0..aliases.len {
+        next := alias_edge(c, aliases[index]) or {
+            return;
+        };
+        index = next;
+    }
+    return diag.fail(c.pending, diag.at(DiagCode.AliasCycle, aliases[index].target));
+}
+
+fun alias_has_target(c: &!Checker, index: usize) -> bool {
+    alias := c.namespace_files.aliases[index];
+    saved := c.current_mod;
+    c.current_mod = alias.module_id;
+    target := c.source[alias.target.start..alias.target.end];
+    defer restore_module(c, saved);
+    if _module := namespaces.find_module(c, target) {
+        return true;
+    }
+    if _kind := primitive(c, target, 0) {
+        return true;
+    }
+    if standard_print(c, target, 0) {
+        return true;
+    }
+    kinds := &Slice[SymKind] {
+        SymKind.Enum,
+        SymKind.EnumTemplate,
+        SymKind.Struct,
+        SymKind.StructTemplate,
+        SymKind.PayloadEnum,
+        SymKind.PayloadEnumTemplate,
+        SymKind.Error,
+        SymKind.Trait,
+        SymKind.Fun,
+        SymKind.GenericFun
+    };
+    for i in 0..kinds.len {
+        if _item := find_declaration(c, kinds[i], target, 0, false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun restore_module(c: &!Checker, owner: usize) {
+    c.current_mod = owner;
+}
+
+pub fun validate_alias_graph(c: &!Checker) -> void ! Fail {
+    for i in 0..c.imports.len {
+        imp := c.imports[i];
+        if namespaces.library_conflicts(c, imp.target_mod) {
+            return diag.fail(c.pending, diag.at(DiagCode.LibraryNamespaceConflict, imp.path));
+        }
+    }
+    aliases := c.namespace_files.aliases;
+    for i in 0..aliases.len {
+        alias := aliases[i];
+        if !namespaces.valid_destination(c, alias) {
+            return diag.fail(c.pending, diag.at(DiagCode.AliasDestination, alias.destination));
+        }
+        for j in 0..i {
+            if namespaces.same_alias_destination(c, alias, aliases[j]) {
+                return diag.fail(
+                    c.pending,
+                    diag.duplicate(DiagCode.DuplicateDecl, alias.destination, aliases[j].destination)
+                );
+            }
+        }
+        check_alias_chain(c, i)?;
+    }
+}
+
+pub fun validate_alias_targets(c: &!Checker) -> void ! Fail {
+    aliases := c.namespace_files.aliases;
+    for i in 0..aliases.len {
+        alias := aliases[i];
+        destination := checkslots.span_text(c, alias.destination);
+        if item := namespaces.declaration_at_destination(c, destination) {
+            if local_target(c, item.module_id, item.name) {
+                return diag.fail(c.pending, diag.named(DiagCode.NamespaceMemberCollision, alias.destination));
+            }
+        }
+        for target in 0..c.namespace_files.modules.len {
+            if namespaces.module_name_matches(c, target, destination) {
+                return diag.fail(c.pending, diag.named(DiagCode.NamespaceMemberCollision, alias.destination));
+            }
+        }
+        if !alias_has_target(c, i) {
+            return diag.fail(c.pending, diag.named(DiagCode.AliasUnknownTarget, alias.target));
+        }
+    }
+}

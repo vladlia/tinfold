@@ -1,0 +1,466 @@
+// The main thread's side of `serve`: accepting clients and handing them to network
+// threads (docs/NET.md §8).
+enable @internals
+
+import bytes "std/bytes"
+import api "std/net/loop/api"
+import atomic "std/atomic"
+import chans "std/net/loop/chans"
+import ctl "std/net/loop/ctl"
+import ring "std/ring"
+import ty "std/net/loop/types"
+import vec "std/vec"
+import wait_mod "std/net/loop/step"
+
+type ChanSlots = &!VecBuffer[ChanSlot];
+
+// What the main thread knows about one network thread. The nodes form a list.
+pub type WorkerNode struct {
+    id: usize;
+    loop_fd: usize;
+    wake_fd: usize;
+    sleeping: &Atomic[bool];
+    taken_seq: &Atomic[usize];
+    down_tx: ring.RingSender;
+    up_rx: ring.RingReceiver;
+    active: usize;
+    next_seq: usize;
+    handed: VecBuffer[u64];
+    dead: bool;
+    asked: bool;
+    next: ?&!WorkerNode;
+}
+
+// Closes the queues to all threads in the list, so that they stop.
+pub fun close_worker_chain(head: ?&!WorkerNode) {
+    if node := head {
+        ring.close_sender(&!node.down_tx);
+        ring.close_receiver(&!node.up_rx);
+        close_worker_chain(node.next);
+    }
+}
+
+// Closes the clients that were handed to a thread which never took them.
+@internal
+pub fun close_untaken(node: &WorkerNode) {
+    taken := atomic.load[usize](node.taken_seq);
+    seq := taken;
+    hlen := vec.len[u64](&node.handed);
+    for seq < node.next_seq {
+        fd := @cast(usize, node.handed[seq % hlen]);
+        @sys_close(fd);
+        seq = seq + 1;
+    }
+}
+
+fun worker_has_slot(node: &WorkerNode, max_conns: usize) -> bool {
+    return !node.dead && node.active < max_conns;
+}
+
+fun worker_can_take_handover(node: &WorkerNode, max_conns: usize) -> bool {
+    return worker_has_slot(node, max_conns) && ring.can_reserve(&node.down_tx, ty.handed_record());
+}
+
+fun any_worker_has_slot(head: ?&!WorkerNode, max_conns: usize) -> bool {
+    if node := head {
+        if worker_has_slot(node, max_conns) {
+            return true;
+        }
+        return any_worker_has_slot(node.next, max_conns);
+    }
+    return false;
+}
+
+fun any_worker_can_take(head: ?&!WorkerNode, max_conns: usize) -> bool {
+    if node := head {
+        if worker_can_take_handover(node, max_conns) {
+            return true;
+        }
+        return any_worker_can_take(node.next, max_conns);
+    }
+    return false;
+}
+
+fun any_worker_can_ask(head: ?&!WorkerNode) -> bool {
+    if node := head {
+        if !node.dead && !node.asked && ring.can_reserve(&node.down_tx, ty.ask_record()) {
+            return true;
+        }
+        return any_worker_can_ask(node.next);
+    }
+    return false;
+}
+
+fun workers_have_events_or_death(head: ?&!WorkerNode) -> bool {
+    if node := head {
+        if ring.has_message(&node.up_rx) {
+            return true;
+        }
+        if !node.dead && (ring.is_sender_closed(&node.up_rx) || ring.is_receiver_closed(&node.down_tx)) {
+            return true;
+        }
+        return workers_have_events_or_death(node.next);
+    }
+    return false;
+}
+
+// Reports whether any worker has events, died, or can advance pending handovers.
+pub fun workers_have_news(head: ?&!WorkerNode, max_conns: usize, has_pending: bool) -> bool {
+    if workers_have_events_or_death(head) {
+        return true;
+    }
+    if !has_pending {
+        return false;
+    }
+    if any_worker_has_slot(head, max_conns) {
+        return any_worker_can_take(head, max_conns);
+    }
+    return any_worker_can_ask(head);
+}
+
+fun drain_worker_replies(head: ?&!WorkerNode) -> bool {
+    any_dead := false;
+    if node := head {
+        for true {
+            msg := ring.receive(&!node.up_rx) or {
+                break;
+            };
+            released: usize = 1;
+            if msg.len >= 8 {
+                released = bytes.read_u64_le(msg, 0);
+            }
+            ring.release(&!node.up_rx);
+            if released >= node.active {
+                node.active = 0;
+            } else {
+                node.active = node.active - released;
+            }
+            node.asked = false;
+        }
+        if !node.dead && (ring.is_sender_closed(&node.up_rx) || ring.is_receiver_closed(&node.down_tx)) {
+            node.dead = true;
+            any_dead = true;
+        }
+        if drain_worker_replies(node.next) {
+            any_dead = true;
+        }
+    }
+    return any_dead;
+}
+
+// Selects the least-loaded live worker with both a connection slot and ring room.
+pub fun pick_least_loaded(head: ?&!WorkerNode, max_conns: usize, best_id: ?usize, best_active: usize) -> ?usize {
+    if node := head {
+        cand_id := best_id;
+        cand_active := best_active;
+        better := best_id is None || node.active < best_active;
+        if better && worker_can_take_handover(node, max_conns) {
+            cand_id = node.id;
+            cand_active = node.active;
+        }
+        return pick_least_loaded(node.next, max_conns, cand_id, cand_active);
+    }
+    return best_id;
+}
+
+fun try_hand_to_id(head: ?&!WorkerNode, target_id: usize, fd: usize) -> bool {
+    if node := head {
+        if node.id == target_id {
+            return try_hand_to_worker(node, fd);
+        }
+        return try_hand_to_id(node.next, target_id, fd);
+    }
+    return false;
+}
+
+fun try_hand_to_worker(node: &!WorkerNode, fd: usize) -> bool {
+    opt := ring.reserve(&!node.down_tx, ty.handed_record()) or (_e) {
+        return false;
+    };
+    slot := opt or {
+        return false;
+    };
+    seq := node.next_seq;
+    bytes.write_u64_le(slot, 0, seq);
+    bytes.write_u64_le(slot, 8, fd);
+    handed := &!node.handed;
+    handed[seq % vec.len[u64](handed)] = @cast(u64, fd);
+    node.next_seq = seq + 1;
+    node.active = node.active + 1;
+    ring.commit(&!node.down_tx);
+    return true;
+}
+
+@internal
+fun close_pending_fds(pending: &!VecBuffer[u64]) {
+    for i in 0..pending.len {
+        @sys_close(@cast(usize, pending[i]));
+    }
+    vec.clear[u64](pending);
+}
+
+fun flush_pending(head: ?&!WorkerNode, max_conns: usize, pending: &!VecBuffer[u64]) {
+    kept: usize = 0;
+    for i in 0..pending.len {
+        fd := @cast(usize, pending[i]);
+        target_id := pick_least_loaded(head, max_conns, none, 0) or {
+            pending[kept] = @cast(u64, fd);
+            kept = kept + 1;
+            continue;
+        };
+        if !try_hand_to_id(head, target_id, fd) {
+            pending[kept] = @cast(u64, fd);
+            kept = kept + 1;
+        }
+    }
+    for pending.len > kept {
+        _x := vec.pop[u64](pending);
+    }
+}
+
+// Asks full threads to close an idle client, once until they report a closed one.
+fun ask_for_room(head: ?&!WorkerNode, max_conns: usize) {
+    if node := head {
+        if !node.dead && !node.asked && node.active >= max_conns {
+            node.asked = send_ask(node);
+        }
+        ask_for_room(node.next, max_conns);
+    }
+}
+
+fun send_ask(node: &!WorkerNode) -> bool {
+    opt := ring.reserve(&!node.down_tx, ty.ask_record()) or (_e) {
+        return false;
+    };
+    slot := opt or {
+        return false;
+    };
+    seen := if node.next_seq >= node.active {
+        node.next_seq - node.active
+    } else {
+        0
+    };
+    bytes.write_u64_le(slot, 0, seen);
+    ring.commit(&!node.down_tx);
+    return true;
+}
+
+fun has_clients(head: ?&!WorkerNode) -> bool {
+    if node := head {
+        return node.active > 0 || has_clients(node.next);
+    }
+    return false;
+}
+
+// Which listener to accept from, and the limits per thread and in total.
+pub type AcceptPlan struct {
+    listener: Conn;
+    clients: usize;
+    accepts: usize;
+}
+
+type Accepting struct {
+    open: bool;
+    paused: bool;
+    taken: usize;
+    failure: ?LoopErr;
+    pending: VecBuffer[u64];
+}
+
+type Next enum[u8] {
+    GoOn = 0;
+    Stop = 1;
+}
+
+@internal
+fun take_accepted(a: &!Accepting, plan: AcceptPlan, head: ?&!WorkerNode, fd: usize) -> Next {
+    if plan.accepts > 0 && a.taken >= plan.accepts {
+        @sys_close(fd);
+        return Next.GoOn;
+    }
+    a.taken = a.taken + 1;
+    if target_id := pick_least_loaded(head, plan.clients, none, 0) {
+        if try_hand_to_id(head, target_id, fd) {
+            return Next.GoOn;
+        }
+    }
+    vec.push[u64](&!a.pending, @cast(u64, fd)) or (_e) {
+        @sys_close(fd);
+        a.failure = LoopErr.OutOfMemory;
+        return Next.Stop;
+    };
+    return Next.GoOn;
+}
+
+@internal
+fun handle_main_event(ev: api.Event, a: &!Accepting, plan: AcceptPlan, head: ?&!WorkerNode) -> Next {
+    match ev {
+        api.Event.Accepted(conn) -> {
+            return take_accepted(a, plan, head, conn.fd);
+        }
+        api.Event.Closed(c) -> {
+            if a.open && c.conn.slot == plan.listener.slot && c.conn.gen == plan.listener.gen {
+                a.failure = LoopErr.Closed;
+                return Next.Stop;
+            }
+        }
+        api.Event.Stop -> {
+            return Next.Stop;
+        }
+        _ -> {}
+    }
+    return Next.GoOn;
+}
+
+// Accepting pauses while a client waits for a slot. The others wait in the system's queue.
+fun sync_listener(l: &!LoopState, a: &!Accepting, plan: AcceptPlan) {
+    if a.open && plan.accepts > 0 && a.taken >= plan.accepts {
+        a.open = false;
+        ctl.abort(l, plan.listener);
+    }
+    want_pause := vec.len[u64](&a.pending) > 0;
+    if want_pause && !a.paused {
+        ctl.pause(l, plan.listener);
+    } else if !want_pause && a.paused {
+        ctl.resume(l, plan.listener);
+    }
+    a.paused = want_pause;
+}
+
+fun set_release_wakes(head: ?&!WorkerNode, needed: bool) {
+    if node := head {
+        if !node.dead {
+            ring.set_release_wake_needed(&node.down_tx, needed);
+        }
+        set_release_wakes(node.next, needed);
+    }
+}
+
+fun disarm_release_wakes(head: ?&!WorkerNode, armed: bool) {
+    if armed {
+        set_release_wakes(head, false);
+    }
+}
+
+@internal
+fun wait_for_news(
+    l: &!LoopState,
+    chans_buf: &!VecBuffer[ChanSlot],
+    head: ?&!WorkerNode,
+    max_conns: usize,
+    has_pending: bool
+) -> void ! LoopErr {
+    // Arm downstream release wakes before checking `can_reserve` so no release wake is lost.
+    if has_pending {
+        set_release_wakes(head, true);
+    }
+    defer disarm_release_wakes(head, has_pending);
+    atomic.store[bool](l.sleeping, true);
+    nonblock := workers_have_news(head, max_conns, has_pending);
+    if nonblock {
+        atomic.store[bool](l.sleeping, false);
+    }
+    defer atomic.store[bool](l.sleeping, false);
+    wait_mod.do_wait_state(l, chans_buf, !nonblock)?;
+}
+
+fun any_worker_full(head: ?&!WorkerNode, max_conns: usize) -> bool {
+    if node := head {
+        if !node.dead && node.active >= max_conns {
+            return true;
+        }
+        return any_worker_full(node.next, max_conns);
+    }
+    return false;
+}
+
+fun wake_sleeping_workers(head: ?&!WorkerNode) {
+    if node := head {
+        if !node.dead && atomic.swap[bool](node.sleeping, false) {
+            chans.wake_loop_fn(node.wake_fd);
+        }
+        wake_sleeping_workers(node.next);
+    }
+}
+
+fun sync_release_wake(head: ?&!WorkerNode, release_wake: &Atomic[bool], need_wake: bool, prev: bool) -> bool {
+    if need_wake && !prev {
+        atomic.store[bool](release_wake, true);
+        wake_sleeping_workers(head);
+    } else if !need_wake && prev {
+        atomic.store[bool](release_wake, false);
+    }
+    return need_wake;
+}
+
+@internal
+fun accept_until_done(
+    l: &!LoopState,
+    chans_buf: &!VecBuffer[ChanSlot],
+    a: &!Accepting,
+    plan: AcceptPlan,
+    head: ?&!WorkerNode,
+    release_wake: &Atomic[bool]
+) {
+    prev_need_wake := false;
+    for true {
+        if drain_worker_replies(head) {
+            return;
+        }
+        flush_pending(head, plan.clients, &!a.pending);
+        has_pending := vec.len[u64](&a.pending) > 0;
+        // Run listener-limit transition before computing `need_wake` so closing at `max_requests`
+        // wakes workers to drain any sub-batch releases.
+        sync_listener(l, a, plan);
+        need_wake := !a.open || has_pending || any_worker_full(head, plan.clients);
+        prev_need_wake = sync_release_wake(head, release_wake, need_wake, prev_need_wake);
+        // Only evict idle clients on full workers when no live worker has a free slot.
+        if has_pending && !any_worker_has_slot(head, plan.clients) {
+            ask_for_room(head, plan.clients);
+        }
+        if !a.open && !has_pending && !has_clients(head) {
+            return;
+        }
+        wait_for_news(l, chans_buf, head, plan.clients, has_pending) or (err) {
+            a.failure = err;
+            return;
+        };
+        for true {
+            ev := wait_mod.next_state(l) or {
+                break;
+            };
+            if handle_main_event(ev, a, plan, head) == Next.Stop {
+                return;
+            }
+        }
+    }
+}
+
+// Accepts clients and hands them to the threads until the server stops. Returns why it failed,
+// or `none`.
+@internal
+pub fun run_main_accept(
+    l: &!LoopState,
+    chans_buf: ChanSlots,
+    plan: AcceptPlan,
+    head: ?&!WorkerNode,
+    release_wake: &Atomic[bool]
+) -> ?LoopErr {
+    pending := vec.with_cap[u64](ty.max_accept_per_turn()) or (_e) {
+        ctl.abort(l, plan.listener);
+        close_worker_chain(head);
+        return LoopErr.OutOfMemory;
+    };
+    a := Accepting {
+        open = true,
+        paused = false,
+        taken = 0,
+        failure = none,
+        pending,
+    };
+    defer close_pending_fds(&!a.pending);
+    accept_until_done(l, chans_buf, &!a, plan, head, release_wake);
+    ctl.abort(l, plan.listener);
+    close_worker_chain(head);
+    return a.failure;
+}

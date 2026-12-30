@@ -1,0 +1,464 @@
+// Canonical Huffman table construction and comptime fixed tables for RFC 1951 (DEFLATE).
+import meta "std/meta"
+
+// Shared error type for `std/deflate` and `std/gzip`.
+pub type FlateErr error {
+    // Input ended before the stream or member finished.
+    UnexpectedEof;
+    // RFC 1951 block header has reserved type 3.
+    InvalidBlockType;
+    // Stored block LEN and NLEN are not bitwise complements.
+    InvalidStoredLength;
+    // Oversubscribed, incomplete, or malformed Huffman code lengths.
+    InvalidHuffmanTree;
+    // Invalid literal/length or distance symbol (e.g. 286, 287, 30, 31) or unused single-symbol branch.
+    InvalidSymbol;
+    // Back-reference distance exceeds bytes produced in the current member (or > 32768).
+    InvalidDistance;
+    // Gzip magic != 0x1f 0x8b, unsupported CM != 8, or reserved FLG bits set.
+    InvalidHeader;
+    // Gzip FHCRC mismatch.
+    HeaderCrcMismatch;
+    // Gzip trailer CRC-32 mismatch.
+    CrcMismatch;
+    // Gzip trailer ISIZE (mod 2^32) mismatch.
+    SizeMismatch;
+    // Unexpected bytes after a complete raw DEFLATE stream (one-shot) or non-gzip bytes after a member.
+    TrailingData;
+    // Output exceeded `max_out` or optional gzip header bytes exceeded `max_header`.
+    LimitExceeded;
+    // Arena or buffer allocation failed.
+    OutOfMemory;
+}
+
+// Entry kind tags packed in bits 0..3 of each u32 table entry.
+pub const KIND_INVALID: u32 = 0;
+
+pub const KIND_LITERAL: u32 = 1;
+
+pub const KIND_EOB: u32 = 2;
+
+pub const KIND_LENGTH: u32 = 3;
+
+pub const KIND_DISTANCE: u32 = 4;
+
+pub const KIND_SUBTABLE: u32 = 5;
+
+// Double-literal root entry: `bits` = b1, `extra` = b2 (b1 + b2 <= LITLEN_ROOT),
+// `val` = lit1 | (lit2 << 8). Slow paths safely treat it as a single literal of `b1` bits.
+pub const KIND_LITERAL2: u32 = 6;
+
+// Flat table layout inside `Decoder.tables` (5,178 entries = 20,712 bytes).
+pub const LITLEN_ROOT: usize = 12;
+
+pub const LITLEN_ROOT_SIZE: usize = 4096;
+
+pub const LITLEN_ROOT_MASK: u64 = 4095;
+
+pub const LITLEN_OFF: usize = 0;
+
+pub const LITLEN_CAP: usize = 4648;
+
+pub const DIST_ROOT: usize = 8;
+
+pub const DIST_ROOT_SIZE: usize = 256;
+
+pub const DIST_ROOT_MASK: u64 = 255;
+
+pub const DIST_OFF: usize = 4648;
+
+pub const DIST_CAP: usize = 402;
+
+pub const PRECODE_ROOT: usize = 7;
+
+pub const PRECODE_OFF: usize = 5050;
+
+pub const PRECODE_CAP: usize = 128;
+
+pub const TOTAL_TABLE_CAP: usize = 5178;
+
+pub type TableKind enum[u8] {
+    Precode = 0;
+    LitLen = 1;
+    Dist = 2;
+}
+
+// RFC 1951 length base/extra and distance base/extra tables computed at comptime.
+fun build_len_base() -> &<static>Slice[u16] {
+    tbl := [u16; _] { 0; 29 };
+    val: usize = 3;
+    for i in 0..28 {
+        tbl[i] = @cast(u16, val);
+        eb: usize = if i < 8 {
+            0
+        } else {
+            (i - 4) / 4
+        };
+        val = val + (1 << eb);
+    }
+    tbl[28] = 258;
+    return meta.publish_slice[u16](tbl[0..29]);
+}
+
+fun build_dist_base() -> &<static>Slice[u16] {
+    tbl := [u16; _] { 0; 30 };
+    val: usize = 1;
+    for i in 0..30 {
+        tbl[i] = @cast(u16, val);
+        eb: usize = if i < 4 {
+            0
+        } else {
+            (i - 2) / 2
+        };
+        val = val + (1 << eb);
+    }
+    return meta.publish_slice[u16](tbl[0..30]);
+}
+
+const LEN_BASE: &<static>Slice[u16] = build_len_base();
+
+const DIST_BASE: &<static>Slice[u16] = build_dist_base();
+
+@inline
+fun len_extra(idx: usize) -> u32 {
+    if idx < 8 || idx == 28 {
+        return 0;
+    }
+    return @cast(u32, (idx - 4) / 4);
+}
+
+@inline
+fun dist_extra(sym: usize) -> u32 {
+    if sym < 4 {
+        return 0;
+    }
+    return @cast(u32, (sym - 2) / 2);
+}
+
+// RFC 1951 §3.2.7 code-length alphabet permutation order.
+pub const PRECODE_ORDER: [
+    u8;
+    19
+] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,];
+
+@inline
+pub fun pack(kind: u32, bits: u32, extra: u32, val: u32) -> u32 {
+    return (kind & 7) | ((bits & 15) << 4) | ((extra & 15) << 8) | ((val & 0xffff) << 16);
+}
+
+@inline
+pub fun entry_kind(e: u32) -> u32 {
+    return e & 7;
+}
+
+@inline
+pub fun entry_bits(e: u32) -> u32 {
+    return (e >> 4) & 15;
+}
+
+@inline
+pub fun entry_extra(e: u32) -> u32 {
+    return (e >> 8) & 15;
+}
+
+@inline
+pub fun entry_val(e: u32) -> u32 {
+    return e >> 16;
+}
+
+fun bit_reverse(code: usize, len: usize) -> usize {
+    rev: usize = 0;
+    c := code;
+    for _i in 0..len {
+        rev = (rev << 1) | (c & 1);
+        c = c >> 1;
+    }
+    return rev;
+}
+
+fun make_symbol_entry(kind: TableKind, sym: usize, bits: usize) -> u32 {
+    b := @cast(u32, bits);
+    match kind {
+        TableKind.Precode -> {
+            return pack(KIND_LITERAL, b, 0, @cast(u32, sym));
+        }
+        TableKind.LitLen -> {
+            if sym < 256 {
+                return pack(KIND_LITERAL, b, 0, @cast(u32, sym));
+            }
+            if sym == 256 {
+                return pack(KIND_EOB, b, 0, 256);
+            }
+            if sym <= 285 {
+                idx := sym - 257;
+                return pack(KIND_LENGTH, b, len_extra(idx), @cast(u32, LEN_BASE[idx]));
+            }
+            return pack(KIND_INVALID, b, 0, 0);
+        }
+        TableKind.Dist -> {
+            if sym < 30 {
+                return pack(KIND_DISTANCE, b, dist_extra(sym), @cast(u32, DIST_BASE[sym]));
+            }
+            return pack(KIND_INVALID, b, 0, 0);
+        }
+    }
+}
+
+fun validate_counts(
+    lens: &Slice[u8],
+    kind: TableKind,
+    counts: &![
+        usize;
+        16
+    ]
+) -> usize ! FlateErr {
+    if lens.len > 288 {
+        return FlateErr.InvalidHuffmanTree;
+    }
+    max_len: usize = 0;
+    for i in 0..lens.len {
+        l := @cast(usize, lens[i]);
+        if l > 15 {
+            return FlateErr.InvalidHuffmanTree;
+        }
+        if l > 0 {
+            counts[l] = counts[l] + 1;
+            if l > max_len {
+                max_len = l;
+            }
+        }
+    }
+    if max_len == 0 {
+        if kind == TableKind.Dist {
+            return 0;
+        }
+        return FlateErr.InvalidHuffmanTree;
+    }
+    if kind == TableKind.LitLen && (lens.len <= 256 || lens[256] == 0) {
+        return FlateErr.InvalidHuffmanTree;
+    }
+    left: i64 = 1;
+    for b in 1..max_len + 1 {
+        left = (left << 1) - @cast(i64, counts[b]);
+        if left < 0 {
+            return FlateErr.InvalidHuffmanTree;
+        }
+    }
+    if left > 0 && (kind == TableKind.Precode || max_len != 1 || counts[1] != 1) {
+        return FlateErr.InvalidHuffmanTree;
+    }
+    return max_len;
+}
+
+fun sort_symbols(
+    lens: &Slice[u8],
+    counts: &[
+        usize;
+        16
+    ],
+    max_len: usize,
+    sorted: &![
+        u16;
+        288
+    ],
+    sorted_len: &![
+        u8;
+        288
+    ]
+) -> usize {
+    offsets := [usize; _] { 0; 16 };
+    total_syms: usize = 0;
+    for b in 1..max_len + 1 {
+        offsets[b] = total_syms;
+        total_syms = total_syms + counts[b];
+    }
+    for sym in 0..lens.len {
+        l := @cast(usize, lens[sym]);
+        if l > 0 {
+            pos := offsets[l];
+            sorted[pos] = @cast(u16, sym);
+            sorted_len[pos] = @cast(u8, l);
+            offsets[l] = pos + 1;
+        }
+    }
+    return total_syms;
+}
+
+fun fill_subtable_group(
+    kind: TableKind,
+    root_bits: usize,
+    sorted: &[
+        u16;
+        288
+    ],
+    sorted_len: &[
+        u8;
+        288
+    ],
+    total_syms: usize,
+    idx: &!usize,
+    code: &!usize,
+    prev_len: &!usize,
+    sub_off: &!usize,
+    out: &!Slice[u32]
+) -> void ! FlateErr {
+    cur_len := @cast(usize, sorted_len[*idx]);
+    root_prefix := *code >> (cur_len - root_bits);
+    sim_code := *code;
+    sim_prev := cur_len;
+    group_end := *idx;
+    group_max := cur_len;
+    for group_end < total_syms {
+        gl := @cast(usize, sorted_len[group_end]);
+        if gl > sim_prev {
+            sim_code = sim_code << (gl - sim_prev);
+            sim_prev = gl;
+        }
+        if (sim_code >> (gl - root_bits)) != root_prefix {
+            break;
+        }
+        if gl > group_max {
+            group_max = gl;
+        }
+        sim_code = sim_code + 1;
+        group_end = group_end + 1;
+    }
+    sub_bits := group_max - root_bits;
+    sub_size: usize = 1 << sub_bits;
+    if *sub_off + sub_size > out.len {
+        return FlateErr.InvalidHuffmanTree;
+    }
+    invalid := pack(KIND_INVALID, 1, 0, 0);
+    for s in 0..sub_size {
+        out[*sub_off + s] = invalid;
+    }
+    out[bit_reverse(root_prefix, root_bits)] = pack(
+        KIND_SUBTABLE,
+        @cast(u32, root_bits),
+        @cast(u32, sub_bits),
+        @cast(u32, *sub_off)
+    );
+    for *idx < group_end {
+        gl := @cast(usize, sorted_len[*idx]);
+        if gl > *prev_len {
+            *code = *code << (gl - *prev_len);
+            *prev_len = gl;
+        }
+        sub_len := gl - root_bits;
+        sub_rev := bit_reverse(*code & ((1 << sub_len) - 1), sub_len);
+        entry := make_symbol_entry(kind, @cast(usize, sorted[*idx]), sub_len);
+        step: usize = 1 << sub_len;
+        fill := sub_rev;
+        for fill < sub_size {
+            out[*sub_off + fill] = entry;
+            fill = fill + step;
+        }
+        *code = *code + 1;
+        *idx = *idx + 1;
+    }
+    *sub_off = *sub_off + sub_size;
+}
+
+// Validates canonical code lengths and populates a flat two-level lookup table in `out`.
+pub fun build_table(lens: &Slice[u8], kind: TableKind, root_bits: usize, out: &!Slice[u32]) -> void ! FlateErr {
+    counts := [usize; _] { 0; 16 };
+    root_size: usize = 1 << root_bits;
+    invalid := pack(KIND_INVALID, 1, 0, 0);
+    for i in 0..root_size {
+        out[i] = invalid;
+    }
+    max_len := validate_counts(lens, kind, &!counts)?;
+    if max_len == 0 {
+        return;
+    }
+    sorted := [u16; _] { 0; 288 };
+    sorted_len := [u8; _] { 0; 288 };
+    total_syms := sort_symbols(lens, &counts, max_len, &!sorted, &!sorted_len);
+    code: usize = 0;
+    prev_len: usize = 0;
+    idx: usize = 0;
+    sub_off := root_size;
+    for idx < total_syms {
+        cur_len := @cast(usize, sorted_len[idx]);
+        if cur_len > prev_len {
+            code = code << (cur_len - prev_len);
+            prev_len = cur_len;
+        }
+        if cur_len <= root_bits {
+            entry := make_symbol_entry(kind, @cast(usize, sorted[idx]), cur_len);
+            rev := bit_reverse(code, cur_len);
+            step: usize = 1 << cur_len;
+            fill := rev;
+            for fill < root_size {
+                out[fill] = entry;
+                fill = fill + step;
+            }
+            code = code + 1;
+            idx = idx + 1;
+        } else {
+            fill_subtable_group(
+                kind,
+                root_bits,
+                &sorted,
+                &sorted_len,
+                total_syms,
+                &!idx,
+                &!code,
+                &!prev_len,
+                &!sub_off,
+                out
+            )?;
+        }
+    }
+    if kind == TableKind.LitLen {
+        fuse_double_literals(root_bits, root_size, out);
+    }
+}
+
+fun fuse_double_literals(root_bits: usize, root_size: usize, out: &!Slice[u32]) {
+    for i in 0..root_size {
+        e1 := out[i];
+        if entry_kind(e1) != KIND_LITERAL { continue; }
+        b1 := @cast(usize, entry_bits(e1));
+        if b1 >= root_bits { continue; }
+        e2 := out[i >> b1];
+        k2 := entry_kind(e2);
+        if k2 != KIND_LITERAL && k2 != KIND_LITERAL2 { continue; }
+        b2 := @cast(usize, entry_bits(e2));
+        if b1 + b2 <= root_bits {
+            v1 := entry_val(e1) & 0xff;
+            v2 := entry_val(e2) & 0xff;
+            out[i] = pack(KIND_LITERAL2, @cast(u32, b1), @cast(u32, b2), v1 | (v2 << 8));
+        }
+    }
+}
+
+fun build_fixed_litlen() -> &<static>Slice[u32] {
+    lens := [u8; _] { 0; 288 };
+    for i in 0..144 {
+        lens[i] = 8;
+    }
+    for i in 144..256 {
+        lens[i] = 9;
+    }
+    for i in 256..280 {
+        lens[i] = 7;
+    }
+    for i in 280..288 {
+        lens[i] = 8;
+    }
+    tbl := [u32; _] { 0; 4096 };
+    build_table(lens[0..288], TableKind.LitLen, LITLEN_ROOT, &!tbl[0..LITLEN_ROOT_SIZE])!;
+    return meta.publish_slice[u32](tbl[0..LITLEN_ROOT_SIZE]);
+}
+
+fun build_fixed_dist() -> &<static>Slice[u32] {
+    lens := [u8; _] { 5; 32 };
+    tbl := [u32; _] { 0; 256 };
+    build_table(lens[0..32], TableKind.Dist, DIST_ROOT, &!tbl[0..DIST_ROOT_SIZE])!;
+    return meta.publish_slice[u32](tbl[0..DIST_ROOT_SIZE]);
+}
+
+pub const FIXED_LITLEN: &<static>Slice[u32] = build_fixed_litlen();
+
+pub const FIXED_DIST: &<static>Slice[u32] = build_fixed_dist();

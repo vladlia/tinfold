@@ -1,0 +1,384 @@
+// The interpreted program's memory: a collection of buffers of 64-bit words.
+// A pointer is a buffer number in its upper half and a byte offset in its
+// lower half, so every access is a checked index.
+import runtime "std/interpreter"
+import _settings "interp/settings"
+import byteorder "std/bytes"
+import memory "std/mem"
+import vec "std/vec"
+
+pub type Mem struct {
+    // The buffer of the running thread's stack.
+    own: usize;
+    bufs: &!VecBuffer[VecBuffer[usize]];
+    heap: &!Heap;
+    world: &!World;
+}
+
+// What the program can reach outside its memory.
+pub type World struct {
+    sandbox: bool;
+    grants: Grants;
+    first_argument: usize;
+    children: &!runtime.Children;
+    // The sandbox's input, and how much of it the program has read.
+    input: &!VecBuffer[u8];
+    read: usize;
+    // The input is still in the interpreter's own standard input.
+    waiting: bool;
+    // Reading that failed, so what is in `input` may not be all.
+    broken: bool;
+    // In the sandbox, what the program wrote to descriptors 1 to 3. The caller
+    // gets it at the end.
+    out: &!VecBuffer[u8];
+    err: &!VecBuffer[u8];
+    answer: &!VecBuffer[u8];
+    // How many bytes the program can still write, and whether it wanted more.
+    room: usize;
+    full: bool;
+    // The descriptors a sandboxed program has open, and the directories of any
+    // program with where to go on in each (interp/files).
+    files: &!VecBuffer[usize];
+    listings: &!VecBuffer[VecBuffer[u8]];
+    next_entry: &!VecBuffer[usize];
+    // Steps so far. The sandbox's clock follows them.
+    steps: usize;
+    // How many random bytes the sandbox made, and the word that the next is part of.
+    random_bytes: usize;
+    random_word: usize;
+    // The program asked to hear of Ctrl-C.
+    trapped: bool;
+    // Per-run override for `@simd_set_tier`, or 0 for the default.
+    simd_tier: usize;
+    // Whether this run has invoked the native tensor runtime.
+    tensor_used: bool;
+    end: End;
+}
+
+// What the interpreter knows about blocks (interp/heap). None of it is in the
+// program's memory, so no write of the program can change it.
+pub type Heap struct {
+    // What each buffer holds: 0, or its size class and more about it.
+    kinds: &!VecBuffer[usize];
+    // A bit for each block of a chunk that is in use.
+    live: &!VecBuffer[usize];
+    // The free blocks of each class, and the free numbers of large blocks.
+    free: &!VecBuffer[VecBuffer[usize]];
+    // The blocks of each arena. Arena 0 is the heap, which has no list.
+    arenas: &!VecBuffer[VecBuffer[usize]];
+    // Numbers of closed arenas.
+    idle: &!VecBuffer[usize];
+    used: usize;
+    peak: usize;
+    limit: usize;
+    // process.limit_memory applies only to subsequent allocations.
+    track_chunks: bool;
+    budget: ?usize;
+    charged: usize;
+    charges: &!VecBuffer[usize];
+    // Allocations that failed.
+    refused: usize;
+}
+
+pub fun rodata() -> usize {
+    return 1;
+}
+
+// The most a stack grows to: 8 MiB, as in a compiled program.
+pub fun stack_words() -> usize {
+    return 1048576;
+}
+
+// The stack of the main thread. Other threads have any free number.
+pub fun main_stack() -> usize {
+    return 2;
+}
+
+// Holds one word for each function: the callable object that never captures.
+pub fun functions() -> usize {
+    return 3;
+}
+
+// The first buffer of `comptime` data. Each item has its own.
+pub fun statics() -> usize {
+    return 4;
+}
+
+// The address of a function's code. No buffer has this number, so the program
+// can only call it. The lowest bits are free for the tags of callable objects.
+pub fun code_of(f: usize) -> usize {
+    return make(0xfffffffe, f << 3);
+}
+
+// The function whose code is at `p`. An address of anything else gives a
+// number that no function has.
+@inline
+pub fun function_at(p: usize) -> usize {
+    if (p >> 32) != 0xfffffffe || (p & 7) != 0 {
+        return 0xffffffffffffffff;
+    }
+    return (p & 0xffffffff) >> 3;
+}
+
+// Makes room for `words` on the stack. Returns whether it fits.
+pub fun grow_stack(m: &!Mem, words: usize) -> bool {
+    size := stack_size(words) or {
+        return false;
+    };
+    return pay_stack(m, size) && extend_stack(m, size);
+}
+
+// The size of a stack for `words`, or none if that is too much.
+pub fun stack_size(words: usize) -> ?usize {
+    if words > stack_words() {
+        return none;
+    }
+    size: usize = 4096;
+    for size < words {
+        size = size * 2;
+    }
+    return size;
+}
+
+// The stacks of other threads than the main one count towards the memory limit,
+// as blocks of their own.
+fun pay_stack(m: &!Mem, words: usize) -> bool {
+    h := m.heap;
+    kind := h.kinds[m.own];
+    old := kind >> 8;
+    if m.own == main_stack() || words <= old {
+        return true;
+    }
+    if h.used + (words - old) * 8 > h.limit {
+        return false;
+    }
+    h.used = h.used + (words - old) * 8;
+    if h.used > h.peak {
+        h.peak = h.used;
+    }
+    h.kinds[m.own] = (words << 8) | (kind & 255);
+    return true;
+}
+
+// How many words the running thread's stack has now.
+pub fun stack_len(m: &Mem) -> usize {
+    return words_in(m.bufs, m.own);
+}
+
+// The size up to which the running thread's stack is paid for.
+fun paid_words(m: &Mem) -> usize {
+    if m.own == main_stack() {
+        return stack_words();
+    }
+    return m.heap.kinds[m.own] >> 8;
+}
+
+// Adds 1 MiB above the limit, for the report and cleanup of an overflow.
+pub fun open_reserve(m: &!Mem) -> bool {
+    return extend_stack(m, paid_words(m) + 131072);
+}
+
+// Gives back what `open_reserve` added.
+pub fun close_reserve(m: &!Mem) {
+    size := paid_words(m);
+    bufs := m.bufs;
+    stack := &!bufs[m.own];
+    if stack.len <= size {
+        return;
+    }
+    // Without memory for a smaller buffer, the old one stays.
+    smaller := vec.from[usize](stack[0..size])<heap> or (_e) {
+        for stack.len > size {
+            _word := vec.pop[usize](stack);
+        }
+        return;
+    };
+    Drop.drop(memory.replace[VecBuffer[usize]](stack, smaller));
+}
+
+fun extend_stack(m: &!Mem, size: usize) -> bool {
+    bufs := m.bufs;
+    stack := &!bufs[m.own];
+    if size <= stack.len {
+        return true;
+    }
+    vec.reserve[usize](stack, size - stack.len) or (_e) {
+        return false;
+    };
+    for stack.len < size {
+        vec.push[usize](stack, 0) or (_e) {
+            return false;
+        };
+    }
+    return true;
+}
+
+// Copies bytes of the interpreter into the program's memory.
+pub fun put_bytes(m: &!Mem, p: usize, bytes: &Slice[u8]) {
+    k: usize = 0;
+    if (p & 7) == 0 {
+        for k + 8 <= bytes.len {
+            set_word(m, p + k, byteorder.read_u64_le(bytes, k));
+            k += 8;
+        }
+    }
+    for k < bytes.len {
+        store(m, p + k, 1, @cast(usize, bytes[k]));
+        k += 1;
+    }
+}
+
+pub fun put_slice(m: &!Mem, p: usize, at: usize, len: usize) {
+    store(m, p, 8, at);
+    store(m, p + 8, 8, len);
+}
+
+@inline
+pub fun make(buf: usize, off: usize) -> usize {
+    return (buf << 32) | off;
+}
+
+@inline
+pub fun mask(width: usize) -> usize {
+    if width >= 8 {
+        return 0xffffffffffffffff;
+    }
+    return (1 << (width * 8)) - 1;
+}
+
+@inline
+pub fun word_of(bufs: &VecBuffer[VecBuffer[usize]], b: usize, at: usize) -> usize {
+    from := &bufs[b];
+    return from[at];
+}
+
+@inline
+pub fun set_word_of(bufs: &!VecBuffer[VecBuffer[usize]], b: usize, at: usize, v: usize) {
+    to := &!bufs[b];
+    to[at] = v;
+}
+
+pub fun words_in(bufs: &VecBuffer[VecBuffer[usize]], b: usize) -> usize {
+    of := &bufs[b];
+    return of.len;
+}
+
+// Gives a buffer `words` new words. Returns whether there is memory for them.
+pub fun renew(m: &!Mem, id: usize, words: usize) -> bool {
+    fresh := zeros(words) or {
+        return false;
+    };
+    bufs := m.bufs;
+    _old := memory.replace[VecBuffer[usize]](&!bufs[id], fresh);
+    return true;
+}
+
+// Counts work on many bytes at once, or one instruction could run for long
+// without coming closer to the step limit.
+pub fun work(m: &!Mem, bytes: usize) {
+    w := m.world;
+    w.steps = w.steps + bytes / 8;
+}
+
+// Gives back the words of a buffer.
+pub fun empty(m: &!Mem, id: usize) {
+    bufs := m.bufs;
+    _old := memory.replace[VecBuffer[usize]](&!bufs[id], vec.new[usize]()<heap>);
+}
+
+@inline
+fun word(m: &Mem, p: usize) -> usize {
+    return word_of(m.bufs, p >> 32, (p & 0xffffffff) >> 3);
+}
+
+@inline
+fun set_word(m: &!Mem, p: usize, v: usize) {
+    set_word_of(m.bufs, p >> 32, (p & 0xffffffff) >> 3, v);
+}
+
+// Whether a value of `width` bytes at `p` lies in one word.
+@inline
+pub fun in_word(p: usize, width: usize) -> bool {
+    return (p & 7) + width <= 8;
+}
+
+// Reads a value of 1, 2, 4 or 8 bytes.
+@inline
+pub fun load(m: &Mem, p: usize, width: usize) -> usize {
+    words := &m.bufs[p >> 32];
+    at := (p & 0xffffffff) >> 3;
+    if width == 8 && (p & 7) == 0 {
+        return words[at];
+    }
+    shift := (p & 7) << 3;
+    value := words[at] >> shift;
+    if !in_word(p, width) {
+        value = value | (words[at + 1] << (64 - shift));
+    }
+    return value & mask(width);
+}
+
+@inline
+pub fun store(m: &!Mem, p: usize, width: usize, v: usize) {
+    words := &!m.bufs[p >> 32];
+    at := (p & 0xffffffff) >> 3;
+    if width == 8 && (p & 7) == 0 {
+        words[at] = v;
+        return;
+    }
+    shift := (p & 7) << 3;
+    bits := mask(width);
+    value := v & bits;
+    words[at] = (words[at] & (0xffffffffffffffff ^ (bits << shift))) | (value << shift);
+    if !in_word(p, width) {
+        // Only the high bytes of the value spill into the next word.
+        low := 64 - shift;
+        words[at + 1] = (words[at + 1] & (0xffffffffffffffff ^ (bits >> low))) | (value >> low);
+    }
+}
+
+pub fun copy(m: &!Mem, dst: usize, src: usize, width: usize) {
+    i: usize = 0;
+    if ((dst | src) & 7) == 0 {
+        for i + 8 <= width {
+            set_word(m, dst + i, word(m, src + i));
+            i = i + 8;
+        }
+    }
+    for i < width {
+        store(m, dst + i, 1, load(m, src + i, 1));
+        i = i + 1;
+    }
+}
+
+pub fun zero(m: &!Mem, dst: usize, width: usize) {
+    i: usize = 0;
+    if (dst & 7) == 0 {
+        for i + 8 <= width {
+            set_word(m, dst + i, 0);
+            i = i + 8;
+        }
+    }
+    for i < width {
+        store(m, dst + i, 1, 0);
+        i = i + 1;
+    }
+}
+
+fun zeros(words: usize) -> ?VecBuffer[usize] {
+    return vec.alloc[usize](words)<heap> or (_e) {
+        return none;
+    };
+}
+
+pub fun add_buffer(m: &!Mem, words: usize) -> ?usize {
+    b := zeros(words)?;
+    id := m.bufs.len;
+    vec.push[usize](m.heap.kinds, 0) or (_e) {
+        return none;
+    };
+    vec.push[VecBuffer[usize]](m.bufs, b) or (_e) {
+        return none;
+    };
+    return id;
+}

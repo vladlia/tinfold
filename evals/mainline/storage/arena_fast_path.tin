@@ -1,0 +1,175 @@
+import arena "std/arena"
+import buf "std/buf"
+import fmt "std/fmt"
+import io "std/io"
+import slice "std/slice"
+import vec "std/vec"
+
+type Empty struct {}
+
+type Aligned8 struct {
+    a: u64;
+    b: u64;
+}
+
+fun put_u(n: usize) {
+    with arena tmp {
+        b := vec.with_cap[u8](32)<tmp>!;
+        fmt.push_dec[usize](&!b, n);
+        vec.push(&!b, 10)!;
+        io.write_stdout(&b)!;
+    }
+}
+
+fun make_dyn_vec(n: usize) -> VecBuffer[u8]<out> ! AllocErr {
+    return vec.with_cap[u8](n)<out>;
+}
+
+fun ovf_fails() -> usize {
+    with arena b {
+        huge: usize = 1 << 62;
+        _ovf := vec.with_cap[Aligned8](huge)<b> or (_e) {
+            return 1;
+        };
+    }
+    return 0;
+}
+
+fun capped_checks() -> usize {
+    with arena cap(4096, 64) {
+        _p := arena.box(Aligned8 { a = 1, b = 2 })<cap> or (_e) { return 90; };
+        v := vec.with_cap[u8](16)<cap> or (_e) { return 91; };
+        for i in 0..16 {
+            vec.push(&!v, @cast(u8, i)) or (_e) { return 95; };
+        }
+        // Bounded-arena in-place tip extension: 16 -> 32 bytes (total 48 <= 64).
+        vec.push(&!v, 99) or (_e) { return 96; };
+        _v0 := vec.with_cap[u8](0)<cap> or (_e) { return 92; };
+        // Remaining budget is 16 bytes; 17-byte reserve fails, 16-byte box succeeds, next fails.
+        _big := vec.with_cap[u8](17)<cap> or (_e) {
+            _p2 := arena.box(Aligned8 { a = 3, b = 4 })<cap> or (_e2) { return 97; };
+            _v2 := vec.with_cap[u8](1)<cap> or (_e3) {
+                return v.len + _v0.len;
+            };
+            return 93;
+        };
+    }
+    return 94;
+}
+
+fun check_box_and_bounds() {
+    // 1. ZST ArenaBox on empty arena, then unaligned u8 + aligned8 box + exact 4096 fit + refill.
+    with arena a(4096) {
+        _z := arena.box(Empty {})<a>!;
+        v_u8: u8 = 42;
+        b1 := arena.box(v_u8)<a>!;
+        p1 := arena.box(Aligned8 { a = 11, b = 22 })<a>!;
+        // Fill to near exact 4096 boundary: 1 + 7 pad + 16 = 24 used, 4072 left.
+        pad := vec.with_cap[u8](4071)<a>!;
+        // Padding-only miss: 1 byte left, requesting 8-byte aligned Aligned8 must refill.
+        p2 := arena.box(Aligned8 { a = 33, b = 44 })<a>!;
+        total := @cast(usize, *b1) + @cast(usize, p1.a) + @cast(usize, p1.b);
+        total += pad.len + @cast(usize, p2.a) + @cast(usize, p2.b);
+        put_u(total);
+    }
+
+    // 2. Dynamic local-arena BufReserve boundaries: 0, 1, 65535, 65536, 65537, overflow.
+    with arena b {
+        v0 := vec.with_cap[u8](0)<b>!;
+        v1 := vec.with_cap[u8](1)<b>!;
+        v65535 := vec.with_cap[u8](65535)<b>!;
+        v65536 := vec.with_cap[u8](65536)<b>!;
+        v65537 := vec.with_cap[u8](65537)<b>!;
+        vec.push(&!v1, 7)!;
+        vec.push(&!v65535, 8)!;
+        vec.push(&!v65536, 9)!;
+        vec.push(&!v65537, 10)!;
+        put_u(v0.len + v1.len + v65535.len + v65536.len + v65537.len + ovf_fails());
+    }
+}
+
+fun check_heap_and_specialized() {
+    // 3. Direct heap dispatch (<heap>), raw_bytes zeroed fallback, and <out> -> <heap>.
+    {
+        hv := vec.with_cap[u64](16)<heap>!;
+        vec.push(&!hv, 100)!;
+        hv2 := make_dyn_vec(32)<heap>!;
+        vec.push(&!hv2, 5)!;
+        ha := vec.alloc[u8](16)<heap>!;
+        hr := vec.raw_bytes(16)<heap>!;
+        hsum := @cast(usize, hv[0]) + @cast(usize, hv2[0]) + ha.len + @cast(usize, ha[15]);
+        put_u(hsum + hr.len + @cast(usize, hr[15]));
+    }
+
+    // 4. Bounded arena with ArenaBox, local BufReserve, and in-place bounded tip extension.
+    put_u(capped_checks());
+
+    // 5. Specialized _1 / _8 runtime dispatch, local raw_bytes, and tf_buf_free chunk restoration.
+    with arena spec {
+        rb := vec.raw_bytes(24)<spec>!;
+        ov := make_dyn_vec(32)<spec>!;
+        va8 := vec.alloc[u64](8)<spec>!;
+        c1 := slice.from(b"abcd")<spec>!;
+        src8: [u64; 2] = [10, 20];
+        c8 := slice.from[u64](src8[..])<spec>!;
+        // Allocate and drop a >= 64 KiB dedicated chunk, restoring `prev`, then allocate again.
+        {
+            big := vec.with_cap[u8](65536)<spec>!;
+            vec.push(&!big, 1)!;
+        }
+        after := arena.box(Aligned8 { a = 5, b = 6 })<spec>!;
+        put_u(rb.len + ov.len + va8.len + c1.len + @cast(usize, c8[1]) + @cast(usize, after.a + after.b));
+    }
+}
+
+fun check_direct_buf_intrinsics() {
+    // Directly invoke std/buf.reserve & std/buf.alloc with local and <heap> scopes
+    // so both emit_buf_reserve_inline (+ tf_buf_reserve_slow) and direct tf_heap_reserve/tf_alloc run.
+    with arena loc(4096) {
+        r0 := buf.reserve[u8](0)<loc>!;
+        r1 := buf.reserve[u8](16)<loc>!;
+        r8 := buf.reserve[u64](8)<loc>!;
+        rbig := buf.reserve[u8](65536)<loc>!;
+        vec.push(&!r1, 3)!;
+        vec.push(&!r8, 7)!;
+        vec.push(&!rbig, 5)!;
+        put_u(r0.len + @cast(usize, r1[0]) + @cast(usize, r8[0]) + @cast(usize, rbig[0]));
+    }
+    with arena bcap(4096, 32) {
+        b1 := buf.reserve[u8](32)<bcap>!;
+        vec.push(&!b1, 9)!;
+        b_fail: usize = 0;
+        _b2 := buf.reserve[u8](1)<bcap> or (_e) {
+            b_fail = 1;
+            put_u(@cast(usize, b1[0]) + b_fail);
+            return;
+        };
+    }
+}
+
+fun check_direct_heap_intrinsics() {
+    hr := buf.reserve[u64](16)<heap>!;
+    vec.push(&!hr, 41)!;
+    ha := buf.alloc[u8](16)<heap>!;
+    put_u(@cast(usize, hr[0]) + ha.len + @cast(usize, ha[15]));
+}
+
+fun main() {
+    check_box_and_bounds();
+    check_heap_and_specialized();
+    check_direct_buf_intrinsics();
+    check_direct_heap_intrinsics();
+
+    // 6. In-place tip extension + cache churn (> 8 single-chunk 4 KiB arenas).
+    sum: usize = 0;
+    for i in 0..16 {
+        with arena churn {
+            v := vec.with_cap[u64](4)<churn>!;
+            for j in 0..64 {
+                vec.push(&!v, @cast(u64, i + j))!;
+            }
+            sum += @cast(usize, v[63]);
+        }
+    }
+    put_u(sum);
+}

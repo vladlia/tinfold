@@ -1,0 +1,228 @@
+import astdecl "syntax/astdecl"
+import facts "mir/constraints"
+import operands "check/operand_order"
+import avail "check/availability"
+import checkcache "check/cache"
+import lookup "check/lookup"
+import mir "mir"
+import bytes "std/bytes"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import slots "check/slots"
+import evidence_of "check/index_fact"
+import paths "check/bound_paths"
+import arguments "check/argument_bound"
+
+pub fun parameters(c: &!Checker, f: &FunDecl) -> void ! Fail {
+    if b := paths.bound(c, f.argument_bound) {
+        paths.valid(c, b)?;
+    }
+    if b := paths.bound(c, f.result_bound) {
+        paths.valid(c, b)?;
+    }
+}
+
+// Replacing the reference itself changes which object a postcondition
+// describes. Updating its contents does not change that identity.
+fun rebound(c: &!Checker, f: &FunDecl, source: Span) -> bool {
+    for j in f.stmts_base..f.stmts_start + f.stmts_len {
+        match chunked.at[Stmt](c.stmts, j) {
+            Assign(a) -> {
+                if paths.same(c, a.name, source) {
+                    return true;
+                }
+            }
+            PlaceAssign(a) -> {
+                if chunked.at[Expr](c.exprs, a.target) is Var(name) && paths.same(c, name, source) {
+                    return true;
+                }
+            }
+            MultiAssign(a) -> {
+                for k in 0..a.targets.len {
+                    id := c.arg_ids[a.targets.start + k];
+                    if chunked.at[Expr](c.exprs, id) is Var(name) && paths.same(c, name, source) {
+                        return true;
+                    }
+                }
+            }
+            DeferBlock | DeferCall | DeferQualCall -> {
+                return true;
+            }
+            _ -> {}
+        }
+    }
+    for j in f.exprs_base..f.exprs_end {
+        if chunked.at[Expr](c.exprs, j) is BorrowMut(name) && paths.same(c, name, source) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fun validate(c: &!Checker, f: &FunDecl, start: usize, ret: TypeId) -> void ! Fail {
+    if b := paths.bound(c, f.argument_bound) {
+        pos := paths.parameter(c, f, b.subject) or {
+            return diag.fail(c.pending, diag.at(DiagCode.IndexResult, b.subject));
+        };
+        if c.sig_params[start + pos].kind != TypeKind.Usize || paths.parameter(c, f, b.source) is None {
+            return diag.fail(c.pending, diag.at(DiagCode.IndexResult, b.subject));
+        }
+    }
+    bound := paths.bound(c, f.result_bound) or {
+        return;
+    };
+    ty := ret;
+    if ty.kind == TypeKind.Optional {
+        ty = c.optionals[ty.id];
+    }
+    if paths.parameter(c, f, bound.source) is None || ty.kind != TypeKind.Usize || f.blocks.end > f.blocks.start {
+        return diag.fail(c.pending, diag.at(DiagCode.IndexResult, bound.source));
+    }
+    for i in 0..f.params_len {
+        if bytes.same[u8](slots.span_text(c, c.params[f.params_start + i].name), c.t.names.result_word) {
+            return diag.fail(c.pending, diag.at(DiagCode.IndexResult, bound.source));
+        }
+    }
+    if rebound(c, f, bound.source) {
+        return diag.fail(c.pending, diag.at(DiagCode.IndexResult, bound.source));
+    }
+}
+
+fun allowed(c: &!Checker, f: &FunDecl, b: ResultBound, id: usize) -> bool {
+    if chunked.at[Expr](c.exprs, id) is NoneVal {
+        return true;
+    }
+    pos := paths.parameter(c, f, b.source) or {
+        return false;
+    };
+    slot := lookup.find_local(c, b.source) or {
+        return false;
+    };
+    s := checkcache.at[LocalSlot](c.locals, slot);
+    if s.name.start != c.params[f.params_start + pos].name.start || !avail.is_only_live(s) {
+        return false;
+    }
+    if !b.strict && paths.length(c, b.path, id, b.source) {
+        return paths.stable(c, b.source) || c.locals[slot].ty.kind == TypeKind.MutRef;
+    }
+    if chunked.at[Expr](c.exprs, id) is Var(name) {
+        known := evidence_of.proves(c, b.source, b.path, name, b.strict, c.fn_inst_count);
+        if known || paths.guard(c, b, b.source, name) {
+            return c.locals[slot].ty.kind == TypeKind.MutRef || paths.stable(c, b.source);
+        }
+        return paths.range(c, b, b.source, name) || arguments.inherited(
+            c,
+            f,
+            b.source,
+            b.path,
+            name,
+            b.strict,
+            f.stmts_len
+        );
+    }
+    return false;
+}
+
+pub fun returning(c: &!Checker, stmt: ReturnStmt) -> void ! Fail {
+    if c.current_fun is Fun(i) && paths.bound(c, c.funs[i].result_bound) is Some(b) {
+        if !stmt.has_value || !allowed(c, astdecl.fun_at(c.funs, i), b, stmt.expr) {
+            return diag.fail(c.pending, diag.at(DiagCode.IndexResult, stmt.span));
+        }
+    }
+}
+
+// Match the lowered argument slot, not the spelling of a callee or argument.
+fun call_proves(c: &!Checker, end: usize, dest: usize, base: usize) -> bool {
+    if end > 0 && c.fn_insts[end - 1].op == MirOp.UnwindCheck {
+        end = end - 1;
+    }
+    if end == 0 || c.fn_insts[end - 1].op != MirOp.Call {
+        return false;
+    }
+    call := mir.unpack(c.fn_insts[end - 1]);
+    if call.dst_off != dest || call.callee >= c.sig_to_fdecl.len {
+        return false;
+    }
+    decl := c.sig_to_fdecl[call.callee];
+    if decl == 0 {
+        return false;
+    }
+    f := astdecl.fun_at(c.funs, decl - 1);
+    bound := paths.bound(c, f.result_bound) or {
+        return false;
+    };
+    if !(chunked.at[Expr](c.exprs, bound.path) is Var) {
+        return false;
+    }
+    pos := paths.parameter(c, f, bound.source) or {
+        return false;
+    };
+    if pos >= call.args_len || call.args_start + pos >= c.out_call_args.len {
+        return false;
+    }
+    return c.out_call_args[call.args_start + pos].offset == base;
+}
+
+fun stable(c: &!Checker, target: usize) -> ?usize {
+    if chunked.at[Expr](c.exprs, target) is Var(name) {
+        local := lookup.find_local(c, name)?;
+        if c.locals[local].ty.kind != TypeKind.SliceU8 {
+            return none;
+        }
+        if _write := lookup.find_sym(c, SymKind.Writable, c.fn_scope, slots.span_text(c, name)) {
+            return none;
+        }
+        return c.locals[local].place.offset;
+    }
+    return none;
+}
+
+// The slice target is evaluated before its endpoints. Never relate that
+// snapshot to a call argument after an expression that might rebind it.
+fun stable_args(c: &!Checker, start: usize, len: usize) -> bool {
+    for i in 0..len {
+        if operands.may_assign(c, c.arg_ids[start + i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun stable_call(c: &!Checker, end: usize) -> bool {
+    match chunked.at[Expr](c.exprs, end) {
+        Call(call) -> {
+            return stable_args(c, call.args_start, call.args_len);
+        }
+        QualCall(call) -> {
+            return !operands.may_assign(c, call.target) && stable_args(c, call.args_start, call.args_len);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+pub fun prefix(c: &!Checker, sl: SliceExpr, dest: usize) -> bool {
+    end := sl.end or {
+        return false;
+    };
+    if start := sl.start {
+        if operands.may_assign(c, start) {
+            return false;
+        }
+    }
+    if c.alloc_failed || !stable_call(c, end) {
+        return false;
+    }
+    base := stable(c, sl.target) or {
+        return false;
+    };
+    return call_proves(c, c.fn_inst_count, dest, base);
+}
+
+pub fun index(c: &!Checker, ix: IndexExpr, pc: usize) -> usize {
+    if !c.no_emit && (arguments.read(c, ix) || evidence_of.read(c, ix, pc)) {
+        return facts.WITHIN;
+    }
+    return 0;
+}

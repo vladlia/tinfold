@@ -1,0 +1,428 @@
+// Pairs the text a function holds itself, made here or returned to it, with the
+// parameters whose bytes it changes while that text is in use.
+import arenas "arena_sizes"
+import bitset "std/bitset"
+import borroworigins "borrow/origins"
+import bslots "borrow/slots"
+import chunked "std/chunked"
+import facts "borrow/facts"
+import liveness "borrow/liveness"
+import mir "mir"
+import cells "mir/cells"
+import published "borrow/published"
+import textfacts "borrow/summary/text"
+import vec "std/vec"
+
+// Reusable buffers for `pair_own_views_with`, hoisted across functions in `propagate_all`.
+pub type ViewScratch<s> struct {
+    live: VecBuffer[usize]<s>;
+    origins: VecBuffer[usize]<s>;
+    stored: VecBuffer[usize]<s>;
+    keys: VecBuffer[usize]<s>;
+    starts: VecBuffer[usize]<s>;
+    bits: ChunkedBuffer[usize]<s>;
+    origin_sc: OriginScratch<s>;
+    found: VecBuffer[StoredText]<s>;
+    seen: VecBuffer[u8]<s>;
+}
+
+pub fun new_scratch() -> ViewScratch<out> ! AllocErr {
+    bits := chunked.init[usize](12)<out>?;
+    return ViewScratch {
+        live = vec.new[usize]()<out>,
+        origins = vec.new[usize]()<out>,
+        stored = vec.new[usize]()<out>,
+        keys = vec.with_cap[usize](16)<out>?,
+        starts = vec.with_cap[usize](16)<out>?,
+        bits,
+        origin_sc = borroworigins.new_scratch()<out>,
+        found = vec.new[StoredText]()<out>,
+        seen = vec.new[u8]()<out>,
+    };
+}
+
+pub fun pair_own_views_with(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regs: &!RowTable,
+    fi: usize,
+    sums: &!Summaries,
+    vsc: &!ViewScratch,
+    lsc: &!LivenessScratch,
+    changed: &!Changed
+) {
+    viewed := readable_params(program, mf, fi, sums);
+    reached := textfacts.reached_params(sums.text, fi);
+    if viewed == 0 || reached == 0 {
+        return;
+    }
+    if textfacts.unpaired_views(sums, fi, viewed, reached) == 0 {
+        return;
+    }
+    if !holds_views(program, mf) {
+        return;
+    }
+    pair_live_views_with(program, mf, regs, fi, sums, viewed, vsc, lsc, changed) or (_e) {
+        pair_views(sums, fi, viewed, reached, changed);
+        return;
+    };
+}
+
+pub fun pair_own_views(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regs: &!RowTable,
+    fi: usize,
+    sums: &!Summaries,
+    changed: &!Changed
+) {
+    viewed := readable_params(program, mf, fi, sums);
+    reached := textfacts.reached_params(sums.text, fi);
+    if viewed == 0 || reached == 0 {
+        return;
+    }
+    if textfacts.unpaired_views(sums, fi, viewed, reached) == 0 {
+        return;
+    }
+    if !holds_views(program, mf) {
+        return;
+    }
+    with arena scratch(arenas.scaled(mf.insts_len, 32, 60 * 1024)) {
+        vsc := new_scratch() or (_e) {
+            pair_views(sums, fi, viewed, reached, changed);
+            return;
+        };
+        lsc := liveness.new_scratch();
+        pair_live_views_with(program, mf, regs, fi, sums, viewed, &!vsc, &!lsc, changed) or (_e) {
+            pair_views(sums, fi, viewed, reached, changed);
+            return;
+        };
+    }
+}
+
+// Whether `slot` holds text. A callable may have captured some.
+@inline
+fun is_text(program: &!BorrowProgram, mf: &!MirFun, slot: usize) -> bool {
+    cell := program.slots[mf.slots_start + slot];
+    return cells.slot_has_closure(cell) || cells.slot_holds_text(cell);
+}
+
+// The parameters the function views as text, and those that arrive as text.
+fun readable_params(program: &!BorrowProgram, mf: &!MirFun, fi: usize, sums: &!Summaries) -> usize {
+    mask := textfacts.viewed_params(sums.text, fi);
+    one: usize = 1;
+    found := sums.loans;
+    offs := &found.slot_offsets;
+    offsets := offs[0..offs.len];
+    for i in 0..mf.params_len {
+        param := program.params[mf.params_start + i];
+        if i >= 64 || param.width == 0 {
+            continue;
+        }
+        slot := bslots.at_fast(program.slots, offsets, mf.slots_start, mf.slots_len, param.offset);
+        if slot < mf.slots_len && is_text(program, mf, slot) {
+            mask = mask | (one << i);
+        }
+    }
+    return mask;
+}
+
+fun holds_views(program: &!BorrowProgram, mf: &!MirFun) -> bool {
+    for slot in 0..mf.slots_len {
+        if is_text(program, mf, slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// What one function's views are paired from.
+type Views struct {
+    program: &!BorrowProgram;
+    mf: &!MirFun;
+    regs: &!RowTable;
+    sums: &!Summaries;
+    // The parameters each slot may borrow anywhere in the function.
+    origins: &!Slice[usize];
+    // Where each of those borrows can still be in its slot.
+    reaching: &!OriginCache;
+    live: &!Slice[usize];
+    words: usize;
+    // The parameters behind the text stored for the caller, by instruction.
+    stored: &!Slice[usize];
+}
+
+fun pair_live_views_with(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regs: &!RowTable,
+    fi: usize,
+    sums: &!Summaries,
+    viewed: usize,
+    vsc: &!ViewScratch,
+    lsc: &!LivenessScratch,
+    changed: &!Changed
+) -> void ! AllocErr {
+    words := bitset.words_for(mf.slots_len);
+    bslots.reset[usize](&!vsc.live, mf.insts_len * words, 0)?;
+    bslots.reset[usize](&!vsc.origins, mf.slots_len, 0)?;
+    bslots.reset[usize](&!vsc.stored, mf.insts_len, 0)?;
+    vec.clear[usize](&!vsc.keys);
+    vec.clear[usize](&!vsc.starts);
+    found_loans := sums.loans;
+    offs := &found_loans.slot_offsets;
+    live_buf := &!vsc.live;
+    liveness.compute(
+        mf,
+        program.slots,
+        offs[0..offs.len],
+        program.insts,
+        program.call_args,
+        words,
+        &!live_buf[0..mf.insts_len * words],
+        lsc
+    )?;
+    orig_buf := &!vsc.origins;
+    reach_origins(mf, regs, &!orig_buf[0..mf.slots_len]);
+    stored_buf := &!vsc.stored;
+    reaching := OriginCache {
+        keys = &!vsc.keys,
+        starts = &!vsc.starts,
+        bits = &!vsc.bits,
+        scratch = &!vsc.origin_sc,
+        used = 0,
+    };
+    views := Views {
+        program,
+        mf,
+        regs,
+        sums,
+        origins = &!orig_buf[0..mf.slots_len],
+        reaching = &!reaching,
+        live = &!live_buf[0..mf.insts_len * words],
+        words,
+        stored = &!stored_buf[0..mf.insts_len],
+    };
+    mark_stored(&!views, viewed, &!vsc.found, &!vsc.seen)?;
+    for pc in 0..mf.insts_len {
+        cell := program.insts[mf.insts_start + pc];
+        if textfacts.is_write_op(cell.op, cell.imm) {
+            pair_writes(&!views, fi, pc, viewed, changed);
+        }
+    }
+}
+
+fun mark_stored(v: &!Views, viewed: usize, found: &!VecBuffer[StoredText], seen: &!VecBuffer[u8]) -> void ! AllocErr {
+    vec.clear[StoredText](found);
+    published.collect(v.program, *v.mf, v.regs, v.sums, found)?;
+    if found.len == 0 {
+        return;
+    }
+    copies := TextCopies {
+        regs = v.regs,
+        live = v.live,
+        words = v.words,
+    };
+    vec.clear[u8](seen);
+    vec.reserve[u8](seen, v.mf.insts_len)?;
+    for _k in 0..v.mf.insts_len {
+        vec.push[u8](seen, 0)?;
+    }
+    for i in 0..found.len {
+        text := found[i];
+        params := active_params(v, text.slot, text.pc, viewed);
+        if params == 0 {
+            continue;
+        }
+        for k in 0..v.mf.insts_len {
+            seen[k] = 0;
+        }
+        with arena follow_scratch {
+            published.follow(v.program, *v.mf, v.sums, copies, text.pc, seen)?;
+        }
+        stored := v.stored;
+        for pc in 0..v.mf.insts_len {
+            if seen[pc] != 0 {
+                stored[pc] = stored[pc] | params;
+            }
+        }
+    }
+}
+
+// Pairs what the instruction at `pc` writes with the views in use across it, and
+// with those a callee reads from its arguments meanwhile.
+fun pair_writes(v: &!Views, fi: usize, pc: usize, viewed: usize, changed: &!Changed) {
+    inst := mir.unpack(v.program.insts[v.mf.insts_start + pc]);
+    written := textfacts.written_params(v.program, v.mf, v.regs, v.sums, inst);
+    if written == 0 {
+        return;
+    }
+    missing := textfacts.unpaired_views(v.sums, fi, viewed, written);
+    pair_views(v.sums, fi, live_views(v, pc, inst, missing), written, changed);
+    if !(inst.op is Call | CallIndirect) {
+        return;
+    }
+    for i in 0..textfacts.seen_args(inst) {
+        through := textfacts.arg_writes(v.program, v.mf, v.regs, v.sums, inst, i);
+        if through != 0 {
+            missing = textfacts.unpaired_views(v.sums, fi, viewed, through);
+            pair_views(v.sums, fi, argument_views(v, pc, inst, i, missing), through, changed);
+        }
+    }
+}
+
+// The parameters among `wanted` that `slot` can still borrow at `pc`. What it
+// borrows through another local is not followed over time.
+fun active_params(v: &!Views, slot: usize, pc: usize, wanted: usize) -> usize {
+    mask: usize = 0;
+    cur := facts.row_head(v.regs, slot);
+    for cur != 0 {
+        node := facts.row_node(v.regs, cur);
+        cur = node.next;
+        inner := facts.reg_id(node.val);
+        if facts.is_local(node.val) && inner < v.mf.slots_len {
+            origins := v.origins;
+            mask = mask | (origins[inner] & wanted);
+        }
+    }
+    rest := slot_params(v.regs, slot) & wanted & (mask ^ wanted);
+    for rest != 0 {
+        param := bitset.ctz(rest);
+        one: usize = 1;
+        rest = rest & (rest - 1);
+        if param_reaches(v, param, slot, pc) {
+            mask = mask | (one << param);
+        }
+    }
+    return mask;
+}
+
+fun param_reaches(v: &!Views, param: usize, slot: usize, pc: usize) -> bool {
+    if param >= v.mf.params_len {
+        return true;
+    }
+    place := v.program.params[v.mf.params_start + param];
+    root := facts.slot_at(v.program.slots, v.mf.slots_start, v.mf.slots_len, place.offset);
+    if root >= v.mf.slots_len {
+        return true;
+    }
+    return borroworigins.origin_reaches(
+        v.program.slots,
+        *v.mf,
+        v.program.insts,
+        v.regs,
+        root,
+        slot,
+        pc,
+        v.sums,
+        v.program.call_args,
+        param,
+        v.reaching,
+        v.program.pending
+    ) or (_e) {
+        return true;
+    };
+}
+
+// Collects in `origins` the parameters that each slot borrows, also through the
+// locals it points to.
+fun reach_origins(mf: &!MirFun, regs: &!RowTable, origins: &!Slice[usize]) {
+    for slot in 0..mf.slots_len {
+        origins[slot] = slot_params(regs, slot);
+    }
+    grew := true;
+    for grew {
+        grew = false;
+        for slot in 0..mf.slots_len {
+            mask := origins[slot];
+            cur := facts.row_head(regs, slot);
+            for cur != 0 {
+                node := facts.row_node(regs, cur);
+                cur = node.next;
+                if facts.is_local(node.val) && facts.reg_id(node.val) < mf.slots_len {
+                    mask = mask | origins[facts.reg_id(node.val)];
+                }
+            }
+            if mask != origins[slot] {
+                origins[slot] = mask;
+                grew = true;
+            }
+        }
+    }
+}
+
+// The parameters among `wanted` behind text that is used after `pc`, or stored
+// for the caller before it. The result of a call does not exist while the callee writes.
+fun live_views(v: &!Views, pc: usize, inst: MirInst, wanted: usize) -> usize {
+    stored := v.stored;
+    mask := stored[pc] & wanted;
+    made := facts.no_slot();
+    if inst.dst_width > 0 && inst.op is Call | CallIndirect {
+        made = facts.slot_at(v.program.slots, v.mf.slots_start, v.mf.slots_len, inst.dst_off);
+    }
+    live := v.live;
+    for word in 0..v.words {
+        bits := live[pc * v.words + word];
+        for bits != 0 {
+            slot := word * 64 + bitset.ctz(bits);
+            bits = bits & (bits - 1);
+            if slot != made && is_text(v.program, v.mf, slot) {
+                mask = mask | active_params(v, slot, pc, wanted);
+            }
+        }
+    }
+    return mask;
+}
+
+// The parameters among `wanted` behind the text that a callee may read, from its
+// arguments and the locals they point to, while it writes through argument
+// `written`.
+fun argument_views(v: &!Views, pc: usize, inst: MirInst, written: usize, wanted: usize) -> usize {
+    mask: usize = 0;
+    for i in 0..textfacts.seen_args(inst) {
+        slot := textfacts.arg_slot(v.program, v.mf, inst, i);
+        if slot == facts.no_slot() || !textfacts.reads_while_writing(v.program, v.mf, v.sums, inst, i, written) {
+            continue;
+        }
+        if is_text(v.program, v.mf, slot) {
+            mask = mask | active_params(v, slot, pc, wanted);
+        }
+        cur := facts.row_head(v.regs, slot);
+        for cur != 0 {
+            node := facts.row_node(v.regs, cur);
+            cur = node.next;
+            inner := facts.reg_id(node.val);
+            if facts.is_local(node.val) && inner < v.mf.slots_len && is_text(v.program, v.mf, inner) {
+                mask = mask | active_params(v, inner, pc, wanted);
+            }
+        }
+    }
+    return mask;
+}
+
+fun slot_params(regs: &!RowTable, slot: usize) -> usize {
+    mask: usize = 0;
+    one: usize = 1;
+    cur := facts.row_head(regs, slot);
+    for cur != 0 {
+        node := facts.row_node(regs, cur);
+        cur = node.next;
+        if facts.is_param(node.val) && facts.reg_id(node.val) < 64 {
+            mask = mask | (one << facts.reg_id(node.val));
+        }
+    }
+    return mask;
+}
+
+fun pair_views(sums: &!Summaries, fi: usize, views: usize, reached: usize, changed: &!Changed) {
+    for viewed in 0..64 {
+        if ((views >> viewed) & 1) == 0 {
+            continue;
+        }
+        for written in 0..64 {
+            if ((reached >> written) & 1) != 0 {
+                textfacts.add_pair(sums, fi, viewed, written, changed);
+            }
+        }
+    }
+}

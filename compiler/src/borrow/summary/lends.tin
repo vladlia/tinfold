@@ -1,0 +1,278 @@
+// Applies what closures keep to a function's regions and summary.
+import landing "borrow/landing"
+import bslots "borrow/slots"
+import facts "borrow/facts"
+import capregions "borrow/capture_regions"
+import kept "borrow/loan_types"
+import calls "borrow/loan_calls"
+import rows "borrow/lend_rows"
+import loans "borrow/loans"
+import _view "borrow/loan_view"
+import storing "borrow/storing_calls"
+import mir "mir"
+import stores "borrow/summary/stores"
+import vec "std/vec"
+
+fun add_lend(sums: &!Summaries, fi: usize, to: KeepTarget, loan: Loan, own: bool, source: usize, ch: &!Changed) {
+    was_empty := facts.row_len(sums.lends, fi) == 0;
+    if facts.set_add(sums.lends, fi, rows.pack_lend(to, loan, own, source)) {
+        if was_empty {
+            bslots.note_lend_body(sums.loans, fi);
+        }
+        ch.sum = true;
+    }
+}
+
+// Lends what a local of this function holds, such as the borrows in its fields.
+fun lend_held(view: &!LoanView, fi: usize, to: KeepTarget, loan: Loan, slot: usize, ch: &!Changed) {
+    if slot >= view.mf.slots_len {
+        return;
+    }
+    cur := facts.row_head(view.regs, slot);
+    for cur != 0 {
+        node := facts.row_node(view.regs, cur);
+        cur = node.next;
+        content := loan;
+        content.elem = facts.reg_elem(node.val) != 0;
+        lend_region(view, fi, to, content, facts.without_held(node.val), ch);
+    }
+}
+
+fun lend_region(view: &!LoanView, fi: usize, to: KeepTarget, loan: Loan, r: usize, ch: &!Changed) {
+    id := facts.reg_id(r);
+    if facts.is_param(r) {
+        add_lend(view.sums, fi, to, loan, false, capregions.param_source(&!view.mf, r), ch);
+    } else if facts.is_local(r) {
+        held := loan;
+        held.elem = false;
+        add_lend(view.sums, fi, to, held, true, view.mf.slots_start + id, ch);
+    }
+}
+
+// Lends what the closure that `slot` points to captured.
+fun lend_captured(view: &!LoanView, fi: usize, to: KeepTarget, loan: Loan, slot: usize, ch: &!Changed) {
+    cur := facts.row_head(view.regs, slot);
+    for cur != 0 {
+        node := facts.row_node(view.regs, cur);
+        r := node.val;
+        cur = node.next;
+        captured := loan;
+        captured.elem = facts.reg_held(r) == 0 || facts.reg_elem(r) != 0;
+        if facts.is_param(r) || facts.reg_held(r) != 0 {
+            lend_region(view, fi, to, captured, facts.without_held(r), ch);
+        }
+    }
+}
+
+// The closure came in through a parameter or a capture: records the origins of
+// the loan, so
+// that the caller can apply them to the closure it passes.
+fun record_lend(view: &!LoanView, fi: usize, to: KeepTarget, loan: Loan, ch: &!Changed) {
+    from: usize = 0;
+    match loan.source {
+        Own(slot) -> {
+            add_lend(view.sums, fi, to, loan, true, slot, ch);
+            return;
+        }
+        Slot(slot) -> {
+            from = slot;
+        }
+        Captures(closure) -> {
+            lend_captured(view, fi, to, loan, closure, ch);
+            return;
+        }
+    }
+    cur := facts.row_head(view.regs, from);
+    for cur != 0 {
+        node := facts.row_node(view.regs, cur);
+        r := node.val;
+        cur = node.next;
+        held := facts.reg_held(r) != 0;
+        origin := loan;
+        origin.inside = loan.inside || (held && !loan.elem);
+        origin.elem = (loan.elem && !held) || facts.reg_elem(r) != 0;
+        if held || !loan.elem || facts.is_param(r) {
+            lend_region(view, fi, to, origin, facts.without_held(r), ch);
+        }
+        if !held && facts.is_local(r) {
+            origin.inside = loan.inside || !loan.elem;
+            lend_held(view, fi, to, origin, facts.reg_id(r), ch);
+        }
+    }
+}
+
+fun clear(sums: &!Summaries) {
+    found := sums.loans;
+    vec.clear[Keep](&!found.kept);
+    vec.clear[u32](&!found.created);
+    vec.clear[u32](&!found.storing);
+}
+
+fun view_of(program: &!BorrowProgram, mf: &!MirFun, regs: &!RowTable, sums: &!Summaries, pc: usize) -> LoanView {
+    return LoanView {
+        program,
+        mf = *mf,
+        regs,
+        sums,
+        pc,
+    };
+}
+
+pub fun propagate(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    inst: MirInst,
+    span: Span,
+    ch: &!Changed
+) {
+    if !(inst.op is Call | CallIndirect | FunAddr) {
+        return;
+    }
+    if inst.op == MirOp.Call && (
+        inst.callee >= facts.row_count(sums.lends) || facts.row_len(sums.lends, inst.callee) == 0
+    ) {
+        return;
+    }
+    if inst.op == MirOp.FunAddr && !loans.makes_object(program, inst) {
+        return;
+    }
+    clear(sums);
+    view := view_of(program, mf, regions.table, sums, 0);
+    calls.collect(&!view, inst);
+    for i in 0..kept.count(sums.loans) {
+        found := kept.at(sums.loans, i);
+        match found.target {
+            Param | Capture -> {
+                record_lend(&!view, fi, found.target, found.loan, ch);
+            }
+            Slot(dst) -> {
+                keep_loan(program, mf, regions, fi, sums, dst, found.loan, span, ch);
+            }
+        }
+    }
+}
+
+fun keep_loan(
+    program: &!BorrowProgram,
+    mf: &!MirFun,
+    regions: &!FnRegions,
+    fi: usize,
+    sums: &!Summaries,
+    dst: usize,
+    loan: Loan,
+    span: Span,
+    ch: &!Changed
+) {
+    if loan.source is Captures(closure) {
+        stores.record_pointee_store(
+            program.slots,
+            mf,
+            regions.table,
+            regions.spans,
+            sums,
+            fi,
+            dst,
+            closure,
+            landing.some_field(),
+            span,
+            ch
+        );
+    }
+    to := landing.some_field();
+    src: usize = 0;
+    match loan.source {
+        Slot(slot) -> {
+            src = slot;
+        }
+        _ -> {
+            return;
+        }
+    }
+    if loan.elem {
+        stores.record_elem_store(program.slots, mf, regions.table, regions.spans, sums, fi, dst, src, to, span, ch);
+        return;
+    }
+    stores.record_store(
+        program.slots,
+        mf,
+        regions.table,
+        regions.spans,
+        sums,
+        fi,
+        mf.slots_len,
+        dst,
+        src,
+        to,
+        span,
+        ch
+    );
+}
+
+fun note_created(sums: &!Summaries, first: usize) {
+    found := sums.loans;
+    for i in first..kept.count(sums.loans) {
+        if i > 0xffffffff {
+            found.failed = true;
+            return;
+        }
+        vec.push[u32](&!found.created, @cast(u32, i)) or {
+            found.failed = true;
+            return;
+        };
+    }
+}
+
+// Leaves in `sums.loans.kept` what every call of the function keeps.
+// Notes the calls that may run a closure which stores into a capture.
+fun note_storing(program: &!BorrowProgram, mf: &!MirFun, regions: &!FnRegions, sums: &!Summaries) {
+    view := view_of(program, mf, regions.table, sums, 0);
+    found := sums.loans;
+    vec.clear[Verdict](&!found.verdicts);
+    for _slot in 0..mf.slots_len {
+        vec.push[Verdict](&!found.verdicts, Verdict.Unknown) or {
+            found.failed = true;
+            return;
+        };
+    }
+    for pc in 0..mf.insts_len {
+        cell := program.insts[mf.insts_start + pc];
+        if !(cell.op is Call | CallIndirect) {
+            continue;
+        }
+        inst := mir.unpack(cell);
+        for i in 0..inst.args_len {
+            if storing.may_store(&!view, loans.arg_slot(&!view, inst, i), 0) {
+                if pc > 0xffffffff {
+                    found.failed = true;
+                    return;
+                }
+                vec.push[u32](&!found.storing, @cast(u32, pc)) or {
+                    found.failed = true;
+                    return;
+                };
+                break;
+            }
+        }
+    }
+}
+
+pub fun collect_all(program: &!BorrowProgram, mf: &!MirFun, regions: &!FnRegions, sums: &!Summaries) {
+    clear(sums);
+    for pc in 0..mf.insts_len {
+        cell := program.insts[mf.insts_start + pc];
+        if cell.op is Call | CallIndirect | FunAddr {
+            view := view_of(program, mf, regions.table, sums, pc);
+            first := kept.count(sums.loans);
+            calls.collect(&!view, mir.unpack(cell));
+            if cell.op == MirOp.FunAddr {
+                note_created(sums, first);
+            }
+        }
+    }
+    if kept.created_count(sums.loans) != 0 {
+        note_storing(program, mf, regions, sums);
+    }
+}

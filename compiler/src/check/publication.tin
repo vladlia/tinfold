@@ -1,0 +1,182 @@
+// Describe the fields and typed relocations copied into static storage.
+import checkslots "check/slots"
+import typeintern "check/intern"
+import mir "mir"
+import vec "std/vec"
+
+// Snapshot immediately before VM execution, after nested queries committed.
+pub type PublicationStart struct {
+    bytes: usize;
+    blobs: usize;
+    relocs: usize;
+}
+
+pub fun checkpoint(c: &Checker) -> PublicationStart {
+    return PublicationStart {
+        bytes = c.static_bytes.len,
+        blobs = c.static_blobs.len,
+        relocs = c.static_relocs.len,
+    };
+}
+
+pub fun rollback(c: &!Checker, start: PublicationStart) {
+    vec.truncate[StaticReloc](c.static_relocs, start.relocs);
+    vec.truncate[StaticBlob](c.static_blobs, start.blobs);
+    vec.truncate[u8](c.static_bytes, start.bytes);
+}
+
+// Copy the physical tag first. Each guard skips the whole payload subtree
+// for an inactive variant, including its relocations and any nested guards.
+fun append_enum_spans(c: &!Checker, ed: EnumDef, base_off: usize) {
+    width := typeintern.type_width(c, ed.repr);
+    test := PublishSpan {
+        skip = 0,
+        tag = 0,
+        off = base_off,
+        len = width,
+        is_ptr = false,
+    };
+    checkslots.grow_push[PublishSpan](c, c.pub_spans, test);
+    for i in 0..ed.variants_len {
+        v := c.enum_vdefs[ed.variants_start + i];
+        if !v.has_payload || typeintern.type_width(c, v.payload) == 0 {
+            continue;
+        }
+        idx := c.pub_spans.len;
+        checkslots.grow_push[PublishSpan](c, c.pub_spans, test);
+        append_pub_spans(c, v.payload, base_off + ed.payload_offset);
+        test.skip = c.pub_spans.len - idx - 1;
+        test.tag = v.value;
+        c.pub_spans[idx] = test;
+    }
+}
+
+fun append_span(c: &!Checker, off: usize, len: usize, is_ptr: bool) {
+    checkslots.grow_push[PublishSpan](
+        c,
+        c.pub_spans,
+        PublishSpan {
+            skip = 0,
+            tag = 0,
+            off,
+            len,
+            is_ptr,
+        }
+    );
+}
+
+fun append_pub_spans(c: &!Checker, ty: TypeId, base_off: usize) {
+    match ty.kind {
+        PayloadEnum -> {
+            append_enum_spans(c, c.enum_defs[ty.id], base_off);
+            return;
+        }
+        Ref -> {
+            append_span(c, base_off, 8, true);
+            return;
+        }
+        SliceU8 -> {
+            append_span(c, base_off + mir.slice_addr_offset(), 8, true);
+            append_span(c, base_off + mir.slice_len_offset(), 8, false);
+            return;
+        }
+        Struct -> {
+            sd := c.struct_defs[ty.id];
+            if sd.bit_word is Some {
+                append_span(c, base_off, sd.size, false);
+                return;
+            }
+            for i in 0..sd.fields_len {
+                fd := c.struct_fdefs[sd.fields_start + i];
+                append_pub_spans(c, fd.ty, base_off + fd.offset);
+            }
+            return;
+        }
+        Array -> {
+            ad := c.array_defs[ty.id];
+            if ad.len == 0 {
+                return;
+            }
+            for i in 0..ad.len {
+                append_pub_spans(c, ad.elem, base_off + i * ad.elem_stride);
+            }
+            return;
+        }
+        _ -> {}
+    }
+    w := typeintern.type_width(c, ty);
+    if w > 0 {
+        append_span(c, base_off, w, false);
+    }
+}
+
+pub fun register_publish_plan(c: &!Checker, ty: TypeId, is_value: bool) -> usize {
+    spans_start := c.pub_spans.len;
+    append_pub_spans(c, ty, 0);
+    return finish_plan(c, ty, is_value, spans_start);
+}
+
+// Map has two machine-word counters and two (address, len, cap, arena)
+// buffers. Field order and offsets come from the target struct layout.
+pub fun valid_map_layout(c: &!Checker, def: StructDef) -> bool {
+    word := typeintern.type_width(c, mir.prim(TypeKind.Usize));
+    if def.fields_len != 4 || def.size != word * 10 || mir.slice_width() != word * 2 {
+        return false;
+    }
+    controls := false;
+    entries := false;
+    counters: usize = 0;
+    for i in 0..def.fields_len {
+        ty := c.struct_fdefs[def.fields_start + i].ty;
+        if ty.kind == TypeKind.Usize {
+            counters = counters + 1;
+        } else if ty.kind == TypeKind.Buffer && typeintern.type_width(c, ty) == word * 4 {
+            elem := c.buffers[ty.id];
+            if elem.kind == TypeKind.Usize {
+                controls = true;
+            } else if elem.kind == TypeKind.Struct {
+                pair := c.struct_defs[elem.id];
+                entries = pair.fields_len == 2 && mir.same_type(
+                    c.struct_fdefs[pair.fields_start].ty,
+                    c.inst_args[def.args_start]
+                ) && mir.same_type(c.struct_fdefs[pair.fields_start + 1].ty, c.inst_args[def.args_start + 1]);
+            }
+        }
+    }
+    return controls && entries && counters == 2;
+}
+
+// Only the checked std/map publisher supplies a descriptor whose buffer
+// pointers already name immutable blobs and whose allocator words are zero.
+pub fun register_map_plan(c: &!Checker, ty: TypeId) -> usize {
+    start := c.pub_spans.len;
+    def := c.struct_defs[ty.id];
+    for i in 0..def.fields_len {
+        field := c.struct_fdefs[def.fields_start + i];
+        if field.ty.kind == TypeKind.Buffer {
+            word := typeintern.type_width(c, mir.prim(TypeKind.Usize));
+            append_span(c, field.offset + mir.slice_addr_offset(), word, true);
+            append_span(c, field.offset + mir.slice_len_offset(), word * 2, false);
+        } else {
+            append_pub_spans(c, field.ty, field.offset);
+        }
+    }
+    return finish_plan(c, ty, true, start);
+}
+
+fun finish_plan(c: &!Checker, ty: TypeId, is_value: bool, spans_start: usize) -> usize {
+    plan_id := c.pub_plans.len;
+    checkslots.grow_push[PublishPlan](
+        c,
+        c.pub_plans,
+        PublishPlan {
+            ty,
+            elem_width = typeintern.type_width(c, ty),
+            elem_align = typeintern.type_align(c, ty),
+            spans_start,
+            spans_len = c.pub_spans.len - spans_start,
+            is_value,
+        }
+    );
+    return plan_id;
+}

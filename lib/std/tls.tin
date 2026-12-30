@@ -1,0 +1,193 @@
+// Pure-Tinfold sans-I/O TLS 1.3 client (docs/TLS.md, docs/TLS13-SPEC.md §5).
+enable @internals
+
+import _drop "std/drop"
+import core "std/tls/core"
+import hs "std/tls/handshake"
+import num "std/num"
+import record "std/tls/record"
+import roots_mod "std/crypto/roots"
+import thread "std/thread"
+import vec "std/vec"
+
+// Why a TLS operation or trust-store load failed.
+pub type TlsErr = core.TlsErr;
+
+// Immutable, linear in-memory trust-anchor store. Release with `close_roots`.
+pub type Roots = roots_mod.Roots;
+
+// A linear sans-I/O TLS 1.3 client session. Release with `close`.
+pub type Session struct {
+    priv c: core.TlsCore;
+    // Packed steady-state recv (18 KiB) + out (5 KiB) buffers.
+    priv steady: VecBuffer[u8];
+    // Page-aligned handshake scratch (72-80 KiB), discarded on Open / Failed / close.
+    priv scratch: VecBuffer[u8];
+    // Never set; makes `Session` linear so forgetting `close` is a compile error (E0415).
+    priv must_close: ?Thread[u8];
+}
+
+fun map_roots(e: roots_mod.RootsErr) -> TlsErr {
+    match e {
+        roots_mod.RootsErr.OutOfMemory -> {
+            return TlsErr.OutOfMemory;
+        }
+        _ -> {
+            return TlsErr.BadTrustStore;
+        }
+    }
+}
+
+// Loads system trusted root authorities (`SSL_CERT_FILE`, else OS default bundle).
+pub fun system_roots() -> Roots ! TlsErr {
+    return roots_mod.system()<heap> or (e) {
+        return map_roots(e);
+    };
+}
+
+// Loads trusted root authorities from a PEM file. Never falls back on error.
+pub fun roots_from_file(path: &Slice[u8]) -> Roots ! TlsErr {
+    return roots_mod.load(path)<heap> or (e) {
+        return map_roots(e);
+    };
+}
+
+// Loads trusted root authorities from PEM bytes in memory.
+pub fun roots_from_pem(pem: &Slice[u8]) -> Roots ! TlsErr {
+    return roots_mod.read(pem)<heap> or (e) {
+        return map_roots(e);
+    };
+}
+
+// Whether the handshake completed (`is_open`) and the server positively negotiated the offered ALPN protocol.
+pub fun alpn_negotiated(s: &Session) -> bool {
+    return core.is_open(&s.c) && core.alpn_negotiated(&s.c);
+}
+
+// Releases a trust store.
+pub fun close_roots(r: Roots) {
+    Drop.drop(r);
+}
+
+@internal
+fun release_scratch(s: &!Session) {
+    if vec.len[u8](&s.scratch) > 0 {
+        @sys_pages_discard(&!s.scratch[..]);
+        vec.clear[u8](&!s.scratch);
+    }
+}
+
+// Starts a TLS 1.3 client handshake for `host`. Pass empty `alpn` to omit the ALPN extension.
+@internal
+pub fun connect(host: &Slice[u8], alpn: &Slice[u8]) -> Session ! TlsErr {
+    steady := vec.raw_bytes(record.STEADY_CAP)<heap> or (_e) {
+        return TlsErr.OutOfMemory;
+    };
+    scratch_size := num.align_up[usize](hs.HS_SCRATCH_BYTES, @sys_page_size());
+    scratch := vec.raw_bytes(scratch_size)<heap> or (_e) {
+        return TlsErr.OutOfMemory;
+    };
+    c := core.empty_core();
+    bufs := core.Bufs {
+        recv = &!steady[0..record.RECV_CAP],
+        out = &!steady[record.RECV_CAP..record.STEADY_CAP],
+        hs = &!scratch[..],
+    };
+    core.init(&!c, &!bufs, host, alpn)?;
+    return Session {
+        c,
+        steady,
+        scratch,
+        must_close = none,
+    };
+}
+
+// Feeds network ciphertext into `s`. Returns bytes consumed from `bytes`.
+@internal
+pub fun receive(s: &!Session, roots: &Roots, bytes: &Slice[u8]) -> usize ! TlsErr {
+    @borrow_end(s);
+    bufs := core.Bufs {
+        recv = &!s.steady[0..record.RECV_CAP],
+        out = &!s.steady[record.RECV_CAP..record.STEADY_CAP],
+        hs = &!s.scratch[..],
+    };
+    n := core.receive(&!s.c, &!bufs, roots, bytes) or (err) {
+        release_scratch(s);
+        return err;
+    };
+    if s.c.hs_scratch_done {
+        release_scratch(s);
+    }
+    return n;
+}
+
+// Encrypted/handshake bytes waiting to be written to the transport.
+pub fun outgoing(s: &Session) -> &Slice[u8] {
+    return core.outgoing(&s.c, s.steady[record.RECV_CAP..record.STEADY_CAP]);
+}
+
+// Consumes `n` bytes from `outgoing` after the transport accepted them.
+@internal
+pub fun advance_outgoing(s: &!Session, n: usize) {
+    @borrow_end(s);
+    core.advance_outgoing(&!s.c, &!s.steady[record.RECV_CAP..record.STEADY_CAP], n);
+}
+
+// Decrypted application bytes waiting to be read by the caller.
+pub fun received(s: &Session) -> &Slice[u8] {
+    return core.received(&s.c, s.steady[0..record.RECV_CAP]);
+}
+
+// Consumes `n` decrypted bytes from `received`.
+@internal
+pub fun consume_received(s: &!Session, n: usize) {
+    @borrow_end(s);
+    core.consume_received(&!s.c, n);
+}
+
+// Encrypts application plaintext into `outgoing`. Returns bytes accepted (0 if output buffer is full).
+// Returns `TlsErr.NotOpen` before server authentication completes.
+@internal
+pub fun send(s: &!Session, data: &Slice[u8]) -> usize ! TlsErr {
+    @borrow_end(s);
+    return core.send(&!s.c, &!s.steady[record.RECV_CAP..record.STEADY_CAP], data);
+}
+
+// Queues an encrypted `close_notify` alert for graceful shutdown.
+@internal
+pub fun close_notify(s: &!Session) -> void ! TlsErr {
+    @borrow_end(s);
+    return core.close_notify(&!s.c, &!s.steady[record.RECV_CAP..record.STEADY_CAP]);
+}
+
+// Signals transport EOF. Returns `TlsErr.CutOff` if the peer did not send `close_notify`.
+pub fun eof(s: &!Session) -> void ! TlsErr {
+    return core.eof(&!s.c);
+}
+
+// Whether the handshake and server authentication have completed.
+pub fun is_open(s: &Session) -> bool {
+    return core.is_open(&s.c);
+}
+
+// Whether the peer has sent `close_notify`.
+pub fun is_peer_closed(s: &Session) -> bool {
+    return core.is_peer_closed(&s.c);
+}
+
+// Whether a control response (such as `KeyUpdate`) is awaiting output space.
+pub fun has_pending_control(s: &Session) -> bool {
+    return core.has_pending_control(&s.c);
+}
+
+// Wipes all keys/secrets and releases the session's buffers.
+pub fun close(s: Session) {
+    let Session{c, steady: _steady, scratch: _scratch, must_close} = s;
+    mut_c := c;
+    core.wipe(&!mut_c);
+    if t := must_close {
+        _x := thread.join(t) or (_p) {
+            return;
+        };
+    }
+}

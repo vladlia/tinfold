@@ -1,0 +1,383 @@
+// Structural equality lowering for optionals, slices, and unit error types.
+import checkemit "check/emit"
+import checkvariant "check/variants"
+import checkdiag "check/diagnostics"
+import checkslots "check/slots"
+import diag "diagnostics/diagnostic"
+import ctype "check/properties"
+import mir "mir"
+import placeemit "check/place_emit"
+import typeintern "check/intern"
+import vec "std/vec"
+
+pub fun can_eq(c: &!Checker, ty: TypeId) -> bool {
+    return supports_eq(c, ty, c.enum_defs.len);
+}
+
+fun fields_support_eq(c: &!Checker, sd: StructDef, remaining: usize) -> bool {
+    for i in 0..sd.fields_len {
+        if !supports_eq(c, c.struct_fdefs[sd.fields_start + i].ty, remaining) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun payloads_support_eq(c: &!Checker, ud: EnumDef, remaining: usize) -> bool {
+    for i in 0..ud.variants_len {
+        v := c.enum_vdefs[ud.variants_start + i];
+        if !v.has_payload {
+            continue;
+        }
+        if v.is_struct {
+            if !fields_support_eq(c, c.struct_defs[v.payload.id], remaining) {
+                return false;
+            }
+        } else if !supports_eq(c, v.payload, remaining) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether this module may compare the struct: it can copy it and see all its fields.
+fun is_open(c: &!Checker, ty: TypeId) -> bool {
+    sd := c.struct_defs[ty.id];
+    if sd.is_tuple {
+        return true;
+    }
+    if ctype.is_move_only(c, ty) {
+        return false;
+    }
+    is_own := c.struct_decls[sd.decl].module_id == c.current_mod;
+    for i in 0..sd.fields_len {
+        if c.struct_fdefs[sd.fields_start + i].is_priv && !is_own {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun supports_eq(c: &!Checker, ty: TypeId, remaining: usize) -> bool {
+    if mir.is_ordinal(ty) || mir.is_float(ty) || ty.kind is Bool | Enum | Error | Str {
+        return true;
+    }
+    match ty.kind {
+        Optional -> {
+            return supports_eq(c, c.optionals[ty.id], remaining);
+        }
+        Struct -> {
+            return is_open(c, ty) && fields_support_eq(c, c.struct_defs[ty.id], remaining);
+        }
+        Array -> {
+            return supports_eq(c, c.array_defs[ty.id].elem, remaining);
+        }
+        PayloadEnum -> {
+            // A slice can point back to an enclosing enum. Only inline finite comparisons.
+            if remaining == 0 {
+                return false;
+            }
+            return payloads_support_eq(c, c.enum_defs[ty.id], remaining - 1);
+        }
+        SliceU8 | MutSlice -> {
+            elem := c.slices[ty.id];
+            if elem.kind == TypeKind.PayloadEnum {
+                return supports_eq(c, elem, remaining);
+            }
+            return mir.is_ordinal(elem) || elem.kind is Bool | Enum | Str;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun negate_if_ne(c: &!Checker, op: BinOp, eq: MirPlace) -> MirPlace {
+    if op != BinOp.Ne {
+        return eq;
+    }
+    dst := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+    _n := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Not, dst.offset, 1, eq.offset));
+    return dst;
+}
+
+fun patch_branch(c: &!Checker, idx: usize, target: usize) {
+    inst := mir.unpack(c.fn_insts[idx]);
+    inst.imm = target;
+    checkemit.patch_inst(c, idx, inst);
+}
+
+fun emit_opt_eq(c: &!Checker, lhs: TypedPlace, rhs: TypedPlace, span: Span) -> MirPlace ! Fail {
+    inner_ty := c.optionals[lhs.ty.id];
+    res := placeemit.emit_const(c, mir.prim(TypeKind.Bool), 0);
+    ls := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+    _ils := checkslots.emit_inst(c, checkslots.optional_inst(c, lhs.ty, MirOp.IsSome, ls, lhs.place.offset));
+    rs := checkslots.alloc_slot(c, mir.prim(TypeKind.Bool));
+    _irs := checkslots.emit_inst(c, checkslots.optional_inst(c, rhs.ty, MirOp.IsSome, rs, rhs.place.offset));
+    same := placeemit.emit_cmp(c, BinOp.Eq, 1, ls.offset, rs.offset);
+    br_diff := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, same.offset));
+    br_none := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, ls.offset));
+    li := checkslots.alloc_slot(c, inner_ty);
+    ul := checkslots.optional_inst(c, lhs.ty, MirOp.UnwrapSome, li, lhs.place.offset);
+    _ul := checkslots.emit_inst(c, ul);
+    ri := checkslots.alloc_slot(c, inner_ty);
+    ur := checkslots.optional_inst(c, rhs.ty, MirOp.UnwrapSome, ri, rhs.place.offset);
+    _ur := checkslots.emit_inst(c, ur);
+    ieq := emit_eq_value(
+        c,
+        BinOp.Eq,
+        TypedPlace {
+            place = li,
+            ty = inner_ty,
+        },
+        TypedPlace {
+            place = ri,
+            ty = inner_ty,
+        },
+        span
+    )?;
+    placeemit.emit_copy(c, res.offset, ieq);
+    jmp_end := checkslots.emit_inst(c, checkslots.bare_inst(MirOp.Jump, 0, 0));
+    patch_branch(c, br_none, c.fn_inst_count);
+    tval := placeemit.emit_const(c, mir.prim(TypeKind.Bool), 1);
+    placeemit.emit_copy(c, res.offset, tval);
+    end_pc := c.fn_inst_count;
+    patch_branch(c, br_diff, end_pc);
+    patch_branch(c, jmp_end, end_pc);
+    return res;
+}
+
+fun emit_slice_eq(c: &!Checker, lhs: TypedPlace, rhs: TypedPlace, span: Span) -> MirPlace ! Fail {
+    elem_ty := c.slices[lhs.ty.id];
+    ew := typeintern.type_width(c, elem_ty);
+    res := placeemit.emit_const(c, mir.prim(TypeKind.Bool), 0);
+    llen := placeemit.emit_slice_len(c, lhs.place.offset);
+    rlen := placeemit.emit_slice_len(c, rhs.place.offset);
+    len_eq := placeemit.emit_cmp(c, BinOp.Eq, 8, llen.offset, rlen.offset);
+    br_len := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, len_eq.offset));
+    idx := placeemit.emit_const(c, mir.prim(TypeKind.Usize), 0);
+    one := placeemit.emit_const(c, mir.prim(TypeKind.Usize), 1);
+    loop_pc := c.fn_inst_count;
+    more := placeemit.emit_cmp(c, BinOp.Lt, 8, idx.offset, llen.offset);
+    br_done := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, more.offset));
+    le := checkslots.alloc_slot(c, elem_ty);
+    _le := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.SliceIndex,
+            bin_op = BinOp.Add,
+            dst_off = le.offset,
+            dst_width = ew,
+            lhs_off = lhs.place.offset,
+            rhs_off = idx.offset,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    re := checkslots.alloc_slot(c, elem_ty);
+    _re := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.SliceIndex,
+            bin_op = BinOp.Add,
+            dst_off = re.offset,
+            dst_width = ew,
+            lhs_off = rhs.place.offset,
+            rhs_off = idx.offset,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    eeq := emit_eq_value(
+        c,
+        BinOp.Eq,
+        TypedPlace {
+            place = le,
+            ty = elem_ty,
+        },
+        TypedPlace {
+            place = re,
+            ty = elem_ty,
+        },
+        span
+    )?;
+    br_neq := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, eeq.offset));
+    _inc := checkslots.emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Binary,
+            bin_op = BinOp.Add,
+            dst_off = idx.offset,
+            dst_width = 8,
+            lhs_off = idx.offset,
+            rhs_off = one.offset,
+            imm = 1,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+    _jmp := checkslots.emit_inst(c, checkslots.bare_inst(MirOp.Jump, loop_pc, 0));
+    patch_branch(c, br_done, c.fn_inst_count);
+    tval := placeemit.emit_const(c, mir.prim(TypeKind.Bool), 1);
+    placeemit.emit_copy(c, res.offset, tval);
+    end_pc := c.fn_inst_count;
+    patch_branch(c, br_len, end_pc);
+    patch_branch(c, br_neq, end_pc);
+    return res;
+}
+
+fun emit_fields_eq(c: &!Checker, lhs: TypedPlace, rhs: TypedPlace, span: Span) -> MirPlace ! Fail {
+    sd := c.struct_defs[lhs.ty.id];
+    if sd.bit_word is Some {
+        return placeemit.emit_cmp(c, BinOp.Eq, sd.size, lhs.place.offset, rhs.place.offset);
+    }
+    res := placeemit.emit_const(c, mir.prim(TypeKind.Bool), 0);
+    fails := vec.with_cap[usize](sd.fields_len) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    for i in 0..sd.fields_len {
+        f := c.struct_fdefs[sd.fields_start + i];
+        fw := typeintern.type_width(c, f.ty);
+        fp := checkslots.is_ptr_type(f.ty);
+        lp := TypedPlace {
+            place = MirPlace {
+                offset = lhs.place.offset + f.offset,
+                width = fw,
+                is_ptr = fp,
+            },
+            ty = f.ty,
+        };
+        rp := TypedPlace {
+            place = MirPlace {
+                offset = rhs.place.offset + f.offset,
+                width = fw,
+                is_ptr = fp,
+            },
+            ty = f.ty,
+        };
+        feq := emit_eq_value(c, BinOp.Eq, lp, rp, span)?;
+        br := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, feq.offset));
+        vec.push[usize](&!fails, br) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    tval := placeemit.emit_const(c, mir.prim(TypeKind.Bool), 1);
+    placeemit.emit_copy(c, res.offset, tval);
+    end_pc := c.fn_inst_count;
+    for i in 0..fails.len {
+        patch_branch(c, fails[i], end_pc);
+    }
+    return res;
+}
+
+fun emit_array_eq(c: &!Checker, lhs: TypedPlace, rhs: TypedPlace, span: Span) -> MirPlace ! Fail {
+    ad := c.array_defs[lhs.ty.id];
+    res := placeemit.emit_const(c, mir.prim(TypeKind.Bool), 0);
+    fails := vec.with_cap[usize](ad.len + 1) or (err) {
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    ew := typeintern.type_width(c, ad.elem);
+    ep := checkslots.is_ptr_type(ad.elem);
+    for i in 0..ad.len {
+        off := i * ad.elem_stride;
+        lp := TypedPlace {
+            place = MirPlace {
+                offset = lhs.place.offset + off,
+                width = ew,
+                is_ptr = ep,
+            },
+            ty = ad.elem,
+        };
+        rp := TypedPlace {
+            place = MirPlace {
+                offset = rhs.place.offset + off,
+                width = ew,
+                is_ptr = ep,
+            },
+            ty = ad.elem,
+        };
+        eeq := emit_eq_value(c, BinOp.Eq, lp, rp, span)?;
+        br := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, eeq.offset));
+        vec.push[usize](&!fails, br) or (err) {
+            return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    tval := placeemit.emit_const(c, mir.prim(TypeKind.Bool), 1);
+    placeemit.emit_copy(c, res.offset, tval);
+    end_pc := c.fn_inst_count;
+    for i in 0..fails.len {
+        patch_branch(c, fails[i], end_pc);
+    }
+    return res;
+}
+
+fun payload_place(c: &!Checker, value: TypedPlace, ty: TypeId) -> TypedPlace {
+    off := value.place.offset + c.enum_defs[value.ty.id].payload_offset;
+    place := MirPlace {
+        offset = off,
+        width = typeintern.type_width(c, ty),
+        is_ptr = checkslots.is_ptr_type(ty),
+    };
+    return TypedPlace {
+        place,
+        ty,
+    };
+}
+
+fun emit_enum_eq(c: &!Checker, lhs: TypedPlace, rhs: TypedPlace, span: Span) -> MirPlace ! Fail {
+    ud := c.enum_defs[lhs.ty.id];
+    width := typeintern.type_width(c, ud.repr);
+    result := placeemit.emit_cmp(c, BinOp.Eq, width, lhs.place.offset, rhs.place.offset);
+    skip := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.BranchFalse, 0, 0, result.offset));
+    for i in 0..ud.variants_len {
+        v := c.enum_vdefs[ud.variants_start + i];
+        if !v.has_payload {
+            continue;
+        }
+        arm := checkvariant.variant_at(c, lhs.ty, i);
+        next := checkvariant.emit_arm_test(c, lhs, arm, width);
+        lp := payload_place(c, lhs, v.payload);
+        rp := payload_place(c, rhs, v.payload);
+        if v.is_struct {
+            placeemit.emit_copy(c, result.offset, emit_fields_eq(c, lp, rp, span)?);
+        } else {
+            placeemit.emit_copy(c, result.offset, emit_eq_value(c, BinOp.Eq, lp, rp, span)?);
+        }
+        patch_branch(c, next, c.fn_inst_count);
+    }
+    patch_branch(c, skip, c.fn_inst_count);
+    return result;
+}
+
+pub fun emit_eq_value(c: &!Checker, op: BinOp, lhs: TypedPlace, rhs: TypedPlace, span: Span) -> MirPlace ! Fail {
+    if !can_eq(c, lhs.ty) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.CompareInvalid, span, lhs.ty));
+    }
+    match lhs.ty.kind {
+        PayloadEnum -> {
+            return negate_if_ne(c, op, emit_enum_eq(c, lhs, rhs, span)?);
+        }
+        Optional -> {
+            return negate_if_ne(c, op, emit_opt_eq(c, lhs, rhs, span)?);
+        }
+        Struct -> {
+            return negate_if_ne(c, op, emit_fields_eq(c, lhs, rhs, span)?);
+        }
+        Array -> {
+            return negate_if_ne(c, op, emit_array_eq(c, lhs, rhs, span)?);
+        }
+        SliceU8 | MutSlice -> {
+            return negate_if_ne(c, op, emit_slice_eq(c, lhs, rhs, span)?);
+        }
+        _ -> {}
+    }
+    if c.debugger {
+        c.cur_span = span;
+    }
+    return placeemit.emit_cmp_typed(c, op, lhs.ty, lhs.place.offset, rhs.place.offset);
+}

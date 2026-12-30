@@ -1,0 +1,514 @@
+// `textDocument/signatureHelp` handler for tinfold-lsp.
+import bytes "std/bytes"
+import scan "context_scan"
+import json "std/json"
+import vec "std/vec"
+import ide "ide/index"
+import lookup "ide/lookup"
+import analyze "ide/analyze"
+import tables "tables"
+import enums "enum_completion"
+import vfs "vfs"
+
+type CallSite struct {
+    callee_end: usize;
+    active_param: usize;
+}
+
+type ParenFrame struct {
+    callee_end: usize;
+    active_param: usize;
+    bracket_base: usize;
+    brace_base: usize;
+}
+
+fun is_ident_byte(b: u8) -> bool {
+    return b is b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_';
+}
+
+fun bump_top_comma(stack: &!VecBuffer[ParenFrame], bracket: usize, brace: usize) {
+    if stack.len == 0 {
+        return;
+    }
+    top := stack[stack.len - 1];
+    if bracket != top.bracket_base || brace != top.brace_base {
+        return;
+    }
+    stack[stack.len - 1] = ParenFrame {
+        callee_end = top.callee_end,
+        active_param = top.active_param + 1,
+        bracket_base = top.bracket_base,
+        brace_base = top.brace_base,
+    };
+}
+
+type CallDepth struct {
+    bracket: usize;
+    brace: usize;
+}
+
+fun step_call_delim(b: u8, callee_end: usize, stack: &!VecBuffer[ParenFrame], depth: &!CallDepth,) -> bool {
+    if b == b'(' {
+        fr := ParenFrame {
+            callee_end,
+            active_param = 0,
+            bracket_base = depth.bracket,
+            brace_base = depth.brace,
+        };
+        vec.push[ParenFrame](stack, fr) or (_err) {
+            return false;
+        };
+        return true;
+    }
+    if b == b')' {
+        if stack.len > 0 {
+            _pop := vec.pop[ParenFrame](stack);
+        }
+        return true;
+    }
+    if b == b'[' {
+        depth.bracket = depth.bracket + 1;
+        return true;
+    }
+    if b == b']' {
+        if depth.bracket > 0 {
+            depth.bracket = depth.bracket - 1;
+        }
+        return true;
+    }
+    if b == b'{' {
+        depth.brace = depth.brace + 1;
+        return true;
+    }
+    if b == b'}' {
+        if depth.brace > 0 {
+            depth.brace = depth.brace - 1;
+        }
+        return true;
+    }
+    if b == b',' {
+        bump_top_comma(stack, depth.bracket, depth.brace);
+    }
+    return true;
+}
+
+// Signature help can be requested at the marker or triggered just after typing @.
+fun trailing_marker(text: &Slice[u8], offset: usize) -> ?usize {
+    if offset < text.len && text[offset] == b'|' && closure_open(text, offset) {
+        return offset;
+    }
+    if offset > 0 && text[offset - 1] == b'@' {
+        if offset == text.len || !is_ident_byte(text[offset]) {
+            return offset - 1;
+        }
+    }
+    if offset + 1 < text.len && text[offset] == b'@' && text[offset + 1] == b'[' {
+        return offset;
+    }
+    return none;
+}
+
+// Keep the just-closed argument list available at a trailing marker. Count
+// its last argument only if the list was nonempty and lacked a final comma.
+fun closed_call(frame: ParenFrame, prev: u8) -> CallSite {
+    active := frame.active_param;
+    if prev != b'(' && prev != b',' {
+        active = active + 1;
+    }
+    return CallSite {
+        callee_end = frame.callee_end,
+        active_param = active,
+    };
+}
+
+// The parser allows trivia on either side of the scope identifier.
+fun is_call_scope(text: &Slice[u8], start: usize, end: usize) -> bool {
+    st := scan.init_scan(end);
+    i := start;
+    found := false;
+    for i < end {
+        if next := scan.step_comment_or_lit(text, i, end, &!st) {
+            i = next;
+            continue;
+        }
+        if next := scan.start_comment_or_lit(text, i, end, &!st) {
+            i = next;
+            continue;
+        }
+        if scan.is_space(text[i]) {
+            i = i + 1;
+            continue;
+        }
+        if found || !is_ident_byte(text[i]) {
+            return false;
+        }
+        found = true;
+        for i < end && is_ident_byte(text[i]) {
+            i = i + 1;
+        }
+    }
+    return found;
+}
+
+fun trailing_call(text: &Slice[u8], last: usize, close: usize, closed: ?CallSite) -> ?CallSite {
+    if last == 0 {
+        return none;
+    }
+    b := text[last - 1];
+    if b == b')' {
+        return closed;
+    }
+    if b == b'>' && close > 0 && close < last && text[close] == b'<' {
+        if is_call_scope(text, close + 1, last - 1) {
+            return closed;
+        }
+    }
+    if is_ident_byte(b) || b == b']' {
+        return CallSite {
+            callee_end = last,
+            active_param = 0,
+        };
+    }
+    return none;
+}
+
+fun inside_comment(st: &scan.ScanState) -> bool {
+    return st.in_line_comment || st.block_comment_depth > 0;
+}
+
+// A trailing closure has a delimited parameter list and a block or
+// explicit return type. A single bitwise or logical operator is not a call.
+fun closure_open(text: &Slice[u8], start: usize) -> bool {
+    i := start + 1;
+    for i < text.len && text[i] != b'|' {
+        if text[i] is b';' | b'{' | b'}' {
+            return false;
+        }
+        i = i + 1;
+    }
+    if i == text.len {
+        return false;
+    }
+    i = i + 1;
+    for i < text.len && scan.is_space(text[i]) {
+        i = i + 1;
+    }
+    return i < text.len && (text[i] == b'{' || (text[i] == b'-' && i + 1 < text.len && text[i + 1] == b'>'));
+}
+
+fun signature_call(text: &Slice[u8], offset: usize) -> ?CallSite {
+    marker := trailing_marker(text, offset);
+    end := marker or offset;
+    if end > text.len {
+        end = text.len;
+    }
+    last: usize = 0;
+    close: usize = 0;
+    closed: ?CallSite = none;
+    closure: ?CallSite = none;
+    closure_depth: usize = 0;
+    closure_parens: usize = 0;
+    with arena scratch(1024) {
+        stack := vec.new[ParenFrame]()<scratch>;
+        depth := CallDepth {
+            bracket = 0,
+            brace = 0,
+        };
+        i: usize = 0;
+        st := scan.init_scan(end);
+        for i < end {
+            if next := scan.step_comment_or_lit(text, i, end, &!st) {
+                i = next;
+                continue;
+            }
+            if next := scan.start_comment_or_lit(text, i, end, &!st) {
+                if !inside_comment(&st) {
+                    last = next;
+                }
+                i = next;
+                continue;
+            }
+            if text[i] == b'|' && last > 0 && (text[last - 1] is b')' | b'>') && closure_open(text, i) {
+                closure = trailing_call(text, last, close, closed);
+                closure_depth = depth.brace;
+                closure_parens = stack.len;
+            }
+            if text[i] == b'}' && depth.brace == closure_depth + 1 {
+                closure = none;
+            }
+            if text[i] == b')' && stack.len > 0 && last > 0 {
+                closed = closed_call(stack[stack.len - 1], text[last - 1]);
+                close = i + 1;
+            }
+            if !step_call_delim(text[i], last, &!stack, &!depth) {
+                return none;
+            }
+            if !scan.is_space(text[i]) {
+                last = i + 1;
+            }
+            i = i + 1;
+        }
+        if _at := marker {
+            if inside_comment(&st) || st.in_string || st.in_byte {
+                return none;
+            }
+            if call := trailing_call(text, last, close, closed) {
+                return call;
+            }
+        }
+        if site := closure {
+            if stack.len == closure_parens && !inside_comment(&st) && !st.in_string && !st.in_byte {
+                return site;
+            }
+        }
+        if stack.len == 0 {
+            return none;
+        }
+        top := stack[stack.len - 1];
+        if depth.brace != top.brace_base {
+            return none;
+        }
+        return CallSite {
+            callee_end = top.callee_end,
+            active_param = top.active_param,
+        };
+    }
+}
+
+fun find_import_target(idx: &IdeIndex, fid: usize, alias_name: &Slice[u8]) -> ?usize {
+    defs: &Slice[DefInfo] = &idx.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id == fid && d.kind == DefKind.Import && bytes.same[u8](ide.str_of(idx, d.name), alias_name) {
+            return d.target_file;
+        }
+    }
+    return none;
+}
+
+fun is_callable_kind(k: DefKind) -> bool {
+    return k is Function | TraitFun | ImplFun;
+}
+
+fun find_callee_def(text: &Slice[u8], callee_end: usize, idx: &IdeIndex, fid: usize) -> ?usize {
+    end := scan.skip_spaces_back(text, scan.skip_brackets_back(text, callee_end));
+    if end == 0 {
+        return none;
+    }
+    if def_id := lookup.def_at(idx, fid, end - 1) {
+        return def_id;
+    }
+    start := end;
+    for start > 0 && is_ident_byte(text[start - 1]) {
+        start = start - 1;
+    }
+    if start == end {
+        return none;
+    }
+    if variant := enums.resolve_variant(idx, fid, text, start, end) {
+        return variant;
+    }
+    callee_name := text[start..end];
+    target_fid := fid;
+    if start > 0 && text[start - 1] == b'.' {
+        a_end := start - 1;
+        a_start := a_end;
+        for a_start > 0 && is_ident_byte(text[a_start - 1]) {
+            a_start = a_start - 1;
+        }
+        if a_start < a_end {
+            if tf := find_import_target(idx, fid, text[a_start..a_end]) {
+                target_fid = tf;
+            }
+        }
+    }
+    defs: &Slice[DefInfo] = &idx.defs;
+    for i in 0..defs.len {
+        d := defs[i];
+        if d.file_id == target_fid && is_callable_kind(d.kind) && bytes.same[u8](ide.str_of(idx, d.name), callee_name) {
+            return i;
+        }
+    }
+    return none;
+}
+
+pub fun enclosing_callee_def(text: &Slice[u8], offset: usize, idx: &IdeIndex, fid: usize) -> ?usize {
+    site := signature_call(text, offset)?;
+    return find_callee_def(text, site.callee_end, idx, fid);
+}
+
+fun write_trimmed_param(w: &!JsonWriter, raw: &Slice[u8]) -> void ! JsonErr {
+    s: usize = 0;
+    for s < raw.len && raw[s] == b' ' {
+        s = s + 1;
+    }
+    if s >= raw.len {
+        return;
+    }
+    json.begin_obj(w)?;
+    json.field_str(w, b"label", raw[s..raw.len])?;
+    json.end_obj(w)?;
+}
+
+fun is_open_delim(b: u8) -> bool {
+    return b is b'(' | b'[' | b'{';
+}
+
+fun is_close_delim(b: u8) -> bool {
+    return b is b')' | b']' | b'}';
+}
+
+fun write_sig_parameters(w: &!JsonWriter, sig: &Slice[u8]) -> void ! JsonErr {
+    json.field_key(w, b"parameters")?;
+    json.begin_array(w)?;
+    lp: usize = 0;
+    for lp < sig.len && sig[lp] != b'(' {
+        lp = lp + 1;
+    }
+    if lp >= sig.len {
+        json.end_array(w)?;
+        return;
+    }
+    cur := lp + 1;
+    depth: usize = 0;
+    param_start := cur;
+    for cur < sig.len {
+        b := sig[cur];
+        if is_open_delim(b) {
+            depth = depth + 1;
+        } else if b == b')' && depth == 0 {
+            write_trimmed_param(w, sig[param_start..cur])?;
+            break;
+        } else if is_close_delim(b) {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+        } else if b == b',' && depth == 0 {
+            write_trimmed_param(w, sig[param_start..cur])?;
+            param_start = cur + 1;
+        }
+        cur = cur + 1;
+    }
+    json.end_array(w)?;
+}
+
+fun write_sig_help_json(sig: &Slice[u8], doc_s: &Slice[u8], active_param: usize, out: &!VecBuffer[u8],) -> void ! JsonErr {
+    w := json.writer(out);
+    json.begin_obj(&!w)?;
+    json.field_key(&!w, b"signatures")?;
+    json.begin_array(&!w)?;
+    json.begin_obj(&!w)?;
+    json.field_str(&!w, b"label", sig)?;
+    if doc_s.len > 0 {
+        json.field_str(&!w, b"documentation", doc_s)?;
+    }
+    write_sig_parameters(&!w, sig)?;
+    json.end_obj(&!w)?;
+    json.end_array(&!w)?;
+    json.field_i64(&!w, b"activeSignature", 0)?;
+    json.field_i64(&!w, b"activeParameter", @cast(i64, active_param))?;
+    json.end_obj(&!w)?;
+}
+
+// Writes `textDocument/signatureHelp` result JSON (or `null`) into `out`.
+pub fun handle_signature_help(doc: &vfs.OpenDoc, idx: &IdeIndex, offset: usize, t: Tables, out: &!VecBuffer[u8],) {
+    call := signature_call(&doc.text, offset) or {
+        vec.extend[u8](out, b"null") or (_err) {
+            return;
+        };
+        return;
+    };
+    // A lone @ stops lexing. On first open there may be no cached index.
+    // Complete the marker in a private buffer and recover local declarations.
+    text: &Slice[u8] = &doc.text;
+    if vec.len[DefInfo](&idx.defs) == 0 && offset > 0 && text[offset - 1] == b'@' {
+        with arena scratch(16384) {
+            prefix := vec.new[u8]()<scratch>;
+            vec.extend[u8](&!prefix, text[0..offset]) or (_err) {
+                return;
+            };
+            vec.push[u8](&!prefix, b'[') or (_err) {
+                return;
+            };
+            recovered := analyze.analyze_syntax(&doc.canonical_path, &prefix, t)<scratch>;
+            write_call_signature(doc, &recovered, call, t, out);
+        }
+        return;
+    }
+    write_call_signature(doc, idx, call, t, out);
+}
+
+fun write_call_signature(doc: &vfs.OpenDoc, idx: &IdeIndex, call: CallSite, t: Tables, out: &!VecBuffer[u8]) {
+    fid := ide.find_file_by_path(idx, &doc.canonical_path) or 0;
+    text: &Slice[u8] = &doc.text;
+    tag := tables.builtin_name(t.builtins, Builtin.EnumTag);
+    if tag.len > 0 && call.callee_end >= tag.len && bytes.same[u8](
+        text[call.callee_end - tag.len..call.callee_end],
+        tag
+    ) {
+        with arena scratch(128) {
+            buf := vec.new[u8]()<scratch>;
+            vec.extend[u8](&!buf, tag) or (_err) {
+                return;
+            };
+            vec.extend[u8](&!buf, b"(e: E | &E | &!E) -> repr_ty") or (_err) {
+                return;
+            };
+            write_sig_help_json(&buf, b"", 0, out) or (_err) {
+                return;
+            };
+        }
+        return;
+    }
+    def_id := find_callee_def(&doc.text, call.callee_end, idx, fid) or {
+        vec.extend[u8](out, b"null") or (_err) {
+            return;
+        };
+        return;
+    };
+    defs: &Slice[DefInfo] = &idx.defs;
+    def := defs[def_id];
+    sig := ide.str_of(idx, def.signature);
+    if def.kind == DefKind.EnumVariant && enums.payload_mark(sig) == b':' {
+        write_variant_signature(sig, out);
+        return;
+    }
+    if sig.len == 0 {
+        vec.extend[u8](out, b"null") or (_err) {
+            return;
+        };
+        return;
+    }
+    write_sig_help_json(sig, ide.doc_of(idx, def), call.active_param, out) or (_err) {
+        return;
+    };
+}
+
+fun write_variant_signature(sig: &Slice[u8], out: &!VecBuffer[u8]) {
+    sep: usize = 0;
+    for sep < sig.len && sig[sep] != b':' {
+        sep = sep + 1;
+    }
+    end := sep + 1;
+    for end < sig.len && sig[end] != b'=' {
+        end = end + 1;
+    }
+    with arena scratch(256) {
+        label := vec.new[u8]()<scratch>;
+        vec.extend[u8](&!label, sig[0..sep]) or (_err) {
+            return;
+        };
+        vec.extend[u8](&!label, b"(value") or (_err) {
+            return;
+        };
+        vec.extend[u8](&!label, sig[sep..end]) or (_err) {
+            return;
+        };
+        vec.push[u8](&!label, b')') or (_err) {
+            return;
+        };
+        write_sig_help_json(&label, b"", 0, out) or (_err) {
+            return;
+        };
+    }
+}

@@ -1,0 +1,749 @@
+// Reaching owner origins through assignments and calls.
+import bitset "std/bitset"
+import bslots "borrow/slots"
+import chunked "std/chunked"
+import diag "diagnostics/diagnostic"
+import facts "borrow/facts"
+import flow "borrow/flow"
+import marks "borrow/origin_marks"
+import mir "mir"
+import osc "borrow/origin_scratch"
+import vec "std/vec"
+
+pub fun new_scratch() -> OriginScratch<out> {
+    return osc.new_scratch()<out>;
+}
+
+// Solved origin dataflows of one function, one per (root, param) key. Every
+// query against the same origin reads the same fixpoint, so each is solved once.
+// `bits` is backed by a reusable `ChunkedBuffer` whose `used` cursor resets
+// between functions, avoiding both `VecBuffer` doubling and per-function churn.
+pub type OriginCache struct {
+    keys: &!VecBuffer[usize];
+    starts: &!VecBuffer[usize];
+    bits: &!ChunkedBuffer[usize];
+    scratch: &!OriginScratch;
+    used: usize;
+}
+
+pub fun clear_origins(cache: &!OriginCache) {
+    empty(cache.keys);
+    empty(cache.starts);
+    cache.used = 0;
+}
+
+fun empty(buf: &!VecBuffer[usize]) {
+    for buf.len > 0 {
+        _item := vec.pop[usize](buf);
+    }
+}
+
+// Row `owner` (`words` wide) gets a bit for each other slot holding an
+// unheld local region of `owner`: the slots a store into `owner` reaches.
+fun build_aliases(mf: MirFun, regs: &RowTable, words: usize, aliases: &!Slice[usize]) {
+    for alias in 0..mf.slots_len {
+        cur := facts.row_head(regs, alias);
+        for cur != 0 {
+            node := facts.row_node(regs, cur);
+            r := node.val;
+            cur = node.next;
+            if !facts.is_local(r) || facts.reg_held(r) != 0 {
+                continue;
+            }
+            owner := facts.reg_id(r);
+            if owner == alias || owner >= mf.slots_len {
+                continue;
+            }
+            at := owner * words + alias / 64;
+            aliases[at] = aliases[at] | (1 << (alias % 64));
+        }
+    }
+}
+
+pub type OriginWrite struct {
+    slot: usize;
+    carries: bool;
+    replaces: bool;
+}
+
+fun origin_flags(mf: MirFun, regs: &RowTable, root: usize, param: ?usize, flags: &!Slice[u8]) {
+    for slot in 0..mf.slots_len {
+        cur := facts.row_head(regs, slot);
+        for cur != 0 {
+            node := facts.row_node(regs, cur);
+            r := node.val;
+            cur = node.next;
+            if same_root(r, root, param) {
+                flags[slot] = 1;
+            }
+        }
+    }
+}
+
+fun same_root(region: usize, root: usize, param: ?usize) -> bool {
+    if parameter := param {
+        return facts.is_param(region) && facts.reg_id(region) == parameter;
+    }
+    return facts.is_local(region) && facts.reg_id(region) == root;
+}
+
+fun call_returns_origin(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    inst: MirInst,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace],
+    bits: &!Slice[usize],
+    base: usize
+) -> bool {
+    cur := facts.row_head(sums.rets, inst.callee);
+    for cur != 0 {
+        node := facts.row_node(sums.rets, cur);
+        r := node.val;
+        cur = node.next;
+        arg := facts.reg_id(r);
+        if facts.reg_kind(r) != 1 || arg >= inst.args_len {
+            continue;
+        }
+        ap := call_args[inst.args_start + arg];
+        if ap.width == 0 {
+            continue;
+        }
+        if marks.origin_bit(bits, base, bslots.of_fast(slots, offsets, &mf, ap.offset), mf.slots_len) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A partial write may kill an origin if it covers every byte range through
+// which that origin can enter the slot. Alias stores make the whole slot
+// possible. This keeps the proof conservative when a layout is ambiguous.
+fun origin_coverage(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    regs: &RowTable,
+    root: usize,
+    param: ?usize,
+    flags: &Slice[u8],
+    coverage: &!Slice[Span]
+) {
+    for slot in 0..mf.slots_len {
+        if flags[slot] == 0 {
+            continue;
+        }
+        cur := facts.row_head(regs, slot);
+        for cur != 0 {
+            node := facts.row_node(regs, cur);
+            r := node.val;
+            cur = node.next;
+            if same_root(r, root, param) && facts.reg_held(r) != 0 {
+                place := mir.unpack_slot(slots[mf.slots_start + slot]);
+                coverage[slot] = Span {
+                    start = place.offset,
+                    end = place.offset + place.width,
+                };
+                break;
+            }
+        }
+    }
+    for pc in 0..mf.insts_len {
+        inst := mir.unpack(insts[mf.insts_start + pc]);
+        if !flow.is_def_op(inst.op) {
+            continue;
+        }
+        dst := bslots.of_fast(slots, offsets, &mf, inst.dst_off);
+        if dst >= mf.slots_len || flags[dst] == 0 {
+            continue;
+        }
+        place := mir.unpack_slot(slots[mf.slots_start + dst]);
+        start := place.offset;
+        end := place.offset + place.width;
+        if inst.op == MirOp.Copy {
+            src := bslots.of_fast(slots, offsets, &mf, inst.lhs_off);
+            if inst.imm == mir.copy_without_borrows() || src >= mf.slots_len || flags[src] == 0 {
+                continue;
+            }
+            start = inst.dst_off;
+            end = start + inst.dst_width;
+        } else {
+            if inst.op is StoreSlice | StoreStaticSlice | StoreStaticPtr | MetaPublish | StoreNone | HeapReserve {
+                continue;
+            }
+        }
+        previous := coverage[dst];
+        if previous.end == previous.start {
+            coverage[dst] = Span {
+                start,
+                end,
+            };
+        } else {
+            if start < previous.start {
+                previous.start = start;
+            }
+            if end > previous.end {
+                previous.end = end;
+            }
+            coverage[dst] = previous;
+        }
+    }
+}
+
+fun subslice_origin(
+    s: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    i: MirInst,
+    b: &!Slice[usize],
+    base: usize,
+    src: bool
+) -> bool {
+    if i.args_start == 0 {
+        return src;
+    }
+    return marks.origin_bit(b, base, bslots.of_fast(s, offsets, &mf, i.args_start - 1), mf.slots_len);
+}
+
+fun writes_origin(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    inst: MirInst,
+    root: usize,
+    flags: &Slice[u8],
+    coverage: &Slice[Span],
+    bits: &!Slice[usize],
+    base: usize,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace]
+) -> OriginWrite {
+    none_write := OriginWrite {
+        slot = facts.no_slot(),
+        carries = false,
+        replaces = false,
+    };
+    if !flow.is_def_op(inst.op) {
+        return none_write;
+    }
+    dst := bslots.of_fast(slots, offsets, &mf, inst.dst_off);
+    if dst >= mf.slots_len || flags[dst] != 1 {
+        return none_write;
+    }
+    place := mir.unpack_slot(slots[mf.slots_start + dst]);
+    replaces := inst.dst_off == place.offset && inst.dst_width == place.width;
+    known := coverage[dst];
+    if known.end > known.start && inst.dst_off <= known.start && inst.dst_off + inst.dst_width >= known.end {
+        replaces = true;
+    }
+    carries := true;
+    src := bslots.of_fast(slots, offsets, &mf, inst.lhs_off);
+    source := marks.origin_bit(bits, base, src, mf.slots_len);
+    match inst.op {
+        Copy -> {
+            carries = source && inst.imm != mir.copy_without_borrows();
+        }
+        SubSlice -> {
+            carries = subslice_origin(slots, offsets, mf, inst, bits, base, source);
+        }
+        SliceIndex | SliceElemAddr | PtrOffset | WrapSome | UnwrapSome | ClosureHeap | HeapPop -> {
+            carries = source;
+        }
+        LoadPtr -> {
+            carries = source && inst.callee != mir.copy_without_borrows();
+        }
+        AddrOf | BufferAsSlice -> {
+            carries = src == root || source;
+        }
+        StoreSlice | StoreStaticSlice | StoreStaticPtr | MetaPublish | MainArena -> {
+            carries = false;
+        }
+        ProvenEq | ProvenOutlives | StoreNone | HeapReserve -> {
+            carries = false;
+        }
+        BufReserve | BufEmpty -> {
+            if (inst.callee & 4) != 0 {
+                carries = false;
+            } else {
+                carries = bslots.of_fast(slots, offsets, &mf, inst.args_start) == root;
+            }
+        }
+        ArenaCopy -> {
+            carries = src == root || source;
+            if (inst.callee & mir.arena_copy_borrows_flag()) != 0 {
+                rhs := bslots.of_fast(slots, offsets, &mf, inst.rhs_off);
+                carries = carries || marks.origin_bit(bits, base, rhs, mf.slots_len);
+            }
+        }
+        ArenaBox -> {
+            rhs := bslots.of_fast(slots, offsets, &mf, inst.rhs_off);
+            carries = src == root || marks.origin_bit(bits, base, rhs, mf.slots_len);
+        }
+        Call -> {
+            carries = call_returns_origin(slots, offsets, mf, inst, sums, call_args, bits, base);
+        }
+        CallIndirect -> {
+            carries = false;
+            for i in 0..inst.args_len {
+                ap := call_args[inst.args_start + i];
+                if ap.width > 0 && marks.origin_bit(
+                    bits,
+                    base,
+                    bslots.of_fast(slots, offsets, &mf, ap.offset),
+                    mf.slots_len
+                ) {
+                    carries = true;
+                    break;
+                }
+            }
+        }
+        _ -> {}
+    }
+    return OriginWrite {
+        slot = dst,
+        carries,
+        replaces,
+    };
+}
+
+fun origin_call_stores(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    regs: &RowTable,
+    masks: AliasMasks,
+    bits: &!Slice[usize],
+    touched: &!Slice[usize],
+    base: usize,
+    inst: MirInst,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace]
+) {
+    cur := facts.row_head(sums.stores, inst.callee);
+    for cur != 0 {
+        node := facts.row_node(sums.stores, cur);
+        st := node.val;
+        cur = node.next;
+        dp := facts.store_target(st);
+        sp := facts.store_source(st);
+        if dp >= inst.args_len || sp >= inst.args_len {
+            continue;
+        }
+        src := bslots.of_fast(slots, offsets, &mf, call_args[inst.args_start + sp].offset);
+        if marks.origin_bit(bits, base, src, mf.slots_len) {
+            dst := bslots.of_fast(slots, offsets, &mf, call_args[inst.args_start + dp].offset);
+            marks.mark_origin_store(slots, mf, regs, masks, touched, dst, facts.store_field(st));
+        }
+    }
+}
+
+fun origin_stores(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    regs: &RowTable,
+    masks: AliasMasks,
+    bits: &!Slice[usize],
+    touched: &!Slice[usize],
+    base: usize,
+    inst: MirInst,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace]
+) {
+    if inst.op == MirOp.Copy {
+        if inst.imm == mir.copy_without_borrows() {
+            return;
+        }
+        source := bslots.of_fast(slots, offsets, &mf, inst.lhs_off);
+        if marks.origin_bit(bits, base, source, mf.slots_len) {
+            owner := bslots.of_fast(slots, offsets, &mf, inst.dst_off);
+            marks.mark_owner_aliases(masks, touched, owner);
+        }
+        return;
+    }
+    if inst.op is Call | CallIndirect {
+        marks.origin_captured_stores(slots, mf, regs, masks, bits, touched, base, inst, sums, call_args);
+    }
+    if inst.op == MirOp.Call {
+        origin_call_stores(slots, offsets, mf, regs, masks, bits, touched, base, inst, sums, call_args);
+        marks.origin_closure_stores(slots, mf, regs, masks, bits, touched, base, sums);
+        return;
+    }
+    if inst.op == MirOp.FunAddr {
+        marks.origin_closure_stores(slots, mf, regs, masks, bits, touched, base, sums);
+        return;
+    }
+    if inst.op == MirOp.CallIndirect {
+        marks.origin_closure_stores(slots, mf, regs, masks, bits, touched, base, sums);
+        if inst.args_len <= 2 {
+            return;
+        }
+        for i in 0..(inst.args_len - 1) {
+            ap := call_args[inst.args_start + i];
+            if ap.width == 0 {
+                continue;
+            }
+            src := bslots.of_fast(slots, offsets, &mf, ap.offset);
+            if !marks.origin_bit(bits, base, src, mf.slots_len) {
+                continue;
+            }
+            for j in 1..(inst.args_len - 1) {
+                other := call_args[inst.args_start + j];
+                if other.width == 0 {
+                    continue;
+                }
+                dst := bslots.of_fast(slots, offsets, &mf, other.offset);
+                if !facts.indirect_arg_can_store(slots, mf.slots_start, mf.slots_len, inst, i, j, dst) {
+                    continue;
+                }
+                marks.mark_origin_store(slots, mf, regs, masks, touched, dst, 0);
+            }
+        }
+        return;
+    }
+    if !mir.stores_borrows(inst) {
+        return;
+    }
+    dst_off := inst.lhs_off;
+    src_off := inst.rhs_off;
+    match inst.op {
+        HeapPush | HeapExtend -> {}
+        SliceStore -> {
+            src_off = inst.callee;
+        }
+        StorePtr -> {
+            dst_off = inst.dst_off;
+            src_off = inst.lhs_off;
+        }
+        _ -> {
+            return;
+        }
+    }
+    src := bslots.of_fast(slots, offsets, &mf, src_off);
+    has_src := marks.origin_bit(bits, base, src, mf.slots_len);
+    if !has_src && inst.op == MirOp.HeapExtend && src < mf.slots_len {
+        cur := facts.row_head(regs, src);
+        for cur != 0 {
+            node := facts.row_node(regs, cur);
+            r := node.val;
+            cur = node.next;
+            owner := facts.reg_held(r) == 0 && facts.is_local(r);
+            if owner && marks.origin_bit(bits, base, facts.reg_id(r), mf.slots_len) {
+                has_src = true;
+                break;
+            }
+        }
+    }
+    if has_src {
+        dst := bslots.of_fast(slots, offsets, &mf, dst_off);
+        marks.mark_origin_store(slots, mf, regs, masks, touched, dst, none);
+    }
+}
+
+// Treat the successful test like a borrow-free write on this edge only.
+// Keep indirect writes conservative and never clear an enclosing aggregate.
+fun refine_variant(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    off: usize,
+    masks: AliasMasks,
+    write: &!OriginWrite
+) {
+    slot := bslots.of_fast(slots, offsets, &mf, off);
+    if slot >= mf.slots_len || !bitset.has(masks.flagged, 0, slot) {
+        return;
+    }
+    place := mir.unpack_slot(slots[mf.slots_start + slot]);
+    if place.offset != off || place.ty.kind != TypeKind.PayloadEnum {
+        return;
+    }
+    for w in 0..masks.words {
+        if masks.aliases[slot * masks.words + w] != 0 {
+            return;
+        }
+    }
+    write.slot = slot;
+    write.replaces = true;
+    write.carries = false;
+}
+
+// Joins the outgoing set of `from` into `to`, marking `to` dirty when it grew
+// or is reached for the first time. Bit 0 of `dirty` asks for a visit; bit 1
+// records that the instruction was reached.
+fun propagate_origin(
+    bits: &!Slice[usize],
+    dirty: &!Slice[u8],
+    words: usize,
+    from: usize,
+    to: usize,
+    write: OriginWrite,
+    touched: &!Slice[usize]
+) -> bool {
+    if to >= dirty.len {
+        return false;
+    }
+    changed := (dirty[to] & 2) == 0;
+    dirty[to] = dirty[to] | 2;
+    for w in 0..words {
+        fact := bits[from * words + w];
+        if write.slot != facts.no_slot() && write.slot / 64 == w {
+            mask: usize = 1 << (write.slot % 64);
+            if write.replaces {
+                fact = fact & (0xffffffffffffffff ^ mask);
+            }
+            if write.carries {
+                fact = fact | mask;
+            }
+        }
+        at := to * words + w;
+        joined := bits[at] | fact | touched[w];
+        if joined != bits[at] {
+            bits[at] = joined;
+            changed = true;
+        }
+    }
+    if changed {
+        dirty[to] = dirty[to] | 1;
+    }
+    return changed;
+}
+
+fun origin_key(root: usize, param: ?usize) -> usize {
+    if p := param {
+        return (root << 32) | (p + 1);
+    }
+    return root << 32;
+}
+
+fun cached_origin(cache: &!OriginCache, key: usize) -> ?usize {
+    for i in 0..cache.keys.len {
+        if cache.keys[i] == key {
+            return cache.starts[i];
+        }
+    }
+    return none;
+}
+
+// Whether the origin of `root` (or parameter `param`) can reach `slot` at `pc`.
+pub fun origin_reaches(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    regs: &RowTable,
+    root: usize,
+    slot: usize,
+    pc: usize,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace],
+    param: ?usize,
+    cache: &!OriginCache,
+    pending: &!Pending
+) -> bool ! Fail {
+    if slot >= mf.slots_len || pc >= mf.insts_len {
+        return false;
+    }
+    start := solved_origin(slots, mf, insts, regs, root, sums, call_args, param, cache, pending)?;
+    at := start + pc * bitset.words_for(mf.slots_len) + slot / 64;
+    return ((chunked.at[usize](cache.bits, at) >> (slot % 64)) & 1) != 0;
+}
+
+// The start of the cached fixpoint of `root`'s origin, solving it on first use.
+fun solved_origin(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    regs: &RowTable,
+    root: usize,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace],
+    param: ?usize,
+    cache: &!OriginCache,
+    pending: &!Pending
+) -> usize ! Fail {
+    key := origin_key(root, param);
+    if start := cached_origin(cache, key) {
+        return start;
+    }
+    solve_origin(slots, mf, insts, regs, root, sums, call_args, param, cache, pending)?;
+    vec.push[usize](cache.keys, key) or (err) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    return cache.starts[cache.starts.len - 1];
+}
+
+fun run_origin_fixpoint(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    regs: &RowTable,
+    root: usize,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace],
+    param: ?usize,
+    words: usize,
+    aliases: &Slice[usize],
+    flags: &Slice[u8],
+    flagged: &Slice[usize],
+    coverage: &Slice[Span],
+    bits: &!Slice[usize],
+    dirty: &!Slice[u8],
+    touched: &!Slice[usize]
+) {
+    ns := mf.slots_len;
+    ni := mf.insts_len;
+    masks := AliasMasks {
+        aliases,
+        flagged,
+        words,
+        slots = ns,
+    };
+    if ni > 0 {
+        dirty[0] = 3;
+    }
+    if _parameter := param {
+        flow.bit_set(bits, 0, root);
+    }
+    pending_work := ni > 0;
+    for pending_work {
+        pending_work = false;
+        for i in 0..ni {
+            if (dirty[i] & 1) == 0 {
+                continue;
+            }
+            dirty[i] = 2;
+            inst := mir.unpack(insts[mf.insts_start + i]);
+            write := writes_origin(slots, offsets, mf, inst, root, flags, coverage, bits, i * words, sums, call_args);
+            edges := flow.successors(inst, i, ni);
+            bitset.clear_all(touched, 0, words);
+            origin_stores(slots, offsets, mf, regs, masks, bits, touched, i * words, inst, sums, call_args);
+            if propagate_origin(bits, dirty, words, i, edges.first, write, touched) && edges.first <= i {
+                pending_work = true;
+            }
+            if inst.op == MirOp.BranchFalse && inst.rhs_off != 0 {
+                refine_variant(slots, offsets, mf, inst.rhs_off - 1, masks, &!write);
+            }
+            if propagate_origin(bits, dirty, words, i, edges.second, write, touched) && edges.second <= i {
+                pending_work = true;
+            }
+        }
+    }
+}
+
+fun solve_origin_into(
+    slots: &Slice[SlotCell],
+    offsets: &Slice[u32],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    regs: &RowTable,
+    root: usize,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace],
+    param: ?usize,
+    words: usize,
+    sc: &!OriginScratch,
+    pending: &!Pending
+) -> void ! Fail {
+    ns := mf.slots_len;
+    ni := mf.insts_len;
+    bits_len := ni * words;
+    osc.prepare(sc, ns, ni, words, pending)?;
+    aliases_mut := &!sc.aliases;
+    build_aliases(mf, regs, words, &!aliases_mut[0..ns * words]);
+    flags_mut := &!sc.flags;
+    origin_flags(mf, regs, root, param, &!flags_mut[0..ns]);
+    flags_ro := &sc.flags;
+    flagged_mut := &!sc.flagged;
+    for slot in 0..ns {
+        if flags_ro[slot] != 0 {
+            flow.bit_set(&!flagged_mut[0..words], 0, slot);
+        }
+    }
+    coverage_mut := &!sc.coverage;
+    origin_coverage(slots, offsets, mf, insts, regs, root, param, flags_ro[0..ns], &!coverage_mut[0..ns]);
+    aliases_ro := &sc.aliases;
+    flagged_ro := &sc.flagged;
+    coverage_ro := &sc.coverage;
+    bits_buf := &!sc.bits;
+    dirty_buf := &!sc.dirty;
+    touched_buf := &!sc.touched;
+    run_origin_fixpoint(
+        slots,
+        offsets,
+        mf,
+        insts,
+        regs,
+        root,
+        sums,
+        call_args,
+        param,
+        words,
+        aliases_ro[0..ns * words],
+        flags_ro[0..ns],
+        flagged_ro[0..words],
+        coverage_ro[0..ns],
+        &!bits_buf[0..bits_len],
+        &!dirty_buf[0..ni],
+        &!touched_buf[0..words]
+    );
+}
+
+// Runs the origin dataflow of `root` to its fixpoint and appends the
+// per-instruction slot sets to the cache. An instruction is revisited only
+// when its incoming set grew.
+fun solve_origin(
+    slots: &Slice[SlotCell],
+    mf: MirFun,
+    insts: &Slice[MirCell],
+    regs: &RowTable,
+    root: usize,
+    sums: &!Summaries,
+    call_args: &Slice[MirPlace],
+    param: ?usize,
+    cache: &!OriginCache,
+    pending: &!Pending
+) -> void ! Fail {
+    words := bitset.words_for(mf.slots_len);
+    bits_len := mf.insts_len * words;
+    found := sums.loans;
+    offs_buf := &found.slot_offsets;
+    solve_origin_into(
+        slots,
+        offs_buf[0..offs_buf.len],
+        mf,
+        insts,
+        regs,
+        root,
+        sums,
+        call_args,
+        param,
+        words,
+        cache.scratch,
+        pending
+    )?;
+    sc := cache.scratch;
+    bits := &sc.bits;
+    start := cache.used;
+    vec.push[usize](cache.starts, start) or (_e) {
+        return diag.fail(pending, diag.bare(DiagCode.Internal));
+    };
+    existing := chunked.len[usize](cache.bits);
+    reuse := bits_len;
+    if start >= existing {
+        reuse = 0;
+    } else if existing - start < reuse {
+        reuse = existing - start;
+    }
+    for j in 0..reuse {
+        chunked.set[usize](cache.bits, start + j, bits[j]);
+    }
+    if reuse < bits_len {
+        chunked.extend[usize](cache.bits, bits[reuse..bits_len]) or (_e) {
+            return diag.fail(pending, diag.bare(DiagCode.Internal));
+        };
+    }
+    cache.used = start + bits_len;
+}

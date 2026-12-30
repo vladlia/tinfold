@@ -1,0 +1,500 @@
+// What each MIR instruction means for a bound: what a word equals before it,
+// and what is known once it has completed.
+import bound "mir/prove/bound"
+import mir "mir"
+import _ops "mir/ops"
+import tables "mir/prove/tables"
+
+// What a term was before an instruction, or nothing if that isn't known.
+type MovedTerm struct {
+    known: bool;
+    term: BoundTerm;
+    // Biased: the old term equals the new one plus this.
+    add: usize;
+}
+
+@inline
+fun moved(term: BoundTerm, add: usize) -> MovedTerm {
+    return MovedTerm {
+        known = true,
+        term,
+        add,
+    };
+}
+
+@inline
+fun lost() -> MovedTerm {
+    return MovedTerm {
+        known = false,
+        term = bound.zero(),
+        add = bound.bias(),
+    };
+}
+
+// What a word of the moved value equals before `inst`.
+fun moved_word(inst: MirInst, off: usize) -> MovedTerm {
+    first := inst.dst_off;
+    if inst.op == MirOp.WrapSome {
+        first = first + inst.imm;
+    }
+    if off < first || off + 8 > first + inst.dst_width {
+        return lost();
+    }
+    delta := off - first;
+    match inst.op {
+        Copy | WrapSome -> {
+            return moved(bound.word(inst.lhs_off + delta), bound.bias());
+        }
+        LoadPtr -> {
+            return moved(bound.mem(inst.lhs_off, inst.imm + delta), bound.bias());
+        }
+        UnwrapSome -> {
+            return moved(bound.word(inst.lhs_off + inst.imm + delta), bound.bias());
+        }
+        _ -> {
+            return lost();
+        }
+    }
+}
+
+fun defined_by_sum(p: &ProofTables, fb: &FnBounds, inst: MirInst) -> MovedTerm {
+    if inst.callee != 0 || inst.dst_width != 8 || inst.imm == 2 {
+        return lost();
+    }
+    if inst.bin_op == BinOp.Add {
+        if k := tables.constant(p, fb, inst.rhs_off) {
+            if bound.small(k) {
+                return moved(bound.word(inst.lhs_off), bound.bias() + k);
+            }
+        }
+        if k := tables.constant(p, fb, inst.lhs_off) {
+            if bound.small(k) {
+                return moved(bound.word(inst.rhs_off), bound.bias() + k);
+            }
+        }
+    }
+    if inst.bin_op == BinOp.Sub {
+        if k := tables.constant(p, fb, inst.rhs_off) {
+            if bound.small(k) {
+                return moved(bound.word(inst.lhs_off), bound.bias() - k);
+            }
+        }
+    }
+    if inst.bin_op == BinOp.Shr {
+        if k := tables.constant(p, fb, inst.rhs_off) {
+            if k >= 1 && k <= 6 {
+                return moved(bound.shr(inst.lhs_off, k), bound.bias());
+            }
+        }
+    }
+    return lost();
+}
+
+// The length word of the slice that `inst` makes.
+fun made_slice(p: &ProofTables, fb: &FnBounds, inst: MirInst, off: usize) -> MovedTerm {
+    match inst.op {
+        SliceLen -> {
+            if inst.dst_off == off {
+                return moved(bound.word(inst.lhs_off + mir.slice_len_offset()), bound.bias());
+            }
+            return lost();
+        }
+        StoreSlice | StoreStaticSlice -> {
+            if off == inst.dst_off + mir.slice_len_offset() && bound.small(inst.imm) {
+                return moved(bound.zero(), bound.bias() + inst.imm);
+            }
+            return lost();
+        }
+        BufferAsSlice -> {
+            if off != inst.dst_off + mir.slice_len_offset() {
+                return lost();
+            }
+            src := inst.lhs_off + 8;
+            if inst.imm != 0 {
+                src = inst.lhs_off + 16;
+            }
+            return moved(bound.word(src), bound.bias());
+        }
+        SubSlice -> {
+            if off == inst.dst_off + mir.slice_len_offset() {
+                if k := tables.constant(p, fb, inst.rhs_off) {
+                    if bound.small(k) {
+                        return moved(bound.word(inst.callee), bound.bias() - k);
+                    }
+                }
+            }
+            return lost();
+        }
+        _ -> {
+            return lost();
+        }
+    }
+}
+
+// What the frame word `off` equals before `inst`, which writes its slot.
+fun definition(p: &ProofTables, fb: &FnBounds, inst: MirInst, off: usize) -> MovedTerm {
+    match inst.op {
+        StoreConst -> {
+            if inst.dst_off == off && inst.dst_width == 8 && bound.small(inst.imm) {
+                return moved(bound.zero(), bound.bias() + inst.imm);
+            }
+            return lost();
+        }
+        SliceLen | StoreSlice | StoreStaticSlice | BufferAsSlice | SubSlice -> {
+            return made_slice(p, fb, inst, off);
+        }
+        Binary -> {
+            if inst.dst_off != off {
+                return lost();
+            }
+            return defined_by_sum(p, fb, inst);
+        }
+        Cast -> {
+            if inst.dst_off == off && inst.dst_width == 8 && inst.rhs_off == 8 && inst.callee == 0 {
+                return moved(bound.word(inst.lhs_off), bound.bias());
+            }
+            return lost();
+        }
+        Copy | LoadPtr | UnwrapSome | WrapSome -> {
+            return moved_word(inst, off);
+        }
+        _ -> {
+            return lost();
+        }
+    }
+}
+
+// Whether `inst`, which writes a slot, leaves the `width` bytes at `off` in it alone.
+fun writes_beside(inst: MirInst, off: usize, width: usize) -> bool {
+    if inst.op is StoreConst | Binary | Cast && !(inst.dst_width is 1 | 2 | 4 | 8) {
+        return false;
+    }
+    if !(inst.op is StoreConst | Binary | Cast | Copy | LoadPtr | SliceIndex) {
+        return false;
+    }
+    return off + width <= inst.dst_off || off >= inst.dst_off + inst.dst_width;
+}
+
+fun word_before(p: &ProofTables, fb: &FnBounds, inst: MirInst, t: BoundTerm) -> MovedTerm {
+    s := tables.resolve_slot(p, fb, t.off, t.slot);
+    if k := tables.constant_in(p, fb, s, t.off) {
+        if bound.small(k) {
+            return moved(bound.zero(), bound.bias() + k);
+        }
+    }
+    if !tables.in_slots(fb, s) || tables.may_change_through_pointer(p, fb, inst, s) {
+        return lost();
+    }
+    if !tables.touches(p, fb, inst, s) || writes_beside(inst, t.off, 8) {
+        return moved(bound.with_slot(t, s), bound.bias());
+    }
+    return definition(p, fb, inst, t.off);
+}
+
+fun memory_before(p: &ProofTables, fb: &FnBounds, inst: MirInst, t: BoundTerm) -> MovedTerm {
+    if tables.may_write_memory(p, inst) {
+        return lost();
+    }
+    if tables.has_frame_result(inst) {
+        d := tables.slot_index(p, fb, inst.dst_off);
+        if !tables.in_slots(fb, d) || p.addressed[d] != SlotAddress.Unused {
+            return lost();
+        }
+        s := tables.resolve_slot(p, fb, t.off, t.slot);
+        if d == s {
+            if inst.op == MirOp.PtrOffset && inst.dst_off == t.off {
+                return moved(bound.mem(inst.lhs_off, t.disp + inst.imm), bound.bias());
+            }
+            if inst.op == MirOp.AddrOf && inst.dst_off == t.off {
+                return moved(bound.word(inst.lhs_off + t.disp), bound.bias());
+            }
+            if inst.op == MirOp.Copy && t.off >= inst.dst_off && t.off + 8 <= inst.dst_off + inst.dst_width {
+                return moved(bound.mem(inst.lhs_off + (t.off - inst.dst_off), t.disp), bound.bias());
+            }
+            if inst.op == MirOp.Copy && (t.off + 8 <= inst.dst_off || t.off >= inst.dst_off + inst.dst_width) {
+                return moved(bound.with_slot(t, s), bound.bias());
+            }
+            return lost();
+        }
+        return moved(bound.with_slot(t, s), bound.bias());
+    }
+    return moved(t, bound.bias());
+}
+
+fun before(p: &ProofTables, fb: &FnBounds, inst: MirInst, t: BoundTerm) -> MovedTerm {
+    if t.kind == BoundTermKind.Word {
+        return word_before(p, fb, inst, t);
+    }
+    if t.kind == BoundTermKind.Shr {
+        m := word_before(p, fb, inst, bound.as_word(t));
+        if !m.known {
+            return lost();
+        }
+        if m.term.kind == BoundTermKind.Word && m.add == bound.bias() {
+            res := bound.shr(m.term.off, t.disp);
+            res.slot = m.term.slot;
+            return moved(res, bound.bias());
+        }
+        if m.term.kind == BoundTermKind.Zero && m.add >= bound.bias() {
+            return moved(bound.zero(), bound.bias() + ((m.add - bound.bias()) >> t.disp));
+        }
+        return lost();
+    }
+    if t.kind == BoundTermKind.Mem {
+        return memory_before(p, fb, inst, t);
+    }
+    return moved(t, bound.bias());
+}
+
+// Rewrites a fact to what held before `inst`, or drops it.
+fun fact_before(p: &ProofTables, fb: &FnBounds, inst: MirInst, f: &!Bound) -> bool {
+    a := before(p, fb, inst, f.a);
+    b := before(p, fb, inst, f.b);
+    if !a.known || !b.known {
+        *f = bound.no_fact();
+        return false;
+    }
+    *f = bound.le(a.term, f.c + a.add - b.add, b.term);
+    return true;
+}
+
+// A term that is at least as large as the word that `inst` defines.
+fun upper(p: &ProofTables, fb: &FnBounds, inst: MirInst, t: BoundTerm) -> MovedTerm {
+    if t.kind != BoundTermKind.Word || inst.dst_off != t.off || inst.callee != 0 && inst.op != MirOp.SubSlice {
+        if !(
+            t.kind == BoundTermKind.Word && inst.op == MirOp.SubSlice && t.off == inst.dst_off + mir.slice_len_offset()
+        ) {
+            return lost();
+        }
+        return moved(bound.word(inst.callee), bound.bias());
+    }
+    if inst.op == MirOp.Cast && inst.dst_width == 8 && inst.rhs_off is 1 | 2 | 4 {
+        return moved(bound.zero(), bound.bias() + ((1 << (8 * inst.rhs_off)) - 1));
+    }
+    if inst.op != MirOp.Binary || inst.dst_width != 8 || inst.imm == 2 {
+        return lost();
+    }
+    if inst.bin_op == BinOp.Rem {
+        return moved(bound.word(inst.rhs_off), bound.bias() - 1);
+    }
+    if inst.bin_op == BinOp.BitAnd {
+        if k := tables.constant(p, fb, inst.rhs_off) {
+            if bound.small(k) {
+                return moved(bound.zero(), bound.bias() + k);
+            }
+        }
+        return moved(bound.word(inst.lhs_off), bound.bias());
+    }
+    if inst.bin_op is Sub | Div | Shr {
+        return moved(bound.word(inst.lhs_off), bound.bias());
+    }
+    return lost();
+}
+
+fun add_order_fact(s: &!GoalState, a: BoundTerm, b: BoundTerm, strict: bool) {
+    gap: usize = 0;
+    if strict {
+        gap = 1;
+    }
+    bound.add_fact(s, bound.le(a, bound.bias() + gap, b));
+}
+
+fun add_comparison(s: &!GoalState, inst: MirInst, holds: bool) {
+    if inst.callee != 0 || inst.dst_width != 8 {
+        return;
+    }
+    l := bound.word(inst.lhs_off);
+    r := bound.word(inst.rhs_off);
+    match inst.bin_op {
+        Lt | Le -> {
+            if holds {
+                add_order_fact(s, l, r, inst.bin_op == BinOp.Lt);
+            } else {
+                add_order_fact(s, r, l, inst.bin_op == BinOp.Le);
+            }
+        }
+        Gt | Ge -> {
+            if holds {
+                add_order_fact(s, r, l, inst.bin_op == BinOp.Gt);
+            } else {
+                add_order_fact(s, l, r, inst.bin_op == BinOp.Ge);
+            }
+        }
+        Eq | Ne -> {
+            if holds == (inst.bin_op == BinOp.Eq) {
+                add_order_fact(s, l, r, false);
+                add_order_fact(s, r, l, false);
+            }
+        }
+        _ -> {}
+    }
+}
+
+// `x != 0` means `1 <= x`.
+fun add_nonzero(p: &ProofTables, fb: &FnBounds, s: &!GoalState, inst: MirInst, holds: bool) {
+    differs := (inst.bin_op == BinOp.Ne && holds) || (inst.bin_op == BinOp.Eq && !holds);
+    if !differs || inst.callee != 0 || inst.dst_width != 8 {
+        return;
+    }
+    if (tables.constant(p, fb, inst.rhs_off) or 1) == 0 {
+        bound.add_fact(s, bound.le(bound.zero(), bound.bias() + 1, bound.word(inst.lhs_off)));
+    }
+}
+
+// Reaching the next instruction means that `inst` passed its own check.
+fun add_passed(s: &!GoalState, inst: MirInst) {
+    if mir.is_slice_access(inst.op) {
+        len_off := inst.lhs_off + mir.slice_len_offset();
+        bound.add_fact(s, bound.le(bound.word(inst.rhs_off), bound.bias() + 1, bound.word(len_off)));
+        return;
+    }
+    if inst.op == MirOp.SubSlice {
+        len_off := inst.lhs_off + mir.slice_len_offset();
+        bound.add_fact(s, bound.le(bound.word(inst.rhs_off), bound.bias(), bound.word(inst.callee)));
+        bound.add_fact(s, bound.le(bound.word(inst.callee), bound.bias(), bound.word(len_off)));
+        return;
+    }
+    if inst.op == MirOp.Binary && inst.bin_op == BinOp.Sub && inst.callee == 0 && inst.dst_width == 8 && inst.imm != 2 {
+        bound.add_fact(s, bound.le(bound.word(inst.rhs_off), bound.bias(), bound.word(inst.lhs_off)));
+    }
+}
+
+// Follows the known condition back through the instruction that computes it.
+// Returns true if the instruction could not have completed in this state.
+fun flag_before(p: &ProofTables, fb: &FnBounds, inst: MirInst, s: &!GoalState) -> bool {
+    if !s.flagged {
+        return false;
+    }
+    foff := s.flag_off;
+    slot := tables.resolve_slot(p, fb, foff, s.flag_slot);
+    if tables.may_change_through_pointer(p, fb, inst, slot) {
+        s.flagged = false;
+        return false;
+    }
+    if !tables.touches(p, fb, inst, slot) || writes_beside(inst, foff, 1) {
+        s.flag_slot = @cast(u32, slot);
+        return false;
+    }
+    if inst.op == MirOp.Copy && foff >= inst.dst_off && foff < inst.dst_off + inst.dst_width {
+        s.flag_off = inst.lhs_off + (foff - inst.dst_off);
+        s.flag_slot = bound.no_slot_hint();
+        return false;
+    }
+    if inst.dst_off == foff && inst.op == MirOp.Not {
+        s.flag_off = inst.lhs_off;
+        s.flag_slot = bound.no_slot_hint();
+        s.flag_true = !s.flag_true;
+        return false;
+    }
+    holds := s.flag_true;
+    s.flagged = false;
+    if inst.dst_off == foff && inst.op == MirOp.StoreConst && inst.dst_width == 1 {
+        return (inst.imm != 0) != holds;
+    }
+    if inst.dst_off == foff && inst.op == MirOp.Cmp {
+        add_comparison(s, inst, holds);
+        add_nonzero(p, fb, s, inst, holds);
+    }
+    return false;
+}
+
+pub type ProofStepRes enum[u8] {
+    Continue = 0;
+    Impossible = 1;
+    Unknown = 2;
+}
+
+pub type ProofBack enum {
+    Goal: GoalState;
+    Impossible;
+    Unknown;
+}
+
+fun shl_goal(p: &ProofTables, fb: &FnBounds, inst: MirInst, g: &Bound, b: MovedTerm) -> ?Bound {
+    ok := inst.op == MirOp.Binary && inst.bin_op == BinOp.Shl && inst.callee == 0 && inst.dst_width == 8;
+    if !ok || g.a.kind != BoundTermKind.Word || g.a.off != inst.dst_off {
+        return none;
+    }
+    if !b.known || b.add != bound.bias() || b.term.kind != BoundTermKind.Word {
+        return none;
+    }
+    k := tables.constant(p, fb, inst.rhs_off)?;
+    if k < 1 || k > 6 {
+        return none;
+    }
+    one: usize = 1;
+    if g.c <= bound.bias() - (bound.bias() >> 1) || g.c > bound.bias() + (one << k) {
+        return none;
+    }
+    return bound.le(bound.word(inst.lhs_off), bound.bias() + 1, bound.shr(b.term.off, k));
+}
+
+fun subslice_len_goal(inst: MirInst, g: &Bound) -> ?Bound {
+    len_off := inst.dst_off + mir.slice_len_offset();
+    ok := inst.op == MirOp.SubSlice && g.a.kind == BoundTermKind.Zero && g.b.kind == BoundTermKind.Word;
+    if !ok || g.b.off != len_off || g.c <= bound.bias() || !bound.small(g.c - bound.bias()) {
+        return none;
+    }
+    return bound.le(bound.word(inst.rhs_off), g.c, bound.word(inst.callee));
+}
+
+fun rewrite_facts(p: &ProofTables, fb: &FnBounds, inst: MirInst, s: &!GoalState) {
+    mask := s.facts_mask;
+    if mask == 0 {
+        return;
+    }
+    out: u8 = 0;
+    if (mask & 1) != 0 && fact_before(p, fb, inst, &!s.f0) {
+        out = out | 1;
+    }
+    if (mask & 2) != 0 && fact_before(p, fb, inst, &!s.f1) {
+        out = out | 2;
+    }
+    if (mask & 4) != 0 && fact_before(p, fb, inst, &!s.f2) {
+        out = out | 4;
+    }
+    s.facts_mask = out;
+}
+
+// Rewrites `s` in place to what must hold before `inst`, given that it completed.
+pub fun step_back_in(p: &ProofTables, fb: &FnBounds, inst: MirInst, s: &!GoalState) -> ProofStepRes {
+    a := before(p, fb, inst, s.goal.a);
+    if !a.known || (a.term.kind == BoundTermKind.Shr && s.goal.a.kind == BoundTermKind.Word) {
+        a = upper(p, fb, inst, s.goal.a);
+    }
+    b := before(p, fb, inst, s.goal.b);
+    rewrite_facts(p, fb, inst, s);
+    if flag_before(p, fb, inst, s) {
+        return ProofStepRes.Impossible;
+    }
+    if !a.known || !b.known {
+        sg := subslice_len_goal(inst, &s.goal);
+        if !a.known {
+            sg = shl_goal(p, fb, inst, &s.goal, b);
+        }
+        if goal := sg {
+            s.goal = goal;
+            add_passed(s, inst);
+            return ProofStepRes.Continue;
+        }
+        return ProofStepRes.Unknown;
+    }
+    s.goal = bound.le(a.term, s.goal.c + a.add - b.add, b.term);
+    add_passed(s, inst);
+    return ProofStepRes.Continue;
+}
+
+pub fun step_back(p: &ProofTables, fi: usize, inst: MirInst, s: GoalState) -> ProofBack {
+    fb := tables.fn_bounds(p, fi);
+    match step_back_in(p, &fb, inst, &!s) {
+        Continue -> {
+            return ProofBack.Goal(s);
+        }
+        Impossible -> {
+            return ProofBack.Impossible;
+        }
+        Unknown -> {
+            return ProofBack.Unknown;
+        }
+    }
+}

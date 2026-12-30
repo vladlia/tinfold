@@ -1,0 +1,236 @@
+// A program with events of its own answers requests after their handlers returned.
+import http "std/http"
+import io "std/io"
+import loop "std/net/loop"
+import net "std/net"
+import process "std/process"
+import thread "std/thread"
+import vec "std/vec"
+
+const HOLD: usize = 1;
+
+const RELEASE: usize = 2;
+
+const AFTER_TIMER: usize = 3;
+
+const AFTER_GONE: usize = 4;
+
+type App struct {
+    greeting: &Slice[u8];
+}
+
+type State struct {
+    held: ?http.Ticket;
+    timed: ?http.Ticket;
+    gone: bool;
+    // Asks whether a client that left was noticed.
+    asking: ?http.Ticket;
+}
+
+fun answer_text(h: &!http.Http, t: http.Ticket, text: &Slice[u8]) -> bool {
+    body := http.later_reply(h, t) or {
+        return false;
+    };
+    vec.extend[u8](body, text)!;
+    return http.answer(h, t, http.Status.Ok, b"text/plain");
+}
+
+// Answers a held request with its own body, backwards.
+fun answer_backwards(h: &!http.Http, t: http.Ticket) -> bool {
+    copy := vec.new[u8]()<heap>;
+    if body := http.later_body(h, t) {
+        for i in 0..body.len {
+            vec.push(&!copy, body[body.len - 1 - i])!;
+        }
+    }
+    return answer_text(h, t, &copy);
+}
+
+fun tell_gone(h: &!http.Http, st: &!State) {
+    if t := st.asking {
+        if st.gone {
+            _sent := answer_text(h, t, b"noticed");
+        }
+    }
+}
+
+fun begin(h: &!http.Http, st: &!State, app: &App, later: http.LaterRequest) {
+    t := later.ticket;
+    if later.tag == HOLD {
+        st.held = t;
+    } else if later.tag == AFTER_TIMER {
+        _timer := loop.start_timer(http.own_loop(h), process.clock_ms() + 10)!;
+        st.timed = t;
+    } else if later.tag == AFTER_GONE {
+        st.asking = t;
+        tell_gone(h, st);
+    } else if held := st.held {
+        // Another network thread may have a client with the same numbers.
+        foreign := held;
+        foreign.loop_id = held.loop_id + 1;
+        mixed_up := answer_text(h, foreign, b"for someone else");
+        answered := answer_backwards(h, held);
+        again := answer_text(h, held, b"twice");
+        st.held = none;
+        ok := answered && !again && !mixed_up;
+        _sent := answer_text(
+            h,
+            t,
+            if ok {
+                app.greeting
+            } else {
+                b"too late"
+            }
+        );
+    }
+}
+
+fun handle(h: &!http.Http, st: &!State, app: &App, ev: http.Event) {
+    match ev {
+        http.Event.Later(later) -> {
+            begin(h, st, app, later);
+        }
+        http.Event.Gone(_t) -> {
+            st.gone = true;
+            tell_gone(h, st);
+        }
+        http.Event.Own(_ev) -> {
+            if t := st.timed {
+                _sent := answer_text(h, t, b"time is up");
+            }
+        }
+        http.Event.Stop -> {}
+    }
+}
+
+fun program(seat: loop.Seat[http.Site[App]]) -> usize {
+    site := http.site[App](&seat);
+    h := http.join[App](seat)!;
+    defer http.close_thread(h);
+    st := State {
+        held = none,
+        timed = none,
+        gone = false,
+        asking = none,
+    };
+    for !http.is_done(&h) {
+        http.wait(&!h) or (_e) {
+            return 1;
+        };
+        for true {
+            ev := http.next(&!h, site.router) or {
+                break;
+            };
+            handle(&!h, &!st, site.app, ev);
+        }
+    }
+    return 0;
+}
+
+type ServerArgs struct {
+    srv: http.Server;
+    router: &http.Router;
+    app: &App;
+}
+
+fun run_server(args: ServerArgs) -> bool {
+    let ServerArgs{srv, router, app} = args;
+    http.serve_with[App](srv, router, app, program) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun dial(port: usize) -> net.TcpStream {
+    return net.connect(b"127.0.0.1", port)!;
+}
+
+// Prints what the server sends until it closes.
+fun print_all(label: &Slice[u8], c: &net.TcpStream) {
+    io.write_stdout(label)!;
+    out := vec.with_cap[u8](4096)<heap>!;
+    for true {
+        got := net.read(c, &!out) or (_e) {
+            break;
+        };
+        if got == 0 {
+            break;
+        }
+    }
+    for i in 0..out.len {
+        if out[i] != b'\r' {
+            io.write_stdout(out[i..(i + 1)])!;
+        }
+    }
+    io.write_stdout(b"\n")!;
+}
+
+const LAST: &Slice[u8] = b"GET /hi HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+
+fun visit(port: usize) {
+    held := dial(port);
+    defer net.close_stream(held);
+    net.write_all(&held, b"POST /hold HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")!;
+    net.write_all(&held, LAST)!;
+    other := dial(port);
+    defer net.close_stream(other);
+    net.write_all(&other, b"GET /hi HTTP/1.1\r\nHost: x\r\n\r\n")!;
+    net.write_all(&other, b"GET /release HTTP/1.1\r\nHost: x\r\n\r\n")!;
+    net.write_all(&other, b"GET /timer HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")!;
+    print_all(b"held: ", &held);
+    print_all(b"other: ", &other);
+}
+
+fun leave_early(port: usize) {
+    leaving := dial(port);
+    net.write_all(&leaving, b"POST /hold HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")!;
+    net.close_stream(leaving);
+    c := dial(port);
+    defer net.close_stream(c);
+    net.write_all(&c, b"GET /noticed HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")!;
+    print_all(b"after leaving: ", &c);
+}
+
+fun main() {
+    r := http.router_new();
+    http.post(&!r, b"/hold") |_req, res| {
+        http.res_later(res, HOLD);
+    }!;
+    http.get(&!r, b"/hi") |_req, res| {
+        http.res_text(res, b"hi")?;
+    }!;
+    http.get(&!r, b"/release") |_req, res| {
+        http.res_later(res, RELEASE);
+    }!;
+    http.get(&!r, b"/timer") |_req, res| {
+        http.res_later(res, AFTER_TIMER);
+    }!;
+    http.get(&!r, b"/noticed") |_req, res| {
+        http.res_later(res, AFTER_GONE);
+    }!;
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.max_requests = 4;
+    app := App {
+        greeting = b"released",
+    };
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+    s := thread.scope();
+    defer thread.join_all(s);
+    running := thread.spawn_in(
+        &!s,
+        ServerArgs {
+            srv,
+            router = &r,
+            app = &app,
+        },
+        run_server
+    )!;
+    visit(port);
+    leave_early(port);
+    if thread.join_scoped(running)! {
+        io.println("server ended")!;
+    }
+}

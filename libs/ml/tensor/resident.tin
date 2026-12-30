@@ -1,0 +1,486 @@
+// Owning FP32 matrices and packed BF16 snapshots. Transfers are explicit. No host slice is
+// retained by the runtime, and every product finishes before returning.
+
+import tensor_rt "std/tensor_rt"
+import storage "ml/tensor/resident_storage"
+import t "ml/tensor"
+import vec "std/vec"
+import num "std/num"
+import batch "ml/tensor/batch"
+import att "ml/tensor/attention"
+import simd "std/simd"
+import packed "ml/tensor/packed"
+
+const PLAN_BLOCKS: usize = 289; const BLOCKS: usize = 290;
+const BLOCKS_ONLINE: usize = 292; const BLOCKS_FAST: usize = 293;
+const PREFILL_ROWS: usize = 294; const BLOCKS_BF16: usize = 296;
+const STEP_LOGITS: usize = 297; const STEP_GREEDY: usize = 313;
+const PREFILL_GREEDY: usize = 319;
+const STEP_TOKEN: usize = 321; const PREFILL_TOKEN: usize = 323; const BLOCKS_CACHE: usize = 326;
+const STEP_TOKENS: usize = 329;
+
+// Each of these operations has its compact BF16 variant at the following opcode.
+fun mode(op: usize, compact: bool) -> usize {
+    if compact { return op + 1; }
+    return op;
+}
+
+pub type Matrix struct { priv storage: storage.Matrix; }
+pub type BFloat struct { priv storage: storage.BFloat; }
+
+pub fun upload(data: &Slice[f32], rows: usize, cols: usize) -> Matrix ! t.TensorErr {
+    return Matrix { storage = storage.upload(data, rows, cols)? };
+}
+
+pub fun zeros(rows: usize, cols: usize) -> Matrix ! t.TensorErr {
+    return Matrix { storage = storage.zeros(rows, cols)? };
+}
+
+// Packed KV storage for blocks_bf16 only. read_rows_into widens to FP32.
+pub fun zeros_bf16_cache(rows: usize, cols: usize) -> Matrix ! t.TensorErr {
+    return Matrix { storage = storage.zeros_bf16_cache(rows, cols)? };
+}
+
+pub fun rows(m: &Matrix) -> usize {
+    return storage.rows(&m.storage);
+}
+
+pub fun cols(m: &Matrix) -> usize {
+    return storage.cols(&m.storage);
+}
+
+pub fun download(m: &Matrix, dst: &!Slice[f32]) -> void ! t.TensorErr {
+    storage.download(&m.storage, dst)?;
+}
+
+pub fun matmul(a: &Matrix, b: &Matrix, c: &!Matrix) -> void ! t.TensorErr {
+    storage.matmul(&a.storage, &b.storage, &!c.storage)?;
+}
+
+// Bias is one row with one entry per output column.
+pub fun matmul_relu(a: &Matrix, b: &Matrix, bias: &Matrix, c: &!Matrix) -> void ! t.TensorErr {
+    storage.matmul_relu(&a.storage, &b.storage, &bias.storage, &!c.storage)?;
+}
+
+// Compute tmp = a*b and out = tmp*c. Validate both products before writing.
+pub fun matmul_pair(a: &Matrix, b: &Matrix, c: &Matrix, tmp: &!Matrix, out: &!Matrix) -> void ! t.TensorErr {
+    storage.matmul_pair(&a.storage, &b.storage, &c.storage, &!tmp.storage, &!out.storage)?;
+}
+
+// Preserve the first write if the second shape is invalid.
+pub fun matmul_sequence(a: &Matrix, b: &Matrix, c: &Matrix, tmp: &!Matrix, out: &!Matrix) -> void ! t.TensorErr {
+    storage.matmul_sequence(&a.storage, &b.storage, &c.storage, &!tmp.storage, &!out.storage)?;
+}
+
+// Update only complete rows. The decoder owns the logical prefix and can
+// overwrite pending rows on retry without changing the committed prefix.
+pub fun write_rows(dst: &!Matrix, start: usize, data: &Slice[f32]) -> void ! t.TensorErr {
+    storage.write_rows(&!dst.storage, start, data)?;
+}
+
+pub fun rms_norm_into(x: &Matrix, gain: &Matrix, epsilon: f32, dst: &!Matrix) -> void ! t.TensorErr {
+    storage.rms_norm_into(&x.storage, &gain.storage, epsilon, &!dst.storage)?;
+}
+
+pub fun softmax_into(x: &Matrix, dst: &!Matrix) -> void ! t.TensorErr {
+    storage.softmax_into(&x.storage, &!dst.storage)?;
+}
+
+pub fun swiglu_into(gate: &Matrix, up: &Matrix, dst: &!Matrix) -> void ! t.TensorErr {
+    storage.swiglu_into(&gate.storage, &up.storage, &!dst.storage)?;
+}
+
+pub fun rope_into(
+    x: &Matrix, cos: &Matrix, sin: &Matrix, position: usize, offset: usize, dst: &!Matrix
+) -> void ! t.TensorErr {
+    storage.rope_into(&x.storage, &cos.storage, &sin.storage, position, offset, &!dst.storage)?;
+}
+
+// scores is reusable, with at least min(query rows,2)*heads*visible elements.
+pub fun attention(
+    shape: att.Shape, start: usize, q: &Matrix, keys: &Matrix, values: &Matrix, scores: &!Matrix, dst: &!Matrix
+) -> void ! t.TensorErr {
+    storage.attention(shape, start, &q.storage, &keys.storage, &values.storage, &!scores.storage, &!dst.storage)?;
+}
+
+pub fun upload_bf16(w: &packed.BFloatWeights) -> BFloat ! t.TensorErr {
+    return BFloat { storage = storage.upload_bf16(w)? };
+}
+
+// Immutable DecoderBlock projection. The initial prefill size helps
+// choose a layout shared by later prefill and single-row submissions.
+// Use upload_bf16 for a vocabulary head or a standalone SwiGLU chain.
+pub fun upload_block_bf16(w: &packed.BFloatWeights, rows: usize, compact: bool) -> BFloat ! t.TensorErr {
+    return BFloat { storage = storage.upload_block_bf16(w, rows, compact)? };
+}
+
+// Estimate the complete chain before reserving optional device copies.
+// Execution checks the current policy and actual operands again.
+pub fun plan_swiglu_bf16(rows: usize, inputs: usize, hidden: usize, outputs: usize) -> bool {
+    return storage.plan_swiglu_bf16(rows, inputs, hidden, outputs);
+}
+
+// out = (silu(x * gate) .* (x * up)) * down. All projections accumulate
+// in increasing depth order. No intermediate is visible to the caller.
+pub fun swiglu_bf16(x: &Matrix, gate: &BFloat, up: &BFloat, down: &BFloat, out: &!Matrix) -> void ! t.TensorErr {
+    storage.swiglu_bf16(&x.storage, &gate.storage, &up.storage, &down.storage, &!out.storage)?;
+}
+
+// Transfer complete rows only. A decoder migrating to host execution can
+// recover the committed KV prefix without touching pending or unused rows.
+pub fun read_rows(m: &Matrix, start: usize, dst: &!Slice[f32]) -> void ! t.TensorErr {
+    storage.read_rows(&m.storage, start, dst)?;
+}
+
+// Offset is measured in FP32 elements of the host destination.
+pub fun read_rows_into(m: &Matrix, start: usize, count: usize, dst: &!Slice[f32], offset: usize) -> void ! t.TensorErr {
+    storage.read_rows_into(&m.storage, start, count, dst, offset)?;
+}
+
+// A dense pre-norm decoder block. The two cache matrices each have
+// capacity rows and kv_heads * head_width columns.
+pub type DecoderBlock struct {
+    q: BFloat; k: BFloat; v: BFloat; o: BFloat;
+    gate: BFloat; up: BFloat; down: BFloat;
+    input_gain: Matrix; post_gain: Matrix;
+    keys: Matrix; values: Matrix;
+}
+
+// Recommend a full chunk for blocks_fast before allocating any snapshots.
+// Zero declines resident prefill. The caller retains its host batch policy.
+pub fun prefill_rows(
+    prompt: usize, width: usize, hidden: usize, heads: usize, kv: usize, capacity: usize, layers: usize
+) -> usize {
+    d := [usize; 10] { prompt, width, hidden, heads, kv, capacity, PREFILL_ROWS, layers, 0, 0 };
+    return block_plan(&d);
+}
+
+// Budget for compact scratch and KV storage.
+pub fun prefill_rows_bf16(
+    prompt: usize, width: usize, hidden: usize, heads: usize, kv: usize, capacity: usize, layers: usize
+) -> usize {
+    d := [usize; 10] { prompt, width, hidden, heads, kv, capacity, PREFILL_ROWS, layers, 1, 0 };
+    return block_plan(&d);
+}
+
+pub fun plan_blocks(rows: usize, width: usize, hidden: usize, heads: usize, kv: usize, capacity: usize) -> bool {
+    d := [usize; 10] { rows, width, hidden, heads, kv, capacity, PLAN_BLOCKS, 0, 0, 0 };
+    return block_plan(&d) == 1;
+}
+
+fun block_plan(d: &[usize;10]) -> usize {
+    empty := &Slice[f32] {};
+    args := [&Slice[f32]; 3] { empty, empty, empty };
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    return tensor_rt.chain(args, dst, *d);
+}
+
+// The chain ABI takes FP32 slices. Preserve both words of each opaque
+// handle without a numerical conversion or extending its owner's lifetime.
+fun encode_block(b: &DecoderBlock) -> [f32;22] {
+    data := [f32; _] { 0.0; 22 };
+    ids := [usize; 11] {
+        bf_id(&b.q), bf_id(&b.k), bf_id(&b.v), bf_id(&b.o),
+        bf_id(&b.gate), bf_id(&b.up), bf_id(&b.down),
+        id(&b.input_gain), id(&b.post_gain), id(&b.keys), id(&b.values)
+    };
+    pair := [f32; _] { 0.0; 2 };
+    for i in 0..ids.len {
+        pair = encode_rows(ids[i]);
+        data[i * 2] = pair[0];
+        data[i * 2 + 1] = pair[1];
+    }
+    return data;
+}
+
+// Transform the first rows of x in place, using position tables starting
+// at row zero. Commit the logical cache position only on success. On error
+// x and every cache row before start are unchanged. Retry may overwrite
+// pending rows. kv is a head count, not a feature count.
+pub fun blocks(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32
+) -> void ! t.TensorErr {
+    run_blocks(layers, x, cos, sin, start, rows, heads, kv, epsilon, BLOCKS)?;
+}
+
+// Allows online FP32 attention with reordered reductions. The backend may
+// still use ordered attention for unsupported shapes or pipelines.
+pub fun blocks_online(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32
+) -> void ! t.TensorErr {
+    run_blocks(layers, x, cos, sin, start, rows, heads, kv, epsilon, BLOCKS_ONLINE)?;
+}
+
+// Allows both online attention and SIMD matrix projections. Reductions
+// can be reordered, with FP32 activations and BF16 weight storage.
+// config.ProductPrecision.Relaxed also allows reduced input precision
+// for cooperative projections and attention. Accumulators and KV stay FP32.
+// After prefill, a single active row can reuse the same stack and KV.
+// Upload and read just that row. On decline, recover the committed prefix.
+pub fun blocks_fast(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32
+) -> void ! t.TensorErr {
+    run_blocks(layers, x, cos, sin, start, rows, heads, kv, epsilon, BLOCKS_FAST)?;
+}
+
+// Intermediate prefill updates only KV and leaves x unchanged.
+pub fun blocks_cache(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, compact: bool
+) -> void ! t.TensorErr {
+    run_blocks(layers, x, cos, sin, start, rows, heads, kv, epsilon, mode(BLOCKS_CACHE, compact))?;
+}
+
+// Explicit reduced precision. Preserve FP32 residuals and accumulators,
+// round intermediate activations and KV to BF16 after each operation.
+// Requires two zeros_bf16_cache matrices per layer. A single row after
+// a nonempty prefix can continue in place. On decline, read_rows_into
+// widens the committed prefix for host execution.
+pub fun blocks_bf16(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32
+) -> void ! t.TensorErr {
+    run_blocks(layers, x, cos, sin, start, rows, heads, kv, epsilon, BLOCKS_BF16)?;
+}
+
+fun run_blocks(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, op: usize
+) -> void ! t.TensorErr {
+    scratch := vec.new[f32]();
+    dst: &!Slice[f32] = &!scratch;
+    bits := @cast(usize, simd.to_bits(simd.splat(epsilon))[0]);
+    d := [usize; 10] { id(x), id(cos), id(sin), start, rows, heads, op, kv, bits, layers.len };
+    dispatch_blocks(layers, dst, &d, [])?;
+}
+
+// Append one token and compute final RMSNorm and a full FP32 projection
+// in the same submission. On decline x, logits and the prefix are intact.
+pub fun blocks_logits(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, logits: &!Slice[f32]
+) -> void ! t.TensorErr {
+    project_step(layers, x, cos, sin, start, heads, kv, epsilon, mode(STEP_LOGITS, compact), gain, weight, logits)?;
+}
+
+// Return only the lowest-ID maximum as an exact FP32 integer.
+pub fun blocks_greedy(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    project_step(layers, x, cos, sin, start, heads, kv, epsilon, mode(STEP_GREEDY, compact), gain, weight, token)?;
+}
+
+// Consume the entire input matrix and select a token from the final row.
+pub fun prefill_greedy(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    project_step(layers, x, cos, sin, start, heads, kv, epsilon, mode(PREFILL_GREEDY, compact), gain, weight, token)?;
+}
+
+// Consume the first rows of x and select a token from row rows - 1.
+pub fun prefill_greedy_rows(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 || rows > storage.rows(&x.storage) || token.len != 1 { return t.TensorErr.ShapeMismatch; }
+    project_prefill(
+        layers, x, cos, sin, start, rows, heads, kv, epsilon,
+        mode(PREFILL_GREEDY, compact), gain, weight, [], token
+    )?;
+}
+
+// Update KV and return the greedy token without writing the residual back to x.
+pub fun blocks_token(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    project_step(layers, x, cos, sin, start, heads, kv, epsilon, mode(STEP_TOKEN, compact), gain, weight, token)?;
+}
+
+pub fun continuation_limit() -> usize { return 8; }
+
+// Greedy continuation uses the tied BF16 projection as the embedding table.
+// Each angle row corresponds to one step starting at start. Commit only the
+// prefix through the first EOS. Later IDs and pending cache rows are unspecified.
+// On failure the output and committed prefix are unchanged. x is never updated.
+pub fun blocks_tokens(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, seed: usize, eos: usize, tokens: &!Slice[f32]
+) -> void ! t.TensorErr {
+    ids := continuation_ids(seed, eos, tokens.len)?;
+    bits := @cast(usize, simd.to_bits(simd.splat(epsilon))[0]);
+    op := mode(STEP_TOKENS, compact);
+    d := [usize; 10] { id(x), id(cos), id(sin), start, id(gain), heads, op, kv, bits, bf_id(weight) };
+    dispatch_blocks(layers, tokens, &d, ids[..])?;
+}
+
+// The runtime checks the vocabulary bounds. Reject IDs which could
+// otherwise round to a different integer in the transfer representation.
+pub fun continuation_ids(seed: usize, eos: usize, count: usize) -> [f32;2] ! t.TensorErr {
+    if count < 2 || count > continuation_limit() || seed >= 16777216 || eos >= 16777216 {
+        return t.TensorErr.ShapeMismatch;
+    }
+    return [@cast(f32, seed), @cast(f32, eos)];
+}
+
+// Consume all rows and select from the last, leaving x unchanged.
+pub fun prefill_token(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    project_step(layers, x, cos, sin, start, heads, kv, epsilon, mode(PREFILL_TOKEN, compact), gain, weight, token)?;
+}
+
+// Consume the first rows of x and select from row rows - 1, leaving x unchanged.
+pub fun prefill_token_rows(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 || rows > storage.rows(&x.storage) || token.len != 1 { return t.TensorErr.ShapeMismatch; }
+    project_prefill(
+        layers, x, cos, sin, start, rows, heads, kv, epsilon,
+        mode(PREFILL_TOKEN, compact), gain, weight, [], token
+    )?;
+}
+
+// Gather tied BF16 prompt embeddings on device and select from the last row.
+pub fun prefill_token_ids(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, ids: &Slice[f32], token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    bits := @cast(usize, simd.to_bits(simd.splat(epsilon))[0]);
+    op := mode(PREFILL_TOKEN, compact);
+    if token.len != 1 || ids.len != storage.rows(&x.storage) { return t.TensorErr.ShapeMismatch; }
+    d := [usize; 10] { id(x), id(cos), id(sin), start, id(gain), heads, op, kv, bits, bf_id(weight) };
+    dispatch_blocks(layers, token, &d, ids)?;
+}
+
+// Gather tied BF16 embeddings for a partial chunk of rows and select from the last row.
+pub fun prefill_token_ids_rows(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, compact: bool,
+    gain: &Matrix, weight: &BFloat, ids: &Slice[f32], token: &!Slice[f32]
+) -> void ! t.TensorErr {
+    if rows == 0 || rows > storage.rows(&x.storage) || token.len != 1 || ids.len != rows {
+        return t.TensorErr.ShapeMismatch;
+    }
+    project_prefill(
+        layers, x, cos, sin, start, rows, heads, kv, epsilon,
+        mode(PREFILL_TOKEN, compact), gain, weight, ids, token
+    )?;
+}
+
+fun encode_rows(rows: usize) -> [f32;2] {
+    lo := @cast(u32, rows & 0xffffffff);
+    hi := @cast(u32, rows >> 32);
+    pair := simd.to_array(simd.from_bits([lo, hi, 0, 0]));
+    return [pair[0], pair[1]];
+}
+
+fun project_prefill(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, rows: usize, heads: usize, kv: usize, epsilon: f32, op: usize,
+    gain: &Matrix, weight: &BFloat, ids: &Slice[f32], dst: &!Slice[f32]
+) -> void ! t.TensorErr {
+    bits := @cast(usize, simd.to_bits(simd.splat(epsilon))[0]);
+    d := [usize; 10] { id(x), id(cos), id(sin), start, id(gain), heads, op, kv, bits, bf_id(weight) };
+    meta := encode_rows(rows);
+    dispatch_blocks_meta(layers, dst, &d, ids, meta[..])?;
+}
+
+fun project_step(
+    layers: &!Slice[DecoderBlock], x: &!Matrix, cos: &Matrix, sin: &Matrix,
+    start: usize, heads: usize, kv: usize, epsilon: f32, op: usize,
+    gain: &Matrix, weight: &BFloat, dst: &!Slice[f32]
+) -> void ! t.TensorErr {
+    bits := @cast(usize, simd.to_bits(simd.splat(epsilon))[0]);
+    if op >= STEP_GREEDY && dst.len != 1 { return t.TensorErr.ShapeMismatch; }
+    // Prefill consumes all rows of x. Step operations consume just the first.
+    d := [usize; 10] { id(x), id(cos), id(sin), start, id(gain), heads, op, kv, bits, bf_id(weight) };
+    dispatch_blocks(layers, dst, &d, [])?;
+}
+
+fun dispatch_blocks(
+    layers: &!Slice[DecoderBlock], dst: &!Slice[f32], d: &[usize;10], ids: &Slice[f32]
+) -> void ! t.TensorErr {
+    dispatch_blocks_meta(layers, dst, d, ids, [])?;
+}
+
+fun dispatch_blocks_meta(
+    layers: &!Slice[DecoderBlock], dst: &!Slice[f32], d: &[usize;10], ids: &Slice[f32], meta: &Slice[f32]
+) -> void ! t.TensorErr {
+    count := num.checked_mul[usize](layers.len, 22) or { return t.TensorErr.Overflow; };
+    // Keep descriptors for up to 32 layers on the stack.
+    block := [f32; _] { 0.0; 22 };
+    local := [f32; _] { 0.0; 704 };
+    if count <= local.len {
+        for i in 0..layers.len {
+            block = encode_block(&layers[i]);
+            for j in 0..22 { local[i * 22 + j] = block[j]; }
+        }
+        return submit_handles(dst, d, local[..count], ids, meta);
+    }
+    data := vec.alloc[f32](count) or (err) { return t.TensorErr.OutOfMemory; };
+    for i in 0..layers.len {
+        block = encode_block(&layers[i]);
+        for j in 0..22 { data[i * 22 + j] = block[j]; }
+    }
+    submit_handles(dst, d, &data, ids, meta)?;
+}
+
+fun submit_handles(
+    dst: &!Slice[f32], d: &[usize;10], words: &Slice[f32], ids: &Slice[f32], meta: &Slice[f32]
+) -> void ! t.TensorErr {
+    args := [&Slice[f32]; 3] { words, ids, meta };
+    status := tensor_rt.chain(args, dst, *d);
+    if status == 3 { return t.TensorErr.OutOfMemory; }
+    batch.result(status)?;
+}
+
+pub fun id(m: &Matrix) -> usize {
+    return storage.id(&m.storage);
+}
+
+pub fun bf_id(w: &BFloat) -> usize {
+    return storage.bf_id(&w.storage);
+}
+
+// Each share owns a reference to the same immutable storage.
+pub fun share(m: &Matrix) -> Matrix ! t.TensorErr {
+    return Matrix { storage = storage.share(&m.storage)? };
+}
+
+pub fun share_bf16(m: &BFloat) -> BFloat ! t.TensorErr {
+    return BFloat { storage = storage.share_bf16(&m.storage)? };
+}
+
+pub fun upload_projection(w: &packed.Right[t.Block]) -> Matrix ! t.TensorErr {
+    return Matrix { storage = storage.upload_projection(w)? };
+}
+
+pub fun upload_stack(weights: &Slice[packed.Right[t.Block]]) -> Matrix ! t.TensorErr {
+    return Matrix { storage = storage.upload_stack(weights)? };
+}
+
+pub fun upload_projection_as_bf16(w: &packed.Right[t.Block]) -> Matrix ! t.TensorErr {
+    return Matrix { storage = storage.upload_projection_as_bf16(w)? };
+}
+
+pub fun upload_stack_as_bf16(weights: &Slice[packed.Right[t.Block]]) -> Matrix ! t.TensorErr {
+    return Matrix { storage = storage.upload_stack_as_bf16(weights)? };
+}

@@ -1,0 +1,477 @@
+// HTTP/1.1 client with TLS 1.3, async DNS, and redirects (docs/HTTP-CLIENT.md, docs/TLS13-SPEC.md).
+enable @internals
+
+import calls "std/http/client/calls"
+import fs "std/fs"
+import message "std/http/client/message"
+import net "std/net/loop"
+import open_client "std/http/client/init"
+import replies "std/http/client/replies"
+import requests "std/http/client/requests"
+import roots_mod "std/crypto/roots"
+import state "std/http/client/state"
+import stream "std/http/client/stream"
+import tls "std/tls"
+import transport "std/http/client/transport"
+import url "std/url"
+import vec "std/vec"
+import wire "std/http/proto"
+
+pub type Method = wire.Method;
+
+pub type Header = wire.Header;
+
+pub type ClientErr = state.ClientErr;
+
+pub type Config = state.Config;
+
+pub type Request = message.Request;
+
+pub type BodyFraming = message.BodyFraming;
+
+pub type Call = state.Call;
+
+pub type Client = state.Client;
+
+pub type Reply struct {
+    status: u16;
+    body: VecBuffer[u8];
+    head: VecBuffer[u8];
+}
+
+pub type ReplyView struct {
+    status: u16;
+    body: &Slice[u8];
+    head: &Slice[u8];
+}
+
+pub type FailedCall struct {
+    call: Call;
+    err: ClientErr;
+}
+
+pub type Event enum {
+    Done: Call;
+    Failed: FailedCall;
+}
+
+// A configuration with defaults for every field (`redirects = 0` by default).
+pub fun default_config() -> Config {
+    return Config {
+        connections = 4,
+        waiting = 16,
+        max_request = 65536,
+        max_head = 16384,
+        max_reply = 1048576,
+        connect_ms = 10000,
+        timeout_ms = 30000,
+        idle_ms = 60000,
+        redirects = 0,
+    };
+}
+
+// A request without headers and body. Set the other fields as needed.
+pub fun request(method: Method, raw_url: &Slice[u8]) -> Request {
+    return Request {
+        method,
+        url = raw_url,
+        headers = [],
+        body = b"",
+        timeout_ms = none,
+    };
+}
+
+// The value of the first header with this name in a reply's `head`, in any case.
+pub fun header(head: &Slice[u8], name: &Slice[u8]) -> ?&Slice[u8] {
+    return message.header_in(head, name);
+}
+
+// --- With events ---
+// Opens a plain-HTTP pooled client (zero TLS RSS). `https://` requests return `Unsupported`.
+pub fun open(cfg: Config) -> Client ! ClientErr {
+    return open_client.open(cfg);
+}
+
+// Opens an HTTPS-capable pooled client using system trusted roots (`SSL_CERT_FILE` or OS bundle).
+pub fun open_https(cfg: Config) -> Client ! ClientErr {
+    return open_client.open_https(cfg);
+}
+
+// Opens an HTTPS-capable pooled client taking ownership of caller-prepared `roots`.
+pub fun open_with_roots(cfg: Config, roots: tls.Roots) -> Client ! ClientErr {
+    return open_client.open_with_roots(cfg, roots);
+}
+
+// Closes the connections, wipes active TLS state, and releases the client.
+pub fun close(c: Client, l: &!net.Loop) {
+    for i in 0..vec.len[state.Lane](&c.lanes) {
+        if c.lanes[i].phase != state.LanePhase.Free && !c.lanes[i].gone {
+            net.abort(l, c.lanes[i].conn);
+        }
+        // A reply still held, such as a redirect's Location, may hold credentials.
+        transport.give_back(&!c, i);
+    }
+    // Calls that haven't ended still hold their requests, which may hold passwords. The rest
+    // were wiped when they ended, so only these are touched, not all the memory reserved.
+    for i in 0..vec.len[state.CallSlot](&c.calls) {
+        if c.calls[i].phase != state.CallPhase.Free {
+            net.stop_timer(l, c.calls[i].timer);
+            requests.wipe_request(&!c, i, c.calls[i].size);
+        }
+    }
+    state.discard(c);
+}
+
+pub fun start(c: &!Client, l: &!net.Loop, r: &Request) -> Call ! ClientErr {
+    return calls.start(c, l, r);
+}
+
+// Starts a pooled/event-loop call with a streamed request body (head only in `CallSlot`).
+pub fun start_stream(c: &!Client, l: &!net.Loop, r: &Request, framing: BodyFraming) -> Call ! ClientErr {
+    return stream.start_stream(c, l, r, framing);
+}
+
+// Whether `call` is ready to accept streaming body bytes right now.
+pub fun can_write_body(c: &Client, call: Call) -> bool {
+    return stream.can_write_body(c, call);
+}
+
+// Writes streaming body bytes directly to `call`'s socket/TLS transport. Returns bytes accepted (`0` = full).
+pub fun write_body(c: &!Client, l: &!net.Loop, call: Call, data: &Slice[u8]) -> usize ! ClientErr {
+    return stream.write_body(c, l, call, data);
+}
+
+// Finalizes a streaming request body (`stream_rem == 0` for Content-Length; sends `0\r\n\r\n` for Chunked).
+pub fun finish_body(c: &!Client, l: &!net.Loop, call: Call) -> bool ! ClientErr {
+    return stream.finish_body(c, l, call);
+}
+
+@internal
+pub fun take(c: &!Client, l: &!net.Loop, ev: net.Event) -> bool {
+    @borrow_end(c);
+    let_go(c, l);
+    return replies.take(c, l, ev);
+}
+
+@internal
+pub fun next(c: &!Client, l: &!net.Loop) -> ?Event {
+    @borrow_end(c);
+    let_go(c, l);
+    slot := state.first_call(c, state.CallPhase.Finished)?;
+    call := Call {
+        slot,
+        gen = c.calls[slot].gen,
+    };
+    if err := c.calls[slot].err {
+        calls.release(c, l, slot);
+        return Event.Failed(
+            FailedCall {
+                call,
+                err,
+            }
+        );
+    }
+    c.calls[slot].phase = state.CallPhase.Lent;
+    c.lent = slot;
+    return Event.Done(call);
+}
+
+fun let_go(c: &!Client, l: &!net.Loop) {
+    if slot := c.lent {
+        c.lent = none;
+        calls.release(c, l, slot);
+    }
+}
+
+pub fun reply(c: &Client, call: Call) -> ?ReplyView {
+    if !state.is_current(c, call) || c.calls[call.slot].phase != state.CallPhase.Lent {
+        return none;
+    }
+    at := @cast(usize, c.calls[call.slot].lane);
+    lane := c.lanes[at];
+    return ReplyView {
+        status = lane.head.status,
+        body = state.lane_bytes(c, at, lane.head_len, lane.body_end),
+        head = state.lane_bytes(c, at, 0, lane.head_len),
+    };
+}
+
+@internal
+pub fun cancel(c: &!Client, l: &!net.Loop, call: Call) {
+    @borrow_end(c);
+    if state.is_current(c, call) && c.calls[call.slot].phase != state.CallPhase.Lent {
+        calls.release(c, l, call.slot);
+    }
+    let_go(c, l);
+}
+
+// --- Waiting ---
+pub fun get(raw_url: &Slice[u8]) -> Reply<out> ! ClientErr {
+    r := request(Method.Get, raw_url);
+    return send(&r)<out>;
+}
+
+pub fun send(r: &Request) -> Reply<out> ! ClientErr {
+    cfg := default_config();
+    return send_with(&cfg, r)<out>;
+}
+
+fun needs_https_roots(cfg: &Config, r: &Request) -> bool {
+    if cfg.redirects > 0 {
+        return true;
+    }
+    to := url.parse(r.url) or (_e) {
+        return false;
+    };
+    return to.scheme == url.Scheme.Https;
+}
+
+// Sends a request with custom limits, loading system roots during one-shot setup if needed.
+pub fun send_with(cfg: &Config, r: &Request) -> Reply<out> ! ClientErr {
+    if needs_https_roots(cfg, r) {
+        roots := tls.system_roots() or (e) {
+            if e == tls.TlsErr.OutOfMemory {
+                return ClientErr.OutOfMemory;
+            }
+            return ClientErr.TlsCertificate;
+        };
+        return send_with_owned_roots(cfg, r, roots, true)<out>;
+    }
+    return send_with_owned_roots(cfg, r, roots_mod.empty()<heap>, false)<out>;
+}
+
+// Sends a request with caller-provided `roots` (takes ownership of `roots` for the call).
+pub fun send_with_roots(cfg: &Config, r: &Request, roots: tls.Roots) -> Reply<out> ! ClientErr {
+    return send_with_owned_roots(cfg, r, roots, true)<out>;
+}
+
+// Streams a request body from `read_chunk(offset, dst)` in bounded 32 KiB chunks without copying into `max_request`.
+pub fun send_stream(
+    cfg: &Config,
+    r: &Request,
+    framing: BodyFraming,
+    read_chunk: &fun(usize, &!Slice[u8]) -> usize ! ClientErr
+) -> Reply<out> ! ClientErr {
+    if needs_https_roots(cfg, r) {
+        roots := tls.system_roots() or (e) {
+            if e == tls.TlsErr.OutOfMemory { return ClientErr.OutOfMemory; }
+            return ClientErr.TlsCertificate;
+        };
+        return send_stream_owned(cfg, r, framing, read_chunk, roots, true)<out>;
+    }
+    return send_stream_owned(cfg, r, framing, read_chunk, roots_mod.empty()<heap>, false)<out>;
+}
+
+// Like `send_stream`, using caller-provided `roots` (takes ownership of `roots` for the call).
+pub fun send_stream_with_roots(
+    cfg: &Config,
+    r: &Request,
+    framing: BodyFraming,
+    read_chunk: &fun(usize, &!Slice[u8]) -> usize ! ClientErr,
+    roots: tls.Roots
+) -> Reply<out> ! ClientErr {
+    return send_stream_owned(cfg, r, framing, read_chunk, roots, true)<out>;
+}
+
+// Sends a borrowed `body` with known `Content-Length` directly from `body` (zero copy, no scratch buffer).
+pub fun send_large_body(cfg: &Config, r: &Request, body: &Slice[u8]) -> Reply<out> ! ClientErr {
+    if needs_https_roots(cfg, r) {
+        roots := tls.system_roots() or (e) {
+            if e == tls.TlsErr.OutOfMemory { return ClientErr.OutOfMemory; }
+            return ClientErr.TlsCertificate;
+        };
+        return send_large_body_owned(cfg, r, body, roots, true)<out>;
+    }
+    return send_large_body_owned(cfg, r, body, roots_mod.empty()<heap>, false)<out>;
+}
+
+// Like `send_large_body`, using caller-provided `roots`.
+pub fun send_large_body_with_roots(
+    cfg: &Config,
+    r: &Request,
+    body: &Slice[u8],
+    roots: tls.Roots
+) -> Reply<out> ! ClientErr {
+    return send_large_body_owned(cfg, r, body, roots, true)<out>;
+}
+
+fun send_large_body_owned(
+    cfg: &Config,
+    r: &Request,
+    body_src: &Slice[u8],
+    roots: tls.Roots,
+    has_tls: bool
+) -> Reply<out> ! ClientErr {
+    status: u16 = 0;
+    body := vec.new[u8]()<out>;
+    head := vec.new[u8]()<out>;
+    with arena work {
+        l := net.open(net.Config { connections = 1, receive = 16384, send = 32768 }) or (_e) {
+            tls.close_roots(roots);
+            return ClientErr.OutOfMemory;
+        };
+        defer net.close(l);
+        one := *cfg;
+        one.connections = 1;
+        one.waiting = 0;
+        c := open_client.open_oneshot(one, roots, has_tls)?;
+        defer close(c, &!l);
+        call := start_stream(&!c, &!l, r, BodyFraming.ContentLength(body_src.len))?;
+        stream.wait_stream_slice(&!c, &!l, call, body_src)?;
+        got := reply(&c, call)!;
+        status = got.status;
+        copy(&!body, got.body)?;
+        copy(&!head, got.head)?;
+    }
+    return Reply { status, body, head };
+}
+
+fun send_stream_owned(
+    cfg: &Config,
+    r: &Request,
+    framing: BodyFraming,
+    read_chunk: &fun(usize, &!Slice[u8]) -> usize ! ClientErr,
+    roots: tls.Roots,
+    has_tls: bool
+) -> Reply<out> ! ClientErr {
+    status: u16 = 0;
+    body := vec.new[u8]()<out>;
+    head := vec.new[u8]()<out>;
+    with arena work {
+        l := net.open(net.Config { connections = 1, receive = 16384, send = 32768 }) or (_e) {
+            tls.close_roots(roots);
+            return ClientErr.OutOfMemory;
+        };
+        defer net.close(l);
+        one := *cfg;
+        one.connections = 1;
+        one.waiting = 0;
+        c := open_client.open_oneshot(one, roots, has_tls)?;
+        defer close(c, &!l);
+        call := start_stream(&!c, &!l, r, framing)?;
+        stream.wait_stream(&!c, &!l, call, read_chunk)?;
+        got := reply(&c, call)!;
+        status = got.status;
+        copy(&!body, got.body)?;
+        copy(&!head, got.head)?;
+    }
+    return Reply { status, body, head };
+}
+
+fun send_with_owned_roots(cfg: &Config, r: &Request, roots: tls.Roots, has_tls: bool) -> Reply<out> ! ClientErr {
+    status: u16 = 0;
+    body := vec.new[u8]()<out>;
+    head := vec.new[u8]()<out>;
+    with arena work {
+        l := net.open(
+            net.Config {
+                connections = 1,
+                receive = 16384,
+                send = 8192,
+            }
+        ) or (_e) {
+            tls.close_roots(roots);
+            return ClientErr.OutOfMemory;
+        };
+        defer net.close(l);
+        one := *cfg;
+        one.connections = 1;
+        one.waiting = 0;
+        c := open_client.open_oneshot(one, roots, has_tls)?;
+        defer close(c, &!l);
+        call := start(&!c, &!l, r)?;
+        wait_for(&!c, &!l)?;
+        got := reply(&c, call)!;
+        status = got.status;
+        copy(&!body, got.body)?;
+        copy(&!head, got.head)?;
+    }
+    return Reply {
+        status,
+        body,
+        head,
+    };
+}
+
+// Downloads `r` and writes the body directly to `path` (single-buffered, no second body copy)
+// only if the final response status is `200 OK`. Returns the HTTP status code.
+pub fun download_to_file(cfg: &Config, r: &Request, path: &Slice[u8]) -> u16 ! ClientErr {
+    if needs_https_roots(cfg, r) {
+        roots := tls.system_roots() or (e) {
+            if e == tls.TlsErr.OutOfMemory {
+                return ClientErr.OutOfMemory;
+            }
+            return ClientErr.TlsCertificate;
+        };
+        return download_with(cfg, r, path, roots, true);
+    }
+    return download_with(cfg, r, path, roots_mod.empty()<heap>, false);
+}
+
+fun download_with(cfg: &Config, r: &Request, path: &Slice[u8], roots: tls.Roots, has_tls: bool) -> u16 ! ClientErr {
+    l := net.open(
+        net.Config {
+            connections = 1,
+            receive = 16384,
+            send = 8192,
+        }
+    ) or (_e) {
+        tls.close_roots(roots);
+        return ClientErr.OutOfMemory;
+    };
+    defer net.close(l);
+    one := *cfg;
+    one.connections = 1;
+    one.waiting = 0;
+    c := open_client.open_oneshot(one, roots, has_tls)?;
+    defer close(c, &!l);
+    call := start(&!c, &!l, r)?;
+    wait_for(&!c, &!l)?;
+    got := reply(&c, call)!;
+    if got.status != 200 {
+        return got.status;
+    }
+    if fs.exists(path) {
+        fs.replace_file(path, got.body) or (_e) {
+            return ClientErr.Closed;
+        };
+    } else {
+        fs.write_file(path, got.body) or (_e) {
+            return ClientErr.Closed;
+        };
+    }
+    return got.status;
+}
+
+fun copy(to: &!VecBuffer[u8], from: &Slice[u8]) -> void ! ClientErr {
+    vec.extend[u8](to, from) or (_e) {
+        return ClientErr.OutOfMemory;
+    };
+}
+
+fun wait_for(c: &!Client, l: &!net.Loop) -> void ! ClientErr {
+    for true {
+        if ev := next(c, l) {
+            match ev {
+                Event.Done(_call) -> {
+                    return;
+                }
+                Event.Failed(f) -> {
+                    return f.err;
+                }
+            }
+        }
+        net.wait(l) or (_e) {
+            return ClientErr.Connect;
+        };
+        for true {
+            ev := net.next(l) or {
+                break;
+            };
+            if ev is Stop {
+                return ClientErr.Stopped;
+            }
+            _mine := replies.take(c, l, ev);
+        }
+    }
+}

@@ -1,0 +1,190 @@
+// RFC 3986 §5 `url.resolve` and `std/http/client` redirect policy tests (docs/TLS13-SPEC.md §7.3).
+import bytes "std/bytes"
+import fmt "std/fmt"
+import http "std/http/client"
+import io "std/io"
+import net "std/net/loop"
+import url "std/url"
+import vec "std/vec"
+
+fun check(cond: bool, msg: &str) {
+    if !cond {
+        io.println(msg)!;
+        @panic("redirect test failed");
+    }
+}
+
+fun test_url_resolve() {
+    base := url.parse(b"https://github.com/owner/repo/releases/download/v1/app.tgz?old=1")!;
+    buf: [
+        u8;
+        512
+    ] = [
+        0;
+        512
+    ];
+    // Absolute URL with signed query string preserved verbatim.
+    u1 := (url.resolve(&base, b"https://objects.githubusercontent.com/a/b?sig=a%2Fb%2B1&x=2#frag", &!buf[..])!)!;
+    check(u1.scheme == url.Scheme.Https && bytes.same[u8](u1.host, b"objects.githubusercontent.com"), "abs host");
+    check(bytes.same[u8](u1.target, b"/a/b?sig=a%2Fb%2B1&x=2"), "abs target verbatim");
+    // Scheme-relative `//`.
+    u2 := (url.resolve(&base, b"//codeload.github.com/owner/repo/tar.gz/v1", &!buf[..])!)!;
+    check(u2.scheme == url.Scheme.Https && bytes.same[u8](u2.host, b"codeload.github.com"), "scheme-rel host");
+    check(bytes.same[u8](u2.target, b"/owner/repo/tar.gz/v1"), "scheme-rel target");
+    // Absolute path `/file`.
+    u3 := (url.resolve(&base, b"/other/path?k=v", &!buf[..])!)!;
+    check(bytes.same[u8](u3.host, b"github.com") && bytes.same[u8](u3.target, b"/other/path?k=v"), "abs path");
+    // Relative path `file` and `../file`.
+    u4 := (url.resolve(&base, b"other.tgz", &!buf[..])!)!;
+    check(bytes.same[u8](u4.target, b"/owner/repo/releases/download/v1/other.tgz"), "rel path");
+    u5 := (url.resolve(&base, b"../v2/app.tgz", &!buf[..])!)!;
+    check(bytes.same[u8](u5.target, b"/owner/repo/releases/download/v2/app.tgz"), "dotdot path");
+    // Query-only `?download=1`.
+    u6 := (url.resolve(&base, b"?download=1", &!buf[..])!)!;
+    check(bytes.same[u8](u6.target, b"/owner/repo/releases/download/v1/app.tgz?download=1"), "query only");
+    // Merged dot segment in base directory (`/a/./file` + `next` -> `/a/next`).
+    dot_base := url.parse(b"https://example.com/a/./file")!;
+    u7 := (url.resolve(&dot_base, b"next", &!buf[..])!)!;
+    check(bytes.same[u8](u7.target, b"/a/next"), "merged dot segment");
+}
+
+fun test_redirects_http() {
+    l := net.open(
+        net.Config {
+            connections = 8,
+            receive = 4096,
+            send = 4096,
+        }
+    )!;
+    defer net.close(l);
+    listener := net.listen(&!l, b"127.0.0.1", 0)!;
+    port := net.local_port(&l, listener)!;
+    cfg := http.default_config();
+    cfg.redirects = 3;
+    c := http.open(cfg)!;
+    defer http.close(c, &!l);
+    with arena a {
+        u1 := vec.new[u8]()<a>;
+        fmt.format(&!u1, b"http://127.0.0.1:{}/r1", [port])!;
+        r1 := http.request(http.Method.Get, &u1);
+        _c1 := http.start(&!c, &!l, &r1)!;
+        // Drive until Done (status 200, body "done").
+        got_200 := false;
+        for !got_200 {
+            net.wait(&!l)!;
+            for true {
+                ev := net.next(&!l) or {
+                    break;
+                };
+                if http.take(&!c, &!l, ev) {
+                    for true {
+                        cev := http.next(&!c, &!l) or {
+                            break;
+                        };
+                        match cev {
+                            http.Event.Done(call) -> {
+                                rep := http.reply(&c, call)!;
+                                check(rep.status == 200 && bytes.same[u8](rep.body, b"done"), "302 followed to 200");
+                                got_200 = true;
+                            }
+                            http.Event.Failed(_f) -> {
+                                @panic("unexpected redirect failure");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ev is Received(r) {
+                    req := net.received(&l, r);
+                    if bytes.starts_with[u8](req, b"GET /r1 ") {
+                        _s := net.send(
+                            &!l,
+                            r.conn,
+                            b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n"
+                        );
+                    } else {
+                        _s := net.send(&!l, r.conn, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone");
+                    }
+                }
+            }
+        }
+        // Redirect loop hits TooManyRedirects.
+        u2 := vec.new[u8]()<a>;
+        fmt.format(&!u2, b"http://127.0.0.1:{}/loop", [port])!;
+        r2 := http.request(http.Method.Get, &u2);
+        _c2 := http.start(&!c, &!l, &r2)!;
+        got_too_many := false;
+        for !got_too_many {
+            net.wait(&!l)!;
+            for true {
+                ev := net.next(&!l) or {
+                    break;
+                };
+                if http.take(&!c, &!l, ev) {
+                    for true {
+                        cev := http.next(&!c, &!l) or {
+                            break;
+                        };
+                        match cev {
+                            http.Event.Failed(f) -> {
+                                check(f.err == http.ClientErr.TooManyRedirects, "loop returns TooManyRedirects");
+                                got_too_many = true;
+                            }
+                            http.Event.Done(_call) -> {
+                                @panic("loop must fail");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ev is Received(r) {
+                    _s := net.send(&!l, r.conn, b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        }
+        // Duplicate Location headers return Damaged.
+        u3 := vec.new[u8]()<a>;
+        fmt.format(&!u3, b"http://127.0.0.1:{}/dup", [port])!;
+        r3 := http.request(http.Method.Get, &u3);
+        _c3 := http.start(&!c, &!l, &r3)!;
+        got_damaged := false;
+        for !got_damaged {
+            net.wait(&!l)!;
+            for true {
+                ev := net.next(&!l) or {
+                    break;
+                };
+                if http.take(&!c, &!l, ev) {
+                    for true {
+                        cev := http.next(&!c, &!l) or {
+                            break;
+                        };
+                        match cev {
+                            http.Event.Failed(f) -> {
+                                check(f.err == http.ClientErr.Damaged, "dup Location returns Damaged");
+                                got_damaged = true;
+                            }
+                            http.Event.Done(_call) -> {
+                                @panic("dup Location must fail");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ev is Received(r) {
+                    _s := net.send(
+                        &!l,
+                        r.conn,
+                        b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fun main() {
+    test_url_resolve();
+    test_redirects_http();
+    io.println("ok")!;
+}

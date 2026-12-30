@@ -1,0 +1,142 @@
+// TLS 1.3 record layer framing and AEAD protection (RFC 8446 §§5-5.5, docs/TLS13-SPEC.md §5.1).
+import aead "std/crypto/aead"
+import bytes "std/bytes"
+import keys "std/tls/keys"
+import mem "std/mem"
+import tables "std/tls/tables"
+
+pub const MAX_PLAIN: usize = 16384;
+
+pub const MAX_CIPHER: usize = 16640; // 16384 + 256
+
+pub const MAX_INNER: usize = 16385;
+
+pub const TAG_LEN: usize = 16;
+
+pub const HDR_LEN: usize = 5;
+
+// Buffer sizing (docs/TLS13-SPEC.md §5.6).
+pub const RECV_CAP: usize = 18432; // 18 KiB
+
+pub const OUT_CAP: usize = 5120; // 5 KiB (4 KiB app record + framing + 64 B control reserve)
+
+pub const STEADY_CAP: usize = RECV_CAP + OUT_CAP; // 23 KiB packed
+
+pub const CONTROL_RESERVE: usize = 64;
+
+pub const APP_RECORD_MAX: usize = 4096;
+
+pub type Decrypted struct {
+    content_type: u8;
+    len: usize;
+}
+
+// Appends an unencrypted TLS record (`rec_type`, `0x03`, `minor`, len, payload) into `out`.
+pub fun write_plain(rec_type: u8, minor: u8, payload: &Slice[u8], out: &!Slice[u8], out_len: &!usize,) -> bool {
+    need := HDR_LEN + payload.len;
+    if payload.len > MAX_PLAIN || need > out.len - *out_len {
+        return false;
+    }
+    at := *out_len;
+    out[at] = rec_type;
+    out[at + 1] = 0x03;
+    out[at + 2] = minor;
+    out[at + 3] = @cast(u8, (payload.len >> 8) & 0xff);
+    out[at + 4] = @cast(u8, payload.len & 0xff);
+    bytes.copy[u8](&!out[at + HDR_LEN..at + need], payload);
+    *out_len = at + need;
+    return true;
+}
+
+// Encrypts `payload` with `inner_type` and appends the protected record to `out`.
+// When `use_reserve` is false (application data), leaves `CONTROL_RESERVE` bytes free.
+pub fun write_encrypted(
+    k: &!keys.TrafficKeys,
+    inner_type: u8,
+    payload: &Slice[u8],
+    out: &!Slice[u8],
+    out_len: &!usize,
+    use_reserve: bool,
+) -> bool {
+    if !k.active || payload.len > MAX_PLAIN || k.seq == 0xffffffffffffffff {
+        return false;
+    }
+    inner_len := payload.len + 1;
+    ct_len := inner_len + TAG_LEN;
+    need := HDR_LEN + ct_len;
+    avail := out.len - *out_len;
+    if !use_reserve {
+        if avail < CONTROL_RESERVE {
+            return false;
+        }
+        avail = avail - CONTROL_RESERVE;
+    }
+    if need > avail {
+        return false;
+    }
+    at := *out_len;
+    out[at] = tables.REC_APP_DATA;
+    out[at + 1] = 0x03;
+    out[at + 2] = 0x03;
+    out[at + 3] = @cast(u8, (ct_len >> 8) & 0xff);
+    out[at + 4] = @cast(u8, ct_len & 0xff);
+    hdr := [u8; 5] { out[at], out[at + 1], out[at + 2], out[at + 3], out[at + 4] };
+    bytes.copy[u8](&!out[at + HDR_LEN..at + HDR_LEN + payload.len], payload);
+    out[at + HDR_LEN + payload.len] = inner_type;
+    nonce := keys.make_nonce(&k.iv, k.seq);
+    tag := aead.seal_in_place(&k.key, &nonce, hdr[..], &!out[at + HDR_LEN..at + HDR_LEN + inner_len]) or (_e) {
+        mem.wipe(&!nonce[..]);
+        return false;
+    };
+    mem.wipe(&!nonce[..]);
+    bytes.copy[u8](&!out[at + HDR_LEN + inner_len..at + need], tag[..]);
+    k.seq = k.seq + 1;
+    *out_len = at + need;
+    return true;
+}
+
+// Decrypts a protected TLS 1.3 record body in place and strips trailing zero padding.
+// Returns `none` on authentication failure, bad outer header, sequence exhaustion, or
+// missing inner content type.
+pub fun decrypt_in_place(
+    k: &!keys.TrafficKeys,
+    hdr: &[
+        u8;
+        5
+    ],
+    body: &!Slice[u8]
+) -> ?Decrypted {
+    if !k.active || hdr[0] != tables.REC_APP_DATA || hdr[1] != 0x03 || hdr[2] != 0x03 {
+        return none;
+    }
+    if body.len < TAG_LEN + 1 || body.len > MAX_CIPHER || k.seq == 0xffffffffffffffff {
+        return none;
+    }
+    plain_len := body.len - TAG_LEN;
+    tag := [u8; _] { 0; 16 };
+    bytes.copy[u8](&!tag[..], body[plain_len..body.len]);
+    nonce := keys.make_nonce(&k.iv, k.seq);
+    aead.open_in_place(&k.key, &nonce, hdr[..], &!body[..plain_len], &tag) or (_e) {
+        mem.wipe(&!nonce[..]);
+        return none;
+    };
+    mem.wipe(&!nonce[..]);
+    k.seq = k.seq + 1;
+    // Strip trailing 0x00 padding to locate inner ContentType (RFC 8446 §5.4).
+    end := plain_len;
+    for end > 0 && body[end - 1] == 0 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return none;
+    }
+    inner_type := body[end - 1];
+    content_len := end - 1;
+    if content_len > MAX_PLAIN {
+        return none;
+    }
+    return Decrypted {
+        content_type = inner_type,
+        len = content_len,
+    };
+}

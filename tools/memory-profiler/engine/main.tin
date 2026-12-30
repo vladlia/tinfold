@@ -1,0 +1,961 @@
+import buf "std/buf"
+import _cmp "std/cmp"
+import env "std/env"
+import file "std/file"
+import fmt "std/fmt"
+import fs "std/fs"
+import _hash "std/hash"
+import io "std/io"
+import map "std/map"
+import num "std/num"
+import sort "std/sort"
+import vec "std/vec"
+
+type TraceErr error {
+    Invalid;
+    OutOfMemory;
+}
+
+type Cursor struct {
+    at: usize;
+}
+
+type AddressSpan struct {
+    start: usize;
+    end: usize;
+}
+
+type Path struct {
+    start: usize;
+    end: usize;
+}
+
+type Site struct {
+    file: usize;
+    position: usize;
+}
+
+type Row struct {
+    file: usize;
+    position: usize;
+    kind: usize;
+    parent: usize;
+    depth: usize;
+}
+
+type ArenaNesting struct {
+    parent: usize;
+    depth: usize;
+}
+
+type Arena struct {
+    row: usize;
+    end_event: usize;
+    depth: usize;
+}
+
+type Block struct {
+    row: usize;
+    start: usize;
+    end: usize;
+    born: usize;
+    arena: ?usize;
+}
+
+type Blocks struct {
+    values: VecBuffer[Block];
+}
+
+type Activity struct {
+    sequence: usize;
+    time: usize;
+    id: usize;
+    arena: usize;
+    address: usize;
+    bytes: usize;
+    site: usize;
+    operation: usize;
+    row: usize;
+    end_event: usize;
+}
+
+type Trace struct {
+    paths: &!VecBuffer[Path];
+    sites: &!VecBuffer[Site];
+    rows: &!VecBuffer[Row];
+    arenas: &!VecBuffer[Arena];
+    blocks: &!Blocks;
+    events: &!VecBuffer[Activity];
+    low: usize;
+    high: usize;
+    complete: bool;
+    consumed: usize;
+    scope_tree: bool;
+}
+
+type Indexes struct {
+    heaps: &!Map[usize, usize];
+    arenas: &!Map[usize, usize];
+    // The event of the last arena allocation at each address.
+    payloads: &!Map[usize, usize];
+    rows: &!Map[usize, usize];
+}
+
+type Request struct {
+    event: usize;
+    first: usize;
+    last: usize;
+    low: usize;
+    high: usize;
+}
+
+type Inspect struct {
+    event: usize;
+    row: usize;
+    address: usize;
+}
+
+type Frame struct {
+    output: &!VecBuffer[u8];
+    count: usize;
+}
+
+fun word(data: &Slice[u8], offset: usize) -> usize {
+    result: usize = 0;
+    for i in 0..8 {
+        result = result | (@cast(usize, data[offset + i]) << (i * 8));
+    }
+    return result;
+}
+
+fun write_word(out: &!VecBuffer[u8], n: usize) -> void ! AllocErr {
+    bytes := &Slice[u8] {
+        @cast(u8, n & 255),
+        @cast(u8, (n >> 8) & 255),
+        @cast(u8, (n >> 16) & 255),
+        @cast(u8, (n >> 24) & 255),
+        @cast(u8, (n >> 32) & 255),
+        @cast(u8, (n >> 40) & 255),
+        @cast(u8, (n >> 48) & 255),
+        @cast(u8, n >> 56),
+    };
+    vec.extend[u8](out, bytes)?;
+}
+
+fun word_at(out: &!VecBuffer[u8], at: usize, value: usize) {
+    for i in 0..8 {
+        out[at + i] = @cast(u8, (value >> (i * 8)) & 255);
+    }
+}
+
+fun take_word(data: &Slice[u8], cursor: &!Cursor) -> usize ! TraceErr {
+    if cursor.at > data.len || data.len - cursor.at < 8 {
+        return TraceErr.Invalid;
+    }
+    value := word(data, cursor.at);
+    cursor.at = cursor.at + 8;
+    return value;
+}
+
+fun read_header(trace: &!Trace, data: &Slice[u8]) -> usize ! TraceErr {
+    if data.len < 24 {
+        return TraceErr.Invalid;
+    }
+    if data[0] != b'T' || data[1] != b'F' || data[2] != b'M' || data[3] != b'E' || data[4] != b'M' || data[5] != b'0' || data[
+        6
+    ] != b'0' || !(data[7] is b'1' | b'2') {
+        return TraceErr.Invalid;
+    }
+    trace.scope_tree = data[7] == b'2';
+    cursor := Cursor {
+        at = 8,
+    };
+    files := take_word(data, &!cursor)?;
+    sites := take_word(data, &!cursor)?;
+    if files > 1024 || sites > data.len / 16 {
+        return TraceErr.Invalid;
+    }
+    for _i in 0..files {
+        len := take_word(data, &!cursor)?;
+        if len > data.len - cursor.at {
+            return TraceErr.Invalid;
+        }
+        vec.push[Path](
+            trace.paths,
+            Path {
+                start = cursor.at,
+                end = cursor.at + len,
+            }
+        ) or {
+            return TraceErr.OutOfMemory;
+        };
+        cursor.at = cursor.at + len;
+    }
+    for _i in 0..sites {
+        index := take_word(data, &!cursor)?;
+        position := take_word(data, &!cursor)?;
+        if files != 0 && index >= files {
+            return TraceErr.Invalid;
+        }
+        if position > 0xffffffff {
+            return TraceErr.Invalid;
+        }
+        vec.push[Site](
+            trace.sites,
+            Site {
+                file = index,
+                position,
+            }
+        ) or {
+            return TraceErr.OutOfMemory;
+        };
+    }
+    return cursor.at;
+}
+
+fun arena_scope(trace: &Trace, indexes: &!Indexes, event: Activity) -> ArenaNesting ! TraceErr {
+    if !trace.scope_tree || event.address == 0 {
+        return ArenaNesting {
+            parent = 0,
+            depth = 0,
+        };
+    }
+    if event.operation == 258 {
+        return TraceErr.Invalid;
+    }
+    parent := map.get[usize, usize](indexes.arenas, event.address) or {
+        return TraceErr.Invalid;
+    };
+    arena := trace.arenas[parent];
+    if arena.end_event != 0 {
+        return TraceErr.Invalid;
+    }
+    return ArenaNesting {
+        parent = arena.row,
+        depth = arena.depth + 1,
+    };
+}
+
+fun find_row(trace: &!Trace, indexes: &!Indexes, event: Activity, scope: ArenaNesting) -> usize ! TraceErr {
+    key: usize = 0;
+    row := Row {
+        file = 0,
+        position = 0,
+        kind = 2,
+        parent = scope.parent,
+        depth = scope.depth,
+    };
+    if event.operation == 258 {
+        key = 1;
+        row.kind = 1;
+    } else {
+        if event.site != 0 && event.site < trace.sites.len {
+            site := trace.sites[event.site];
+            if site.file < trace.paths.len && site.position != 0 {
+                key = ((site.file + 1) << 32) | site.position;
+                row = Row {
+                    file = site.file,
+                    position = site.position,
+                    kind = 0,
+                    parent = scope.parent,
+                    depth = scope.depth,
+                };
+            }
+        }
+    }
+    if existing := map.get[usize, usize](indexes.rows, key) {
+        old := trace.rows[existing];
+        if scope.depth > old.depth {
+            old.depth = scope.depth;
+            trace.rows[existing] = old;
+        }
+        return existing;
+    }
+    index := trace.rows.len;
+    _old := map.insert[usize, usize](indexes.rows, key, index) or {
+        return TraceErr.OutOfMemory;
+    };
+    vec.push[Row](trace.rows, row) or {
+        return TraceErr.OutOfMemory;
+    };
+    return index;
+}
+
+fun add_block(trace: &!Trace, event: Activity, arena: ?usize) -> void ! TraceErr {
+    if event.bytes == 0 {
+        return;
+    }
+    if event.address == 0 {
+        return TraceErr.Invalid;
+    }
+    end := num.checked_add[usize](event.address, event.bytes) or {
+        return TraceErr.Invalid;
+    };
+    if event.address < trace.low {
+        trace.low = event.address;
+    }
+    if end > trace.high {
+        trace.high = end;
+    }
+    vec.push[Block](
+        &!trace.blocks.values,
+        Block {
+            row = event.row,
+            start = event.address,
+            end,
+            born = event.sequence,
+            arena,
+        }
+    ) or {
+        return TraceErr.OutOfMemory;
+    };
+}
+
+fun payload_at(trace: &Trace, indexes: &Indexes, arena: usize, address: usize) -> ?usize {
+    index := map.get[usize, usize](indexes.payloads, address) or {
+        return none;
+    };
+    payload := trace.events[index];
+    if payload.arena != arena || payload.end_event != 0 {
+        return none;
+    }
+    return index;
+}
+
+// A vector that outgrows its own chunk releases it before the arena closes.
+// Its allocation and any in-place extensions start the chunk back to back.
+fun end_payloads(trace: &!Trace, indexes: &Indexes, chunk: Activity) {
+    chunk_end := chunk.address + chunk.bytes;
+    at := chunk.address;
+    for at < chunk_end {
+        index := payload_at(trace, indexes, chunk.arena, at) or {
+            return;
+        };
+        payload := trace.events[index];
+        payload.end_event = chunk.sequence;
+        trace.events[index] = payload;
+        at = at + payload.bytes;
+    }
+}
+
+fun apply_event(trace: &!Trace, indexes: &!Indexes, event: Activity) -> Activity ! TraceErr {
+    result := event;
+    op := event.operation & 255;
+    if op == 2 {
+        if _existing := map.get[usize, usize](indexes.arenas, event.arena) {
+            return TraceErr.Invalid;
+        }
+        scope := arena_scope(trace, indexes, event)?;
+        result.row = find_row(trace, indexes, event, scope)?;
+        result.address = 0;
+        _old := map.insert[usize, usize](indexes.arenas, event.arena, trace.arenas.len) or {
+            return TraceErr.OutOfMemory;
+        };
+        vec.push[Arena](
+            trace.arenas,
+            Arena {
+                row = result.row,
+                end_event = 0,
+                depth = scope.depth,
+            }
+        ) or {
+            return TraceErr.OutOfMemory;
+        };
+    }
+    if op == 0 && event.bytes != 0 {
+        if _existing := map.get[usize, usize](indexes.heaps, event.id) {
+            return TraceErr.Invalid;
+        }
+        _old := map.insert[usize, usize](indexes.heaps, event.id, trace.events.len) or {
+            return TraceErr.OutOfMemory;
+        };
+        add_block(trace, result, none)?;
+    }
+    if op == 1 && event.bytes != 0 {
+        index := map.remove[usize, usize](indexes.heaps, event.id) or {
+            return TraceErr.Invalid;
+        };
+        alloc := trace.events[index];
+        if alloc.address != event.address || alloc.bytes != event.bytes {
+            return TraceErr.Invalid;
+        }
+        alloc.end_event = event.sequence;
+        trace.events[index] = alloc;
+        if event.arena != 0 {
+            end_payloads(trace, indexes, event);
+        }
+    }
+    if op is 3 | 5 {
+        index := map.get[usize, usize](indexes.arenas, event.arena) or {
+            return TraceErr.Invalid;
+        };
+        if trace.arenas[index].end_event != 0 {
+            return TraceErr.Invalid;
+        }
+        result.row = trace.arenas[index].row;
+        if op == 5 {
+            arena := trace.arenas[index];
+            arena.end_event = event.sequence;
+            trace.arenas[index] = arena;
+        }
+        if op == 3 {
+            add_block(trace, result, index)?;
+            if event.bytes != 0 {
+                _old := map.insert[usize, usize](indexes.payloads, event.address, trace.events.len) or {
+                    return TraceErr.OutOfMemory;
+                };
+            }
+        }
+    }
+    return result;
+}
+
+fun decode_event(data: &Slice[u8], at: usize) -> Activity {
+    return Activity {
+        sequence = word(data, at),
+        time = word(data, at + 8),
+        id = word(data, at + 16),
+        arena = word(data, at + 24),
+        address = word(data, at + 32),
+        bytes = word(data, at + 40),
+        site = word(data, at + 48),
+        operation = word(data, at + 56),
+        row = 0,
+        end_event = 0,
+    };
+}
+
+impl Ord for Block {
+    fun less(a: Self, b: Self) -> bool {
+        if a.row != b.row {
+            return a.row < b.row;
+        }
+        if a.start != b.start {
+            return a.start < b.start;
+        }
+        return a.born < b.born;
+    }
+}
+
+fun block_count(blocks: &Blocks) -> usize {
+    values: &Slice[Block] = &blocks.values;
+    return values.len;
+}
+
+fun sort_blocks(blocks: &!Blocks) {
+    sort.sort[Block](&!blocks.values);
+}
+
+fun read_events(trace: &!Trace, indexes: &!Indexes, data: &Slice[u8]) -> void ! TraceErr {
+    if trace.complete {
+        return TraceErr.Invalid;
+    }
+    cursor: usize = 0;
+    old_blocks := block_count(trace.blocks);
+    for data.len - cursor >= 64 {
+        event := decode_event(data, cursor);
+        if event.sequence != trace.events.len + 1 {
+            return TraceErr.Invalid;
+        }
+        cursor = cursor + 64;
+        if event.operation == 255 {
+            if cursor != data.len {
+                return TraceErr.Invalid;
+            }
+            trace.complete = true;
+            break;
+        }
+        if event.operation > 5 && event.operation != 258 {
+            return TraceErr.Invalid;
+        }
+        event = apply_event(trace, indexes, event)?;
+        vec.push[Activity](trace.events, event) or {
+            return TraceErr.OutOfMemory;
+        };
+    }
+    trace.consumed = trace.consumed + cursor;
+    if block_count(trace.blocks) != old_blocks {
+        sort_blocks(trace.blocks);
+    }
+}
+
+fun send(out: &!VecBuffer[u8]) -> void ! IoErr {
+    word_at(out, 0, out.len - 8);
+    return io.write_stdout(&out);
+}
+
+fun put_row(out: &!VecBuffer[u8], trace: &Trace, data: &Slice[u8], row: Row) -> void ! AllocErr {
+    at := out.len;
+    write_word(out, 0)?;
+    if row.kind == 3 {
+        vec.extend[u8](out, b"Heap")?;
+    }
+    if row.kind == 4 {
+        vec.extend[u8](out, b"Unknown")?;
+    }
+    if row.kind == 2 {
+        vec.extend[u8](out, b"<unknown arena>")?;
+    }
+    if row.kind == 1 {
+        vec.extend[u8](out, b"<thread arena>")?;
+    }
+    if row.kind == 0 {
+        path := trace.paths[row.file];
+        vec.extend[u8](out, data[path.start..path.end])?;
+        fmt.push_byte(out, b':');
+        fmt.push_dec[usize](out, row.position >> 12);
+        fmt.push_byte(out, b':');
+        fmt.push_dec[usize](out, row.position & 4095);
+    }
+    word_at(out, at, out.len - at - 8);
+}
+
+impl Ord for AddressSpan {
+    fun less(a: Self, b: Self) -> bool {
+        return a.start < b.start;
+    }
+}
+
+fun put_span(out: &!VecBuffer[u8], start: usize, end: usize) -> void ! AllocErr {
+    write_word(out, start)?;
+    write_word(out, end)?;
+}
+
+fun put_spans(out: &!VecBuffer[u8], blocks: &Slice[Block]) -> void ! AllocErr {
+    at := out.len;
+    write_word(out, 0)?;
+    if blocks.len == 0 {
+        return;
+    }
+    spans := vec.with_cap[AddressSpan](blocks.len)?;
+    defer Drop.drop(spans);
+    for i in 0..blocks.len {
+        block := blocks[i];
+        vec.push[AddressSpan](
+            &!spans,
+            AddressSpan {
+                start = block.start,
+                end = block.end,
+            }
+        )?;
+    }
+    sort.sort[AddressSpan](&!spans);
+    start := spans[0].start;
+    end := spans[0].end;
+    count: usize = 1;
+    for i in 1..spans.len {
+        span := spans[i];
+        if span.start > end && span.start - end > 16384 {
+            put_span(out, start, end)?;
+            count = count + 1;
+            start = span.start;
+            end = span.end;
+        } else {
+            end = num.max[usize](end, span.end);
+        }
+    }
+    put_span(out, start, end)?;
+    word_at(out, at, count);
+}
+
+fun metadata(out: &!VecBuffer[u8], trace: &Trace, data: &Slice[u8]) -> void ! AllocErr {
+    write_word(out, 0)?;
+    write_word(out, trace.events.len)?;
+    low := trace.low;
+    high := trace.high;
+    if high == 0 {
+        low = 0;
+        high = 1;
+    }
+    write_word(out, low)?;
+    write_word(out, high)?;
+    complete: usize = 0;
+    if trace.complete {
+        complete = 1;
+    }
+    write_word(out, complete)?;
+    write_word(out, trace.consumed)?;
+    write_word(out, trace.rows.len)?;
+    for i in 0..trace.rows.len {
+        put_row(out, trace, data, trace.rows[i])?;
+    }
+    put_spans(out, &trace.blocks.values)?;
+    for i in 0..trace.rows.len {
+        write_word(out, trace.rows[i].parent)?;
+        write_word(out, trace.rows[i].depth)?;
+    }
+}
+
+fun block_end(trace: &Trace, block: Block) -> usize {
+    released := trace.events[block.born - 1].end_event;
+    if released != 0 {
+        return released;
+    }
+    if index := block.arena {
+        return trace.arenas[index].end_event;
+    }
+    return 0;
+}
+
+fun is_freed(trace: &Trace, block: Block, event: usize) -> bool {
+    end_event := block_end(trace, block);
+    return end_event != 0 && end_event <= event;
+}
+
+fun point_block(trace: &Trace, query: Inspect) -> ?Block {
+    blocks: &Slice[Block] = &trace.blocks.values;
+    live: ?Block = none;
+    freed: ?Block = none;
+    live_birth: usize = 0;
+    last_free: usize = 0;
+    freed_birth: usize = 0;
+    for i in 0..blocks.len {
+        block := blocks[i];
+        if block.row < query.row {
+            continue;
+        }
+        if block.row > query.row || block.start > query.address {
+            break;
+        }
+        if block.end <= query.address || block.born > query.event {
+            continue;
+        }
+        end_event := block_end(trace, block);
+        if end_event == 0 || end_event > query.event {
+            if block.born > live_birth {
+                live = block;
+                live_birth = block.born;
+            }
+        } else {
+            if end_event > last_free || (end_event == last_free && block.born > freed_birth) {
+                freed = block;
+                last_free = end_event;
+                freed_birth = block.born;
+            }
+        }
+    }
+    if block := live {
+        return block;
+    }
+    return freed;
+}
+
+fun event_location(trace: &Trace, index: usize) -> Row {
+    if index > 0 && index < trace.sites.len {
+        site := trace.sites[index];
+        if site.file < trace.paths.len && site.position != 0 {
+            return Row {
+                file = site.file,
+                position = site.position,
+                kind = 0,
+                parent = 0,
+                depth = 0,
+            };
+        }
+    }
+    return Row {
+        file = 0,
+        position = 0,
+        kind = 4,
+        parent = 0,
+        depth = 0,
+    };
+}
+
+fun put_lifetime_event(out: &!VecBuffer[u8], trace: &Trace, data: &Slice[u8], event: Activity) -> void ! AllocErr {
+    first := trace.events[0].time;
+    write_word(out, event.sequence)?;
+    write_word(out, event.operation & 255)?;
+    elapsed: usize = 0;
+    if event.time >= first {
+        elapsed = event.time - first;
+    }
+    write_word(out, elapsed)?;
+    put_row(out, trace, data, event_location(trace, event.site))?;
+}
+
+fun inspect_block(out: &!VecBuffer[u8], trace: &Trace, indexes: &!Indexes, data: &Slice[u8], query: Inspect) -> void ! AllocErr {
+    vec.clear[u8](out);
+    write_word(out, 0)?;
+    block := point_block(trace, query) or {
+        write_word(out, 0)?;
+        write_word(out, 0)?;
+        return;
+    };
+    event := trace.events[block.born - 1];
+    end := block_end(trace, block);
+    write_word(out, 1)?;
+    write_word(out, end)?;
+    write_word(out, event.id)?;
+    write_word(out, event.arena)?;
+    write_word(out, block.start)?;
+    write_word(out, block.end)?;
+    owner := trace.rows[block.row];
+    if event.arena != 0 {
+        if i := map.get[usize, usize](indexes.arenas, event.arena) {
+            owner = trace.rows[trace.arenas[i].row];
+        }
+    }
+    put_row(out, trace, data, owner)?;
+    put_lifetime_event(out, trace, data, event)?;
+    if end != 0 {
+        put_lifetime_event(out, trace, data, trace.events[end - 1])?;
+    }
+}
+
+fun visible(block: Block, request: Request) -> bool {
+    return (block.row == 0 || block.row >= request.first) && block.row < request.last && block.born <= request.event && block.start < request.high && block.end > request.low;
+}
+
+fun rectangle(frame: &!Frame, row: usize, start: usize, end: usize, live: usize) -> void ! AllocErr {
+    out := frame.output;
+    write_word(out, row)?;
+    write_word(out, start)?;
+    write_word(out, end)?;
+    write_word(out, live)?;
+    frame.count = frame.count + 1;
+}
+
+// History is an interval union. Live ranges retain their individual edges.
+fun draw_history(frame: &!Frame, trace: &Trace, request: Request) -> void ! AllocErr {
+    row := request.last;
+    start: usize = 0;
+    end: usize = 0;
+    blocks: &Slice[Block] = &trace.blocks.values;
+    for i in 0..blocks.len {
+        block := blocks[i];
+        if block.row >= request.last {
+            break;
+        }
+        if !visible(block, request) || !is_freed(trace, block, request.event) {
+            continue;
+        }
+        if block.row == row && block.start < end {
+            end = num.max[usize](end, block.end);
+        } else {
+            if row != request.last {
+                rectangle(frame, row, start, end, 0)?;
+            }
+            row = block.row;
+            start = block.start;
+            end = block.end;
+        }
+    }
+    if row != request.last {
+        rectangle(frame, row, start, end, 0)?;
+    }
+}
+
+fun event_detail(out: &!VecBuffer[u8], e: Activity) -> void ! AllocErr {
+    write_word(out, e.sequence)?;
+    write_word(out, e.operation & 255)?;
+    write_word(out, e.row)?;
+    write_word(out, e.arena)?;
+    write_word(out, e.address)?;
+    write_word(out, e.bytes)?;
+    write_word(out, e.time)?;
+}
+
+fun render(out: &!VecBuffer[u8], trace: &Trace, request: Request) -> void ! AllocErr {
+    vec.clear[u8](out);
+    write_word(out, 0)?;
+    write_word(out, 0)?;
+    write_word(out, 0)?;
+    frame := Frame {
+        output = out,
+        count = 0,
+    };
+    draw_history(&!frame, trace, request)?;
+    blocks: &Slice[Block] = &trace.blocks.values;
+    for i in 0..blocks.len {
+        block := blocks[i];
+        if block.row >= request.last {
+            break;
+        }
+        if visible(block, request) && !is_freed(trace, block, request.event) {
+            rectangle(&!frame, block.row, block.start, block.end, 1)?;
+        }
+    }
+    word_at(out, 8, frame.count);
+    start: usize = 0;
+    if request.event > 4 {
+        start = request.event - 4;
+    }
+    end := request.event + 3;
+    if end > trace.events.len {
+        end = trace.events.len;
+    }
+    if end - start < 7 && end >= 7 {
+        start = end - 7;
+    }
+    if start == 0 && trace.events.len >= 7 {
+        end = 7;
+    }
+    word_at(out, 16, end - start);
+    for i in start..end {
+        event_detail(out, trace.events[i])?;
+    }
+}
+
+fun append_batch(input: &File, trace: &!Trace, indexes: &!Indexes, length: usize) -> bool {
+    if length == 0 || length > 1024 * 1024 || length % 64 != 0 {
+        return false;
+    }
+    batch := buf.reserve[u8](length)!;
+    defer Drop.drop(batch);
+    if !file.read_fill(input, &!batch) {
+        return false;
+    }
+    read_events(trace, indexes, &batch) or {
+        return false;
+    };
+    return true;
+}
+
+fun serve(trace: &!Trace, indexes: &!Indexes, data: &Slice[u8]) {
+    input := file.open(b"/dev/stdin", FileMode.Read)!;
+    defer Drop.drop(input);
+    request := buf.reserve[u8](48)!;
+    defer Drop.drop(request);
+    output := vec.with_cap[u8](65536)!;
+    defer Drop.drop(output);
+    metadata(&!output, trace, data)!;
+    send(&!output)!;
+    for true {
+        vec.clear[u8](&!request);
+        if !file.read_fill(&input, &!request) {
+            return;
+        }
+        kind := word(&request, 0);
+        if kind == 0 {
+            if !append_batch(&input, trace, indexes, word(&request, 8)) {
+                return;
+            }
+            vec.clear[u8](&!output);
+            metadata(&!output, trace, data)!;
+            send(&!output)!;
+            continue;
+        }
+        selected := word(&request, 8);
+        if kind == 1 {
+            row := word(&request, 16);
+            if selected > trace.events.len || row >= trace.rows.len {
+                return;
+            }
+            inspect_block(
+                &!output,
+                trace,
+                indexes,
+                data,
+                Inspect {
+                    event = selected,
+                    row,
+                    address = word(&request, 24),
+                }
+            )!;
+            send(&!output)!;
+            continue;
+        }
+        if kind != 40 {
+            return;
+        }
+        first := word(&request, 16);
+        last := word(&request, 24);
+        low := word(&request, 32);
+        high := word(&request, 40);
+        if selected > trace.events.len || first > last || last > trace.rows.len || low >= high {
+            return;
+        }
+        render(
+            &!output,
+            trace,
+            Request {
+                event = selected,
+                first,
+                last,
+                low,
+                high,
+            }
+        )!;
+        send(&!output)!;
+    }
+}
+
+fun main() {
+    path := env.arg(0) or {
+        io.eprintln("Pass a memory trace file.")!;
+        env.exit(2);
+        return;
+    };
+    defer Drop.drop(path);
+    data := fs.read_file(&path) or {
+        io.eprintln("Could not read the memory trace.")!;
+        env.exit(2);
+        return;
+    };
+    defer Drop.drop(data);
+    paths := vec.new[Path]();
+    defer Drop.drop(paths);
+    sites := vec.new[Site]();
+    defer Drop.drop(sites);
+    rows := vec.new[Row]();
+    defer Drop.drop(rows);
+    arenas := vec.new[Arena]();
+    defer Drop.drop(arenas);
+    blocks := Blocks {
+        values = vec.new[Block](),
+    };
+    defer Drop.drop(blocks.values);
+    events := vec.new[Activity]();
+    defer Drop.drop(events);
+    trace := Trace {
+        paths = &!paths,
+        sites = &!sites,
+        rows = &!rows,
+        arenas = &!arenas,
+        blocks = &!blocks,
+        events = &!events,
+        low = 0xffffffffffffffff,
+        high = 0,
+        complete = false,
+        consumed = 0,
+        scope_tree = false,
+    };
+    heaps := Map[usize, usize] {};
+    defer Drop.drop(heaps);
+    live_arenas := Map[usize, usize] {};
+    defer Drop.drop(live_arenas);
+    payloads := Map[usize, usize] {};
+    defer Drop.drop(payloads);
+    row_index := Map[usize, usize] {};
+    defer Drop.drop(row_index);
+    indexes := Indexes {
+        heaps = &!heaps,
+        arenas = &!live_arenas,
+        payloads = &!payloads,
+        rows = &!row_index,
+    };
+    vec.push[Row](
+        trace.rows,
+        Row {
+            file = 0,
+            position = 0,
+            kind = 3,
+            parent = 0,
+            depth = 0,
+        }
+    )!;
+    header := read_header(&!trace, &data) or {
+        io.eprintln("Invalid memory trace header.")!;
+        env.exit(2);
+        return;
+    };
+    trace.consumed = header;
+    bytes: &Slice[u8] = &data;
+    read_events(&!trace, &!indexes, bytes[header..bytes.len]) or {
+        io.eprintln("Invalid memory trace or out of memory.")!;
+        env.exit(2);
+        return;
+    };
+    serve(&!trace, &!indexes, &data);
+}

@@ -1,0 +1,260 @@
+// Maps the origins a callee returns to what its arguments borrow.
+import facts "borrow/facts"
+import backing "borrow/backing"
+import mir "mir"
+import projection "borrow/projection"
+import words "borrow/words"
+
+fun return_element(regs: &!RowTable, dst: usize, r: usize, held: bool) -> bool {
+    if held {
+        return facts.set_add(regs, dst, facts.with_held(r));
+    }
+    return facts.set_add(regs, dst, facts.without_held(r));
+}
+
+// What a callee read through parameter `r`, which this function passes on. A
+// `pointee` stays one: only the borrows in the value travel, not the parameter.
+fun read_through(r: usize, owned: bool, pointee: bool) -> usize {
+    if pointee {
+        return facts.with_pointee(r);
+    }
+    if owned {
+        return backing.keep_owner(facts.with_elem(r), r);
+    }
+    return facts.with_elem(r);
+}
+
+// An element carries its referents independently of the source storage. `owned`
+// says the result also keeps the owners of the views stored in `arg`.
+fun map_element_return(regs: &!RowTable, dst: usize, arg: usize, held: bool, owned: bool, pointee: bool) -> bool {
+    changed := false;
+    rem := facts.row_len(regs, arg);
+    cur := facts.row_head(regs, arg);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        if facts.reg_held(r) != 0 {
+            if return_element(regs, dst, r, held) {
+                changed = true;
+            }
+            continue;
+        }
+        if facts.is_param(r) {
+            if return_element(regs, dst, read_through(r, owned, pointee), held) {
+                changed = true;
+            }
+            continue;
+        }
+        if !facts.is_local(r) {
+            continue;
+        }
+        owner := facts.reg_id(r);
+        orem := facts.row_len(regs, owner);
+        ocur := facts.row_head(regs, owner);
+        for orem > 0 {
+            orem = orem - 1;
+            onode := facts.row_node(regs, ocur);
+            origin := onode.val;
+            ocur = onode.next;
+            if facts.reg_held(origin) != 0 && return_element(regs, dst, origin, held) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+// The field of the struct in `holder` that a callee read a reference from, given
+// the argument's region and the returned one. Zero is unknown.
+fun returned_field(holder: MirSlot, arg: usize, ret: usize) -> usize {
+    field := facts.reg_field(arg);
+    if field == 0 && facts.reg_field(ret) != 0 {
+        field = projection.outer_field(holder, (facts.reg_field(ret) - 1) * 8);
+    }
+    if field > 64 {
+        return 0;
+    }
+    return field;
+}
+
+// A callee returned a reference it read from the struct or array in slot
+// `holder`; field zero of `ret` leaves the position unknown. The result borrows
+// what that field refers to, along with where it lives.
+fun map_field_return(slots: &Slice[SlotCell], regs: &!RowTable, dst: usize, arg: usize, ret: usize) -> bool {
+    holder := facts.reg_id(arg);
+    slot := mir.unpack_slot(slots[holder]);
+    field := returned_field(slot, arg, ret);
+    changed := false;
+    owned := false;
+    rem := facts.row_len(regs, holder);
+    cur := facts.row_head(regs, holder);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        r := node.val;
+        cur = node.next;
+        tag := facts.reg_field(r);
+        if facts.reg_held(r) != 0 || !facts.is_local(r) || !projection.may_share_field(slot, tag, field) {
+            continue;
+        }
+        owned = true;
+        if facts.set_add(regs, dst, facts.with_local_field(adjusted_param_origin(r, ret), 0)) {
+            changed = true;
+        }
+    }
+    return map_element_return(regs, dst, holder, false, owned, false) || changed;
+}
+
+// Marks only a parameter's region has, from the argument or the callee's result.
+fun with_param_marks(mapped: usize, arg: usize, ret: usize) -> usize {
+    if facts.reg_pointee(arg) || facts.reg_pointee(ret) {
+        mapped = facts.with_pointee(mapped);
+    }
+    if facts.reg_elem(arg) != 0 || facts.reg_elem(ret) != 0 {
+        mapped = facts.with_elem(mapped);
+    }
+    if facts.reg_slice_value(arg) || facts.reg_slice_value(ret) {
+        mapped = facts.with_slice_value(mapped);
+    }
+    if facts.reg_text(arg) || facts.reg_text(ret) {
+        mapped = facts.with_text(mapped);
+    }
+    return mapped;
+}
+
+fun adjusted_param_origin(arg: usize, ret: usize) -> usize {
+    ak := facts.reg_kind(arg);
+    f := facts.reg_field(arg);
+    if f == 0 {
+        f = facts.reg_field(ret);
+    }
+    d := facts.reg_depth(arg) + facts.reg_depth(ret);
+    if d > 15 {
+        d = 15;
+    }
+    mapped := (ak << 48) + (facts.reg_id(arg) << 16) + (f << 4) + d;
+    mapped = backing.keep_owner(mapped, arg);
+    if facts.reg_unwrap(ret) != 0 {
+        mapped = facts.with_unwrap(mapped);
+    } else {
+        if facts.reg_held(arg) != 0 || facts.reg_held(ret) != 0 {
+            mapped = facts.with_held(mapped);
+        }
+    }
+    if facts.reg_excl(arg) != 0 || facts.reg_excl(ret) != 0 {
+        mapped = facts.with_excl(mapped);
+    }
+    if facts.is_optional_payload(arg) || facts.is_optional_payload(ret) {
+        mapped = facts.with_optional_payload(mapped);
+    }
+    if facts.reg_slice_address(arg) {
+        mapped = facts.with_slice_address(mapped);
+    }
+    if ak == 1 {
+        mapped = with_param_marks(mapped, arg, ret);
+    }
+    return projection.preserve(mapped, arg);
+}
+
+// A local region's tag names a field of the struct that holds it, so a struct
+// result starts with every field unknown.
+fun result_origin(slots: &Slice[SlotCell], dst: usize, arg: usize, ret: usize) -> usize {
+    origin := adjusted_param_origin(arg, ret);
+    if dst < slots.len && mir.unpack_slot(slots[dst]).fields != 0 {
+        return facts.with_local_field(origin, 0);
+    }
+    return origin;
+}
+
+fun is_held_elem_or_pointee(r: usize) -> bool {
+    return (facts.reg_elem(r) != 0 || facts.reg_pointee(r)) && facts.reg_held(r) != 0;
+}
+
+// Whether a callee that returned `ret` read it where the local that its argument
+// points to holds `arg`.
+fun returns_pointee(arg: usize, ret: usize) -> bool {
+    field := facts.reg_field(ret);
+    if facts.reg_held(arg) == 0 || words.of(arg) == 0 || words.of(ret) == words.address() {
+        return false;
+    }
+    if field == 0 {
+        return facts.reg_elem(ret) != 0;
+    }
+    if words.of(ret) == words.loaded() {
+        return words.covers(words.of(arg), (field - 1) * 8, 8);
+    }
+    return words.in_field(words.of(arg), field);
+}
+
+// Adds the parameter behind region `arg` of a pointer if the callee returned its value.
+fun return_pointee(regs: &!RowTable, dst: usize, arg: usize, ret: usize) -> bool {
+    if !returns_pointee(arg, ret) {
+        return false;
+    }
+    read := facts.without_held(arg);
+    if facts.reg_elem(ret) != 0 {
+        read = facts.with_elem(read);
+    }
+    return facts.set_add(regs, dst, read);
+}
+
+// Region `r`, which a result returned as `ret` takes from region `arg`, with its
+// word as seen from there. Only a pointer into the argument keeps one.
+fun returned_pointer(r: usize, arg: usize, ret: usize) -> usize {
+    if facts.reg_held(arg) == 0 {
+        return words.forget(r);
+    }
+    if facts.reg_field(ret) == 0 && facts.reg_elem(ret) == 0 {
+        return r;
+    }
+    if words.of(ret) == words.address() && facts.is_param(r) {
+        return words.rebase(r, (facts.reg_field(ret) - 1) * 8);
+    }
+    return facts.with_local_field(words.spread(r), 0);
+}
+
+// Adds what region `r` returned by a callee means for the argument in slot `arg`
+// to the result slot `dst`. `slots` are the calling function's own.
+pub fun map_ret_region(slots: &Slice[SlotCell], regs: &!RowTable, dst: usize, arg: usize, r: usize) -> bool {
+    if !facts.is_param(r) {
+        return facts.set_add(regs, dst, r);
+    }
+    if arg == facts.no_slot() {
+        return false;
+    }
+    if is_held_elem_or_pointee(r) {
+        return map_element_return(regs, dst, arg, true, false, facts.reg_elem(r) == 0);
+    }
+    changed := false;
+    rem := facts.row_len(regs, arg);
+    cur := facts.row_head(regs, arg);
+    for rem > 0 {
+        rem = rem - 1;
+        node := facts.row_node(regs, cur);
+        ar := node.val;
+        cur = node.next;
+        if facts.reg_slice_value(r) && facts.reg_slice_address(ar) {
+            continue;
+        }
+        if return_pointee(regs, dst, ar, r) {
+            changed = true;
+        }
+        if facts.reg_elem(r) != 0 && facts.reg_field(r) != 0 && facts.is_local(ar) && facts.reg_depth(ar) == 0 {
+            if facts.reg_held(ar) == 0 && map_field_return(slots, regs, dst, ar, r) {
+                changed = true;
+            }
+            continue;
+        }
+        if facts.reg_elem(r) != 0 && facts.is_local(ar) && facts.reg_depth(ar) == 0 && facts.reg_held(ar) == 0 {
+            if map_field_return(slots, regs, dst, ar, r) {
+                changed = true;
+            }
+        }
+        if facts.set_add(regs, dst, returned_pointer(result_origin(slots, dst, ar, r), ar, r)) {
+            changed = true;
+        }
+    }
+    return changed;
+}

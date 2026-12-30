@@ -1,0 +1,154 @@
+import t "ml/tensor"
+import p "ml/tensor/packed"
+import cfg "ml/tensor/config"
+import op "ml/tensor/decoder"
+import delta "ml/tensor/delta_resident"
+import host "ml/tensor/delta"
+import vec "std/vec"
+
+const C: usize = 512;
+const V: usize = 256;
+const M: usize = 32768;
+const H: usize = 1536;
+const R: usize = 5;
+const I: usize = 16;
+const O: usize = 12;
+
+fun weights(inputs: usize, outputs: usize, step: usize) -> p.BFloatWeights<out> {
+    words := vec.alloc[u16](inputs * outputs)!;
+    for j in 0..words.len {
+        words[j] = @cast(u16, (j*step)%251 + 0x3b00);
+        if j%5 == 0 { words[j] = words[j] | 0x8000; }
+    }
+    return p.projection_bf16(&words,outputs,inputs)<out>!;
+}
+
+fun equal(actual: &Slice[f32], ref: &Slice[f32], limit: f32) {
+    for i in 0..ref.len {
+        diff := actual[i] - ref[i];
+        if !(diff <= limit && diff >= -limit) { @panic("projected delta mismatch"); }
+    }
+}
+
+// Compare two consecutive chunks to five standalone BF16 products and
+// a single host scan. Exercise an output width distinct from the input.
+fun compare() {
+    x := vec.alloc[f32](2*R*I)!;
+    for i in 0..x.len { x[i] = @cast(f32,i*11%97+1)/64.0; }
+    q := weights(I,C,41);
+    z := weights(I,V,79);
+    a := weights(I,2,19);
+    b := weights(I,2,37);
+    down := weights(V,O,59);
+    conv := vec.alloc[f32](4*C)!;
+    gain := vec.alloc[f32](128)!;
+    for i in 0..conv.len { conv[i] = @cast(f32,i%4+1)*0.125; }
+    for i in 0..gain.len { gain[i] = 1.0; }
+    state := vec.alloc[f32](M)!;
+    history := vec.alloc[f32](H)!;
+    ref := vec.alloc[f32](2*R*O)!;
+    cfg.configure([t.Backend.Auto],[t.Backend.Gpu],t.Backend.Auto,cfg.Trace.Off)!;
+    reference(&x,&q,&z,&a,&b,&down,&conv,&gain,&!state,&!history,&!ref);
+    accelerated(&x,&q,&z,&a,&b,&down,&conv,&gain,&state,&history,&ref);
+}
+
+fun reference(
+    x: &Slice[f32], q: &p.BFloatWeights, z: &p.BFloatWeights, a: &p.BFloatWeights,
+    b: &p.BFloatWeights, down: &p.BFloatWeights, conv: &Slice[f32], gain: &Slice[f32],
+    state: &!Slice[f32], history: &!Slice[f32], ref: &!Slice[f32]
+) {
+    pq := vec.alloc[f32](2*R*C)!;
+    pz := vec.alloc[f32](2*R*V)!;
+    pa := vec.alloc[f32](2*R*2)!;
+    pb := vec.alloc[f32](2*R*2)!;
+    gated := vec.alloc[f32](2*R*V)!;
+    op.project_rows(2*R,x,q,&!pq)!;
+    op.project_rows(2*R,x,z,&!pz)!;
+    op.project_rows(2*R,x,a,&!pa)!;
+    op.project_rows(2*R,x,b,&!pb)!;
+    host.scan(2*R,&!pq,&pz,&pa,&pb,conv,gain,[0.0,0.25],[0.5,0.0],state,history,0,&!gated,true)!;
+    op.project_rows(2*R,&gated,down,ref)!;
+}
+
+// Five rows leave two expired raw QKV rows. The last three
+// supply the next history, so only the first 2*C words may overlap.
+fun staging_boundary() {
+    old := cfg.budget();
+    filtered := R * (C + 4);
+    projections := filtered + R * V;
+    overlap := (R - 3) * C;
+    words := filtered + R*V - overlap + projections + M + H + R*O + 1;
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = 4*words-1, resident = old.resident })!;
+    if delta.projected_rows(R,1,2,I,O) != 0 { @panic("short staging accepted"); }
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = 4*words, resident = old.resident })!;
+    if delta.projected_rows(R,1,2,I,O) != R { @panic("overlap ignored"); }
+    cfg.set_budget(old)!;
+}
+
+fun accelerated(
+    x: &Slice[f32], q: &p.BFloatWeights, z: &p.BFloatWeights, a: &p.BFloatWeights,
+    b: &p.BFloatWeights, down: &p.BFloatWeights, conv: &Slice[f32], gain: &Slice[f32],
+    state: &Slice[f32], history: &Slice[f32], ref: &Slice[f32]
+) {
+    cfg.reset();
+    cfg.configure([t.Backend.Auto],[],t.Backend.Gpu,cfg.Trace.Off) or (err) { return; };
+    staging_boundary();
+    mem := vec.alloc[f32](M)!;
+    hist := vec.alloc[f32](H)!;
+    out := vec.alloc[f32](R*O+1)!;
+    out[R*O] = 7.0;
+    for chunk in 0..2 {
+        delta.prefill_projected(R,x[chunk*R*I..],q,z,a,b,down,conv,gain,[0.0,0.25],[0.5,0.0],
+                                 &!mem,&!hist,0,&!out,chunk == 0)!;
+        equal(&out,ref[chunk*R*O..(chunk+1)*R*O],0.0001);
+        if out[R*O] != 7.0 { @panic("inactive row overwritten"); }
+    }
+    equal(&mem,state,0.0001);
+    equal(&hist,history,0.0001);
+    reject(x[..R*I-1],q,z,a,b,down,conv,gain,&!mem,&!hist,&!out,t.TensorErr.ShapeMismatch);
+    wrong := weights(V-1,O,59);
+    reject(x,q,z,a,b,&wrong,conv,gain,&!mem,&!hist,&!out,t.TensorErr.ShapeMismatch);
+    words := vec.alloc[u16](V*O)!;
+    words[0] = 0x7f7f;
+    bad := p.projection_bf16(&words,O,V)!;
+    reject(x,q,z,a,b,&bad,conv,gain,&!mem,&!hist,&!out,t.TensorErr.BackendUnavailable);
+}
+
+fun reject(
+    x: &Slice[f32], q: &p.BFloatWeights, z: &p.BFloatWeights, a: &p.BFloatWeights,
+    b: &p.BFloatWeights, down: &p.BFloatWeights, conv: &Slice[f32], gain: &Slice[f32],
+    mem: &!Slice[f32], hist: &!Slice[f32], out: &!Slice[f32], expected: t.TensorErr
+) {
+    // Reject malformed or unsafe projections without committing a third chunk.
+    saved := vec.alloc[f32](M)!;
+    past := vec.alloc[f32](H)!;
+    result := vec.alloc[f32](out.len)!;
+    for i in 0..M { saved[i] = mem[i]; }
+    for i in 0..H { past[i] = hist[i]; }
+    for i in 0..out.len { result[i] = out[i]; }
+    delta.prefill_projected(R,x,q,z,a,b,down,conv,gain,[0.0,0.25],[0.5,0.0],
+                             mem,hist,0,out,false) or (err) {
+        if err != expected { @panic("projected delta error"); }
+        equal(mem[..],&saved,0.0);
+        equal(hist[..],&past,0.0);
+        equal(out[..],&result,0.0);
+        return;
+    };
+    @panic("accepted unsafe projection");
+}
+
+fun main() {
+    cfg.configure([t.Backend.Auto],[t.Backend.Gpu],t.Backend.Auto,cfg.Trace.Off)!;
+    if delta.projected_rows(1024,1,2,I,O) != 0 { @panic("GPU mask ignored"); }
+    cfg.reset();
+    cfg.batching(false);
+    if delta.projected_rows(1024,1,2,I,O) != 0 { @panic("batching disabled"); }
+    cfg.batching(true);
+    old := cfg.budget();
+    cfg.set_budget(cfg.Memory { decoded = old.decoded, staging = 0, resident = old.resident })!;
+    if delta.projected_rows(1024,1,2,I,O) != 0 { @panic("staging limit ignored"); }
+    cfg.set_budget(old)!;
+    before := cfg.usage().resident;
+    compare();
+    if cfg.usage().resident != before { @panic("projection leak"); }
+}

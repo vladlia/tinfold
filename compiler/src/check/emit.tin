@@ -1,0 +1,205 @@
+// MIR instruction emission, unwind checks, and slot recording shared by lowering.
+import checktypes "check/state"
+import identity "check/identity"
+import mir "mir"
+import vec "std/vec"
+import panics "mir/panics"
+import cells "mir/cells"
+
+pub fun grow_push[T](c: &!Checker, buf: &!VecBuffer[T], value: T) {
+    vec.push[T](buf, value) or (err) {
+        c.alloc_failed = true;
+        return;
+    };
+}
+
+pub fun grow_set[T](c: &!Checker, buf: &!VecBuffer[T], idx: usize, value: T) -> bool {
+    if idx < buf.len {
+        buf[idx] = value;
+        return true;
+    }
+    for buf.len < idx {
+        grow_push[T](c, buf, value);
+        if c.alloc_failed {
+            return false;
+        }
+    }
+    grow_push[T](c, buf, value);
+    return !c.alloc_failed;
+}
+
+fun pack_slot(c: &!Checker, slot: MirSlot) -> SlotCell {
+    frame := &!c.frame;
+    return cells.pack_slot(slot, &!frame.seen);
+}
+
+pub fun set_slot(c: &!Checker, index: usize, slot: MirSlot) {
+    c.fn_slots[index] = pack_slot(c, slot);
+}
+
+pub fun push_slot(c: &!Checker, slot: MirSlot) {
+    cell := pack_slot(c, slot);
+    if grow_set[SlotCell](c, c.fn_slots, c.fn_slot_count, cell) {
+        c.fn_slot_count = c.fn_slot_count + 1;
+    }
+}
+
+pub fun set_slot_name(c: &!Checker, index: usize, name: Span) {
+    cell := c.fn_slots[index];
+    cell.name_start = @cast(u32, name.start);
+    cell.name_end = @cast(u32, name.end);
+    c.fn_slots[index] = cell;
+    frame := &!c.frame;
+    frame.seen = frame.seen | name.start | name.end;
+}
+
+pub fun set_slot_variable(c: &!Checker, index: usize, name: Span, ty: TypeId) {
+    cell := c.fn_slots[index];
+    cell.name_start = @cast(u32, name.start);
+    cell.name_end = @cast(u32, name.end);
+    cell.flags = cell.flags | 0x8000;
+    cell.ty_kind = ty.kind;
+    cell.ty_id = ty.id;
+    c.fn_slots[index] = cell;
+    frame := &!c.frame;
+    frame.seen = frame.seen | name.start | name.end;
+}
+
+pub fun set_slot_owns_storage(c: &!Checker, index: usize) {
+    cell := c.fn_slots[index];
+    cell.flags = cell.flags | 0x8;
+    c.fn_slots[index] = cell;
+}
+
+pub fun set_slot_backing(c: &!Checker, index: usize, policy: BackingPolicy, span: Span) {
+    cell := c.fn_slots[index];
+    cell.backing = policy;
+    cell.name_start = @cast(u32, span.start);
+    cell.name_end = @cast(u32, span.end);
+    c.fn_slots[index] = cell;
+    frame := &!c.frame;
+    frame.seen = frame.seen | span.start | span.end;
+}
+
+// Adds a slot to the current function's table (MirFun.slots_start).
+pub fun record_slot(c: &!Checker, off: usize, w: usize, align: usize, has_borrow: bool, writable: bool, is_ptr: bool) {
+    slot := MirSlot {
+        backing = BackingPolicy.NoneRequired,
+        offset = off,
+        width = w,
+        align,
+        name = c.cur_span,
+        has_borrow,
+        is_arena = false,
+        writable,
+        owns_storage = false,
+        is_buffer_owner = false,
+        is_ptr,
+        is_scoped_handle = false,
+        is_mut_borrow = false,
+        is_scope = false,
+        has_closure = false,
+        text = mir.no_text(),
+        writes_text = false,
+        takes_borrow = true,
+        borrows_in_place = true,
+        fields = 0,
+        is_variable = false,
+        ty = mir.prim(TypeKind.Void),
+    };
+    cell := pack_slot(c, slot);
+    if grow_set[SlotCell](c, c.fn_slots, c.fn_slot_count, cell) {
+        c.fn_slot_count = c.fn_slot_count + 1;
+    }
+}
+
+fun pack(c: &!Checker, inst: MirInst) -> MirCell {
+    frame := &!c.frame;
+    return cells.pack(inst, &!frame.seen);
+}
+
+pub fun push_inst(c: &!Checker, inst: MirInst) -> usize {
+    if c.no_emit {
+        return 0;
+    }
+    identity.transfer(c, inst);
+    idx := c.fn_inst_count;
+    cell := pack(c, inst);
+    if grow_set[MirCell](c, c.fn_insts, idx, cell) && grow_set[Span](c, c.frame.spans, idx, c.cur_span) {
+        c.fn_inst_count = idx + 1;
+    }
+    return idx;
+}
+
+pub fun bare_inst(op: MirOp, imm: usize, callee: usize) -> MirInst {
+    return MirInst {
+        op,
+        bin_op = BinOp.Add,
+        dst_off = 0,
+        dst_width = 0,
+        lhs_off = 0,
+        rhs_off = 0,
+        imm,
+        callee,
+        args_start = 0,
+        args_len = 0,
+    };
+}
+
+pub fun dst_inst(op: MirOp, dst_off: usize, dst_width: usize, lhs_off: usize) -> MirInst {
+    inst := bare_inst(op, 0, 0);
+    inst.dst_off = dst_off;
+    inst.dst_width = dst_width;
+    inst.lhs_off = lhs_off;
+    return inst;
+}
+
+// Emits `inst`; when a panic can end it early, an unwind check follows. The
+// check returns directly when no defer is pending (callee 0), and otherwise
+// jumps to the cleanup block of the pending defers (callee 1, imm = pc).
+pub fun emit_inst(c: &!Checker, inst: MirInst) -> usize {
+    idx := push_inst(c, inst);
+    if c.no_emit || c.in_cleanup || !(panics.may_unwind(inst) || (c.cache.sandbox && inst.op == MirOp.Sys)) {
+        return idx;
+    }
+    if c.unwind_top == c.fn_defer_base {
+        _direct := push_inst(c, bare_inst(MirOp.UnwindCheck, 0, 0));
+    } else {
+        _check := push_inst(c, bare_inst(MirOp.UnwindCheck, c.unwind_blocks[c.unwind_top - 1] - 1, 1));
+    }
+    return idx;
+}
+
+// Replaces the instruction at `index`. A check-only pass and a failed emission
+// push none, so there `index` names an unrelated one.
+pub fun patch_inst(c: &!Checker, index: usize, inst: MirInst) {
+    if c.no_emit || c.alloc_failed {
+        return;
+    }
+    c.fn_insts[index] = pack(c, inst);
+}
+
+// Makes the jump or branch `inst` at `index` go to the next instruction.
+pub fun patch_target(c: &!Checker, index: usize, inst: MirInst) {
+    updated := inst;
+    updated.imm = c.fn_inst_count;
+    patch_inst(c, index, updated);
+}
+
+pub fun copy_local(c: &!Checker, dst: MirPlace, src: MirPlace) {
+    _idx := emit_inst(
+        c,
+        MirInst {
+            op = MirOp.Copy,
+            bin_op = BinOp.Add,
+            dst_off = dst.offset,
+            dst_width = dst.width,
+            lhs_off = src.offset,
+            rhs_off = 0,
+            imm = 0,
+            callee = 0,
+            args_start = 0,
+            args_len = 0,
+        }
+    );
+}

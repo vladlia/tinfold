@@ -1,0 +1,205 @@
+import lexer "syntax/lexer"
+import quoted "syntax/quoted"
+import utf8 "std/utf8"
+import vec "std/vec"
+import diag "diagnostics/diagnostic"
+import _token "syntax/token"
+import _tables "tables"
+
+// Skips a balanced `{ ... }` function body starting just after the opening `{`,
+// reusing the lexer's exact comment, string, raw-string, char, and lexeme scanners.
+// Leaves `lx.pos` immediately after the matching `}` (or at EOF) and returns the `}` offset.
+fun skip_balanced_body(lx: &!Lexer) -> usize ! Fail {
+    depth: usize = 1;
+    src := lx.source;
+    n := src.len;
+    for lx.pos < n && depth > 0 {
+        b := src[lx.pos];
+        if b == b'{' {
+            depth = depth + 1;
+            lx.pos = lx.pos + 1;
+            continue;
+        }
+        if b == b'}' {
+            depth = depth - 1;
+            close_pos := lx.pos;
+            lx.pos = lx.pos + 1;
+            if depth == 0 {
+                return close_pos;
+            }
+            continue;
+        }
+        if b is b'/' | b'"' | b'b' | b'r' | b'\'' | b'`' | b'@' {
+            skip_literal_or_comment(lx)?;
+        } else {
+            lx.pos = lx.pos + 1;
+        }
+    }
+    return n;
+}
+
+fun skip_literal_or_comment(lx: &!Lexer) -> void ! Fail {
+    src := lx.source;
+    n := src.len;
+    b := src[lx.pos];
+    if b == b'/' && lx.pos + 1 < n && src[lx.pos + 1] is b'/' | b'*' {
+        lexer.skip_trivia(lx, false)?;
+        return;
+    }
+    if b == b'"' || b == b'\'' || b == b'`' || (b == b'b' && lx.pos + 1 < n && src[lx.pos + 1] is b'\'' | b'"') || (
+        b == b'r' && quoted.raw_open(src, lx.pos) is Some
+    ) || (b == b'@' && lx.pos + 1 < n && src[lx.pos + 1] == b'[') {
+        before := lx.out.len;
+        lexer.scan_one(lx)?;
+        vec.truncate[Token](lx.out, before);
+        return;
+    }
+    lx.pos = lx.pos + 1;
+}
+
+// Retain the return token only when a directive follows it.
+fun intrinsic_return(lx: &!Lexer) -> bool ! Fail {
+    lexer.skip_trivia(lx, false)?;
+    start := lx.pos;
+    if start == lx.source.len {
+        return false;
+    }
+    count := lx.out.len;
+    lexer.scan_one(lx)?;
+    if lx.out.len > count && lx.out[count].kind == TokenKind.KwReturn {
+        lexer.skip_trivia(lx, false)?;
+        if lx.pos < lx.source.len && lx.source[lx.pos] == b'@' {
+            return true;
+        }
+    }
+    vec.truncate[Token](lx.out, count);
+    lx.pos = start;
+    return false;
+}
+
+// Header-only lexer: lexes all top-level declarations, types, traits, impl headers, and function
+// signatures while skipping balanced function bodies `{ ... }` at byte speed without allocating body tokens.
+pub fun lex_headers(source: &Slice[u8], out: &!VecBuffer[Token], t: Tables, pending: &!Pending) -> void ! Fail {
+    if bad := utf8.first_invalid(source) {
+        d := diag.make(DiagCode.LexInvalidUtf8, bad, bad + 1);
+        d.n = @cast(usize, source[bad]);
+        return diag.fail(pending, d);
+    }
+    lx := Lexer {
+        source,
+        pos = 0,
+        base_offset = 0,
+        out,
+        t = &t,
+        pending,
+        alloc_failed = false,
+        has_tensor_word = false,
+        comments = none,
+        asm_state = AsmLexState.Outside,
+    };
+    state := Nesting {
+        brace_depth = 0,
+        paren_depth = 0,
+        bracket_depth = 0,
+        in_fun_header = false,
+    };
+    internal := false;
+    for lx.pos < lx.source.len {
+        lexer.skip_trivia(&!lx, false)?;
+        if lx.pos >= lx.source.len {
+            break;
+        }
+        prev_len := out.len;
+        lexer.scan_one(&!lx)?;
+        if lx.alloc_failed {
+            return diag.fail(lx.pending, diag.bare(DiagCode.Internal));
+        }
+        if out.len <= prev_len {
+            continue;
+        }
+        k := out[out.len - 1].kind;
+        if k == TokenKind.AtInternal {
+            internal = true;
+        }
+        if starts_body(&!state, k) {
+            // Keep direct intrinsic wrappers so the IDE can recover their operand constraints.
+            if internal {
+                internal = false;
+                if intrinsic_return(&!lx)? {
+                    state.brace_depth = state.brace_depth + 1;
+                    continue;
+                }
+            }
+            close_pos := skip_balanced_body(&!lx)?;
+            if close_pos < lx.source.len {
+                lexer.emit_tok(&!lx, TokenKind.RBrace, close_pos, close_pos + 1);
+            }
+        }
+    }
+    lexer.emit_tok(&!lx, TokenKind.Eof, lx.source.len, lx.source.len);
+    if lx.alloc_failed {
+        return diag.fail(lx.pending, diag.bare(DiagCode.Internal));
+    }
+}
+
+type Nesting struct {
+    brace_depth: usize;
+    paren_depth: usize;
+    bracket_depth: usize;
+    in_fun_header: bool;
+}
+
+fun update_nesting(state: &!Nesting, k: TokenKind) {
+    match k {
+        LParen -> {
+            state.paren_depth = state.paren_depth + 1;
+        }
+        RParen -> {
+            if state.paren_depth > 0 {
+                state.paren_depth = state.paren_depth - 1;
+            }
+        }
+        LBracket -> {
+            state.bracket_depth = state.bracket_depth + 1;
+        }
+        RBracket -> {
+            if state.bracket_depth > 0 {
+                state.bracket_depth = state.bracket_depth - 1;
+            }
+        }
+        RBrace -> {
+            if state.brace_depth > 0 {
+                state.brace_depth = state.brace_depth - 1;
+            }
+            state.in_fun_header = false;
+        }
+        _ -> {}
+    }
+}
+
+fun starts_body(state: &!Nesting, k: TokenKind) -> bool {
+    top := state.paren_depth == 0 && state.bracket_depth == 0;
+    match k {
+        KwFun -> {
+            if state.brace_depth <= 1 && top {
+                state.in_fun_header = true;
+            }
+        }
+        Semi -> {
+            if top {
+                state.in_fun_header = false;
+            }
+        }
+        LBrace -> {
+            if state.in_fun_header && top {
+                state.in_fun_header = false;
+                return true;
+            }
+            state.brace_depth = state.brace_depth + 1;
+        }
+        _ -> {
+            update_nesting(state, k);
+        }
+    }
+    return false;
+}

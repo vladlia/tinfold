@@ -1,0 +1,276 @@
+// Tensor runtime bridge for the interpreter. Compiles and loads the native
+// tensor library lazily on first use, validates every slice range against its
+// interpreter buffer, and preserves per-thread policy across switches.
+import _mir "mir"
+import _machine "interp/machine"
+import _memory "interp/memory"
+import _problem "interp/problem"
+import _rows "tables/rows"
+import _settings "interp/settings"
+import _tables "tables"
+import capabilities "tables/capabilities"
+import workfiles "driver/cgu_cache"
+import kernels "driver/kernels"
+import machine "interp/machine"
+import mem "interp/memory"
+import operands "interp/operands"
+import problem "interp/problem"
+import settings "interp/settings"
+import simd "interp/simd"
+import tensorcache "driver/tensor_cache"
+import tlib "std/tensor_lib"
+import vec "std/vec"
+
+const OP_BATCHING: usize = 0;
+
+const OP_PRODUCT: usize = 1;
+
+const OP_PANELS: usize = 2;
+
+const OP_SAVE_POLICY: usize = 3;
+
+const OP_LOAD_POLICY: usize = 4;
+
+const OP_IS_LOADED: usize = 5;
+
+const OP_RESET: usize = 6;
+
+const OP_SET_SIMD_TIER: usize = 7;
+
+pub fun is_tensor_op(b: Builtin) -> bool {
+    match b {
+        TensorOverlap | TensorBatching | TensorProduct | TensorDense | TensorChain | TensorResident | TensorPanels -> {
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun is_loaded() -> bool {
+    empty := &!Slice[usize] { 0 };
+    return tlib.call(OP_IS_LOADED, empty) != 0;
+}
+
+fun sync_simd_tier(tier: usize) {
+    arg := &!Slice[usize] { tier };
+    _ok := tlib.call(OP_SET_SIMD_TIER, arg);
+}
+
+pub fun reset_run() {
+    sync_simd_tier(0);
+    if !is_loaded() {
+        return;
+    }
+    empty := &!Slice[usize] { 0 };
+    _reset := tlib.call(OP_RESET, empty);
+}
+
+pub fun swap_policy(from: &!Slice[usize], to: &!Slice[usize]) {
+    if !is_loaded() {
+        return;
+    }
+    _saved := tlib.call(OP_SAVE_POLICY, from);
+    _loaded := tlib.call(OP_LOAD_POLICY, to);
+}
+
+fun ensure_loaded(x: &Machine) -> bool {
+    if is_loaded() {
+        return true;
+    }
+    tool := *x.tool;
+    work_dir := vec.new[u8]();
+    if !workfiles.make_temp_dir(&!work_dir, &tool) {
+        return false;
+    }
+    tool.temp_dir = &work_dir;
+    path := vec.new[u8]();
+    part := kernels.compile_shared_runtime(15, x.tensor_test, x.library, &!path, &tool, x.t) or {
+        return false;
+    };
+    opened := tlib.open(part.path);
+    tensorcache.release(part, x.t);
+    return opened;
+}
+
+fun overlap(m: &Mem, p: &Program, f: usize, i: MirInst) -> usize {
+    a_desc := operands.address(p, f, i, 0);
+    b_desc := operands.address(p, f, i, 1);
+    a := mem.load(m, a_desc, 8);
+    n := mem.load(m, a_desc + 8, 8);
+    b := mem.load(m, b_desc, 8);
+    k := mem.load(m, b_desc + 8, 8);
+    if n == 0 || k == 0 {
+        return 0;
+    }
+    if a == b {
+        return 1;
+    }
+    if (a >> 32) != (b >> 32) {
+        return 0;
+    }
+    ax := a & 0xffffffff;
+    bx := b & 0xffffffff;
+    if ax < bx {
+        if (bx - ax) / 4 < n {
+            return 2;
+        }
+        return 0;
+    }
+    if (ax - bx) / 4 < k {
+        return 2;
+    }
+    return 0;
+}
+
+// Excludes null, rodata, function table, static blobs, and the main arena cell.
+fun is_writable(p: &Program, buf: usize) -> bool {
+    if buf == 0 || buf == mem.rodata() || buf == mem.functions() {
+        return false;
+    }
+    return buf < mem.statics() || buf > mem.statics() + p.static_blobs.len;
+}
+
+type Layout struct {
+    size: usize;
+    align: usize;
+}
+
+fun elem_align(w: usize) -> usize {
+    if w == 8 {
+        return 2;
+    }
+    if w == 2 || w == 4 {
+        return 1;
+    }
+    return 4;
+}
+
+fun panel_layout(raw: usize) -> Layout {
+    if raw == 0 {
+        return Layout {
+            size = 4,
+            align = 4,
+        };
+    }
+    if raw == 16 {
+        return Layout {
+            size = 16,
+            align = 4,
+        };
+    }
+    return Layout {
+        size = raw,
+        align = elem_align(raw),
+    };
+}
+
+fun resolve_desc(m: &!Mem, p: &Program, desc: usize, el: Layout, rw: bool, out: &!Slice[usize], at: usize) -> bool {
+    ptr := mem.load(m, desc, 8);
+    len := mem.load(m, desc + 8, 8);
+    out[at] = 0;
+    out[at + 1] = len;
+    if len == 0 {
+        return true;
+    }
+    buf := ptr >> 32;
+    off := ptr & 0xffffffff;
+    if buf == 0 || buf >= m.bufs.len {
+        return false;
+    }
+    if rw && !is_writable(p, buf) {
+        return false;
+    }
+    if (off & (el.align - 1)) != 0 {
+        return false;
+    }
+    if el.size != 0 && len > 0xffffffffffffffff / el.size {
+        return false;
+    }
+    bytes := len * el.size;
+    bufs := m.bufs;
+    words := &bufs[buf];
+    total := words.len * 8;
+    if off > total || bytes > total - off {
+        return false;
+    }
+    mem.work(m, bytes);
+    out[at] = tlib.slice_addr(words[..]) + off;
+    return true;
+}
+
+fun pack_common(m: &!Mem, p: &Program, f: usize, i: MirInst, words: &!Slice[usize]) -> bool {
+    f32_el := Layout {
+        size = 4,
+        align = 4,
+    };
+    inputs := operands.address(p, f, i, 0);
+    for k in 0..3 {
+        if !resolve_desc(m, p, inputs + k * 16, f32_el, false, words, k * 2) {
+            return false;
+        }
+    }
+    if !resolve_desc(m, p, operands.address(p, f, i, 1), f32_el, true, words, 6) {
+        return false;
+    }
+    plan := operands.address(p, f, i, 2);
+    for k in 0..10 {
+        words[8 + k] = mem.load(m, plan + k * 8, 8);
+    }
+    return true;
+}
+
+fun invoke_native(x: &!Machine, i: MirInst, b: Builtin) -> ?Problem {
+    if !ensure_loaded(x) {
+        return problem.missing(b"could not load tensor runtime");
+    }
+    x.m.world.tensor_used = true;
+    sync_simd_tier(simd.active_tier(x.m.world));
+    f := machine.frame_address(x);
+    if b == Builtin.TensorPanels {
+        words := [usize; _] { 0; 23 };
+        if !pack_common(x.m, &x.p, f, i, &!words[..]) {
+            return problem.panics();
+        }
+        a_layout := panel_layout(i.rhs_off >> 8);
+        b_layout := panel_layout(i.rhs_off & 255);
+        if !resolve_desc(x.m, &x.p, operands.address(&x.p, f, i, 3), a_layout, false, &!words[..], 18) {
+            return problem.panics();
+        }
+        if !resolve_desc(x.m, &x.p, operands.address(&x.p, f, i, 4), b_layout, false, &!words[..], 20) {
+            return problem.panics();
+        }
+        words[22] = i.rhs_off;
+        operands.give(x.m, f, i, tlib.call(OP_PANELS, &!words[..]));
+        return none;
+    }
+    words := [usize; _] { 0; 18 };
+    if !pack_common(x.m, &x.p, f, i, &!words[..]) {
+        return problem.panics();
+    }
+    operands.give(x.m, f, i, tlib.call(OP_PRODUCT, &!words[..]));
+    return none;
+}
+
+pub fun call(x: &!Machine, i: MirInst, b: Builtin) -> ?Problem {
+    f := machine.frame_address(x);
+    if b == Builtin.TensorOverlap {
+        operands.give(x.m, f, i, overlap(x.m, &x.p, f, i));
+        return none;
+    }
+    if b == Builtin.TensorBatching {
+        res: usize = 1;
+        allow_native := !x.m.world.sandbox || settings.is_granted(x.m.world.grants, Capability.Native);
+        if allow_native && x.m.world.tensor_used && is_loaded() {
+            empty := &!Slice[usize] { 0 };
+            res = tlib.call(OP_BATCHING, empty);
+        }
+        operands.give(x.m, f, i, res);
+        return none;
+    }
+    if x.m.world.sandbox && !settings.is_granted(x.m.world.grants, capabilities.capability(b)) {
+        return problem.refused();
+    }
+    return invoke_native(x, i, b);
+}
