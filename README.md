@@ -10,7 +10,43 @@ Tinfold is a statically typed, self-hosted systems programming language designed
 - **First-party libraries (`libs/`)**: tensors (`ml`), reactive dataflows (`data`), `firebase`, `s3`, `image`, and `apns`.
 - **Tooling (`tools/`)**: language server (`lsp`), package/test runner (`tinfold-lib`), memory profiler (`memory-profiler`), Tree-sitter grammar (`tree-sitter-tinfold`), Zed extension (`zed`), and native macOS editor (`tincode`).
 
-## Quick Start
+## Installing a Release
+
+Prebuilt toolchains for macOS (Apple Silicon) and Linux (`x86_64`) are published on [GitHub Releases](https://github.com/vladlia/tinfold/releases). Each archive unpacks directly into `$TINFOLD_HOME` (default `~/.tinfold`):
+
+```bash
+VERSION=v0.1.0
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$(uname -m)
+[ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ] && ARCH=arm64 || ARCH=x86_64
+
+mkdir -p ~/.tinfold
+curl -fsSL "https://github.com/vladlia/tinfold/releases/download/${VERSION}/tinfold-${VERSION}-${OS}-${ARCH}.tar.gz" \
+  | tar -xz -C ~/.tinfold --strip-components=1
+
+export PATH="$HOME/.tinfold/bin:$PATH"
+tinfold run examples/hello.tin
+```
+
+Verify downloads against the release's `SHA256SUMS` file if desired.
+
+### Using Releases vs. Mainline in Downstream Projects
+
+- **Libraries (`tinfold.json`)**: pin a release tag for stability, or `"main"` to track mainline:
+  ```json
+  {
+    "deps": {
+      "ml": { "github": "vladlia/tinfold", "ref": "v0.1.0", "subdir": "libs/ml" }
+    }
+  }
+  ```
+  For local co-development against a checkout, redirect without editing `tinfold.json`:
+  ```bash
+  tinfold lib override ml ../tinfold/libs/ml
+  ```
+- **Toolchain (`.tinfold-version` / CI / Docker)**: pin `v0.1.0` for reproducible builds, or pass `main` / a commit SHA (or point `TINFOLD_HOME` at a local checkout) to test against mainline.
+
+## Building from Source (Mainline)
 
 ```bash
 # Build the C11 seed compiler
