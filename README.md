@@ -26,6 +26,20 @@ build/tinfold run examples/hello.tin
 scripts/install-home.sh --link
 ```
 
+## Explore Examples in TinCode (macOS)
+
+Tinfold includes **TinCode**, a native macOS editor backed by `tinfold-lsp` for browsing examples with live diagnostics, completion, hover, and go-to-definition:
+
+```bash
+# Build the language server
+tools/lsp/build.sh
+
+# Open the examples directory (or any file) in TinCode
+tools/tincode/run.sh examples/
+```
+
+See [docs/TINCODE.md](docs/TINCODE.md) for prerequisites and options (including `--web` to rebuild the editor bundle).
+
 ## Documentation
 
 Start with [docs/README.md](docs/README.md):

@@ -46,5 +46,5 @@ A snapshot of the Tinfold language, compiler, runtime, standard library, and too
 
 - [Language server (`tinfold-lsp`)](LSP.md) — IDE integration and Zed extension.
 - [Coding guidelines](CODING-GUIDELINES.md) — idioms, arenas, hot loops, and code structure.
-- [TinCode & TinCodeKit](../tools/tincode/docs/PRD.md) — native macOS code editor.
+- [TinCode](TINCODE.md) — native macOS code editor for Tinfold projects.
 - [Memory profiler](../tools/memory-profiler/README.md) — allocation trace viewer on macOS.
