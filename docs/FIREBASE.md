@@ -28,6 +28,20 @@ Builders validate configuration when preparing requests. Production requires a t
 
 `list_docs` and `list_collection_ids` omit an empty first-page token. Collection paths have an odd number of nonempty segments. Document paths have an even number. An empty document path lists root collections. `delete_resource` takes a raw document name from the same project and default database, checks alternating collection and document segments, and URL-encodes each segment once. The application is responsible for authorization and traversing subcollections.
 
+## Firestore pages and guarded commits
+
+Use `firebase:firestore.list_docs(&ep, collection, page_size, token)` with an empty initial token. The builder already URL-encodes tokens. For each reply call `check_status(status, body)`, parse the successful JSON once and call `read_page(&doc)`. The returned `Page.documents` is an optional JSON array handle and `next_token` borrows the document. An omitted array means zero rows. Stop only on an empty token. Build the next request before releasing the document. Reject malformed envelopes and limit pages and reply bytes in the caller.
+
+Use `firebase:firestore_commit.write_precondition(&!out, condition)` immediately after the update or delete member of a Write and before its closing brace. It appends a comma and `currentDocument`. Use one guard per Write. `Precondition.Exists(false)` requires absence, `Exists(true)` requires presence and `UpdateTime(stamp)` preserves the original UTC timestamp and checks [Firestore microsecond alignment](https://firebase.google.com/docs/firestore/reference/rest/v1/Precondition) before encoding it. Discard partial output on encoding errors. Send the completed writes array using `firestore.commit` or `firestore_tx.commit_tx_ep` for a transaction.
+
+`firestore_commit.commit_outcome(status, body, write_count)` checks a successful commit timestamp and one result object per write. Pass status zero for a lost response. Handle all three outcomes.
+
+- `Confirmed` means the server acknowledged the batch.
+- `Rejected(err)` reuses `check_status` for recognized client errors, including expired credentials, failed preconditions, conflicts and quota limits.
+- `Unknown` includes transport loss, HTTP 408, server failures and malformed acknowledgements. Reconcile before replaying. The existing `is_retryable` helper cannot establish whether a commit took effect.
+
+See the [offline REST fixture](../evals/firebase/service_account/firestore_rest.tin). No provider credentials are needed.
+
 ## Who uses it
 
 | Program | Part |

@@ -440,6 +440,22 @@ pub fun listen_and_serve(config: ServerConfig, router: &Router) -> void ! HttpEr
 - **When every slot is taken,** some clients [give way](#52-slots-and-places).
 - **Shutdown:** `serve` returns after `SIGINT` or `SIGTERM`. It stops accepting, closes clients that have no complete request, and gives replies that are on their way 5 s to finish. See `examples/http/http_stats_server.tin`.
 
+### 4.6 Static assets in memory
+
+Import `std:http/static`. Build one manifest before listening and share it by immutable reference. Drop it after the last handler finishes.
+
+| Call | Contract |
+| --- | --- |
+| `load_manifest(files, per_asset, total)` | Takes a slice of existing `Asset` declarations. Reads each file and any declared gzip sidecar once, copies the metadata and returns an owning `Manifest`. Use trusted regular files that remain unchanged during startup. |
+| `borrow_manifest(items, per_asset, total)` | Takes a slice of `Embedded` records with `url_path`, `plain`, optional `gzip`, `content_type`, `etag` and `cache_control`. Keep both records and bytes alive and immutable for the entire serving lifetime. |
+| `serve_manifest(&manifest, req, res, max_bytes)` | Exact lookup of `req.path` without disk I/O. Returns false on a miss and leaves the response untouched. Route GET and HEAD explicitly. The caller sets CSP and decides which routes are public. |
+
+Both startup limits count payload bytes, including gzip alongside plain. Budget the manifest index, metadata and allocator overhead separately. Duplicate paths fail with `DuplicateRoute`, unreadable files with `ReadFailed`, and excess payload with `PayloadTooLarge`. An empty file is valid. A missing declared sidecar fails startup. Each path must start with a slash.
+
+Use an empty content type for `mime_for(url_path)` and empty cache control to omit the header. Supply a quoted build ETag covering both representations, at most 256 bytes (251 with gzip), or leave it empty. Change it whenever either representation changes. Gzip adds `-gzip` inside the quotes. All static manifest responses vary on Accept-Encoding, including plain-only assets. Explicit weights take precedence over wildcards. Excluding every available encoding returns 406. Conditional hits return 304 without a body or Content-Length. On a full reply the selected bytes must fit both `max_bytes` and the remaining response body limit. HEAD uses the same staging space so the reply writer can send the correct length without sending a body. Only `serve_asset_ranged` advertises byte ranges on plain file replies.
+
+See the [parity fixture](../evals/mainline/http/static_manifest.tin) for both constructors and wire framing.
+
 ## 5. Connections, keep-alive, and panic isolation
 
 ### 5.1 One client
@@ -640,6 +656,5 @@ Not part of this version:
   - `Transfer-Encoding: chunked` request body decoding and opt-in streaming response writer.
   - Route prefix groups.
   - Percent-decoding (`%XX`) and `application/x-www-form-urlencoded` parsing helpers.
-  - Built-in static file handler (to simplify `examples/http/file_server.tin`).
   - HTTP/1.1 client (`std:http/client`).
   - TLS (HTTPS) once a TLS library or binding is available.
