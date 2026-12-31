@@ -29,7 +29,7 @@ def build(root, before):
         f.write("\n" + (HERE / "memory_probe.mm.inc").read_text())
     src = (HERE / "native.tin").read_text().rstrip()[:-1]
     if not before:
-        src = 'import cfg "ml/tensor/config"\n' + src.replace("fun main() {", """fun main() {
+        src = 'import cfg "ml:tensor/config"\n' + src.replace("fun main() {", """fun main() {
     mode:=env.arg(1)!;
     if bytes.same[u8](&mode,"medium") {
         cfg.set_budget(cfg.Memory {decoded=393216,staging=4194304,resident=2097152})!;

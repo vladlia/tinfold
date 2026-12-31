@@ -4,7 +4,7 @@
 
 Tinfold distributes libraries as plain source code via GitHub — no central registry, no binary package format, and no version solver. A local directory copy works identically without ever touching GitHub. Everything lives under one `TINFOLD_HOME` root so the compiler, standard library, external libraries, and every tool (`tinfold-lsp`, `tincode`, `tinstudy`, `langref`, `memory-profiler`, `tinllm`, `zed`) resolve the same toolchain and library set.
 
-All tooling is written in Tinfold. The Rust seed (`bootstrap/`) stays minimal and gains none of these features ([Decisions](DECISIONS.md#1-seed-expressive-and-trusting-the-tinfold-compiler-complete-and-checking)).
+All tooling is written in Tinfold. The C11 seed (`bootstrap/`) resolves only bare paths and `std:` imports ([Decisions](DECISIONS.md#1-seed-expressive-and-trusting-the-tinfold-compiler-complete-and-checking)).
 
 ## 1. Design goals and acceptance criteria
 
@@ -13,10 +13,10 @@ Every implementation phase must meet all [five goals](DECISIONS.md#13-what-every
 | Goal | Architectural commitment | Acceptance check |
 | --- | --- | --- |
 | **Speed** | Dependency resolution and compilation never touch the network. Manifests and `config.json` are parsed once at startup into a small library table; import lookup is one prefix match. Shared immutable snapshots avoid re-downloading the same repo commit. `@test` and `@test(comptime)` bodies are skipped in normal `build`/`run`, and `comptime meta.require` runs only on generic instantiation with zero runtime code. External libraries use on-demand lowering like `std/`. | Measure before/after: no-manifest compile startup delta, warm project build time, 50-dep manifest resolution time, and `tinfold test` throughput. |
-| **Low memory use** | Manifest, lockfile, and config JSON parsing run in a short-lived driver arena (`std/json`) freed before compilation. Streaming HTTPS downloads and ZIP extraction write directly to disk under fixed buffer and resource limits. Each test runs in a fresh `with arena` reclaimed on exit. | Measure peak RSS during manifest load, large archive fetch/extract, and test suite execution. |
-| **Compact source** | Reuses `std/json`, `std/sha256`, `std/http/client`, `std/tls`, `std/zip`, `std/worker`, and the compiler's `driver/paths.tin` / `driver/toolchain.tin` / `tables/target.tin` tables. No TOML parser, no SAT/PubGrub solver, no `git`/`curl`/`tar` subprocess glue, and no Rust outside the seed. Network/archive fetching lives in a separate pure-Tinfold `tinfold-lib` binary so TLS/HTTP/ZIP never enter the compiler's bootstrap graph or bloat the compiler binary. | Measure compiler binary size delta (must stay near zero for fetch features) and lines added; compare any new `std/` library modules against established Rust counterparts per [DECISIONS.md §13](DECISIONS.md#13-what-every-solution-optimizes-for). |
-| **Tinfold idioms** | Explicit `ModuleOrigin` (`Program`, `Standard`, `External`) and `DepSource` (`GitHub`, `Local`) enums, borrows, optionals, `match`, `std.Eq`-based assertions, `?` error propagation in `@test`, `std/worker` recovery, `comptime meta.require(...)`, and symmetric CLI / env / programmatic configuration in `tables/target.tin`. | Zero boolean privilege flags (`from_lib` overloaded as `is_std`), zero hard-coded name lists. |
-| **Human readability** | Plain names (`TINFOLD_HOME`, `tinfold.json`, `tinfold.lock`, `tinfold lib`, `tinfold home`, `tinfold test`, `tinfold eval`, `libs/ml`, `libs/data`, `std/test`, `meta.require`). Every failure reports exact `file:line` (and column where applicable) plus the rule or assertion that failed. | Every new diagnostic has exact `diag_*` fixtures and passes `scripts/diagnostics-coverage.sh`. |
+| **Low memory use** | Manifest, lockfile, and config JSON parsing run in a short-lived driver arena (`std:json`) freed before compilation. Streaming HTTPS downloads and ZIP extraction write directly to disk under fixed buffer and resource limits. Each test runs in a fresh `with arena` reclaimed on exit. | Measure peak RSS during manifest load, large archive fetch/extract, and test suite execution. |
+| **Compact source** | Reuses `std:json`, `std:sha256`, `std:http/client`, `std:tls`, `std:zip`, `std:worker`, and the compiler's `driver/paths.tin` / `driver/toolchain.tin` / `tables/target.tin` tables. No TOML parser, no SAT/PubGrub solver, no `git`/`curl`/`tar` subprocess glue, and no Rust. Network/archive fetching lives in a separate pure-Tinfold `tinfold-lib` binary so TLS/HTTP/ZIP never enter the compiler's bootstrap graph or bloat the compiler binary. | Measure compiler binary size delta (must stay near zero for fetch features) and lines added; compare any new `std/` library modules against established Rust counterparts per [DECISIONS.md §13](DECISIONS.md#13-what-every-solution-optimizes-for). |
+| **Tinfold idioms** | Explicit `ModuleOrigin` (`Program`, `Standard`, `External`) and `DepSource` (`GitHub`, `Local`) enums, borrows, optionals, `match`, `std.Eq`-based assertions, `?` error propagation in `@test`, `std:worker` recovery, `comptime meta.require(...)`, and symmetric CLI / env / programmatic configuration in `tables/target.tin`. | Zero boolean privilege flags (`from_lib` overloaded as `is_std`), zero hard-coded name lists. |
+| **Human readability** | Plain names (`TINFOLD_HOME`, `tinfold.json`, `tinfold.lock`, `tinfold lib`, `tinfold home`, `tinfold test`, `tinfold eval`, `libs/ml`, `libs/data`, `std:test`, `meta.require`). Every failure reports exact `file:line` (and column where applicable) plus the rule or assertion that failed. | Every new diagnostic has exact `diag_*` fixtures and passes `scripts/diagnostics-coverage.sh`. |
 
 ## 2. `TINFOLD_HOME` layout and discovery
 
@@ -66,7 +66,7 @@ Toolchain discovery, project discovery, and source-root selection are independen
 
 ### Explicit module origin (`ModuleOrigin`)
 
-Replace the overloaded `from_lib: bool` / `is_library_prefix` check in `compiler/src/driver/modules.tin` and `paths.tin` with a three-way enum:
+The compiler records the origin of each module when it resolves the import.
 
 ```tin
 pub type ModuleOrigin enum[u8] {
@@ -80,44 +80,43 @@ Privileges and policies derive independently from `ModuleOrigin`:
 
 | Origin | `@internal` / `asm` | On-demand lowering | Shadowable | Can import |
 | --- | --- | --- | --- | --- |
-| `Standard` (`std/`) | Allowed (`E0440`–`E0442` enforce `Standard` only) | Yes | Never | `Standard` only |
-| `External` (registered lib `<name>/`) | Forbidden | Yes (`--check-library` checks all) | By higher override layer only | `Standard`, own `<name>/...` modules, and `<name>`'s declared deps |
+| `Standard` (`std:`) | Allowed (`E0440`–`E0442` enforce `Standard` only) | Yes | Never | `Standard` only |
+| `External` (registered lib `<name>:`) | Forbidden | Yes (`--check-library` checks all) | By higher override layer only | `Standard`, own modules, and `<name>`'s declared deps |
 | `Program` | Forbidden | No (all functions checked) | — | `Program`, `--module`, `--import-root`, `Standard`, and project/global `External` libs |
 
 An external library can **never** import program modules or undeclared external libraries.
 
 ### Canonical module identity and import resolution
 
-Every library import has the uniform form `"<lib>/<path>"` (`"std/vec"`, `"ml/llm"`, `"data/flow"`, `"data/flow/tree"`):
+In source, a colon separates a library namespace from the path under its source root. For example, the following imports can appear in the same program.
 
-- **Canonical logical path & authorization:** External modules always preserve their registered prefix (`<lib>/<rel>.tin`, e.g. `ml/tensor.tin`), rather than slicing the physical filesystem path. `find_loaded`, diagnostics, DWARF metadata, and generated symbol names all key on `(origin, logical_path)` so two external libraries that both contain `utils.tin` never collide. Import authorization (verifying that the importing library declared the target dependency) runs **before** any import-resolution cache lookup, or the cache keys on `(importing_lib, import_spelling)`, so library B cannot reuse a cached import that only library A was authorized to load. (Phase 1 includes an eval where library A legitimately imports C and library B subsequently attempts the same undeclared import.)
-- **Resolution order** for a normalized import path `rel` (respecting [Module paths and visibility](LANGUAGE.md#module-paths-and-visibility) and [Sandboxed modules](SANDBOX.md)):
-  1. `lib:<path>` prefix: resolves only against `Standard` (`std/...`) and active `External` libraries, never `Program` or `--import-root`.
-  2. `std/...`: always resolves in `$TINFOLD_HOME/lib/std/`. Cannot be shadowed by `--module`, program directories, or external libraries.
-  3. Registered external library `<name>/...`: resolves in `<lib_dir>/<rest>.tin`, where `<lib_dir>` is the library's resolved `source_root` (from its `tinfold.json`, defaulting to the library directory itself, and confined strictly within the declared library directory for remote dependencies). Paths are canonicalized and verified to stay under `<lib_dir>`, rejecting escaping symlinks. If a program also has a top-level directory with the same name as a registered library, the compiler reports a collision diagnostic rather than silently shadowing.
-  4. `--module` named modules (and in-memory `ImportOptions.overlay` entries).
-  5. Program source root (`--source-root` / `tinfold.json`), then `--import-root` directories.
-- **Whitelists (`--imports`):** Apply to external library imports identically to `std/` imports (`E0326`), keeping transitive dependencies private unless listed.
+```tin
+import "std:vec"
+import local "image/png"
+import codec "image:png"
+```
+
+- `std:vec` loads `$TINFOLD_HOME/lib/std/vec.tin`. Named modules, program directories and external libraries cannot override this choice.
+- `image/png` looks for a named module, then the file under the program's source root, then under each `--import-root`. No library is searched.
+- `image:png` loads `png.tin` under the registered `image` library's `source_root` (defaulting to the library directory). No program directory is searched.
+
+In a library, a bare import starts at the library's source root. Prefer `import "tensor"` inside `ml`, even from `tensor/delta.tin`. It refers to the same module as `import "ml:tensor"` and still works if a consumer renames an ordinary library. The compiler-generated imports for tensor and flow syntax require the registered names `ml` and `data`, respectively.
+
+The compiler checks each external dependency against the importing library's declarations before consulting the resolution cache. A successful import from one library cannot authorize another. The [sandbox](SANDBOX.md#4-imports) checks the normalized source spelling, including the namespace, before lookup. Canonical paths must stay inside the selected root, including through symlinks.
+
+Module identity combines origin and slash-separated logical path. In the example above, `local` and `codec` both have logical path `image/png.tin`. They define distinct types under `user.image.png` and `image.png` even if their physical files coincide. The debugger can show the same filename for both because DWARF retains the deterministic logical path. A program may have an `image/` directory but cannot declare `module image` when the `image` library is loaded. Merely registering a library does not reserve its namespace in code.
+
+See [module paths and visibility](LANGUAGE.md#module-paths-and-visibility) for spelling, normalization and migration from `lib:`.
 
 ### First-party libraries in this repository
 
-- **`lib/`** stays strictly for the compiler's own toolchain (`lib/std/` and `lib/runtime/`).
-- **Phase 1 prerequisite for `ml`:** 25 files under `lib/ml/` currently `enable @internals` (including `tensor/resident_storage.tin` and `tensor/packed.tin`). Before `ml` moves out of `lib/`, those privileged operations must be lifted behind narrow, safe `std/` APIs so `ml` compiles as a pure `External` library with zero `@internal` usage.
-- **Move & rename:**
-  - `lib/ml/` → `libs/ml/` (`ml/llm`, `ml/tensor`, `ml/bpe`, `ml/gguf`, `ml/safetensors`, …)
-  - `lib/extras/flow*` → `libs/data/flow*` (`data/flow`, `data/flow/tree`, `data/flow/dbsp`, …), dropping the `extras` umbrella.
-- **Compiler-generated imports:**
-  - `compiler/src/tables/wellknown.tin` (`flow_module`) and `tables/flow_data.tin` update from `extras/flow` to `data/flow`.
-  - `compiler/src/tables/tensor.tin` (which binds `ml/tensor`, `ml/tensor/blocked`, `ml/tensor/resident` in `driver/modules.tin`) keeps those module paths under `ml`.
-  - Using `type Name flow` without a configured `data` library, or `tensor` syntax without a configured `ml` library, emits a clear diagnostic naming the missing library. Registering any library under `ml` or `data` never grants `Standard` privileges.
-- **Standing docs & gate sync:** Moving `lib/ml` and `lib/extras` updates [Decisions §2](DECISIONS.md#2-library-namespaces-and-eval-suites), `evals/suites.txt` trigger patterns, `scripts/selfhost.sh`, lint/fmt targets, and diagnostics coverage in the same change so no suite is silently skipped.
-- **Zero compiler repo hacks:** `examples/`, `benchmarks/`, and `tools/` resolve `ml` and `data` through `tinfold.json` local `path` entries (or `TINFOLD_HOME` links). The compiler itself (`compiler/src`) imports only `std/`, keeping `scripts/selfhost.sh` 100% offline and independent of external libraries.
+The root `tinfold.json` registers `ml`, `data`, `firebase`, `s3`, `image` and `apns` from `libs/`. All six have ordinary external-library privileges. The compiler itself depends only on the standard library and local compiler modules, so bootstrapping works offline.
 
 ## 4. Manifest, lockfile, and resolution rules
 
 ### `tinfold.json`
 
-Parsed with `std/json` inside a temporary driver arena:
+Parsed with `std:json` inside a temporary driver arena:
 
 ```json
 {
@@ -136,9 +135,9 @@ Parsed with `std/json` inside a temporary driver arena:
 }
 ```
 
-- **`name`** (optional): logical library name (`[a-z][a-z0-9_-]*`, never `"std"`). Required for a library that tests or evaluates itself via `tinfold test` / `tinfold eval` so its own files can import `"<name>/..."` under one canonical identity without self-dependencies or global links.
+- **`name`** (optional): logical library name (`[a-z][a-z0-9_-]*`, excluding `"std"` and `"lib"`). Required for a library that tests or evaluates itself via `tinfold test` / `tinfold eval` so its own files can import `"<name>:..."` under one canonical identity without self-dependencies or global links.
 - **`source_root`** (optional, default `"."`): relative path (no `..` escape outside project root unless explicit) to program source files.
-- **`deps`** (optional): map from logical library name (`[a-z][a-z0-9_-]*`, never `"std"`) to `DepSource`:
+- **`deps`** (optional): map from logical library name (`[a-z][a-z0-9_-]*`, excluding `"std"` and `"lib"`) to `DepSource`:
   - `GitHub`: `{ "github": "<owner>/<repo>", "ref": "<tag|branch|sha>", "subdir": "<optional-subpath>" }`
   - `Local`: `{ "path": "<relative-or-absolute-dir>" }` (resolved relative to the directory containing that `tinfold.json`).
 - Unknown fields, invalid identifiers (`owner`, `repo`, `ref`, `subdir` with `..` or leading `/`), or malformed entries fail at startup with `tinfold.json:<line>:<col>`.
@@ -173,7 +172,7 @@ A library directory (local or GitHub) may contain its own `tinfold.json` declari
 
 ### Content hash (`sha256`) and cache trust model
 
-- **Deterministic tree hash (`tinfold-tree-v1`):** Computed with `std/sha256` over the library root (the `subdir` tree when `subdir` is set, otherwise the repo root):
+- **Deterministic tree hash (`tinfold-tree-v1`):** Computed with `std:sha256` over the library root (the `subdir` tree when `subdir` is set, otherwise the repo root):
   1. Collect all regular files under the library root (empty directories excluded), with paths normalized to UTF-8 relative paths using `/` separators.
   2. Sort entries lexicographically by raw UTF-8 path bytes.
   3. Feed `b"tinfold-tree-v1\n"`, then for each file feed `u32_le(path.len) || path_bytes || u64_le(file.len) || file_bytes`.
@@ -208,8 +207,8 @@ To keep TLS, HTTP client, and archive extraction out of the compiler's bootstrap
 
 1. **Resolve ref → commit SHA:** HTTPS `GET https://api.github.com/repos/<owner>/<repo>/commits/<ref>` (`Accept: application/vnd.github.sha`, `User-Agent: tinfold`). Skipped when `ref` is already a 40-char lowercase hex SHA.
 2. **Credentials:** Optional `GITHUB_TOKEN` env var (or programmatic `FetchOptions.token`) sends `Authorization: Bearer <token>` only to `api.github.com` / `github.com`. Per [HTTP client](HTTP-CLIENT.md#rules), `Authorization` is stripped automatically on cross-host redirects to `codeload.github.com`.
-3. **Download ZIP archive:** HTTPS `GET https://api.github.com/repos/<owner>/<repo>/zipball/<rev>` (bounded redirect limit, streaming `stream = true` over `std/tls`). GitHub zipballs use ZIP + DEFLATE, so no separate gzip layer is required on this path.
-4. **Safe, bounded extraction:** Stream-extract via `std/zip` into `$TINFOLD_HOME/deps/.tmp/<pid>-<rand>/` under explicit resource limits:
+3. **Download ZIP archive:** HTTPS `GET https://api.github.com/repos/<owner>/<repo>/zipball/<rev>` (bounded redirect limit, streaming `stream = true` over `std:tls`). GitHub zipballs use ZIP + DEFLATE, so no separate gzip layer is required on this path.
+4. **Safe, bounded extraction:** Stream-extract via `std:zip` into `$TINFOLD_HOME/deps/.tmp/<pid>-<rand>/` under explicit resource limits:
    - Max compressed download size (default 64 MiB), max extracted total size (default 256 MiB), max entry count (default 10,000), max single file size (default 16 MiB), max path length (default 512 bytes).
    - Reject `..`, absolute paths, hardlinks, FIFOs/devices, duplicate paths, and ASCII case-folding collisions (protecting case-insensitive filesystems such as macOS APFS). Symlinks are never materialized: every symlink entry's normalized relative path is recorded in `.skipped-symlinks` (outside `src/`), and any symlink falling inside a requested `subdir` fails extraction or cache validation; symlinks outside requested `subdir`s (such as unrelated test fixtures elsewhere in a monorepo, e.g. `evals/mainline/support/named_modules/alias.tin`) are safely skipped without creating files on disk.
    - Strip GitHub's single top-level `<repo>-<rev>/` directory prefix into `.tmp/<pid>-<rand>/src/`, write `.tmp/<pid>-<rand>/.skipped-symlinks`, validate requested `subdir`s against it, compute `sha256` for requested `subdir`s, write `.tmp/<pid>-<rand>/.complete`, and atomically rename the directory into `$TINFOLD_HOME/deps/<owner>/<repo>/<rev>/` (using a lockfile to serialize concurrent fetches of the same commit).
@@ -217,7 +216,7 @@ To keep TLS, HTTP client, and archive extraction out of the compiler's bootstrap
 **Prerequisites in `std/` before Phase 3 enables token-bearing requests:**
 - Completed [TLS 1.3](TLS.md) including full X.509 certificate chain and hostname validation (not only signature verification).
 - Completed [HTTP client](HTTP-CLIENT.md) Phases 2–4 (DNS, `https`, bounded redirects, streaming, credential scoping) with private-repository integration tests.
-- Pure-Tinfold `std/zip` (DEFLATE + ZIP reader).
+- Pure-Tinfold `std:zip` (DEFLATE + ZIP reader).
 
 ### CLI subcommands
 
@@ -236,12 +235,12 @@ To keep TLS, HTTP client, and archive extraction out of the compiler's bootstrap
 
 Testing has three layers, all in pure Tinfold, with exact `file:line` reporting on every failure.
 
-### 6.1 Runtime unit tests (`@test` + `std/test`)
+### 6.1 Runtime unit tests (`@test` + `std:test`)
 
 Mark a function in any `.tin` file with `@test`. Run the file with `tinfold test path/to/file.tin`. An `@test import` makes a module available only during testing. Normal builds parse tagged functions and discard them, so production code cannot call them.
 
 ```tin
-@test import test "std/test"
+@test import test "std:test"
 
 @test
 fun adds_numbers(t: &!test.T) {
@@ -273,7 +272,7 @@ Use a fail-fast assertion for a precondition such as the length check above. Onc
 
 The parameter and import alias may have any valid names. The context must be a single mutable borrow. Pass it directly to helpers that take `&!test.T`. Parameterless tests create no context. There is no thread-local test state.
 
-#### The `std/test` module
+#### The `std:test` module
 
 All assertions take the context first. Comparisons put the expected value before the actual value. A failed comparison logs a message, records the failure and continues.
 
@@ -288,12 +287,12 @@ All assertions take the context first. Comparisons put the expected value before
 
 - `test.fail(t, msg)` stops the test unconditionally. `test.ok(t, res)` unwraps a success or stops on an error. `test.err(t, res)` records a failure on success and returns `void`.
 - `test.failed(t)` reports whether a check has failed. `test.log(t, "message")` prints the test name and message without recording a failure.
-- `test.temp_dir(t)` returns a fresh directory path as a byte buffer. `std/fs` removes the directory and its contents at process exit. Use `--isolate` for a separate process per runtime test.
+- `test.temp_dir(t)` returns a fresh directory path as a byte buffer. `std:fs` removes the directory and its contents at process exit. Use `--isolate` for a separate process per runtime test.
 - The generated runner uses `test.context`, `test.run`, and `test.run_result` to initialize state and invoke a typed callback. Test authors only need to declare the parameter.
 
-Each runtime test runs in a fresh arena inside a `std/worker` recovery boundary. A caught panic fails the test and the runner continues with the next one. Process-global state survives recovery. Double panics and process exits can terminate the runner.
+Each runtime test runs in a fresh arena inside a `std:worker` recovery boundary. A caught panic fails the test and the runner continues with the next one. Process-global state survives recovery. Double panics and process exits can terminate the runner.
 
-- **Discovery & library self-testing:** `tinfold test [path] [--filter=<substr>] [--interpret] [--isolate] [--verbose]` discovers `.tin` files under the current project/library root (or explicit `path`), automatically excluding `evals/`, `.git/`, `build/`, `deps/`, `.worktrees/`, and nested subdirectories containing their own `tinfold.json`. Transitive dependencies' tests do not run unless explicitly targeted. Any `main` function in a discovered module is excluded from the synthesized test runner entry point. When the target `tinfold.json` declares `"name": "<lib>"`, `tinfold test` (and `tinfold eval`) registers `<lib>` → the manifest's `source_root` and loads every discovered file under canonical identity `<lib>/<rel>.tin`, so internal imports (`import tensor "ml/tensor"`) and discovered test files refer to the exact same module once.
+- **Discovery & library self-testing:** `tinfold test [path] [--filter=<substr>] [--interpret] [--isolate] [--verbose]` discovers `.tin` files under the current project/library root (or explicit `path`), automatically excluding `evals/`, `.git/`, `build/`, `deps/`, `.worktrees/`, and nested subdirectories containing their own `tinfold.json`. Transitive dependencies' tests do not run unless explicitly targeted. Any `main` function in a discovered module is excluded from the synthesized test runner entry point. When the target `tinfold.json` declares `"name": "<lib>"`, `tinfold test` (and `tinfold eval`) registers `<lib>` → the manifest's `source_root` and loads every discovered file under canonical identity `<lib>/<rel>.tin`, so internal imports (`import "tensor"` or `import "ml:tensor"`) and discovered test files refer to the exact same module once.
 
 ### 6.2 Compile-time unit tests (`@test(comptime)`)
 
@@ -309,13 +308,13 @@ fun tensor_tile_invariants() {
 
 - Any `meta.require`, `meta.error`, or `@panic` (`E0707`) failure inside `@test(comptime)` reports the failing `file:line` and comptime call trace.
 
-### 6.3 Always-on compile-time checks (`std/meta`)
+### 6.3 Always-on compile-time checks (`std:meta`)
 
-When an invariant must be checked during **every** real compilation (such as a generic type or const-generic contract), `std/meta` provides three self-documenting operations — all reporting `file:line:col` plus the comptime/instantiation trace:
+When an invariant must be checked during **every** real compilation (such as a generic type or const-generic contract), `std:meta` provides three self-documenting operations — all reporting `file:line:col` plus the comptime/instantiation trace:
 
 | Function | Purpose | Implementation |
 | --- | --- | --- |
-| `meta.require(cond: bool, msg: &str)` | Compile-time precondition / generic instantiation invariant (`comptime meta.require(N > 0, "...")`; zero runtime code when true). | Ordinary `std/meta` wrapper (`if !cond { @meta_error(@str_as_bytes(msg)); }`) — no new intrinsic. Primary `E0724` span is the `comptime` invocation / generic instantiation site, with the `meta.require` call in the comptime trace. |
+| `meta.require(cond: bool, msg: &str)` | Compile-time precondition / generic instantiation invariant (`comptime meta.require(N > 0, "...")`; zero runtime code when true). | Ordinary `std:meta` wrapper (`if !cond { @meta_error(@str_as_bytes(msg)); }`) — no new intrinsic. Primary `E0724` span is the `comptime` invocation / generic instantiation site, with the `meta.require` call in the comptime trace. |
 | `meta.error(msg: &str)` | Unconditional diverging compile-time rejection (e.g. unsupported reflected type in `comptime if`). | Existing `@meta_error` (`E0724`). |
 | `meta.error_at(span: SourceSpan, msg: &str)` | Span-anchored diagnostic for `@[...]` lexeme DSLs and `@ast` rewrites. | Existing `@meta_error_at` (`E0724`, `E0725`). |
 
@@ -345,14 +344,14 @@ Individual messages will be registered in [Diagnostics](DIAGNOSTICS.md) alongsid
 
 | Code / Range | Area | Examples |
 | --- | --- | --- |
-| `E0724` (existing) | `std/meta` | `meta.require` / `meta.error` / `meta.error_at` failure with `file:line:col` + comptime trace |
-| `E0929`–`E0939` (reserved) | Libraries & `TINFOLD_HOME` | Invalid `tinfold.json` / `tinfold.lock` (with `file:line:col`), reserved `std` library name, program-directory / library-prefix collision, missing offline dependency (run `tinfold lib fetch`), stale `tinfold.lock`, transitive dependency conflict or cycle, remote manifest path escape, lockfile `sha256` mismatch, unsafe/oversized archive entry, invalid `--lib` / `TINFOLD_LIBS` value, missing `data`/`ml` library for `flow`/`tensor` syntax |
+| `E0724` (existing) | `std:meta` | `meta.require` / `meta.error` / `meta.error_at` failure with `file:line:col` + comptime trace |
+| `E0929`–`E0939` (reserved) | Libraries & `TINFOLD_HOME` | Invalid `tinfold.json` / `tinfold.lock` (with `file:line:col`), reserved `std` or `lib` library name, missing offline dependency (run `tinfold lib fetch`), stale `tinfold.lock`, transitive dependency conflict or cycle, remote manifest path escape, lockfile `sha256` mismatch, unsafe/oversized archive entry, invalid `--lib` / `TINFOLD_LIBS` value, missing `data`/`ml` library for `flow`/`tensor` syntax |
 
 ## 8. Phased delivery
 
 | Phase | Scope | Usable by itself |
 | --- | --- | --- |
-| **1. `TINFOLD_HOME` + local libraries** | Lift `lib/ml`'s `@internals` into safe `std/` APIs; `ModuleOrigin` enum + canonical `<lib>/` module identity; `ToolSetting.Home` (`--home`/`TINFOLD_HOME`), `tinfold home`, `tinfold.json` (local `path`), `--lib`/`TINFOLD_LIBS`, `tinfold lib {link,unlink,list}`, move `lib/ml` → `libs/ml` and `lib/extras/flow` → `libs/data/flow`, update `DECISIONS.md §2` + `evals/suites.txt` + `scripts/selfhost.sh`, `scripts/install-home.sh --link`, standardize all `tools/` + `tinfold-lsp`. | Full local multi-library workflow and unified toolchain for all tools without touching GitHub. |
-| **2. `meta.require` + `@test` + `std/test`** | `meta.require` in `std/meta`, `@caller_loc`, `@test` / `@test import` / `@test(comptime)`, `std/test` assertions over `std.Eq` and borrowed slices, `tinfold test` (native, `--interpret`, `--isolate`). | Every library and user project can write runtime and comptime tests in pure Tinfold. |
-| **3. Native GitHub fetch + lockfile (`tinfold-lib`)** | Separate pure-Tinfold `tinfold-lib` binary over completed `std/tls` + `std/http/client` (Phases 2–4) + `std/zip`, `tinfold lib {fetch,update,verify,add}`, transitive resolution + confinement, `tinfold.lock` (`ref` + `rev` + `tinfold-tree-v1` `sha256`), shared `$TINFOLD_HOME/deps/` cache. | Full GitHub source distribution with zero external tools and zero compiler-binary bloat. |
+| **1. `TINFOLD_HOME` + local libraries** | `ModuleOrigin` enum + canonical `<lib>/` module identity; `ToolSetting.Home` (`--home`/`TINFOLD_HOME`), `tinfold home`, `tinfold.json` (local `path`), `--lib`/`TINFOLD_LIBS`, `tinfold lib {link,unlink,list}`, register `libs/ml` and `libs/data`, update `DECISIONS.md §2` + `evals/suites.txt` + `scripts/selfhost.sh`, `scripts/install-home.sh --link`, standardize all `tools/` + `tinfold-lsp`. | Full local multi-library workflow and unified toolchain for all tools without touching GitHub. |
+| **2. `meta.require` + `@test` + `std:test`** | `meta.require` in `std:meta`, `@caller_loc`, `@test` / `@test import` / `@test(comptime)`, `std:test` assertions over `std.Eq` and borrowed slices, `tinfold test` (native, `--interpret`, `--isolate`). | Every library and user project can write runtime and comptime tests in pure Tinfold. |
+| **3. Native GitHub fetch + lockfile (`tinfold-lib`)** | Separate pure-Tinfold `tinfold-lib` binary over completed `std:tls` + `std:http/client` (Phases 2–4) + `std:zip`, `tinfold lib {fetch,update,verify,add}`, transitive resolution + confinement, `tinfold.lock` (`ref` + `rev` + `tinfold-tree-v1` `sha256`), shared `$TINFOLD_HOME/deps/` cache. | Full GitHub source distribution with zero external tools and zero compiler-binary bloat. |
 | **4. Pure-Tinfold `tinfold eval`** | Implement `.expect` suite execution in `tinfold eval` / `tinfold test --evals` for per-library `evals/` directories. | Libraries run full diagnostic/integration eval suites with zero Rust dependency. |

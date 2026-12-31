@@ -36,15 +36,15 @@ fun main() {
 <a id="floats"></a>
 ## Floating-Point Numbers
 
-`f32` and `f64` follow IEEE-754 binary floating-point semantics. Decimal float literals (`3.14`, `1.5e-3`) default to `f64`. [`std/num.f32_sqrt`](../../lib/std/num.tin#sym:f32_sqrt) and [`std/num.f64_sqrt`](../../lib/std/num.tin#sym:f64_sqrt) take the square root at the input width. Both preserve signed zero and positive infinity. Negative values and NaNs give NaN. Bit-level conversions live in [`std/num.f64_bits`](../../lib/std/num.tin#sym:f64_bits) and [`std/num.f32_bits`](../../lib/std/num.tin#sym:f32_bits).
+`f32` and `f64` follow IEEE-754 binary floating-point semantics. Decimal float literals (`3.14`, `1.5e-3`) default to `f64`. [`std.num.f32_sqrt`](../../lib/std/num.tin#sym:f32_sqrt) and [`std.num.f64_sqrt`](../../lib/std/num.tin#sym:f64_sqrt) take the square root at the input width. Both preserve signed zero and positive infinity. Negative values and NaNs give NaN. Bit-level conversions live in [`std.num.f64_bits`](../../lib/std/num.tin#sym:f64_bits) and [`std.num.f32_bits`](../../lib/std/num.tin#sym:f32_bits).
 
 <a id="casts"></a>
 ## Conversions with `@cast`
 
-`@cast(T, expr)` converts between numeric types and from fieldless enums to integers. Narrowing integer casts and float-to-integer casts are checked at runtime and panic on out-of-range values or `NaN`. No cast produces a `char`; use [`std/char.from_u32`](../../lib/std/char.tin#sym:from_u32) or [`std/char.from_u8`](../../lib/std/char.tin#sym:from_u8).
+`@cast(T, expr)` converts between numeric types and from fieldless enums to integers. Narrowing integer casts and float-to-integer casts are checked at runtime and panic on out-of-range values or `NaN`. No cast produces a `char`; use [`std.char.from_u32`](../../lib/std/char.tin#sym:from_u32) or [`std.char.from_u8`](../../lib/std/char.tin#sym:from_u8).
 
 ```tin run name=casts_demo
-import io "std/io"
+import io "std:io"
 
 fun main() {
     wide: usize = 300;
@@ -72,7 +72,7 @@ fun main() {
 `type Name = Target;` (or `pub type Name = Target;`) declares a transparent type alias. `const NAME: T = expr;` declares a compile-time constant evaluated once and stored in read-only data.
 
 ```tin run name=const_and_alias
-import io "std/io"
+import io "std:io"
 
 type Count = usize;
 

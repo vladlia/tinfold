@@ -38,7 +38,7 @@ def program(family, instrument):
         if alias+"." not in body+main:
             header = re.sub(r"^import "+alias+r" .*\n", "", header, flags=re.M)
     if instrument:
-        header = 'import cfg "ml/tensor/config"\n' + header
+        header = 'import cfg "ml:tensor/config"\n' + header
         main += "\n    _retained:=proc.clock_ms(); cfg.trim(); _trim:=proc.clock_ms();"
     return header+body+main+"\n}\n"
 

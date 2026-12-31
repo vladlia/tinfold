@@ -37,9 +37,9 @@ The command says which file provides a module:
 tinfold run --interpret --sandbox --module solution=/tmp/x/solution.tin main.tin
 ```
 
-- **The name is an import path without `.tin`,** such as `solution` or `parts/scale`. It takes priority over a file of the program, and its messages show `solution.tin`, never the real path. A link to that file leads to the named module too.
-- **Every module can import it** except the library. Its own imports resolve like those of any other module, not from its folder.
-- **An error before the program is checked:** a name that isn't a plain path or a missing value (`E0919`), a name that is given twice or belongs to the library or the main file (`E0920`), and a path that isn't a file (`E0902`). A file without read permission is an error at the import, like any other module (`E0307`).
+- **The name is a canonical bare path** without `:`, `.tin`, `,` or `=`, such as `solution` or `parts/scale`. It takes priority over a file of the program, and its messages show `solution.tin`, never the real path. A link to that file leads to the named module too.
+- **Any program module can import it** subject to its import list. Its own imports resolve from the program roots.
+- **An error before the program is checked:** a name that isn't a plain path or a missing value (`E0919`), a name that is given twice or belongs to the main file (`E0920`), and a path that isn't a file (`E0902`). A file without read permission is an error at the import, like any other module (`E0307`).
 - **`--module` can be repeated** and works for `run`, `check` and `build`, with or without the sandbox. The compiler library takes the same modules in `ImportOptions` (`compiler/src/driver/named_modules.tin`), with the same validation. There, a file can also be only in memory: `ImportOptions.overlay` has its path and text.
 - **`ImportOptions.hides_program`** keeps the main file and its own modules out of messages: they show only places in named modules and the library. `entry_name` is what messages call the main file.
 
@@ -64,13 +64,14 @@ Import paths can't be computed by `comptime`, because imports load before type c
 An import list says what a module can import. Everything else is an error at the import (`E0326`), including the program's own files:
 
 ```sh
-tinfold run --interpret --sandbox --module solution=/tmp/x/solution.tin --imports solution=std/vec,std/num main.tin
+tinfold run --interpret --sandbox --module solution=/tmp/x/solution.tin --imports solution=std:vec,std:num main.tin
 ```
 
 - **The list belongs to one module:** a `--module` or the entry file. Modules without a list, such as the harness, can import anything. `--imports solution=` allows nothing.
-- **Names are import paths without `.tin` or `lib:`.** Every spelling of an import (`lib:std/vec`, `std//vec.tin`, `@import`) is compared by the path it stands for.
+- **Use canonical names.** The target before `=` must be a bare program path. List bare paths for program modules and `namespace:path` for libraries. For example, `solution=image/png,image:png` admits two distinct modules. Omit `.tin`, repeated slashes and `.` segments. A name cannot contain `,` or `=`. The old `lib:` prefix is invalid.
+- **The compiler normalizes each source import before checking the list.** Both `import "std:./vec.tin"` and `@import("std:vec")` require `std:vec`. The bare path `std/vec` only admits a program module. A refused request never reaches the resolution cache or filesystem.
 - **Dependencies stay private.** Listed modules can use their own dependencies, but the sandboxed module can't import those unless they are listed too. A full name such as `std.stream.write` needs a direct import, so it isn't a way around the list.
-- **Imports that the compiler adds** (the core modules, and `extras/flow` for a `flow`) need no entry.
+- **Imports that the compiler adds** (the core modules, and `data:flow` for a `flow`) need no entry.
 - **The error is the same whether or not the module exists,** because the list is checked first.
 - **A list that could be ignored stops the compile:** a missing `=` or a name in another form (`E0921`), a module that is neither the entry file nor a `--module` (`E0922`), and a second list for a module (`E0923`).
 
@@ -107,7 +108,7 @@ The language server takes them in [`initializationOptions.imports`](LSP.md#initi
 
 **`env` gives a program the caller's variables,** and the arguments after its path on the command line. Runs with [several inputs](INTERPRETER.md#several-inputs) get no arguments, because those are the caller's own.
 
-The whitelist normally reports the problem earlier: a Lesson that doesn't list `std/fs` gets an error at the import.
+The whitelist normally reports the problem earlier: a Lesson that doesn't list `std:fs` gets an error at the import.
 
 ## 6. Limits
 

@@ -36,8 +36,8 @@ def run_audit(binary: str) -> int:
         doc_uri = to_uri(doc_path)
 
         base_src = (
-            'import vec "std/vec"\n'
-            'import _drop "std/drop"\n'
+            'import vec "std:vec"\n'
+            'import _drop "std:drop"\n'
             "\n"
             "pub type Inner struct {\n"
             "    val: i64;\n"

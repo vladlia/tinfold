@@ -146,17 +146,25 @@ static void test_native_jobs_config(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && argv[1] && argv[1][0]) {
-        check_set_library_root(argv[1]);
+        check_set_std_root(argv[1]);
     }
     test_arena_mark_restore();
     test_seed_compute_int();
     test_native_jobs_config();
 
+    assert_err("import \"lib:std/io\"\nfun main() {}", "LEGACY_IMPORT");
+    assert_err("import \"ml:tensor\"\nfun main() {}", "UNSUPPORTED_NAMESPACE");
+    assert_err("import \"std:io.tin.tin\"\nfun main() {}", "INVALID_IMPORT_PATH");
+    assert_err("import \"std:/io\"\nfun main() {}", "INVALID_IMPORT_PATH");
+    assert_err("import \"std:../io\"\nfun main() {}", "INVALID_IMPORT_PATH");
+    assert_err("import \"std:io/.tin\"\nfun main() {}", "INVALID_IMPORT_PATH");
+    assert_err("import \"std:foo:bar\"\nfun main() {}", "INVALID_IMPORT_PATH");
+
     /* nested_calls_and_precedence */
     {
         const uint8_t exp[] = {0x2a, 0x90, 0x01};
         assert_ok(
-            "io <= @import(\"std/io\");\n"
+            "io <= @import(\"std:io\");\n"
             "fun main() {\n"
             "    a: u8 = compute(2, 20);\n"
             "    b: u16 = wide(300, 50);\n"
@@ -178,7 +186,7 @@ int main(int argc, char **argv) {
     {
         const uint8_t exp[] = {'c', 'd'};
         assert_ok(
-            "io <= @import(\"std/io\");\n"
+            "io <= @import(\"std:io\");\n"
             "fun main() {\n"
             "    s := \"abcdef\";\n"
             "    sub := s[1..5][1..3];\n"
@@ -201,7 +209,7 @@ int main(int argc, char **argv) {
     {
         const uint8_t exp[] = {1, 2, 2, 3};
         assert_ok(
-            "io <= @import(\"std/io\");\n"
+            "io <= @import(\"std:io\");\n"
             "fun check_first(s: &Slice[u8]) -> u8 {\n"
             "    if s.len > 0 && s[0] == 97 { return 1; }\n"
             "    else if s.len == 0 || s[0] == 98 { return 2; }\n"
@@ -241,7 +249,7 @@ int main(int argc, char **argv) {
     {
         const uint8_t exp[] = {9, 44, 1};
         assert_ok(
-            "io <= @import(\"std/io\");\n"
+            "io <= @import(\"std:io\");\n"
             "fun pick_max[T](a: T, b: T) -> T { if a > b { return a; } return b; }\n"
             "fun push_twice[T](buf: &!VecBuffer[T], v: T) { push_within_cap(buf, v); push_within_cap(buf, v); }\n"
             "fun main() {\n"
@@ -263,7 +271,7 @@ int main(int argc, char **argv) {
     {
         const uint8_t exp[] = {33};
         assert_ok(
-            "io <= @import(\"std/io\");\n"
+            "io <= @import(\"std:io\");\n"
             "fun take33[T0,T1,T2,T3,T4,T5,T6,T7,T8,T9,T10,T11,T12,T13,T14,T15,T16,T17,T18,T19,T20,T21,T22,T23,T24,T25,T26,T27,T28,T29,T30,T31,T32](\n"
             "    a0:T0,a1:T1,a2:T2,a3:T3,a4:T4,a5:T5,a6:T6,a7:T7,a8:T8,a9:T9,a10:T10,a11:T11,a12:T12,a13:T13,a14:T14,a15:T15,a16:T16,a17:T17,a18:T18,a19:T19,a20:T20,a21:T21,a22:T22,a23:T23,a24:T24,a25:T25,a26:T26,a27:T27,a28:T28,a29:T29,a30:T30,a31:T31,a32:T32) -> T32 { return a32; }\n"
             "fun main() {\n"
@@ -296,9 +304,9 @@ int main(int argc, char **argv) {
     {
         const uint8_t exp[] = {16, 8, 99, 3, 2, 1};
         assert_ok(
-            "import closure \"std/closure\"\n"
-            "import io \"std/io\"\n"
-            "import meta \"std/meta\"\n"
+            "import closure \"std:closure\"\n"
+            "import \"std:./io.tin\"\n"
+            "import meta \"std:meta\"\n"
             "type Padded struct { a: u8; b: usize; }\n"
             "const SZ: usize = meta.size_of[Padded]();\n"
             "const AL: usize = meta.align_of[Padded]();\n"

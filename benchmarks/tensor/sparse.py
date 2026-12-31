@@ -41,9 +41,9 @@ BEFORE = dict(IMPORTS="", SETUP="temp := vec.alloc[f32](m*n)!;", SELECT="""
                 }
             }""", RUN="")
 
-AFTER = dict(IMPORTS='''import sel "ml/tensor/select"
-import ix "ml/tensor/indexed"
-import g "ml/tensor/grouped"''', SETUP="""
+AFTER = dict(IMPORTS='''import sel "ml:tensor/select"
+import ix "ml:tensor/indexed"
+import g "ml:tensor/grouped"''', SETUP="""
     jobs := vec.alloc[g.Job](count)!;
     temp := vec.alloc[f32](m*2*n)!;
     src := t.row_major[f32](&tokens,m,k)!;
@@ -67,7 +67,7 @@ def source(label):
         src = src.replace("// "+key,code)
     if label in ("copy","packed"):
         src = src.split("fun expert(")[0] + (HERE/"embedding.tin.inc").read_text()
-        src = 'import fs "std/fs"\nimport s "std/simd"\n'+src
+        src = 'import fs "std:fs"\nimport s "std:simd"\n'+src
         copy = """
     data := vec.alloc[f32](k*n)!;
     for i in 0..words.len {
@@ -157,7 +157,7 @@ def run(embedding):
 def policies():
     src = Path("build/sparse-policy.tin")
     program = source("after").replace("fun main() {", "fun main() {\n    name := env.arg(5)!;\n    set_policy(&name);")
-    src.write_text('import bytes "std/bytes"\nimport cfg "ml/tensor/config"\n' +
+    src.write_text('import bytes "std:bytes"\nimport cfg "ml:tensor/config"\n' +
                    program + (HERE/"native_policy.tin.inc").read_text())
     subprocess.run(["build/tinfold","build","--release","-o","build/sparse-policy",src],check=True)
     clean = {k:v for k,v in os.environ.items() if not k.startswith(PREFIX)}

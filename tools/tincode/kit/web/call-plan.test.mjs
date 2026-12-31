@@ -63,7 +63,7 @@ test("multi-argument call plan substitutes each expression with its borrow and o
     {start: {line: 1, character: 13}, end: {line: 1, character: 22}},
   ]
   const multiItem = {
-    importEdit: {range: {start: zero, end: zero}, newText: 'import vec "std/vec"\n\n'},
+    importEdit: {range: {start: zero, end: zero}, newText: 'import vec "std:vec"\n\n'},
     callPlan: {parts: [
       {text: "vec.push("},
       {expression: true, index: 0, borrow: "mutRef"},
@@ -75,7 +75,7 @@ test("multi-argument call plan substitutes each expression with its borrow and o
   const tr = wrap(view.state, exprRange, multiItem, false, argRanges)
   assert.ok(tr)
   view.dispatch(tr)
-  assert.equal(view.state.doc.toString(), 'import vec "std/vec"\n\nfun main() {\n  res := vec.push(&!xs, b"${1:a}")\n}')
+  assert.equal(view.state.doc.toString(), 'import vec "std:vec"\n\nfun main() {\n  res := vec.push(&!xs, b"${1:a}")\n}')
   assert.equal(view.state.field(activeHoles), null)
   assert.ok(undo(view))
   assert.equal(view.state.doc.toString(), doc)

@@ -26,7 +26,7 @@ fun main() {
 Within one thread, shared (`&T`) and mutable (`&!T`) borrows may coexist until an operation can move, reallocate, or destroy the borrowed storage. Using a borrow into a `VecBuffer`, `Map`, or `String` across a mutating operation like `vec.push` or `vec.clear` is rejected (`E0419`):
 
 ```tin compile_error=E0419 name=borrow_invalidation_error
-import vec "std/vec"
+import vec "std:vec"
 
 fun main() {
     v := vec.new[usize]();

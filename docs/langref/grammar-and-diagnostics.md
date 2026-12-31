@@ -7,7 +7,7 @@
 ```tin syntax name=grammar_summary
 // File structure
 module <name>
-import [alias] "<path>"
+import [alias] "[<namespace>:]<path>"
 [pub] alias parent.<Name> = <target>
 
 // Declarations

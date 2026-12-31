@@ -7,7 +7,7 @@ A Tinfold program starts at `fun main()` in an entry `.tin` file. Top-level decl
 ## Hello World
 
 ```tin run name=hello_world
-import io "std/io"
+import io "std:io"
 
 fun main() {
     io.println("Hello, Tinfold!")!;
@@ -18,7 +18,7 @@ fun main() {
 Hello, Tinfold!
 ```
 
-`io.println` writes a UTF-8 `&str` followed by a newline to standard output and returns `void ! IoErr`. The postfix `!` unwraps the result, panicking if the write fails. See [Optionals and Errors](optionals-and-errors.md#optionals-and-errors) and [`std/io.println`](../../lib/std/io.tin#sym:println).
+`io.println` writes a UTF-8 `&str` followed by a newline to standard output and returns `void ! IoErr`. The postfix `!` unwraps the result, panicking if the write fails. See [Optionals and Errors](optionals-and-errors.md#optionals-and-errors) and [`std.io.println`](../../lib/std/io.tin#sym:println).
 
 <a id="toolchain-commands"></a>
 ## Toolchain Commands
@@ -31,10 +31,10 @@ Hello, Tinfold!
 | `tinfold fmt [--check] <file.tin>` | Format source code in canonical Tinfold style. |
 | `tinfold lint <file.tin>` | Run static lint checks over source files. |
 
-Formatted output uses `std/fmt` (also wrapped by `io.printf`):
+Formatted output uses `std:fmt` (also wrapped by `io.printf`):
 
 ```tin run name=formatted_intro
-import io "std/io"
+import io "std:io"
 
 fun main() {
     version: usize = 1;

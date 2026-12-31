@@ -13,7 +13,7 @@
 
 The program chooses the scope for dynamic allocation. Inline values and fixed-size temporaries use the stack. The compiler does not promote escaping data to the heap or thread arena.
 
-String literals use process-lifetime read-only storage. For example, `"ready"` has the inferred type `&<static>str`, and `b"ready"` has `&<static>Slice[u8]`. A result declared with this tag promises that exact storage on each successful return. Compile-time evaluation can also publish immutable static data explicitly via `std/meta` (`publish_slice`, `publish_value`), copying live evaluator storage into read-only data with `<static>` provenance rather than retagging `<out>` values; mutable references, non-static borrows, linear/`Drop` owners, and callable objects cannot be published. [Comptime static publication](COMPTIME.md#stage-1b--explicit-static-data-publication--relocations)
+String literals use process-lifetime read-only storage. For example, `"ready"` has the inferred type `&<static>str`, and `b"ready"` has `&<static>Slice[u8]`. A result declared with this tag promises that exact storage on each successful return. Compile-time evaluation can also publish immutable static data explicitly via `std:meta` (`publish_slice`, `publish_value`), copying live evaluator storage into read-only data with `<static>` provenance rather than retagging `<out>` values; mutable references, non-static borrows, linear/`Drop` owners, and callable objects cannot be published. [Comptime static publication](COMPTIME.md#stage-1b--explicit-static-data-publication--relocations)
 
 ## 1. Local stack
 
@@ -113,7 +113,7 @@ Use `T: DropSafe` when an implementation owns elements of type `T` and needs to 
 
 ### Drop name resolution
 
-The compiler loads `std/drop` and resolves `.Drop` and `std.Drop` to its consuming trait. Unqualified `Drop` uses the root alias when local lookup leaves it unshadowed. A user-defined `Drop` is an ordinary trait. Automatic cleanup and explicit standard destructor calls use the standard trait's declaration identity. [Module namespaces](LANGUAGE.md#module-paths-and-visibility)
+The compiler loads `std:drop` and resolves `.Drop` and `std.Drop` to its consuming trait. Unqualified `Drop` uses the root alias when local lookup leaves it unshadowed. A user-defined `Drop` is an ordinary trait. Automatic cleanup and explicit standard destructor calls use the standard trait's declaration identity. [Module namespaces](LANGUAGE.md#module-paths-and-visibility)
 
 ## Struct backing
 
@@ -172,11 +172,11 @@ Both functions copy copyable items in order. A copy of a reference preserves the
 The example visits a vector and the slice returned by `view_paths` in `request`. It copies the list into `report` with both constructors, then uses both copies after `request` closes. The path bytes stay in static storage or in the heap vector `packed`, whose lifetime encloses both arenas.
 
 ```tin
-import col "std/col"
-import io "std/io"
-import mem "std/mem"
-import slice "std/slice"
-import vec "std/vec"
+import col "std:col"
+import io "std:io"
+import mem "std:mem"
+import slice "std:slice"
+import vec "std:vec"
 
 fun copy_paths<src>(paths: &Slice[&<src>Slice[u8]])
     -> VecBuffer[&<src>Slice[u8]]<out> ! AllocErr where src outlives out {
@@ -228,7 +228,7 @@ fun main() {
 
 Each thread's arena is its initial default allocation scope. Code can use a lexical arena for temporary allocations and return a result backed by the thread arena when its signature establishes that lifetime.
 
-Thread arenas open lazily and acquire backing chunks as needed. The main thread's arena is reclaimed after `main` returns or finishes unwinding. `std/env.exit` starts terminal reclamation before exiting the process. If a panic escapes a shutdown hook, the process reports it, reclaims the remaining chunks, and exits with status 3. Execution never resumes with borrows into the closed arena. As with other arenas, a zero-length copy opens the arena if needed and requires no backing chunk. Once shutdown starts, implicit copies into this arena return `AllocErr`. A long-running loop can use a lexical scope to release iteration data before the next iteration.
+Thread arenas open lazily and acquire backing chunks as needed. The main thread's arena is reclaimed after `main` returns or finishes unwinding. `std.env.exit` starts terminal reclamation before exiting the process. If a panic escapes a shutdown hook, the process reports it, reclaims the remaining chunks, and exits with status 3. Execution never resumes with borrows into the closed arena. As with other arenas, a zero-length copy opens the arena if needed and requires no backing chunk. Once shutdown starts, implicit copies into this arena return `AllocErr`. A long-running loop can use a lexical scope to release iteration data before the next iteration.
 
 Scoped loans and thread-local runtime state are described in [Threads](RUNTIME.md#threads-and-synchronization).
 
@@ -245,7 +245,7 @@ Within one thread, `&!` grants write access. An in-place byte assignment can coe
 The compiler infers invalidation from function bodies and propagates it through calls. For example, `vec.push` can grow its buffer, so calling this wrapper can invalidate views into `dst`. The wrapper uses an ordinary mutable parameter.
 
 ```tin
-import vec "std/vec"
+import vec "std:vec"
 
 fun append_marker(dst: &!VecBuffer[u8]) -> void ! AllocErr {
     return vec.push(dst, b'!');
@@ -340,7 +340,7 @@ A value that holds a `&str` next to other shared borrows holds all of them still
 
 ### Closure captures
 
-**Partly implemented** in the Tinfold compiler and the seed: literals and captures, the trailing form, the three function types and their conversions, calls through locals, fields and indexes, `closure.heap`, `&fun` callbacks in `std` (sorting, `col.fold`, `col.each`, the map `*_by` lookups, every `drop_with`, `chan.free_with` and `recovery.discard_pending`), and checks E0473–E0476, E0478, E0418, E0420 and E0539. Planned: precise effect summaries, result tags and the remaining checks, closures for `worker.run`, `thread.spawn`, `thread.spawn_in`, `map.new_with` and `set.new_with`, `std/inspect`, and inlining. [Closures](LANGUAGE.md#closures) · [Decision](DECISIONS.md#10-closures)
+**Partly implemented** in the Tinfold compiler and the seed: literals and captures, the trailing form, the three function types and their conversions, calls through locals, fields and indexes, `closure.heap`, `&fun` callbacks in `std` (sorting, `col.fold`, `col.each`, the map `*_by` lookups, every `drop_with`, `chan.free_with` and `recovery.discard_pending`), and checks E0473–E0476, E0478, E0418, E0420 and E0539. Planned: precise effect summaries, result tags and the remaining checks, closures for `worker.run`, `thread.spawn`, `thread.spawn_in`, `map.new_with` and `set.new_with`, `std:inspect`, and inlining. [Closures](LANGUAGE.md#closures) · [Decision](DECISIONS.md#10-closures)
 
 A closure copies what it captures when it's created. Its callable object starts in a frame slot. Where it can go from there depends on its kind:
 
@@ -429,8 +429,8 @@ A signature can name independent outer and element scopes, as in `&<list>Slice[&
 A tagged `<out>` function can test compile-time storage relationships with `proven(src == out)` (or `proven(out == src)`) and `proven(src outlives out)`, where `src` is a declared named input tag on the enclosing function.
 
 ```tin
-import arena "std/arena"
-import slice "std/slice"
+import arena "std:arena"
+import slice "std:slice"
 
 type Page struct { title: &Slice[u8]; }
 

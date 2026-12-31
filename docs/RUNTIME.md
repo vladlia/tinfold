@@ -8,7 +8,7 @@ The native runtime lives in [`lib/runtime/tinfold-rt.c`](../lib/runtime/tinfold-
 
 - **Panics are bugs; errors are outcomes.** Running out of memory (`AllocErr`) and I/O failures (`IoErr`) are error values (`T ! E`) that the caller handles. A condition the program is expected to recover from is never a panic.
 - **Recovery happens only at a boundary.** There's no `recover` within a frame. A panic unwinds every frame up to the innermost **recovery boundary**, the point where a **worker** was started. There it becomes an error value for the code that started the worker. A frame never resumes after a panic, so linear ownership never sees a half-moved state.
-- **A worker** is a function run with `std/worker.run`, in the same thread as its caller. Workers can start workers.
+- **A worker** is a function run with `std.worker.run`, in the same thread as its caller. Workers can start workers.
 - **A thread's entry is a recovery boundary too.** A panic on a spawned thread unwinds that thread only and comes back from `join` as `Panic.<variant>`. Panics never cross threads.
 - **Without a boundary**, the panic unwinds to `main` and the process exits with status 3.
 - **Implementation scope:** the Tinfold compiler only. The seed keeps exit-on-panic ([Decisions](DECISIONS.md) §1).
@@ -45,7 +45,7 @@ For an ordinary panic, the trap runs these steps in order:
    - **Inside a worker:** restore the worker's recovery boundary (`tf_tls.boundary_fp`), fill the caller's `PanicSite`, and return `Panic.<variant>` from `run`.
    - **Outside any worker:** exit with status 3.
 
-`std/env.exit` starts terminal main arena reclamation. If a panic escapes a cleanup hook, the trap captures and reports it, the runtime reclaims the remaining chunks, and the process exits with status 3. Worker recovery and caller defers do not run during this shutdown.
+`std.env.exit` starts terminal main arena reclamation. If a panic escapes a cleanup hook, the trap captures and reports it, the runtime reclaims the remaining chunks, and the process exits with status 3. Worker recovery and caller defers do not run during this shutdown.
 
 Unwinding preserves changes to global state. That covers the memory hook slot, the reporter slot, the allocation ID counter and bytes already written to any file. Cleanup may make further changes. Per-thread state (the stack limit, recovery boundary, panic flags and panic text) belongs to the panicking thread only; other threads never see it.
 
@@ -62,7 +62,7 @@ A defer that panics while its scope exits *normally* causes an ordinary panic, n
 ### 3. Workers
 
 ```
-import worker "std/worker"
+import worker "std:worker"
 
 type PanicSite struct { file: &Slice[u8]; line: usize; column: usize; }
 
@@ -80,7 +80,7 @@ pub fun run[A, R](arg: A, site: &!PanicSite, work: fun(A) -> R) -> R ! Panic
 ### 4. Panic reporter
 
 ```
-import panic "std/panic"
+import panic "std:panic"
 
 type PanicReport struct {
     code: Panic;
@@ -100,12 +100,12 @@ pub fun clear_reporter()                         // over @panic_clear_reporter
 - **Silencing:** a reporter that does nothing is the only way. There's no quiet flag.
 - **A reporter stack reserve:** after an `E0607` stack overflow the reporter runs in the opened guard and the 64 KiB below it. Before invoking the reporter, the runtime sets `tf_tls.boundary_fp` to the reporter's frame, then restores it afterward, so a panic inside it is traced from the reporter down.
 - **Lifetime:** `text` and `frames` point into the panicking thread's own buffers and are valid only while the reporter runs. A reporter that needs them later copies them ([Borrow checking](MEMORY.md#borrow-checking) §9).
-- **By value,** like a memory hook's `MemEvent`. The runtime builds the report itself, so `@panic_set_reporter` checks that `Panic`, `PanicSite` and `PanicReport` match the declarations in `std/panic`, and rejects any other with E0519. The panic table in `compiler/src/tables.tin` maps each panic code to its `Panic` variant.
+- **By value,** like a memory hook's `MemEvent`. The runtime builds the report itself, so `@panic_set_reporter` checks that `Panic`, `PanicSite` and `PanicReport` match the declarations in `std:panic`, and rejects any other with E0519. The panic table in `compiler/src/tables.tin` maps each panic code to its `Panic` variant.
 
-### 5. Stack traces: `std/stack`
+### 5. Stack traces: `std:stack`
 
 ```
-import stack "std/stack"
+import stack "std:stack"
 
 pub fun capture(out: &!VecBuffer[Frame]) -> usize          // over @stack_capture
 pub fun render(frames: &Slice[Frame], out: &!VecBuffer[u8])
@@ -145,10 +145,10 @@ error[E0605]: division by zero at panic_div.tin:2:14
 
 ## Threads and synchronization
 
-### 1. API: `std/thread`
+### 1. API: `std:thread`
 
 ```tin
-thread <= @import("std/thread");
+thread <= @import("std:thread");
 
 // Owned threads
 pub fun min_stack_size() -> usize
@@ -223,7 +223,7 @@ Results come back through `join_scoped`. Regions don't track element indices, so
 
 These are the only types two threads may change at once. Each is a table row in the compiler (Decisions §6), and its operations are intrinsics or library code over them. Writing them through a `&` doesn't count as a `Write` fact.
 
-#### Channels: `std/chan`
+#### Channels: `std:chan`
 
 ```tin
 pub fun open[T](capacity: usize) -> Channel[T] ! AllocErr
@@ -243,7 +243,7 @@ pub fun free_with[T](c: Channel[T], consume: fun(T))
 - **Ends are sendable,** so owned threads can be connected. Scoped threads may use the `Channel` directly through a lent `&`.
 - **Closed channels:** `send` returns the unsent value to its caller. For a linear element type, `chan.free` is rejected at compile time (E0445). Use `chan.free_with` to close the channel and pass each queued element to a consuming callback.
 
-#### Mutexes: `std/mutex`
+#### Mutexes: `std:mutex`
 
 ```tin
 pub fun new[T](value: T) -> Mutex[T]
@@ -260,7 +260,7 @@ pub fun into_inner[T](m: Mutex[T]) -> T
 - **Sharing:** lend `&Mutex[T]` to scoped threads. For owned threads, a mutex goes in a channel or stays with one owner.
 - **Deadlocks** aren't prevented. They hang a program but don't break memory safety.
 
-#### Atomics: `std/atomic`
+#### Atomics: `std:atomic`
 
 ```tin
 Atomic[T]                                  // T: u8, u16, usize, bool
@@ -279,9 +279,9 @@ pub fun wrapping_add(a: &Atomic[usize], n: usize) -> usize
 - **`Atomic[T]` is non-copyable** (move-only, so it can never be bitwise-copied while another thread accesses it through `&Atomic[T]`). Moving it while a `&Atomic[T]` is live is rejected by the borrow checker.
 - **Layout** is `T`'s, aligned to its size.
 
-#### Lock-free rings: `std/ring`
+#### Lock-free rings: `std:ring`
 
-`std/ring` provides single-producer, single-consumer byte-record rings backed by the caller's selected arena (`<out>`), using `Atomic` indices and `@shared_bytes_mut` / `@shared_bytes_ref` / `@borrow_end` for zero-copy in-place reads and single-copy writes. `RingSender` and `RingReceiver` are move-only, close in `Drop` (including during panic unwind), and implement the sequentially consistent 3-step wakeup protocol. See [Async networking §6](NET.md#6-channels).
+`std:ring` provides single-producer, single-consumer byte-record rings backed by the caller's selected arena (`<out>`), using `Atomic` indices and `@shared_bytes_mut` / `@shared_bytes_ref` / `@borrow_end` for zero-copy in-place reads and single-copy writes. `RingSender` and `RingReceiver` are move-only, close in `Drop` (including during panic unwind), and implement the sequentially consistent 3-step wakeup protocol. See [Async networking §6](NET.md#6-channels).
 
 ### 5. Runtime
 
@@ -289,7 +289,7 @@ Per-thread state uses C11 `_Thread_local` and LLVM `thread_local`. It includes t
 
 - **Thread entry:** `tf_thread_start` is the routine `pthread_create` calls. Each thread gets its own `_Thread_local` state (its stack guard, `tf_tls.boundary_fp = (uintptr_t)__builtin_frame_address(0)`, zeroed `tf_main_arena`), calls the work function's code pointer through a generated LLVM ABI trampoline with a null `%env` (planned with closure parameters for `thread.spawn`: the runtime receives a callable object, the trampoline masks its header's tag bits to get the code pointer and passes the object as `%env`, and the `TfThread` block owns that `fun<heap>` copy, freeing it after the work returns or panics), closes its thread arena (`tf_thread_arena_close`), stores the result or `Panic` variant in the `TfThread` block, and returns.
 - **Scoped threads:** `Scope` is an 8-byte `TfThread *` linked-list head initialized to `null` by `@thread_scope()` (no heap allocation). `tf_scope_spawn` prepends each child `TfThread` onto `*head`, `tf_scope_join` joins a child and marks it joined without freeing it, and `tf_scope_join_all` joins any still-running children and frees every `TfThread` in the list (on both normal exit and unwinding).
-- <a id="stacks"></a>**Stacks:** 8 MiB by default for every thread, set with `pthread_attr_setstacksize`. `spawn_with_stack` and `spawn_in_with_stack` accept a custom `stack_bytes` (`0` uses the 8 MiB default; values below `min_stack_size()` = 256 KiB or rejected by the OS return `ThreadErr.SpawnFailed`; valid sizes are rounded up to the OS page size). On Linux the main thread uses at most 8 MiB, or less when `RLIMIT_STACK` is lower. [tinfold-stack.h](../lib/runtime/tinfold-stack.h) protects a guard region above the lowest 64 KiB: one page on macOS and 32 KiB on Linux. A fault in the guard is `E0607` (`StackOverflow`). The handler runs on its own stack, opens the guard, and resumes in a trampoline that panics from the faulting function. `std/worker.run` catches it with full defer unwinding, and catching it closes the guard again. A second overflow before that ends the process with `E0610`. The limit is the size of the frames, not a number of calls. Any other `SIGSEGV` or `SIGBUS` stays fatal. On Linux a thread that can't install its guard exits with status 3, because running without it would break the guarantee.
+- <a id="stacks"></a>**Stacks:** 8 MiB by default for every thread, set with `pthread_attr_setstacksize`. `spawn_with_stack` and `spawn_in_with_stack` accept a custom `stack_bytes` (`0` uses the 8 MiB default; values below `min_stack_size()` = 256 KiB or rejected by the OS return `ThreadErr.SpawnFailed`; valid sizes are rounded up to the OS page size). On Linux the main thread uses at most 8 MiB, or less when `RLIMIT_STACK` is lower. [tinfold-stack.h](../lib/runtime/tinfold-stack.h) protects a guard region above the lowest 64 KiB: one page on macOS and 32 KiB on Linux. A fault in the guard is `E0607` (`StackOverflow`). The handler runs on its own stack, opens the guard, and resumes in a trampoline that panics from the faulting function. `std.worker.run` catches it with full defer unwinding, and catching it closes the guard again. A second overflow before that ends the process with `E0610`. The limit is the size of the frames, not a number of calls. Any other `SIGSEGV` or `SIGBUS` stays fatal. On Linux a thread that can't install its guard exits with status 3, because running without it would break the guarantee.
 - **Reporting is serialized:** a runtime lock is held while a panic is reported, so two threads' reports never interleave on stderr. The reporter slot stays process-wide; a reporter used while threads run must be safe to call from several threads. Swapping reporters per worker with `defer` is safe only on a single thread.
 - **Intrinsics,** each a table row with a native lowering (Decisions §3):
   - `@thread_spawn(arg, work) -> Thread[R] ! ThreadErr`
@@ -309,9 +309,9 @@ Per-thread state uses C11 `_Thread_local` and LLVM `thread_local`. It includes t
 
 ## Allocation hooks and profiling
 
-`std/mem` exposes one process-wide observational hook. Import `std/mem` and pass a non-capturing `fun(mem.MemEvent)` to `mem.set_hook`. See the [module API](../lib/std/mem.tin) and [memory rules](MEMORY.md).
+`std:mem` exposes one process-wide observational hook. Import `std:mem` and pass a non-capturing `fun(mem.MemEvent)` to `mem.set_hook`. See the [module API](../lib/std/mem.tin) and [memory rules](MEMORY.md).
 
-**Planned: storage lookup for `std/inspect`.** `tf_inspect_storage(ptr)` classifies an address for [`inspect.storage`](LANGUAGE.md#inspecting-values-stdinspect). It checks, in order:
+**Planned: storage lookup for `std:inspect`.** `tf_inspect_storage(ptr)` classifies an address for [`inspect.storage`](LANGUAGE.md#inspecting-values-stdinspect). It checks, in order:
 - the calling thread's stack bounds (`pthread_get_stackaddr_np` and `pthread_get_stacksize_np`);
 - the image's static segments;
 - the chunk lists of the lexical arenas open on this thread, then the thread arena's chunks.
@@ -323,8 +323,8 @@ Anything else is heap. The check is read-only and allocates nothing, so memory h
 ### Hook semantics
 
 - **Installed by the program:** No hook is installed by default. Each eval defines its own hook function and calls `mem.set_hook(...)`.
-- **Observational:** The hook returns `void` and has no mechanism to inject an allocation failure. A trap inside a hook ordinarily propagates like any other trap. If a free hook panics during arena cleanup, the runtime reclaims the remaining chunks and skips their callbacks. During `std/env.exit`, a panic that escapes a hook is reported and ends the process with status 3.
-- **Complete heap coverage:** The hook fires on every successful heap allocation and free. That includes `heap_reserve`, `heap_alloc`, and the owned buffers that `std/fs.read_file` and `std/env.arg` return implicitly, so allocations and frees balance 1:1. When a buffer grows, the free of its old block is reported after the buffer has its new one, so a hook that panics there leaves a valid buffer to drop.
+- **Observational:** The hook returns `void` and has no mechanism to inject an allocation failure. A trap inside a hook ordinarily propagates like any other trap. If a free hook panics during arena cleanup, the runtime reclaims the remaining chunks and skips their callbacks. During `std.env.exit`, a panic that escapes a hook is reported and ends the process with status 3.
+- **Complete heap coverage:** The hook fires on every successful heap allocation and free. That includes `heap_reserve`, `heap_alloc`, and the owned buffers that `std.fs.read_file` and `std.env.arg` return implicitly, so allocations and frees balance 1:1. When a buffer grows, the free of its old block is reported after the buffer has its new one, so a hook that panics there leaves a valid buffer to drop.
 - **Arena coverage:** an arena's chunks are ordinary heap blocks, so they fire `HeapAlloc` and `HeapFree` like any other. A chunk is freed at arena close, or earlier when a vector [outgrows it](MEMORY.md#1-the-rule-in-one-sentence). The arena events say what the program asked for, on top of that:
 
 | Event | When | `id` | `bytes` |
@@ -339,21 +339,21 @@ Anything else is heap. The check is read-only and allocates nothing, so memory h
 - **Allocation IDs:** Each run of a program has one global counter that starts at 1. Every successful heap allocation and every arena creation takes the next ID, whether or not a hook is installed and even when the hook is suppressed. A failed heap allocation or arena refill takes no ID and fires no `HeapAlloc` event. The main arena’s creation event belongs to opening the arena, even if the first copy later fails. `HeapFree` reports the ID of the buffer being freed.
 - **Byte counts:** On `HeapAlloc`, `bytes` is `cap * sizeof(T)` for `heap_reserve[T](cap)` and `heap_alloc[T](cap)`. It is the exact data length for `read_file` and `arg`. On `HeapFree`, `bytes` is the byte size of the freed buffer.
 - **Addresses:** `MemEvent.address` is a `usize`. Heap allocation and free report the same payload address for a given allocation ID. Arena chunk events report the chunk's backing address. `ArenaAlloc` reports the start of the allocated range, including the new tail bytes on in-place growth. A zero-length arena allocation reports the address it returns. Arena creation and destruction report zero. Addresses may be reused and are for observation only.
-- **Re-entrancy suppression:** While a hook is running on a thread, the allocations and frees it performs on that thread don't call the hook again, but they still take IDs. Other threads' events still fire. Hooks can therefore format output with heap buffers and `std/fmt`.
+- **Re-entrancy suppression:** While a hook is running on a thread, the allocations and frees it performs on that thread don't call the hook again, but they still take IDs. Other threads' events still fire. Hooks can therefore format output with heap buffers and `std:fmt`.
 - **Changing the hook from inside a hook:** A hook may call `set_hook` or `clear_hook`. The change takes effect from the next event.
 - **No leak check:** The runtime does not trap or warn about unfreed buffers at exit.
 
 ### Instrumentation and runtime representation
 
 - **Zero-cost build specialization:** Memory hooks and `--mem-profile` are controlled at build time via `-DTF_MEM_HOOKS=0|1` and `-DTF_MEM_PROFILE=0|1|2|3|4|5` passed when compiling `lib/runtime/tinfold-rt.c` (cached per flag combination in `/tmp/tinfold-rt-*.o`).
-  - When neither `--mem-hooks` nor `--mem-profile` is passed, `hook_active()` folds to `0` at C compile time: `fire_slow`, `profile_*`, `next_id`, and `tf_hook_*` are compiled out, `std/mem.set_hook` / `clear_hook` emit no code (type checking still runs), `ArenaOpen` is omitted, `ArenaClose` guards on `chunk != null`, and hook-only `UnwindCheck`s and explicit `site_idx` arguments on heap/arena ops are elided.
+  - When neither `--mem-hooks` nor `--mem-profile` is passed, `hook_active()` folds to `0` at C compile time: `fire_slow`, `profile_*`, `next_id`, and `tf_hook_*` are compiled out, `std.mem.set_hook` / `clear_hook` emit no code (type checking still runs), `ArenaOpen` is omitted, `ArenaClose` guards on `chunk != null`, and hook-only `UnwindCheck`s and explicit `site_idx` arguments on heap/arena ops are elided.
   - With `--mem-hooks`, the runtime publishes the callback index and event field offsets together in the atomic `tf_hook_state`. It uses the thread-local `tf_in_hook` flag and an inline `hook_active()` check before entering the cold `fire_slow()` path.
 
 ### Profilers
 
 `--mem-profile=arena-chunks` prints a tab-separated histogram of peak backing chunk counts on stderr. Each row gives a lexical arena's declaration location, an exact peak chunk count, and the number of completed instances that reached that peak. Empty lexical arenas appear in the zero bucket. A separate `<thread arena>` row group includes thread arenas that acquired backing storage. The peak includes chunks taken from the cache. While a large vector moves to a new chunk, its old and new chunks both count. The profiler combines instances from all threads and generic specializations. The normal chunk cache stays enabled when memory hooks are off. If the profiler runs out of space for histogram entries, it reports how many samples were dropped.
 
-`--mem-profile=copies` counts every copy of more than 8 bytes, and at exit prints a tab-separated table on stderr: total bytes, number of copies, function and source location, most bytes first. It counts the copies that the compiler emits for values, parameters and results. It also counts those that the runtime makes to grow a buffer, fill an arena allocation, or pass a value through a channel or thread. A copied parameter counts at the function that receives it. Each specialization of a generic function has its own row. The runtime's own copies for system calls, such as paths, are not counted. LLVM can remove some of the counted copies in an optimized build, so check the machine code before you change a program to avoid one. Counting starts on. `std/profile` `count_copies(false)` pauses it for every thread and `count_copies(true)` resumes it, so a program can measure one part of its work. Other builds contain no counting code and ignore the call.
+`--mem-profile=copies` counts every copy of more than 8 bytes, and at exit prints a tab-separated table on stderr: total bytes, number of copies, function and source location, most bytes first. It counts the copies that the compiler emits for values, parameters and results. It also counts those that the runtime makes to grow a buffer, fill an arena allocation, or pass a value through a channel or thread. A copied parameter counts at the function that receives it. Each specialization of a generic function has its own row. The runtime's own copies for system calls, such as paths, are not counted. LLVM can remove some of the counted copies in an optimized build, so check the machine code before you change a program to avoid one. Counting starts on. `std:profile` `count_copies(false)` pauses it for every thread and `count_copies(true)` resumes it, so a program can measure one part of its work. Other builds contain no counting code and ignore the call.
 
 `--mem-profile=trace` records heap, arena allocation, and arena lifetime events with their integer addresses. Set `TINFOLD_MEM_TRACE` to a new file before running the instrumented executable. The recorder batches writes, and `TINFOLD_MEM_TRACE_LIVE=1` also flushes partial batches every 30 ms while the process runs. A completion record distinguishes a normal exit from an interrupted capture. Trace mode uses the event-instrumented allocator path, which bypasses the small arena chunk cache. [Native memory profiler](../tools/memory-profiler/README.md)
 

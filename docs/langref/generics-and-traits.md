@@ -13,7 +13,7 @@ A trait declares associated types (`type Item;`, `type Item: Bound;`) and functi
 Call trait operations via type-qualified (`C.op(args)`) or trait-qualified (`Trait.op(args)`) syntax:
 
 ```tin run name=traits_demo
-import io "std/io"
+import io "std:io"
 
 type Area trait {
     fun area(self: &Self) -> usize;
@@ -55,4 +55,4 @@ fun main() {
 <a id="container-iteration"></a>
 ## Container Iteration (`Iterable`, `Iter`, and `col.refs`)
 
-Core traits `Drop`, `Iter`, `Iterable`, `Nullable`, and `NullableRef` are preloaded. `for x in expr` desugars through `Iterable.iter(&expr)` and `Iter.next(&!it)` (or iterates array elements directly). Use [`std/col.refs`](../../lib/std/col.tin#sym:refs) to borrow elements from a container (including move-only elements) without copying.
+Core traits `Drop`, `Iter`, `Iterable`, `Nullable`, and `NullableRef` are preloaded. `for x in expr` desugars through `Iterable.iter(&expr)` and `Iter.next(&!it)` (or iterates array elements directly). Use [`std.col.refs`](../../lib/std/col.tin#sym:refs) to borrow elements from a container (including move-only elements) without copying.

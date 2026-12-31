@@ -9,7 +9,7 @@ Expected absence uses `?T`; expected failure uses `T ! E`. Unrecoverable contrac
 `?T` holds either a `T` or `none`. Test without binding using `x is Some` or `x is None`. Unwrap with `if v := opt`, `match`, `opt!`, `opt?` (in a `?R` function), or `opt or fallback`.
 
 ```tin run name=optionals_demo
-import io "std/io"
+import io "std:io"
 
 fun half_even(n: usize) -> ?usize {
     if n % 2 != 0 {
@@ -41,7 +41,7 @@ Handle `T ! E` with:
 - `match expr { Ok(v) -> ..., Err(e) -> ... }` — inspect both branches.
 
 ```tin run name=results_demo
-import io "std/io"
+import io "std:io"
 
 type MathErr error {
     Zero;

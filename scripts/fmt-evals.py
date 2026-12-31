@@ -219,15 +219,15 @@ def check_corpus(compiler, scratch, cache_path=None):
 def check_unused_imports(compiler, scratch):
     path = scratch / "unused_imports.tin"
     path.write_bytes(
-        b'import io "std/io"\n'
-        b'import "std/num.tin"\n'
-        b'import keep_canon "std/vec"\n'
-        b'import keep_alias "std/bytes"\n'
-        b'import keep_test "std/fmt"\n'
-        b'import comment_me "std/io" // keep this note\n'
-        b'import _drop "std/drop"\n'
+        b'import io "std:io"\n'
+        b'import "std:num.tin"\n'
+        b'import keep_canon "std:vec"\n'
+        b'import keep_alias "std:bytes"\n'
+        b'import keep_test "std:fmt"\n'
+        b'import comment_me "std:io" // keep this note\n'
+        b'import _drop "std:drop"\n'
         b'// lint-allow: unused-import\n'
-        b'import keep_allow "std/str"\n\n'
+        b'import keep_allow "std:str"\n\n'
         b'pub alias user.eq = keep_alias.same\n\n'
         b'@test\n'
         b'fun test_only() {\n'
@@ -238,13 +238,13 @@ def check_unused_imports(compiler, scratch):
         b'}\n'
     )
     expected = (
-        b'import keep_canon "std/vec"\n'
-        b'import keep_alias "std/bytes"\n'
-        b'import keep_test "std/fmt"\n'
+        b'import keep_canon "std:vec"\n'
+        b'import keep_alias "std:bytes"\n'
+        b'import keep_test "std:fmt"\n'
         b'// keep this note\n'
-        b'import _drop "std/drop"\n'
+        b'import _drop "std:drop"\n'
         b'// lint-allow: unused-import\n'
-        b'import keep_allow "std/str"\n\n'
+        b'import keep_allow "std:str"\n\n'
         b'pub alias user.eq = keep_alias.same\n\n'
         b'@test\n'
         b'fun test_only() {\n'
@@ -263,7 +263,7 @@ def check_unused_imports(compiler, scratch):
     # More than 64 unused imports must all be removed in one pass (no truncation).
     many = scratch / "many_unused.tin"
     many.write_bytes(
-        b"".join(f'import u{i} "std/io"\n'.encode() for i in range(70)) + b"\nfun main() {}\n"
+        b"".join(f'import u{i} "std:io"\n'.encode() for i in range(70)) + b"\nfun main() {}\n"
     )
     invoke(compiler, scratch, many.name)
     check(many.read_bytes() == b"fun main() {}\n", many.read_bytes())

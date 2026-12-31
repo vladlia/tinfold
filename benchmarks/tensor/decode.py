@@ -43,7 +43,7 @@ def source(after, bf16):
         if after:
             setup = "b := p.projection_bf16(&words,n,k)!;"
         else:
-            header += 'import s "std/simd"\n'
+            header += 'import s "std:simd"\n'
             setup = """
     data := vec.alloc[f32](n*k)!;
     for i in 0..words.len {
@@ -52,7 +52,7 @@ def source(after, bf16):
     }
     w := t.row_major[f32](&data,n,k)!;
     """ + setup
-    return header + '''import num "std/num"
+    return header + '''import num "std:num"
 
 fun workload(k: usize, n: usize, m: usize) {
     ''' + init + '''

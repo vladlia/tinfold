@@ -1,12 +1,12 @@
 // Generated variants use the same score table, routing order and weights.
-import t "ml/tensor"
-import p "ml/tensor/packed"
-import vec "std/vec"
-import io "std/io"
-import proc "std/process"
-import env "std/env"
-import num "std/num"
-import strbuf "std/strbuf"
+import t "ml:tensor"
+import p "ml:tensor/packed"
+import vec "std:vec"
+import io "std:io"
+import proc "std:process"
+import env "std:env"
+import num "std:num"
+import strbuf "std:strbuf"
 // IMPORTS
 
 fun dimension(i: usize) -> usize {

@@ -58,11 +58,11 @@ def program(after):
     header = (HERE/"native.tin").read_text().split("fun product(")[0]
     header = re.sub(r'^import (r|bytes|p) .*\n', '', header, flags=re.M)
     if after:
-        header += 'import a "ml/tensor/attention"\n'
+        header += 'import a "ml:tensor/attention"\n'
     body = '        a.grouped(shape,n-1,&query,keys,values,&!y)!;' if after else COMPOSED
     return header + """
-import num "std/num"
-import norm "ml/tensor/normalize"
+import num "std:num"
+import norm "ml:tensor/normalize"
 
 fun dimension(i: usize) -> usize {
     arg := env.arg(i)!;

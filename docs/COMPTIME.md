@@ -2,14 +2,14 @@
 
 **Status:** designed (Stage 0 specification; implementation proceeds incrementally across Stages 1A–3B).
 
-This document specifies compile-time evaluation (`comptime`), explicit static data publication, `comptime if` / `comptime for`, const generics (`[const N: usize]`), and `std/meta` type introspection. For `@[...]` lexeme literals and span-accurate compile-time diagnostics (`meta.error_at`, `meta.error`), see [Lexeme literals](LEXEME-LITERALS.md).
+This document specifies compile-time evaluation (`comptime`), explicit static data publication, `comptime if` / `comptime for`, const generics (`[const N: usize]`), and `std:meta` type introspection. For `@[...]` lexeme literals and span-accurate compile-time diagnostics (`meta.error_at`, `meta.error`), see [Lexeme literals](LEXEME-LITERALS.md).
 
 ## 1. Design pillars
 
 1. **One keyword (`comptime`), no `const fn` color, no `#` sigils.** Ordinary functions can be called at compile time through direct calls provided every executed operation—including implicit `Drop.drop` and `defer` cleanup—belongs to the comptime-allowed MIR subset (§4).
 2. **Checked, pre-optimization MIR.** Comptime runs a deterministic MIR evaluator after type, ownership, and borrow checking, with explicit budgets on instruction count, call depth, scratch memory, and expansion/instantiation count (§5). Overflow, division by zero, cast range checks, bounds checks, masked shifts, and `@panic(...)` match runtime semantics and report compile-time diagnostics with a comptime call trace (§6).
 3. **Explicit static data publication—never blanket `<out>` → `<static>` retagging.** Because an `<out>` value can embed borrows with independent storage identities, Stage 1A restricts comptime results to pointer-free scalars and aggregates. Stage 1B adds explicit publication (`meta.publish_slice`, `meta.publish_value`) for immutable static data and typed static-reference relocations, rejecting escaping `&!`, `Drop`/linear owners, non-static borrows, and callable objects.
-4. **Public `std/meta` wrappers over `@internal` intrinsics.** Value queries (`meta.size_of`, `meta.align_of`, `meta.type_name`, `meta.type_info`, `meta.implements`, `meta.publish_slice`, `meta.publish_value`) live in `lib/std/meta.tin` (`enable @internals`) over `@meta_*` intrinsics, respecting `E0442`. Compiler-level structural forms (`comptime if`, `comptime for`, `@fields`, `@variants`, `@field`, `@field_mut`, `@variant`) are language forms specified below.
+4. **Public `std:meta` wrappers over `@internal` intrinsics.** Value queries (`meta.size_of`, `meta.align_of`, `meta.type_name`, `meta.type_info`, `meta.implements`, `meta.publish_slice`, `meta.publish_value`) live in `lib/std/meta.tin` (`enable @internals`) over `@meta_*` intrinsics, respecting `E0442`. Compiler-level structural forms (`comptime if`, `comptime for`, `@fields`, `@variants`, `@field`, `@field_mut`, `@variant`) are language forms specified below.
 5. **Nominal, `priv`-safe, zero-`undefined` reflection.** `@fields[T]()` binds an opaque compiler-known field descriptor rather than a homogeneous runtime slice. `@field` and `@field_mut` lower to the exact same place as `value.field` and enforce `E0469` at the **lexical expansion site**. `FieldInfo` always exposes `is_priv` and never silently omits private fields.
 
 ### Deferred items
@@ -18,7 +18,7 @@ The following are intentionally out of scope for Stages 1A–3B and deferred unt
 - Indirect and closure calls inside `comptime` (`E0706`).
 - Top-level `comptime { ... }` execution blocks.
 - Per-type invariant blocks.
-- `std/meta.TARGET` (deferred until cross-compilation targets exist).
+- `std.meta.TARGET` (deferred until cross-compilation targets exist).
 - Non-`usize` const generic parameters (`bool`, `enum`).
 - Algebraic const generic inference (e.g., inferring `N` from `[T; N + 1]`).
 
@@ -103,7 +103,7 @@ match_arm_item   := match_arm
 
 ### Stage 1B — Explicit static data publication & relocations
 
-- [Comptime map literals](LANGUAGE.md#map-literals) publish the two backing buffers and a shared static map descriptor. The compiler's generated lookup tables use the same builder, `std/map.from_static_entries[K, V]`, on a compile-time slice of `MapEntry[K, V]`. Ordinary owners still cannot cross the boundary.
+- [Comptime map literals](LANGUAGE.md#map-literals) publish the two backing buffers and a shared static map descriptor. The compiler's generated lookup tables use the same builder, `std.map.from_static_entries[K, V]`, on a compile-time slice of `MapEntry[K, V]`. Ordinary owners still cannot cross the boundary.
 - `meta.publish_slice[T](s: &Slice[T]) -> &<static>Slice[T]` and `meta.publish_value[T](v: &T) -> &<static>T` may be called only during comptime evaluation (`E0710` if called at runtime).
 - Publication copies the live bytes from evaluator storage into immutable program static data (`compiler/src/llvm/data.tin`) with deterministic target alignment and zeroed struct/enum padding bytes.
 - **Typed relocations:** Published elements or structs may contain `&<static>Slice[U]` or `&<static>U` references (either string literals or previously published static data). The backend emits deterministic typed pointer relocations; the Rust seed provides matching static-data support for `selfhost.sh`.
@@ -112,7 +112,7 @@ match_arm_item   := match_arm
   - Any non-static borrow (pointing into an evaluator frame slot, local arena, or temporary buffer not itself published) → `E0714`.
   - Any linear or `Drop`-owning value → `E0712`.
   - Any callable object (`fun`, `&fun`, `fun<heap>`) → `E0715`.
-- Published slices and references carry `<static>` provenance, so they satisfy `proven(src outlives out)` and report `Storage.Static` in `std/inspect`.
+- Published slices and references carry `<static>` provenance, so they satisfy `proven(src outlives out)` and report `Storage.Static` in `std:inspect`.
 
 ### Stage 2A — `comptime if` and `comptime for`
 
@@ -144,7 +144,7 @@ match_arm_item   := match_arm
   - Layout size overflow (e.g., `[u64; 1 << 62]`) → `E0717`.
 - **Coherence:** Remains one `impl` per `(Trait, TargetHead)` (`E0309`). Distinct impls for `RingBuf[T, 4]` and `RingBuf[T, 8]` are rejected as duplicate impls.
 
-### Stage 3A — Read-only type introspection (`std/meta`)
+### Stage 3A — Read-only type introspection (`std:meta`)
 
 - `meta.type_id[T]()`, `meta.type_name[T]()`, `meta.type_info[T]()`, `meta.type_info_by_id(id)`, and `meta.implements[T, Trait]()` are evaluated at compile time (see §7 for exact signatures and schema).
 - **`@fields[T]()`:** Valid only as the sequence expression of a `comptime for`. Requires `T` to be a `struct` (`E0718`). Yields one **opaque field descriptor** `f` per field in declaration order.
@@ -158,7 +158,7 @@ match_arm_item   := match_arm
 - **Read-only projection `@field(val, f)`:**
   - `val` may have type `T`, `&T`, or `&!T`, where `T` is the struct `f` came from (`E0720` if `f` belongs to a different struct).
   - Lowers to the exact same place as `val.<field_name>`, preserving borrow regions and ownership checks.
-  - **Privacy (`E0469`):** Checked at the **lexical expansion site** where `@field(val, f)` is written, not at the caller that passed `T` to a generic function. A generic helper in `std/fmt` inspecting a `priv` field must guard with `comptime if f.is_priv` (formatting `<private>` without calling `@field`) or dispatch to a trait impl via `meta.implements[T, Trait]()`.
+  - **Privacy (`E0469`):** Checked at the **lexical expansion site** where `@field(val, f)` is written, not at the caller that passed `T` to a generic function. A generic helper in `std:fmt` inspecting a `priv` field must guard with `comptime if f.is_priv` (formatting `<private>` without calling `@field`) or dispatch to a trait impl via `meta.implements[T, Trait]()`.
 
 ### Stage 3B — Mutable projection, generated initializers & match arms
 
@@ -214,7 +214,7 @@ An `@ast` function specializes at each direct call. Inside its comptime branches
 A literal closure passed as the final borrowed `@ast` parameter can also supply copied operands for generated tests. The expansion may splice integer and boolean literals, negative integer literals, `Copy` variables, and their `Copy` field projections. The full caller expression and any calls or binary operations must stay in the materialized closure. The final position ensures no later argument can change the captured values before the compiler copies them. For example, `flow.where` can seek a captured bound and keep the caller’s closure to filter the resulting range.
 
 ```tin
-import ast "std/meta/ast"
+import ast "std:meta/ast"
 
 fun body(id: ast.ExprId) -> ?ast.ExprId {
     if ast.view(id) is Closure(cl) {
@@ -283,13 +283,13 @@ IDE analysis (`compiler/src/ide/`) may apply tighter interactive budgets on inco
 
 ---
 
-## 7. `std/meta` API and `TypeInfo` schema
+## 7. `std:meta` API and `TypeInfo` schema
 
-`lib/std/meta.tin` declares `enable @internals` and exposes safe public wrappers over `@meta_*` compiler intrinsics. Calling `@meta_*` directly outside `std/meta` is rejected with `E0442`.
+`lib/std/meta.tin` declares `enable @internals` and exposes safe public wrappers over `@meta_*` compiler intrinsics. Calling `@meta_*` directly outside `std:meta` is rejected with `E0442`.
 
 ### Public functions and `@internal` intrinsics
 
-| Public `std/meta` wrapper | Backing `@internal` intrinsic | Stage |
+| Public `std:meta` wrapper | Backing `@internal` intrinsic | Stage |
 | --- | --- | --- |
 | `pub fun size_of[T]() -> usize` | `@meta_size_of[T]()` | 1A |
 | `pub fun align_of[T]() -> usize` | `@meta_align_of[T]()` | 1A |
@@ -318,7 +318,7 @@ pub fun type_info_by_id(id: TypeId) -> TypeInfo
 pub fun implements[T, Trait]() -> bool
 ```
 
-- `size_of[T]()` and `align_of[T]()` return the target layout size and alignment in bytes (the same values used for frame slots and allocations, and matching `std/inspect`).
+- `size_of[T]()` and `align_of[T]()` return the target layout size and alignment in bytes (the same values used for frame slots and allocations, and matching `std:inspect`).
 - `implements[T, Trait]()` takes a concrete type `T` and a nominal trait `Trait` (including `Copy` and `Drop`) and folds to a compile-time `bool`.
 - `type_name[T]()` returns the canonical human-readable type name in `<static>` storage.
 

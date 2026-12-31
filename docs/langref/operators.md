@@ -32,7 +32,7 @@ Unary prefix operators are `-` (checked signed negation), `~` (bitwise NOT), `!`
 `x is Pat` evaluates to `bool` against one or more `|`-separated patterns (variants, literals, integer/byte/char ranges, or `any` types). Non-binding `is` tests work in any boolean expression and inspect a move-only local's tag without moving it. Payload-binding `is` patterns (`if e is Ev.Tick(n) && n > 0`) are permitted in `if` and `for` conditions.
 
 ```tin run name=is_predicate_demo
-import io "std/io"
+import io "std:io"
 
 fun is_hex_digit(b: u8) -> bool {
     return b is b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F';

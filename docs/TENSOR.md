@@ -6,7 +6,7 @@ The compiler recognizes contextual headers, expands them before ordinary checkin
 
 This document specifies Tinfold's fused tensor and index comprehension construct (`tensor`), which lowers concise 1D and 2D index expressions, broadcasts, reductions, and fused epilogues to checked MIR and automatically selected CPU or GPU kernels with deterministic native performance and zero garbage collection.
 
-See [SIMD and tensor kernels](SIMD.md) for the underlying `std/simd` and `std/tensor` APIs, [Tensor eval and example plan](analysis/TENSOR-EVALS.md) for the Phase 1 test matrix and runnable examples, [Language](LANGUAGE.md) for general syntax and traits, [Memory and ownership](MEMORY.md) for allocation scopes and borrow checking, [Diagnostics](DIAGNOSTICS.md) for error rendering contracts, and [Design decisions](DECISIONS.md) for standing toolchain contracts.
+See [SIMD and tensor kernels](SIMD.md) for the underlying `std:simd` and `ml:tensor` APIs, [Tensor eval and example plan](analysis/TENSOR-EVALS.md) for the Phase 1 test matrix and runnable examples, [Language](LANGUAGE.md) for general syntax and traits, [Memory and ownership](MEMORY.md) for allocation scopes and borrow checking, [Diagnostics](DIAGNOSTICS.md) for error rendering contracts, and [Design decisions](DECISIONS.md) for standing toolchain contracts.
 
 ---
 
@@ -23,7 +23,7 @@ See [SIMD and tensor kernels](SIMD.md) for the underlying `std/simd` and `std/te
 
 ### 1.2 Explicit Non-Goals (Phase 1)
 
-- Packed reduced-precision inputs (`HalfBlock`, `ByteBlock`, `NibbleBlock`) and opt-in depth-major panel packing (`std/tensor.tile_packed` remains independent in Phase 1; planned for Phase 2).
+- Packed reduced-precision inputs (`HalfBlock`, `ByteBlock`, `NibbleBlock`) and opt-in depth-major panel packing (`ml.tensor.tile_packed` remains independent in Phase 1; planned for Phase 2).
 - Explicit multi-statement fusion regions (e.g., fusing Softmax's `max` → `exp` → `sum` → normalize across separate comprehensions; planned for Phase 3).
 - Loop-unroll hints (`unroll(idx, F)`), cache-blocking schedules (`tile(R, C, K_block)`), and loop-interchange hints (`order(...)`).
 - Rank ≥ 3 tensors, affine/stencil offsets (`A[i + 1, j]`), gather/scatter (`A[idx[i]]`), masked reductions (`sum(k if pred)`), nested or multiple reductions in one expression, and non-`f32` SIMD (`f64`, integers).
@@ -148,11 +148,11 @@ Gating the unscoped fresh form on `p.allow_struct_lit` (the same flag used for `
 
 ---
 
-## 3. `std/tensor` Types and Library API
+## 3. `ml:tensor` Types and Library API
 
 ### 3.1 Rank-1 and Rank-2 Types
 
-Rank-1 inputs and destinations reuse `&Slice[f32]` and `&!Slice[f32]`. Rank-2 adds two `Copy` borrowed view types and one linear owning matrix type in `lib/std/tensor.tin`:
+Rank-1 inputs and destinations reuse `&Slice[f32]` and `&!Slice[f32]`. Rank-2 adds two `Copy` borrowed view types and one linear owning matrix type in `libs/ml/tensor.tin`:
 
 ```tin
 pub type TensorErr error {
@@ -195,7 +195,7 @@ RHS indexing also accepts fixed arrays, mutable slices, mutable views, and owned
 
 ### 3.2 Construction, Slicing, and Invariants
 
-All fields of `View2`, `MutView2`, and `Mat` are `priv` ([Language](LANGUAGE.md#module-paths-and-visibility)), so only `std/tensor` can construct or mutate them. Constructors validate layout invariants once using `std/num.checked_mul` and `checked_add` (never raw `*`/`+`, which could panic on overflow before returning `TensorErr.Overflow`):
+All fields of `View2`, `MutView2`, and `Mat` are `priv` ([Language](LANGUAGE.md#module-paths-and-visibility)), so only `ml:tensor` can construct or mutate them. Constructors validate layout invariants once using `std.num.checked_mul` and `checked_add` (never raw `*`/`+`, which could panic on overflow before returning `TensorErr.Overflow`):
 
 - `stride >= cols` (required even when `rows == 0`, otherwise `TensorErr.InvalidLayout`).
 - If `rows > 0 && cols > 0`:
@@ -206,7 +206,7 @@ All fields of `View2`, `MutView2`, and `Mat` are `priv` ([Language](LANGUAGE.md#
 
 For subviews, validate the logical half-open ranges first. If either resulting extent is zero, use a zero-length prefix of the parent data with the original region and stride. Do not compute an offset for an empty window at the bottom or right boundary. Otherwise check the start offset and occupied span before slicing.
 
-Free functions in `lib/std/tensor.tin`:
+Free functions in `libs/ml/tensor.tin`:
 
 - `view2[T]<src>(data: &<src>Slice[T], rows: usize, cols: usize, stride: usize) -> View2[T]<src> ! TensorErr`
 - `row_major[T]<src>(data: &<src>Slice[T], rows: usize, cols: usize) -> View2[T]<src> ! TensorErr` (shorthand with `stride = cols`)
@@ -338,7 +338,7 @@ Omit hints for portable code. The same program may use different kernels for dif
 
 Sizes must be positive compile-time `usize` values. Reject duplicate hints, zero, nonconstant or overflowing arguments and tiles on other ranks (E0586). Resolve hints independently of order. No width list, divisibility condition or architecture-specific expansion limit applies. Clip by remaining extent before addition. Use counted loops when expanding a hint would exceed the backend's code budget.
 
-Reserve bare `auto` only in the hint argument. Explicit W > 1 requires an output axis and each input must omit the last output binder (broadcast) or use it exactly once in a unit-stride dimension. Reject incompatible mappings including diagonal reads and transpose with E0587. Automatic scheduling can fall back to scalar for such mappings. Explicit groups constrain matrix candidates too. The four-lane API in [std/simd](SIMD.md) retains its fixed behavior.
+Reserve bare `auto` only in the hint argument. Explicit W > 1 requires an output axis and each input must omit the last output binder (broadcast) or use it exactly once in a unit-stride dimension. Reject incompatible mappings including diagonal reads and transpose with E0587. Automatic scheduling can fall back to scalar for such mappings. Explicit groups constrain matrix candidates too. The four-lane API in [std:simd](SIMD.md) retains its fixed behavior.
 
 ---
 
@@ -424,11 +424,11 @@ Per [Decisions](DECISIONS.md#11-comptime-const-generics-and-reflection), tooling
 
 The first performance milestone is [automatic CPU/GPU matrix multiplication](TENSOR-EXECUTION.md#phase-1-automatic-cpu-and-gpu-execution), including fused bias and ReLU. Exercise both paths across workloads using the same unhinted expression on capable systems. Benchmark the same typed operation on optimized CPU, GPU and automatic selection before expanding kernel coverage.
 
-- `TensorErr`, `View2[T]`, `MutView2[T]`, `Mat[T]`, `Shape2`, constructors, and `subview2` in `lib/std/tensor.tin`.
+- `TensorErr`, `View2[T]`, `MutView2[T]`, `Mat[T]`, `Shape2`, constructors, and `subview2` in `libs/ml/tensor.tin`.
 - Contextual `tensor` parser, `check/tensor_*` modules, `E0580–E0588` diagnostics, and `E0534` discard check for linear `Result` payloads.
 - `MirOp.SliceLoadVector`, `MirOp.SliceStoreVector`, width-aware `WindowGe` proofs in `mir/buffers.tin`/`mir/bounds.tin`, and internal 3-way slice-overlap primitive.
 - Mainline evals (`evals/mainline/tensor/`): positive, negative, and exact `diag_*` coverage across syntax, shapes, layouts, aliasing, failure atomicity, `<scope>` ownership/escapes, IEEE-754 edge cases (NaNs, `-0.0`, subnormals, partial vectors and tiles), and schedules; `scripts/diagnostics-coverage.sh` and `scripts/selfhost.sh` passing.
-- Release-mode LLVM IR and target assembly inspection verifying the selected vector or matrix operations, zero intermediate Tinfold tensor allocations, no hot-loop shape/overflow/per-lane bounds checks, and benchmarks against handwritten `std/simd` / `std/tensor` kernels.
+- Release-mode LLVM IR and target assembly inspection verifying the selected vector or matrix operations, zero intermediate Tinfold tensor allocations, no hot-loop shape/overflow/per-lane bounds checks, and benchmarks against handwritten `std:simd` / `ml:tensor` kernels.
 
 Develop the CPU and GPU kernels against a shared reference and benchmark fixture alongside the library types, syntax and validation. Integrate both through shared preflight, checked memory effects and selection. Add ordinary regression evals before fixing discarded results. Complete width-independent scheduling, SME2 coverage and release verification in this phase. Ship tooling alongside syntax and gate feature discovery on complete Phase 1 support.
 

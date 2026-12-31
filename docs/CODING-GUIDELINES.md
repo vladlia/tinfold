@@ -51,7 +51,7 @@ When two goals conflict, measure first and document the tradeoff next to the cod
 1. **Encode lifecycle and ownership in types.** Use move-only `<s>`-backed handles (`Decoder<s>`, `Loop<s>`, `Client<s>`) and explicit `<out>` return backing (`VecBuffer[u8]<out>`) so callers control where memory lives.
 2. **Fail-safe limits, never implicit unbounded growth.** Require explicit `Limits` / `max_out` on untrusted parsers and decoders (with `0` meaning zero bytes allowed, never unlimited).
 3. **Use `error` enums, `?T`, and `is` predicates.** Prefer `x is Some` / `x is None`, `or`, `?`, and exhaustive `match` over sentinel integers or boolean status flags.
-4. **Explicit state machines, zero hidden I/O.** Protocol and codec modules (`std/http/proto`, `std/deflate`, `std/gzip`) take byte slices, return explicit `Step`/`Status`, and transition to a sticky `Failed` state on error until `reset`.
+4. **Explicit state machines, zero hidden I/O.** Protocol and codec modules (`std:http/proto`, `std:deflate`, `std:gzip`) take byte slices, return explicit `Step`/`Status`, and transition to a sticky `Failed` state on error until `reset`.
 5. **Free-function module style everywhere.** Call `mod.fn(&x)` or `mod.fn(&!x)` with small, focused modules.
 
 ---

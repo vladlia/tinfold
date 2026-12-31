@@ -2,7 +2,7 @@
 
 **Status:** [phases 1 to 3](#phases) and redirects + `download_to_file` are done: both forms (`get`/`send` and event-driven `start`/`take`/`next`), over plain HTTP and TLS 1.3 `https`, with async DNS resolution and redirects. `stream` and IPv6 remain in phase 4.
 
-`std/http/client` makes HTTP/1.1 requests, over plain connections or [TLS](TLS.md). It runs on the same [event loop](NET.md) as the [HTTP server](HTTP.md) and shares its code for reading and writing messages.
+`std:http/client` makes HTTP/1.1 requests, over plain connections or [TLS](TLS.md). It runs on the same [event loop](NET.md) as the [HTTP server](HTTP.md) and shares its code for reading and writing messages.
 
 **Priorities:** a small program, speed and a small memory footprint, with everything that a client of a web API needs.
 
@@ -19,8 +19,8 @@
 ### Waiting for the reply
 
 ```tin
-import http "std/http/client"
-import json "std/json"
+import http "std:http/client"
+import json "std:json"
 
 with arena job {
     reply := http.get(b"http://127.0.0.1:9099/users/7")?;
@@ -90,7 +90,7 @@ if http.take(&!c, &!loop, event) {               // false: the event isn't the c
 | `Failed` | There is none, and why |
 | `Head`, `Piece` | Phase 4, only with `stream = true`: status and headers first, then the body in pieces, so its size has no limit |
 
-**No callbacks and no `async`,** like the rest of `std/net/loop`. A call is a slot number and a generation, so an old one never reaches another request.
+**No callbacks and no `async`,** like the rest of `std:net/loop`. A call is a slot number and a generation, so an old one never reaches another request.
 
 **The loop needs room:** a connection for each of the client's, and a timer for each request.
 
@@ -118,13 +118,13 @@ Time limits go up to a day. These are fields of `Config`. They have no environme
 flowchart LR
     P["Program"] -->|start| C["client"]
     C -->|"name"| R["system's resolver, own thread"]
-    C <-->|bytes| T["std/tls, only for https"]
-    T <--> L["std/net/loop"]
+    C <-->|bytes| T["std:tls, only for https"]
+    T <--> L["std:net/loop"]
     C <-->|"plain http"| L
-    C --> W["message, std/http/chunks"]
+    C --> W["message, std:http/chunks"]
 ```
 
-**1. The address.** A new `std/url` splits it into scheme, server, port, path and query, and encodes text for queries and forms. `url.encode` and `url.add_field` do the latter. It refuses a name and password inside an address, spaces and control characters. Header values can't contain line breaks, so data can't add a header.
+**1. The address.** A new `std:url` splits it into scheme, server, port, path and query, and encodes text for queries and forms. `url.encode` and `url.add_field` do the latter. It refuses a name and password inside an address, spaces and control characters. Header values can't contain line breaks, so data can't add a header.
 
 `url.decode(&!out, text)` appends percent-decoded bytes and preserves literal `+`. Use `url.decode_query_value` for form fields where a literal `+` means space. Both restore the original buffer length on invalid escapes or allocation failure. For fixed storage, `url.decode_into(&!dst[..], text)` returns the number of bytes written and allocates nothing. A destination as long as the input always fits. On `InvalidEncoding` or `BufferTooSmall` the destination can contain a partial result.
 
@@ -134,7 +134,7 @@ flowchart LR
 
 **4. The request** goes out in as few writes as possible.
 
-**5. The reply.** `std/http/client/message` parses its head, and `std/http/chunks` unpacks a body in chunks where it lies. Google's servers use chunks: both services that we tried did. The server could use the same code to accept such requests, which it refuses today with 501.
+**5. The reply.** `std:http/client/message` parses its head, and `std:http/chunks` unpacks a body in chunks where it lies. Google's servers use chunks: both services that we tried did. The server could use the same code to accept such requests, which it refuses today with 501.
 
 **6. Afterwards** the connection waits for the next request to the same scheme, server and port. If a new server needs a place, the one that was unused the longest closes.
 
@@ -190,9 +190,9 @@ In `evals/mainline/http/client_*` and `diag_client_*`, with a server in the same
 
 | Phase | What | Useful by itself |
 | --- | --- | --- |
-| 1, done | `std/url`, reading replies and chunks, both forms, connections that stay open. Plain HTTP | Local servers, tests, Firebase's emulator |
+| 1, done | `std:url`, reading replies and chunks, both forms, connections that stay open. Plain HTTP | Local servers, tests, Firebase's emulator |
 | 2, done | Async IPv4 names through the system resolver (`@sys_resolve_start`) | Any `http` server |
-| 3, done | `https` via `std/tls` (`open_https`, `open_with_roots`, `send_with_roots`, `download_to_file`) | Web APIs and file downloads |
+| 3, done | `https` via `std:tls` (`open_https`, `open_with_roots`, `send_with_roots`, `download_to_file`) | Web APIs and file downloads |
 | 4, partial | Redirects (done), `stream`, IPv6 | Large streaming downloads |
 
 ## Open decisions

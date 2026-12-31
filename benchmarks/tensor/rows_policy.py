@@ -14,7 +14,7 @@ def run(exe,args,env):
 
 def check(label,kind):
     count=6 if kind=="attention" else 5
-    header='import bytes "std/bytes"\nimport cfg "ml/tensor/config"\n'
+    header='import bytes "std:bytes"\nimport cfg "ml:tensor/config"\n'
     program=source(label).replace("fun main() {", f"fun main() {{\n    name := env.arg({count})!;\n    set_policy(&name);")
     src=Path("build/rows-policy.tin")
     probe=Path("build/rows-mask")

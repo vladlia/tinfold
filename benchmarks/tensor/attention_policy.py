@@ -16,7 +16,7 @@ def policy_source():
         deny = "["+paths+"]" if key == "DENY" else "[]"
         force = paths if key == "FORCE" else "t.Backend.Auto"
         calls.append(f"    if mode == {i} {{ cfg.configure({allow},{deny},{force},cfg.Trace.Backend)!; }}")
-    return 'import cfg "ml/tensor/config"\n'+program(True).replace(
+    return 'import cfg "ml:tensor/config"\n'+program(True).replace(
         "fun main() {","fun main() {\n    mode := dimension(6);\n"+"\n".join(calls))
 
 

@@ -9,7 +9,7 @@ Tinfold source files are valid UTF-8. The compiler's token table lives in [`comp
 Line comments start with `//` and extend to the end of the line. Block comments `/* ... */` **nest**, so commenting out a region that already contains a block comment works cleanly.
 
 ```tin run name=comments_example
-import io "std/io"
+import io "std:io"
 
 fun main() {
     // Line comment
@@ -54,7 +54,7 @@ Non-identifier module path segments may be quoted with backticks, as in `` user.
 Single underscores may separate digits within an integer literal, never immediately after a base prefix (`0x`, `0b`) or at the end. An apostrophe followed by an identifier with no closing apostrophe is a loop label (`'outer:`).
 
 ```tin run name=literals_demo
-import io "std/io"
+import io "std:io"
 
 fun main() {
     dec: usize = 1_000;

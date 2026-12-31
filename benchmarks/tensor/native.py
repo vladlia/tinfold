@@ -28,7 +28,7 @@ def build(root, label):
     flags = ["--tensor-test"]
     if label == "runtime":
         flags = []
-        source = 'import cfg "ml/tensor/config"\n' + source
+        source = 'import cfg "ml:tensor/config"\n' + source
         helper = Path("benchmarks/tensor/native_policy.tin.inc").read_text()
         source = source.replace("fun main() {", helper + """
 fun main() {

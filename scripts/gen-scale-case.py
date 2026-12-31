@@ -9,7 +9,7 @@ import os
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "evals", "mainline", "tooling")
 TYPES, FUNS = 500, 2000
 
-out = ['import io "std/io"', ""]
+out = ['import io "std:io"', ""]
 for t in range(TYPES):
     out += [f"type Rec{t} struct {{", f"    a{t}: usize;", f"    b{t}: usize;", "}", ""]
 for f in range(FUNS):

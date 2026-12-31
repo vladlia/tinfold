@@ -611,8 +611,8 @@ def main():
             def_needle="index_keywords(keywords",
             dot_needle="static_tables.keywords",
             dot_offset=len("static_tables."),
-            import_needle='"std/env"',
-            import_offset=len('"std/'),
+            import_needle='"std:env"',
+            import_offset=len('"std:'),
             lex_needle="keywords := static_tables",
         ),
         dict(
@@ -622,8 +622,8 @@ def main():
             def_needle="span_text(c, span)",
             dot_needle="checkslots.span_text",
             dot_offset=len("checkslots."),
-            import_needle='"std/bytes"',
-            import_offset=len('"std/'),
+            import_needle='"std:bytes"',
+            import_offset=len('"std:'),
             lex_needle="name := checkslots",
         ),
         dict(

@@ -11,8 +11,8 @@ Tinfold separates **allocation authority** (where memory comes from), **ownershi
 - **`Drop`:** Types implementing `Drop` run `Drop.drop(self)` automatically in reverse declaration order on scope exit and unwind. Inside `impl Drop for T`, `drop` must consume `self` (e.g., via `let T { ... } = self;`, `E0457`). Early destruction uses `Drop.drop(x)`.
 
 ```tin run name=drop_lifo
-import _drop "std/drop"
-import io "std/io"
+import _drop "std:drop"
+import io "std:io"
 
 type ScopeLog struct {
     id: usize;
@@ -51,9 +51,9 @@ Calls inherit the current allocation scope or override it with a `<scope>` suffi
 - `<out>` refers to the caller's selected allocation scope.
 
 ```tin run name=arena_scope_demo
-import io "std/io"
-import slice "std/slice"
-import vec "std/vec"
+import io "std:io"
+import slice "std:slice"
+import vec "std:vec"
 
 fun build_squares(n: usize) -> &<out>Slice[usize] ! AllocErr {
     with arena scratch {
@@ -83,7 +83,7 @@ fun main() {
 Owning structs work with `<out>` and use-site scope contracts without declaring `<...>` parameters (`Doc<out>`, `Doc<out, strings = heap>`, `Doc<_>`), and container scopes propagate deeply into unpinned owning elements by default (`VecBuffer[Doc]<scratch>`, or `VecBuffer[Doc<_>]<scratch>` for heterogeneous elements). A struct may optionally declare storage parameters (`type Batch[T]<s> struct`) to tie fields together, or pin a field to `<heap>`. Trailing `<...>` on a type supplies its backing arguments (`Batch[u8]<scratch>`); prefix `<...>` immediately after `&` names the loan (`&<owner>Batch[u8]<s>`).
 
 ```tin check name=struct_storage_params
-import vec "std/vec"
+import vec "std:vec"
 
 type Batch[T]<s> struct {
     items: VecBuffer[T]<s>;

@@ -41,9 +41,9 @@ TinCode also looks in `build/lsp/` of the root and in `~/.tinfold/bin/`, where `
 
 ## 2. Foundational `lib/std/` additions
 
-Following [Decisions](DECISIONS.md) §1, §3, and §6, platform operations enter as thin `@sys_*` intrinsics declared in `compiler/src/tables.tin` and lowered to `lib/runtime/tinfold-rt.c` (`libSystem`-only). Because `compiler/src/` imports `std/io`, `std/file`, and `std/fs` during `scripts/selfhost.sh` stage 1 (interpreted by the Rust seed), the new native-only wrappers live in standalone modules—`lib/std/stream.tin` and `lib/std/dir.tin`, matching `lib/std/net.tin`—leaving `lib/std/{io,file,fs}.tin` and `bootstrap/` untouched. Higher-level APIs and data structures are pure Tinfold in `lib/std/`, using `with arena` and `<out>` allocation scopes where appropriate, and each addition ships with positive, negative, and error-message evals in `evals/mainline/`.
+Following [Decisions](DECISIONS.md) §1, §3, and §6, platform operations enter as thin `@sys_*` intrinsics declared in `compiler/src/tables.tin` and lowered to `lib/runtime/tinfold-rt.c` (`libSystem`-only). Because `compiler/src/` imports `std:io`, `std:file`, and `std:fs` during `scripts/selfhost.sh` stage 1 (interpreted by the Rust seed), the new native-only wrappers live in standalone modules—`lib/std/stream.tin` and `lib/std/dir.tin`, matching `lib/std/net.tin`—leaving `lib/std/{io,file,fs}.tin` and `bootstrap/` untouched. Higher-level APIs and data structures are pure Tinfold in `lib/std/`, using `with arena` and `<out>` allocation scopes where appropriate, and each addition ships with positive, negative, and error-message evals in `evals/mainline/`.
 
-### 2.1 Incremental read and readiness polling (`std/stream`)
+### 2.1 Incremental read and readiness polling (`std:stream`)
 
 LSP framing (`Content-Length: N\r\n\r\n<body>`) reads from a pipe that never hits EOF until shutdown, and debounced checking needs to sleep without spinning while remaining immediately interruptible by incoming keystrokes.
 
@@ -52,7 +52,7 @@ LSP framing (`Content-Length: N\r\n\r\n<body>`) reads from a pipe that never hit
 | `@sys_read_some(fd, dst)` | `tf_sys_read_some` (single `read(2)` into `dst`, retrying `EINTR`, mirroring `tf_tcp_read`) | `stream.read_some(fd: usize, dst: &!VecBuffer[u8]) -> usize ! IoErr`, `stream.read_stdin(dst: &!VecBuffer[u8]) -> usize ! IoErr` | Appends up to available capacity in one syscall; returns `0` on EOF. |
 | `@sys_poll_read(fd, timeout_ms)` | `tf_sys_poll_read` (POSIX `poll(2)` with `POLLIN`, retrying `EINTR`) | `stream.poll_read(fd: usize, timeout_ms: i64) -> bool ! IoErr`, `stream.poll_stdin(timeout_ms: i64) -> bool ! IoErr` | Returns `true` if readable or hangup/EOF before `timeout_ms` elapses; `false` on timeout. |
 
-### 2.2 Directory listing and recursive walk (`std/dir`)
+### 2.2 Directory listing and recursive walk (`std:dir`)
 
 Import path completion (`import alias "|"`) and workspace discovery need directory enumeration without risking leaked OS directory handles.
 
@@ -62,9 +62,9 @@ Import path completion (`import alias "|"`) and workspace discovery need directo
   - `dir.read_dir(path)` returns a flat `DirEntries` list allocated into the caller's scope (`<out>`).
   - Pure-Tinfold recursive directory walker (`dir.walk`) and extension-filtered file collector (`dir.list_files_with_ext`) built on `dir.read_dir`, using `with arena` for temporary path joins and skipping symlinks to avoid cycles.
 
-### 2.3 Pure-Tinfold JSON codec (`std/json`)
+### 2.3 Pure-Tinfold JSON codec (`std:json`)
 
-`std/json` requires zero intrinsics and is designed for Tinfold's ownership and arena model:
+`std:json` requires zero intrinsics and is designed for Tinfold's ownership and arena model:
 
 - **Error codes:** `JsonErr` error type (`UnexpectedEof`, `InvalidToken`, `InvalidEscape`, `InvalidNumber`, `NestingTooDeep`, `LimitExceeded`, `MissingField`, `AllocFailed`)—plain `u16` error codes per [Decisions](DECISIONS.md) §8. See [JSON, constant-time bytes, and SHA-256](JSON.md) for the zero-DOM streaming reader and reflection codec.
 - **Pool-backed DOM (`JsonDoc` + `JsonVal`):**
@@ -83,8 +83,8 @@ All adaptations preserve existing CLI behavior, exit codes, diagnostic wording, 
 
 - Extend `driver/args.tin` (and `tables.tin`) to accept one or more `--import-root <dir>` flags on `run`, `check`, `build`, and `lint`.
 - Extend `driver/paths.tin` module resolution order:
-  1. `std/*` resolves against `lib/std/` as today.
-  2. Local relative imports resolve first against the active source root, then against each `--import-root` directory in flag order.
+  1. `std:*` resolves against `lib/std/` and `<name>:<path>` resolves in the registered library.
+  2. Bare imports in a program resolve first against the active source root, then against each `--import-root` directory in flag order.
 - This lets `tools/lsp/main.tin` import `compiler/src/` modules directly (for example `tinfold build --release --import-root compiler/src tools/lsp/main.tin -o build/lsp/tinfold-lsp`) without duplicating compiler source or modifying `bootstrap/`.
 
 ### 3.2 In-memory VFS overlay
@@ -99,11 +99,11 @@ All adaptations preserve existing CLI behavior, exit codes, diagnostic wording, 
   1. If `initializationOptions.sourceRoot` is configured, use it (resolved relative to the workspace root if not absolute).
   2. If `initializationOptions.imports` is configured, use the workspace root, or the file's parent directory for a file outside it. The root names the module that a list is about, so the file's own imports can't choose it.
   3. Otherwise, use the `source_root` of the nearest `tinfold.json` above the file, if it names one that holds the file.
-  4. Otherwise, scan the open file's `import` paths and walk upward from the file's parent directory to the nearest ancestor where those non-`std/` imports resolve (checking both the VFS overlay and disk).
+  4. Otherwise, scan the open file's `import` paths and walk upward from the file's parent directory to the nearest ancestor where the bare imports resolve (checking both the VFS overlay and disk).
   5. Fall back to the file's parent directory.
 - **Libraries** come from the same `tinfold.json`, `tinfold.local.json`, `tinfold.lock` and `TINFOLD_HOME` as in the compiler ([Libraries](LIBRARIES.md)), through `ide/project.tin`. Definition, hover, completion and diagnostics therefore reach into libraries.
   - An error in a manifest is a diagnostic of the open file. The check goes on without the libraries.
-  - The files of a library can import each other under the library's own `name`, as they do in `tinfold test`. A directory of the program with that name wins.
+  - The files of a library can import each other under the library's own `name`, as they do in `tinfold test`. A local `image/png` and an external `image:png` can coexist. Navigation uses the module ID and its resolved physical path.
 - **Standalone module checking (`allow_missing_main`):**
   - Add `allow_missing_main: bool` (default `false`) to `Checker` in `check/state.tin`.
   - When `true`, `check` skips `E0301` (`missing entry function 'main'`) and checks every top-level function, method, and `impl` in the target module directly.
@@ -181,7 +181,7 @@ flowchart TD
 | Steady-state heap growth over 1,000 `didChange` iterations | `0` net leak | `--mem-profile=summary` leak check |
 
 - **Built-in profiling:** Because `tinfold-lsp` is a native Tinfold binary, it directly supports `--cpu-profile=summary|folded` and `--mem-profile=summary|arena-chunks|trace` ([Compiler](COMPILER.md#driver)) for diagnosing hotspots and arena sizing.
-- **Async escalation path:** The single-threaded `poll(2)` loop plus AST caching keeps the architecture simple and deterministic. If Tier-2 latency ever bottlenecks large workspaces, Tier-2 checking can be offloaded to a background `std/thread` worker communicating over `std/chan` with generation-counter cancellation—without changing the frontend or `IdeIndex` interfaces.
+- **Async escalation path:** The single-threaded `poll(2)` loop plus AST caching keeps the architecture simple and deterministic. If Tier-2 latency ever bottlenecks large workspaces, Tier-2 checking can be offloaded to a background `std:thread` worker communicating over `std:chan` with generation-counter cancellation—without changing the frontend or `IdeIndex` interfaces.
 
 ## 5. Configuration and protocol surface
 
@@ -193,7 +193,7 @@ flowchart TD
   "home": "/path/to/.tinfold",
   "libraryRoot": "/path/to/tinfold/lib",
   "lint": true,
-  "imports": { "solution": ["std/vec", "std/num"] }
+  "imports": { "solution": ["std:vec", "std:num"] }
 }
 ```
 
@@ -212,7 +212,7 @@ flowchart TD
 - `tools/tree-sitter-tinfold/`: full Tinfold grammar (`grammar.js`), corpus tests, and Zed queries (`highlights.scm`, `brackets.scm`, `indents.scm`, `outline.scm`).
 - `tools/zed/`: Zed WASM extension registering the Tinfold language, Tree-sitter grammar, and `tinfold-lsp` binary resolution.
 - Native compiler `--import-root <dir>` support (`compiler/src/` only).
-- Foundational `lib/std/` additions: `std/stream` incremental read & `poll`, `std/dir` `read_dir` & recursive walker (`walk`, `list_files_with_ext`), and pure-Tinfold arena-first `std/json`, with `evals/mainline/` coverage and `scripts/selfhost.sh` passing.
+- Foundational `lib/std/` additions: `std:stream` incremental read & `poll`, `std:dir` `read_dir` & recursive walker (`walk`, `list_files_with_ext`), and pure-Tinfold arena-first `std:json`, with `evals/mainline/` coverage and `scripts/selfhost.sh` passing.
 
 #### Slice 2 — `tinfold-lsp` core, realtime diagnostics, and formatting
 
@@ -227,10 +227,10 @@ flowchart TD
 
 - Opt-in `IdeIndex` in `check/` plus completion-site patching (handling trailing `.` or partial identifiers before re-parsing/checking).
 - `textDocument/completion` (trigger characters `.`, `@`, `"`, `/`):
-  - **Import path completion (`import alias "|"`):** lists `std/*` modules from `lib/std/` and local `.tin` files / subdirectories from the resolved source root (via `dir.read_dir` / `dir.list_files_with_ext`).
+  - **Import path completion (`import alias "|"`):** lists `std:*` modules from `lib/std/`, registered libraries such as `ml:tensor` and local `.tin` files / subdirectories from the resolved source root (via `dir.read_dir` / `dir.list_files_with_ext`).
   - **Test completion.** Inside a runtime [`@test`](LIBRARIES.md) body, statements start with `test.eq`, `test.expect` and the other assertions. Type `eq` or `test.` to narrow the list. Snippet clients insert `test.eq(t, expected, actual)` with the actual context name and import alias. Selecting an assertion after `t.` rewrites the receiver to the module alias. The context fields remain available.
-  - **Test setup.** Selecting an assertion in a parameterless test adds `t: &!test.T` and, when needed, `@test import test "std/test"`. A name conflict or incompatible parameter suppresses automatic setup. Value positions offer helpers that return values. The first argument of an assertion suggests the context. Compile-time tests receive no runtime assertion shortcuts.
-  - **Dot completion:** public exports of imported `std/*` and local modules (`vec.`, `parser.`), struct fields (filtering `priv` fields outside their defining module), enum/error variants (`Type.Variant`), `.len` on slices/buffers/arrays, and tuple indices.
+  - **Test setup.** Selecting an assertion in a parameterless test adds `t: &!test.T` and, when needed, `@test import test "std:test"`. A name conflict or incompatible parameter suppresses automatic setup. Value positions offer helpers that return values. The first argument of an assertion suggests the context. Compile-time tests receive no runtime assertion shortcuts.
+  - **Dot completion:** public exports of imported `std:*` and local modules (`vec.`, `parser.`), struct fields (filtering `priv` fields outside their defining module), enum/error variants (`Type.Variant`), `.len` on slices/buffers/arrays, and tuple indices.
   - **Lexical and syntactic completion:** in-scope locals and parameters, top-level declarations and types, language keywords (driven from `tables.tin`), `@` intrinsics and attributes (respecting `enable @internals`), and missing struct literal fields.
 - The server indexes tagged functions and imports in a separate document view. It blanks the tags in a temporary copy to preserve byte offsets for hover, signature help, definition, diagnostics, symbols and semantic tokens. Production completions use the ordinary index. Editing a test does not run it.
 - `textDocument/hover`: inferred/declared types, function/method signatures, ownership properties (`Copy`, `move-only`, `linear`, `Drop`), and leading `//` doc comments. The LSP reads comments above declaration tags (preferred) or between the tags and the declaration. A blank line breaks the association. Built-in types, aliases, and types in a file that does not parse also have hovers.
@@ -280,4 +280,4 @@ After building the LSP, run `python3 tools/lsp/test_functions.py` for compiler c
 
 - Auto-import completions (`additionalTextEdits` inserting `import` declarations).
 - `textDocument/inlayHint` (inferred local types and implicit allocation scopes).
-- Background Tier-2 worker thread (`std/thread` + `std/chan`) if needed for large workspaces.
+- Background Tier-2 worker thread (`std:thread` + `std:chan`) if needed for large workspaces.

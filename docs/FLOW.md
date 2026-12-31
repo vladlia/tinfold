@@ -4,18 +4,18 @@ A `flow` is a nominal collection type whose derived relations are declaratively 
 
 ## Implementation status
 
-The native compiler supports Flow declarations, inline and named rows, recursive joins, stratified negation, aggregates, indexed queries, input retractions and net deltas. [Reachability](../evals/extras/flow/flow_reachability.tin), [fraud monitoring](../evals/extras/flow/flow_fraud_monitor.tin) and [loan analysis](../evals/extras/flow/flow_loans.tin) are executable examples. The Rust seed does not parse flows. Test `@has_feature("flow")` to discover native support.
+The native compiler supports Flow declarations, inline and named rows, recursive joins, stratified negation, aggregates, indexed queries, input retractions and net deltas. [Reachability](../evals/data/flow/flow_reachability.tin), [fraud monitoring](../evals/data/flow/flow_fraud_monitor.tin) and [loan analysis](../evals/data/flow/flow_loans.tin) are executable examples. The C11 seed does not parse flows. Test `@has_feature("flow")` to discover native support.
 
-To run an example from the repository root after self-hosting, use `build/stage2/tinfold run evals/extras/flow/flow_reachability.tin`. It prints `reachable`. For multi-step behavior, [cyclic support](../evals/extras/flow/flow_cyclic_support.tin) checks deletion of the last root and [aggregate retractions](../evals/extras/flow/flow_retract_extrema.tin) checks duplicate minima and empty groups.
+To run an example from the repository root after self-hosting, use `build/stage2/tinfold run evals/data/flow/flow_reachability.tin`. It prints `reachable`. For multi-step behavior, [cyclic support](../evals/data/flow/flow_cyclic_support.tin) checks deletion of the last root and [aggregate retractions](../evals/data/flow/flow_retract_extrema.tin) checks duplicate minima and empty groups.
 
 Three [runnable examples](../examples/flow/) exercise [order-book range queries](../examples/flow/order_book.tin), [reachability under bridge removal](../examples/flow/reachability.tin) and [incremental sales aggregation](../examples/flow/sales.tin). Run one with `build/release2/tinfold run --release examples/flow/order_book.tin`. Run all three with checksum verification, timings and memory profiles using `python3 benchmarks/flow.py`. To compare two builds, pass `--baseline /path/to/other/build/release2/tinfold`. Each compiler locates its own library from its executable path, so keep each build in its own checkout. See the [measurements](../benchmarks/flow.md).
 
 The sections below describe the language and its target lowering. The native implementation makes the following choices.
 
 - The compiler expands each declaration in its defining module and maps diagnostics back to the original source. Syntax checks handle local restrictions. The [MIR purity pass](../compiler/src/mir/flow_purity.tin) follows resolved calls from rule expressions and query predicates, visits each helper once, and excludes generated staging operations.
-- [Primary storage](../lib/extras/flow/tree.tin) uses linked B+ tree leaves and counted branch nodes in separate recyclable pools with 16 entries per node. A relation has committed and working trees. A third tree tracks their symmetric difference, so opposite edits cancel before publication. When the committed primary is empty, the working tree already represents every addition. Publication copies the reserved pools directly for the initial load and for dense changes. The density test compares changed rows with initialized nodes, including recycled slots. Sparse updates replay the individual changes. The [secondary tree](../lib/extras/flow/secondary.tin) orders entries by index number and the full row permutation. Nonrecursive relations share the initial secondary tree across snapshots until the next effective edit.
-- [Index planning](../compiler/src/syntax/flow_indexes.tin) combines explicit declarations with equality prefixes inferred from joins. The defining module of a named row receives one generated index implementation, combining requests across importing flows and generic instantiations. The [query planner](../lib/extras/flow/plan.tin) ranks equality prefixes and range bounds. Integer bounds and boolean equality can use literals, captured variables or field projections of captured `Copy` values. With additional predicates, the iterator evaluates the original closure only on the selected range.
-- [Signed joins](../compiler/src/syntax/flow_rules.tin) use old and new snapshots and test changes in existential negation once per affected binding. [DBSP state](../lib/extras/flow/dbsp.tin) accumulates signed 64-bit witness changes and publishes only transitions across zero. [Aggregates](../lib/extras/flow/aggregate.tin) journal changed groups, use two words for wide arithmetic and maintain ordered multiplicities for extrema. Recursive components use [DRed](../compiler/src/syntax/flow_dred.tin) to overdelete, rederive from surviving witnesses and propagate additions in rounds. The mark tree seeds the undo log directly. After rederivation, additions reuse the deletion queue and cancel matching removals. A batch whose net cardinality change equals the number of changed rows has a single sign, so delta emission skips per-row membership checks.
+- [Primary storage](../libs/data/flow/tree.tin) uses linked B+ tree leaves and counted branch nodes in separate recyclable pools with 16 entries per node. A relation has committed and working trees. A third tree tracks their symmetric difference, so opposite edits cancel before publication. When the committed primary is empty, the working tree already represents every addition. Publication copies the reserved pools directly for the initial load and for dense changes. The density test compares changed rows with initialized nodes, including recycled slots. Sparse updates replay the individual changes. The [secondary tree](../libs/data/flow/secondary.tin) orders entries by index number and the full row permutation. Nonrecursive relations share the initial secondary tree across snapshots until the next effective edit.
+- [Index planning](../compiler/src/syntax/flow_indexes.tin) combines explicit declarations with equality prefixes inferred from joins. The defining module of a named row receives one generated index implementation, combining requests across importing flows and generic instantiations. The [query planner](../libs/data/flow/plan.tin) ranks equality prefixes and range bounds. Integer bounds and boolean equality can use literals, captured variables or field projections of captured `Copy` values. With additional predicates, the iterator evaluates the original closure only on the selected range.
+- [Signed joins](../compiler/src/syntax/flow_rules.tin) use old and new snapshots and test changes in existential negation once per affected binding. [DBSP state](../libs/data/flow/dbsp.tin) accumulates signed 64-bit witness changes and publishes only transitions across zero. [Aggregates](../libs/data/flow/aggregate.tin) journal changed groups, use two words for wide arithmetic and maintain ordered multiplicities for extrema. Recursive components use [DRed](../compiler/src/syntax/flow_dred.tin) to overdelete, rederive from surviving witnesses and propagate additions in rounds. The mark tree seeds the undo log directly. After rederivation, additions reuse the deletion queue and cancel matching removals. A batch whose net cardinality change equals the number of changed rows has a single sign, so delta emission skips per-row membership checks.
 - For canonical transitive closure, the runtime can apply a [single bridge edit](#sparse-reachability) or use [word-packed reachability](#dense-reachability) with direct or compressed vertex IDs. Other changes use DRed.
 - Each step prepares all relations and reserves publication capacity before changing committed snapshots. Failure rolls back derived changes and leaves input edits staged for retry. Tree pools and scratch buffers retain capacity across steps and can allocate when growing.
 - [Mode specialization](../compiler/src/mir/flow_mode.tin) skips projection counts and overdeletion for positive, aggregate-free flows when no compiled removal or clear operation matches an input handle type. A shared input type can conservatively keep several flows in incremental mode.
@@ -35,20 +35,20 @@ path(x, z) :- path(x, y), edge(y, z);
 
 When the single-edge check does not apply and the staged graph has at least 512 edges, direct addressing is eligible if the largest endpoint plus one is at most 4,096 and at most one sixth of the edge count. These are performance heuristics. Arbitrary vertex identifiers remain valid. The size check happens before adding one to an endpoint, including for the largest `usize` value.
 
-For an eligible batch, the runtime seeds word-packed rows with the staged edges. When every edge points to a higher ID, the IDs already give a topological order. The runtime visits sources in descending order and unions each direct successor’s completed row into the source row. Reading words from high to low keeps newly added paths out of the traversal. A self-loop or backward edge selects Warshall’s algorithm instead. Both direct and compressed matrices use this test on every batch. The [forward closure eval](../evals/extras/flow/flow_forward_closure.tin) adds and removes a cycle across three words.
+For an eligible batch, the runtime seeds word-packed rows with the staged edges. When every edge points to a higher ID, the IDs already give a topological order. The runtime visits sources in descending order and unions each direct successor’s completed row into the source row. Reading words from high to low keeps newly added paths out of the traversal. A self-loop or backward edge selects Warshall’s algorithm instead. Both direct and compressed matrices use this test on every batch. The [forward closure eval](../evals/data/flow/flow_forward_closure.tin) adds and removes a cycle across three words.
 
-A node reaches itself only via a nonempty cycle. With endpoint span `n`, the matrix uses `n × ceil(n / 64)` words, at most 2 MiB. Its capacity is retained for reuse. The primary tree is built from set bits in source order. A reverse index, when requested, is built by reading columns in destination order. For each group of 64 destinations a one-word mask identifies which 64-source blocks contain any path. Empty blocks are skipped while visiting sources in ascending order. The [sorted loader](../lib/extras/flow/batch.tin) reserves all node pools before writing linked leaves and building parent levels.
+A node reaches itself only via a nonempty cycle. With endpoint span `n`, the matrix uses `n × ceil(n / 64)` words, at most 2 MiB. Its capacity is retained for reuse. The primary tree is built from set bits in source order. A reverse index, when requested, is built by reading columns in destination order. For each group of 64 destinations a one-word mask identifies which 64-source blocks contain any path. Empty blocks are skipped while visiting sources in ascending order. The [sorted loader](../libs/data/flow/batch.tin) reserves all node pools before writing linked leaves and building parent levels.
 
-A merge of the committed and newly built trees emits the exact signed delta for downstream strata. The committed tree doubles as the rollback image until publication. Each batch chooses its strategy independently, so a later batch can return to DRed. [The mixed graph eval](../evals/extras/flow/flow_dense_mixed.tin) cross-checks snapshots, deltas and downstream cycles against breadth-first search. [The retry eval](../evals/extras/flow/flow_dense_retry.tin) covers changes of strategy and allocation failure.
+A merge of the committed and newly built trees emits the exact signed delta for downstream strata. The committed tree doubles as the rollback image until publication. Each batch chooses its strategy independently, so a later batch can return to DRed. [The mixed graph eval](../evals/data/flow/flow_dense_mixed.tin) cross-checks snapshots, deltas and downstream cycles against breadth-first search. [The retry eval](../evals/data/flow/flow_dense_retry.tin) covers changes of strategy and allocation failure.
 
 ### Sparse reachability
 
 The same two-rule shape supports two additional strategies.
 
-- For a single edge `u → v`, adding an already reachable pair leaves the closure unchanged. Otherwise, the [bridge check](../lib/extras/flow/bridge.tin) reads the old predecessors of `u` from the reverse index and the old successors of `v` from the primary index, including the endpoints themselves. Call these sets P and S. The check requires that `v` lie outside P and that no edge leave P in the graph without the edited edge. Then the only way to cross from P to S is through that edge. Neither the paths to `u` nor the paths from `v` depend on it. The exact delta is therefore P × S with one sign. The runtime builds the sorted undo log while updating the working tree. If the proof fails or either neighborhood exceeds the fixed 64-entry scratch space, the runtime falls back.
-- If direct addressing is unsuitable, [coordinate compression](../lib/extras/flow/closure_sparse.tin) is eligible for 64–4,096 staged edges, at least eight net edits and at least one edit per 64 edges. Batches changing fewer than half as many edges as the staged graph contains also need at least four previously reachable pairs per staged edge. Before allocating endpoint storage, the runtime probes the source index for a destination with an outgoing edge. If there is no such join, the edges are already the closure. With an empty committed result the runtime [bulk-loads them](../evals/extras/flow/flow_isolated_scratch.tin) in primary order without allocating scratch space. Otherwise it maintains them incrementally. The number of distinct endpoints must be at most 1,536 and at most 1.5 times the edge count. These heuristics avoid repeated matrix work on mostly disconnected graphs. The runtime sorts the IDs, removes duplicates and uses their ranks as bit positions. The same buffer holds the ID prefix and the matrix. Both tree loaders restore the original IDs in sorted order. At the cap the prefix and matrix use 300 KiB before capacity rounding. Other sparse graphs retain DRed.
+- For a single edge `u → v`, adding an already reachable pair leaves the closure unchanged. Otherwise, the [bridge check](../libs/data/flow/bridge.tin) reads the old predecessors of `u` from the reverse index and the old successors of `v` from the primary index, including the endpoints themselves. Call these sets P and S. The check requires that `v` lie outside P and that no edge leave P in the graph without the edited edge. Then the only way to cross from P to S is through that edge. Neither the paths to `u` nor the paths from `v` depend on it. The exact delta is therefore P × S with one sign. The runtime builds the sorted undo log while updating the working tree. If the proof fails or either neighborhood exceeds the fixed 64-entry scratch space, the runtime falls back.
+- If direct addressing is unsuitable, [coordinate compression](../libs/data/flow/closure_sparse.tin) is eligible for 64–4,096 staged edges, at least eight net edits and at least one edit per 64 edges. Batches changing fewer than half as many edges as the staged graph contains also need at least four previously reachable pairs per staged edge. Before allocating endpoint storage, the runtime probes the source index for a destination with an outgoing edge. If there is no such join, the edges are already the closure. With an empty committed result the runtime [bulk-loads them](../evals/data/flow/flow_isolated_scratch.tin) in primary order without allocating scratch space. Otherwise it maintains them incrementally. The number of distinct endpoints must be at most 1,536 and at most 1.5 times the edge count. These heuristics avoid repeated matrix work on mostly disconnected graphs. The runtime sorts the IDs, removes duplicates and uses their ranks as bit positions. The same buffer holds the ID prefix and the matrix. Both tree loaders restore the original IDs in sorted order. At the cap the prefix and matrix use 300 KiB before capacity rounding. Other sparse graphs retain DRed.
 
-The [sparse oracle](../evals/extras/flow/flow_sparse_mixed.tin) checks the primary snapshot, reverse index and signed deltas against breadth-first search. The [allocation retry cases](../evals/extras/flow/flow_sparse_retry.tin) verify that failed preparation exposes the previous snapshot and that the staged update succeeds on retry.
+The [sparse oracle](../evals/data/flow/flow_sparse_mixed.tin) checks the primary snapshot, reverse index and signed deltas against breadth-first search. The [allocation retry cases](../evals/data/flow/flow_sparse_retry.tin) verify that failed preparation exposes the previous snapshot and that the staged update succeeds on retry.
 
 ## 1. Design Pillars and Non-Goals
 
@@ -93,13 +93,13 @@ In `compiler/src/syntax/punctuation.tin`:
 
 ### 2.2 Contextual Keywords and Data Tables
 
-`in` is already reserved as `TokenKind.KwIn`. To avoid breaking existing struct fields, locals, and standard-library functions (such as `index` in `std/map`/`std/set`/`format/layout`, `flow` as an import alias, or `sum`/`count`/`min`/`max`), **`flow`, `rel`, `index`, and aggregate names remain contextual keywords**.
+`in` is already reserved as `TokenKind.KwIn`. To avoid breaking existing struct fields, locals, and standard-library functions (such as `index` in `std:map`/`std:set`/`format/layout`, `flow` as an import alias, or `sum`/`count`/`min`/`max`), **`flow`, `rel`, `index`, and aggregate names remain contextual keywords**.
 
 Per [DECISIONS.md](DECISIONS.md), keywords, built-in names, and aggregate kinds live in data tables rather than ad-hoc string checks in parser/checker code:
 
 1. **`compiler/src/tables/wellknown.tin` (`Names`):**
    - Contextual syntax words: `flow_word` (`"flow"`), `rel_word` (`"rel"`), `index_word` (`"index"`).
-   - Standard module & API identifiers: `flow_module` (`"extras/flow"`), `flow_new` (`"new"`), `flow_step` (`"step"`), `flow_insert` (`"insert"`), `flow_remove` (`"remove"`), `flow_clear` (`"clear"`), `flow_where` (`"where"`), `flow_contains` (`"contains"`), `flow_len` (`"len"`), `flow_delta` (`"delta"`), `in_rel_type` (`"InRel"`), `rel_type` (`"Rel"`), `delta_type` (`"Delta"`), `meta_flow_plan_where` (`"plan_where"`).
+   - External module & API identifiers: `flow_module` (`"data/flow"`), `flow_new` (`"new"`), `flow_step` (`"step"`), `flow_insert` (`"insert"`), `flow_remove` (`"remove"`), `flow_clear` (`"clear"`), `flow_where` (`"where"`), `flow_contains` (`"contains"`), `flow_len` (`"len"`), `flow_delta` (`"delta"`), `in_rel_type` (`"InRel"`), `rel_type` (`"Rel"`), `delta_type` (`"Delta"`), `meta_flow_plan_where` (`"plan_where"`).
 2. **`compiler/src/tables/rows.tin` and `compiler/src/tables.tin`:**
    - `FlowAggKind enum[u8] { Count = 1; Sum = 2; Min = 3; Max = 4; }`
    - `FlowAggRow struct { name: &Slice[u8]; kind: FlowAggKind; }`
@@ -411,7 +411,7 @@ Flow rules (guards, scalar head args, aggregate inputs) and `flow.where` closure
 
 The syntax checker rejects invalid expressions before expansion. After lowering, [MIR purity checking](../compiler/src/mir/flow_purity.tin) walks the resolved call graph, including generic instantiations and recursive helpers.
 
-- **Allowed:** arithmetic, bitwise, shift, comparison, and boolean operators; field reads and struct literals on `Copy` values; `if`/`match` on pure values; calls to module/std helper functions whose transitive MIR bodies contain only pure operations (e.g., `std/num` helpers).
+- **Allowed:** arithmetic, bitwise, shift, comparison, and boolean operators; field reads and struct literals on `Copy` values; `if`/`match` on pure values; calls to module/std helper functions whose transitive MIR bodies contain only pure operations (e.g., `std:num` helpers).
 - **Disallowed (`E0562`):** I/O, OS/fs/net/time calls, atomics/mutex/channels/threads, heap/arena allocations or `! AllocErr` error-returning helpers, global/static mutation, taking or mutating `&!` references, closure/indirect function pointer calls, `@panic` / unwrap `!` calls.
 - Integer overflow / div-by-zero remain runtime traps (`E0604` / `E0605`), unwinding cleanly via caller `defer`s without leaking `Flow` buffers.
 
@@ -425,7 +425,7 @@ Checks against [DIAGNOSTICS.md](DIAGNOSTICS.md) and `compiler/src/diagnostics/me
 
 #### Newly Allocated Codes
 
-| Code | Section | `Template` Text (`compiler/src/diagnostics/messages.tin`) | Primary Label / Secondary Label | Note | Eval Case (`evals/extras/flow/`) |
+| Code | Section | `Template` Text (`compiler/src/diagnostics/messages.tin`) | Primary Label / Secondary Label | Note | Eval Case (`evals/data/flow/`) |
 | --- | --- | --- | --- | --- | --- |
 | `E0205` | Parser | ``empty flow `{a}` `` | `a`: flow name | `declare at least one relation` | `diag_flow_empty` |
 | `E0206` | Parser | ``empty inline relation `{a}` `` | `a`: relation name | `declare at least one field` | `diag_flow_empty_inline_rel` |
@@ -463,7 +463,7 @@ Checks against [DIAGNOSTICS.md](DIAGNOSTICS.md) and `compiler/src/diagnostics/me
 | `E0512` | Literal out of range for column integer width | `diag_flow_literal_range` |
 | `E0517` | Recursive struct inside row column type | `diag_flow_row_recursive` |
 | `E0604` / `E0605` | Integer overflow in `sum`/`count`/head arith, or div by zero during `step` | `panic_flow_sum_overflow` |
-| `E0724` | `std/flow.plan_where` invokes `meta.error_at` for unindexed `flow.where` query | `diag_comptime_flow_unindexed_where` |
+| `E0724` | `data.flow.plan_where` invokes `meta.error_at` for unindexed `flow.where` query | `diag_comptime_flow_unindexed_where` |
 
 ### 4.2 Representative Exact `stderr` Templates
 
@@ -500,7 +500,7 @@ error[E0724]: no index covers query on relation `edge`
    = note: available indexes: edge(from, to); add `index edge(to);` to `Graph`
 ```
 
-**Coverage Infrastructure Requirement:** Adding `evals/extras/flow/diag_*` cases requires adding `flow` to the suite regex in `scripts/diagnostics-coverage.sh` (`(lex|parse|decl|enum|names|types|flow|panic|lint|fmt|driver|render|closures)`) and keeping `docs/DIAGNOSTICS.md §8` in sync.
+**Coverage Infrastructure Requirement:** Adding `evals/data/flow/diag_*` cases requires adding `flow` to the suite regex in `scripts/diagnostics-coverage.sh` (`(lex|parse|decl|enum|names|types|flow|panic|lint|fmt|driver|render|closures)`) and keeping `docs/DIAGNOSTICS.md §8` in sync.
 
 ---
 
@@ -620,12 +620,12 @@ Applies to positive, negation-free, aggregate-free flows with no `remove`/`clear
   - `min(expr)` / `max(expr)`: tracks best value under `__flow_cmp`.
   - **Non-empty groups only:** Groups with `0` matching body witnesses emit no row (`H.len() == 0` if input is empty).
 
-#### 6.3.2 Comptime Closure-AST `flow.where` Contract (`std/meta` + `extras/flow`)
+#### 6.3.2 Comptime Closure-AST `flow.where` Contract (`std:meta` + `data:flow`)
 
-The implementation uses `std/meta/ast` and `@splice` to generate a pair of monotone partition predicates. For example, `r.symbol == symbol && r.price >= lo && r.price < hi && round_lot(r.size)` seeks the interval from `(symbol, lo)` inclusive to `(symbol, hi)` exclusive. The caller’s closure retains its captures for the remaining filter. A helper call or cross-column comparison alone cannot supply an index bound. The following protocol describes the design in terms of equivalent metadata.
+The implementation uses `std:meta/ast` and `@splice` to generate a pair of monotone partition predicates. For example, `r.symbol == symbol && r.price >= lo && r.price < hi && round_lot(r.size)` seeks the interval from `(symbol, lo)` inclusive to `(symbol, hi)` exclusive. The caller’s closure retains its captures for the remaining filter. A helper call or cross-column comparison alone cannot supply an index bound. The following protocol describes the design in terms of equivalent metadata.
 
 1. **Front-End Recognition & Validation:**
-   - When resolving a call to `names.flow_where` (`std/flow.where`):
+   - When resolving a call to `names.flow_where` (`data.flow.where`):
      - Require `rel_arg` to statically resolve to a `&F.rel_name` / `&f.rel_name` projection whose `(FlowDecl, rel_idx)` is known (`E0563` on detached `&Rel[R]` / `&InRel[R]` values whose schema is unknown).
      - Require `pred_arg` to be an inline closure literal `|row| ...` (`E0564` otherwise) and verify predicate purity (§3.7, `E0562`).
      - Validate that every local captured from enclosing scopes is `Copy` (no `&!` mutable captures or non-`Copy` captures).
@@ -668,7 +668,7 @@ The implementation uses `std/meta/ast` and `@splice` to generate a pair of monot
      }
      ```
      *(Normalized predicates canonicalize swapped comparisons `5 < r.to` -> `r.to > 5` and top-level `a && b && c` trees into `conjunct_count` conjuncts; any `!=`, `||`, helper call, or cross-column expression `r.a == r.b` sets `has_residual = true`.)*
-3. **Comptime Planner Execution (`lib/extras/flow.tin`):**
+3. **Comptime Planner Execution (`libs/data/flow.tin`):**
    - Compiler invokes `flow.plan_where(call_span, schema, pred)` inside the MIR comptime VM (`comptime/eval.tin`):
      ```tin
      pub type WhereBoundKind enum[u8] {
@@ -755,15 +755,15 @@ Therefore, whenever negative deltas (`DeltaKind.Remove`) enter a **recursive str
 
 ---
 
-## 7. `extras/flow` Module API and Borrow Contracts
+## 7. `data:flow` Module API and Borrow Contracts
 
-### 7.1 Public Types and Trait Implementations (`lib/extras/flow.tin`)
+### 7.1 Public Types and Trait Implementations (`libs/data/flow.tin`)
 
 ```tin
 enable @internals
 
-import _col "std/col"
-import _iter "std/iter"
+import _col "std:col"
+import _iter "std:iter"
 
 pub alias std.InRel = InRel
 pub alias std.Rel = Rel
@@ -837,7 +837,7 @@ This enables standard generic iteration and collection helpers immediately:
 - `for d in flow.delta(&g.reach) { ... }`
 - `col.len(&g.reach)`, `col.contains(&g.reach, row)`, `col.count(&g.reach)`, `col.to_vec(&g.reach)?`
 
-### 7.2 Public Functions (`lib/extras/flow.tin`)
+### 7.2 Public Functions (`libs/data/flow.tin`)
 
 | Signature | Phase | Semantics |
 | --- | --- | --- |
@@ -869,8 +869,8 @@ This enables standard generic iteration and collection helpers immediately:
 ### 8.1 Phase 1: Graph Reachability with Explicit Storage Scope
 
 ```tin
-import flow "extras/flow"
-import io "std/io"
+import flow "data:flow"
+import io "std:io"
 
 pub type Reachability flow {
     pub in edge { from: u32; to: u32; };
@@ -914,8 +914,8 @@ fun run() -> void ! AllocErr {
 ### 8.2 Phases 2 & 3: Streaming Fraud Monitor (Negation, Aggregates, `flow.where`, DBSP Deltas)
 
 ```tin
-import flow "extras/flow"
-import io "std/io"
+import flow "data:flow"
+import io "std:io"
 
 pub type FraudMonitor flow {
     pub in tx { id: u64; account: u64; amount: u64; };
@@ -977,7 +977,7 @@ fun monitor() -> void ! AllocErr {
 ### 8.3 Phase 3+: Compiler Borrow / Liveness Analysis (Enum Columns + Stratified Recursion)
 
 ```tin
-import flow "extras/flow"
+import flow "data:flow"
 
 pub type BorrowKind enum[u8] {
     Shared = 0;
@@ -1023,20 +1023,20 @@ pub type BorrowCheck flow {
 
 - **Phase 1 (Core Flows, Positive Rules, Indexes, B+Tree Storage):**
   - Lexical `RuleDef` (`:-`), contextual parsing & recovery (`flow`, `rel`, `index`), formatter & IDE symbols, `tables.tin`/`wellknown.tin` tables.
-  - Inline row struct synthesis (`Flow.rel`), `FlowRow` validation (`E0550`–`E0554`, `E0556`, `E0559`, `E0562`), primary + secondary B+trees (`<out>`, `Drop`), `extras/flow` core (`new`, `step`, `insert`, `contains`, `len`, `Iterable`/`Len`/`Contains`).
+  - Inline row struct synthesis (`Flow.rel`), `FlowRow` validation (`E0550`–`E0554`, `E0556`, `E0559`, `E0562`), primary + secondary B+trees (`<out>`, `Drop`), `data:flow` core (`new`, `step`, `insert`, `contains`, `len`, `Iterable`/`Len`/`Contains`).
   - Append-only semi-naive lowering with cyclic positive recursion and greedy join planner.
 - **Phase 2 (Stratification, Negation, Aggregates, `flow.where`):**
   - Tarjan SCC stratification (`E0561`), negation `!atom`, body expression desugaring, aggregates `count()` / `sum` / `min` / `max` (`E0557`, `E0558`, `E0560`).
-  - `std/meta` `FlowRelSchema`/`FlowPredAst` + comptime `std/flow.plan_where` + zero-alloc `WhereIter` (`E0563`, `E0564`, `E0724`).
+  - `std:meta` `FlowRelSchema`/`FlowPredAst` + comptime `data.flow.plan_where` + zero-alloc `WhereIter` (`E0563`, `E0564`, `E0724`).
 - **Phase 3 (DBSP Z-Set Incremental Engine + `.remove`/`.clear`/`.delta`):**
   - Mode specialization theorem (§6.4.1).
   - Signed Z-set staging (`remove`, `clear`), bilinear join/antijoin deltas, per-group incremental aggregates (`O(log N)` `(G, V)` min/max B+tree), cyclic DRed on recursive strata, and `flow.delta` (`Delta[R]`).
 - **Phase 4 (Bootstrap Seed Minimal Subset, If Adopted by `compiler/src/`):**
   - Per [DECISIONS.md](DECISIONS.md), only after `compiler/src/` adopts `flow` internally: add minimal positive `flow` lowering to `bootstrap/src/` (no semantic/stratification/borrow diagnostics in the Rust seed; positive `evals/bootstrap/` fixture only) and verify fixed-point bootstrap (`scripts/selfhost.sh`).
 
-### 9.2 Verification Plan (`evals/extras/flow/`)
+### 9.2 Verification Plan (`evals/data/flow/`)
 
-Add concrete fixtures per phase under `evals/extras/flow/` and keep `scripts/diagnostics-coverage.sh` passing (`flow` added to suite filter):
+Add concrete fixtures per phase under `evals/data/flow/` and keep `scripts/diagnostics-coverage.sh` passing (`flow` added to suite filter):
 
 #### Phase 1 Eval Cases
 
@@ -1048,7 +1048,7 @@ Add concrete fixtures per phase under `evals/extras/flow/` and keep `scripts/dia
 | `flow_named_atom_puns` | Positive | Named-field rule atoms `r { x, y = y + 1, .. }` parity with positional rules via `same_as=` |
 | `flow_out_scope_return_mem` | Positive | `<out>` return from `build_graph()`, automatic `Drop` cleanup, verified leak-free with `--mem-hooks` |
 | `flow_enum_cols_and_nested_struct` | Positive | Fieldless `enum[u8]` & nested `Copy` struct columns sort/join deterministically |
-| `flow_alloc_err_atomic` | Positive | Simulated OOM (`std/mem` test hook) in `insert` / `step` preserves prior consistent index state with zero leaks |
+| `flow_alloc_err_atomic` | Positive | Simulated OOM (`std:mem` test hook) in `insert` / `step` preserves prior consistent index state with zero leaks |
 | `diag_flow_empty`, `diag_flow_empty_inline_rel`, `diag_flow_priv_inline_field` | Negative (`E0205`–`E0207`) | Exact parser diagnostic templates & recovery |
 | `diag_flow_duplicate_rel`, `diag_flow_dup_inline_field` | Negative (`E0325`, `E0305`) | Duplicate relation / inline field diagnostics |
 | `diag_flow_row_*` (`non_struct`, `linear_col`, `float_col`, `borrow_col`, `payload_enum`, `recursive`) | Negative (`E0550`, `E0517`) | Full `is_flow_key_type` rejection coverage |

@@ -10,6 +10,10 @@ Tinfold is a statically typed, self-hosted systems programming language designed
 - **First-party libraries (`libs/`)**: tensors (`ml`), reactive dataflows (`data`), `firebase`, `s3`, `image`, and `apns`.
 - **Tooling (`tools/`)**: language server (`lsp`), package/test runner (`tinfold-lib`), memory profiler (`memory-profiler`), Tree-sitter grammar (`tree-sitter-tinfold`), Zed extension (`zed`), and native macOS editor (`tincode`).
 
+## Imports
+
+Use `import "std:io"` for the standard library and `import t "ml:tensor"` for a registered dependency. A bare path such as `import "driver/paths"` stays inside the current program or library. When updating a project, change library imports and `--imports` lists together. See [module paths and visibility](docs/LANGUAGE.md#module-paths-and-visibility).
+
 ## Installing a Release
 
 Prebuilt toolchains for macOS (Apple Silicon) and Linux (`x86_64`) are published on [GitHub Releases](https://github.com/vladlia/tinfold/releases). Each archive unpacks directly into `$TINFOLD_HOME` (default `~/.tinfold`):

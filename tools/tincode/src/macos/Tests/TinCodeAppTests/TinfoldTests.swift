@@ -36,7 +36,7 @@ private let project = [
         """ + String(repeating: "// The file can scroll.\n", count: 60),
     "main.tin": """
         import shapes "shapes"
-        import vec "std/vec"
+        import vec "std:vec"
 
         fun main() {
             b := shapes.Box { side = 2 };
@@ -173,7 +173,7 @@ extension Windows {
             try await trial.run(.quickFix)
             try await wait("the fix") { model.picker?.items.isEmpty == false }
             model.choose(0)
-            try await wait("no import") { !file.buffer.text.contains("std/vec") }
+            try await wait("no import") { !file.buffer.text.contains("std:vec") }
             try await wait("no warning") { trial.workspace.languages.report(on: file)?.diagnostics.isEmpty != false }
 
             // Symbols, also from a file that changed on disk.

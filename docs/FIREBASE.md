@@ -9,14 +9,14 @@ A small library for [Firebase Authentication](https://firebase.google.com/docs/a
 1. **Two parts that don't need each other:** signing in, which a server does for its website and apps, and checking tokens, for a server that receives Firebase's tokens from somewhere else.
 2. **The server checks tokens itself,** with Google's public keys. It doesn't ask Google about each one.
 3. **The library makes requests and reads replies, but sends nothing.** The program sends them, and can wait or use events.
-4. **It is a [source library](LIBRARIES.md) in `libs/firebase/`,** because it is about one company's service. `std` gets only the general parts. Its `tinfold.json` names it `firebase`, the repository's `tinfold.json` adds it as a local `path`, and programs import `"firebase/auth"`. Like every external library, it may import only `std`: no `@internal` and no `asm`.
+4. **It is a [source library](LIBRARIES.md) in `libs/firebase/`,** because it is about one company's service. `std` gets only the general parts. Its `tinfold.json` names it `firebase`, the repository's `tinfold.json` adds it as a local `path`, and programs import `"firebase:auth"`. Like every external library, it may import only `std`: no `@internal` and no `asm`.
 
 ## Firestore and Auth Admin endpoints
 
 In v0.2.0, pass a borrowed endpoint in place of the project and token arguments to Firestore CRUD, query and commit builders and to `admin.delete_user`. The Firestore transaction module shares `firestore.Endpoint` and keeps its existing wrappers and `custom_endpoint` constructor.
 
 ```tin
-import firestore "firebase/firestore"
+import firestore "firebase:firestore"
 
 ep := firestore.default_endpoint(project_id, access_token);
 page := firestore.list_docs(&ep, b"users", 50, page_token)?;
@@ -41,7 +41,7 @@ The server doesn't need `check` or Google's keys: Firebase's answer comes straig
 ## Checking tokens
 
 ```tin
-import firebase "firebase/auth"
+import firebase "firebase:auth"
 
 keys := firebase.keys(b"my-project")?;                 // none yet
 firebase.read_keys(&!keys, &text, refresh_at)?;        // Google's answer, and when to fetch it again
@@ -88,7 +88,7 @@ user.id; user.email; user.email_verified; user.expires;
 
 ## Signing in
 
-Each action is a pair of functions, one that makes the request and one that reads the reply. The program sends the request itself with `std/http/client`: with `client.send`, or with `start`, `take` and `next` on its own loop, and gives the reader the reply's status and body.
+Each action is a pair of functions, one that makes the request and one that reads the reply. The program sends the request itself with `std:http/client`: with `client.send`, or with `start`, `take` and `next` on its own loop, and gives the reader the reply's status and body.
 
 ```tin
 api := sign_in.Api { base = sign_in.GOOGLE, key = api_key };
@@ -128,7 +128,7 @@ As [Google describes for web servers](https://developers.google.com/identity/pro
 - **The library stores nothing** and never logs a token or password.
 - **The program decides** where the refresh token stays. The server keeps it, or nothing, and gives its clients only its own session.
 - **`https` is checked first,** so a password never leaves for the wrong server.
-- **The password is in three places:** the program's own buffer; `Prepared.body`, which `sign_in.wipe` overwrites once the reply has come; and the request that `std/http/client` writes, which the client wipes as soon as the call ends, by its reply, failing, timing out or being cancelled, and when it grows or closes. TLS encrypts its copy in place, so only ciphertext stays in its buffers.
+- **The password is in three places:** the program's own buffer; `Prepared.body`, which `sign_in.wipe` overwrites once the reply has come; and the request that `std:http/client` writes, which the client wipes as soon as the call ends, by its reply, failing, timing out or being cancelled, and when it grows or closes. TLS encrypts its copy in place, so only ciphertext stays in its buffers.
 
 ## Administration
 
@@ -140,9 +140,9 @@ Disabling accounts, [custom claims](https://firebase.google.com/docs/auth/admin/
 
 | Addition | Also useful for |
 | --- | --- |
-| `std/base64`, both alphabets | TLS certificates |
-| `std/crypto/rsa`, `x509`, random bytes, time of day | [TLS](TLS.md) |
-| `std/url`, encoding of forms | [HTTP client](HTTP-CLIENT.md) |
+| `std:base64`, both alphabets | TLS certificates |
+| `std:crypto/rsa`, `x509`, random bytes, time of day | [TLS](TLS.md) |
+| `std:url`, encoding of forms | [HTTP client](HTTP-CLIENT.md) |
 
 The library itself is about 500 lines (*estimate*).
 
