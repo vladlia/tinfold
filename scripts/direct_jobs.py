@@ -81,9 +81,18 @@ def selected(plan, budget):
     os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
     if plan["cases"] or jobs & {"runner", "langref"}:
         run("sh", "eval-runner/build.sh")
+    if "seed" in jobs:
+        run("bootstrap/build.sh", "--test")
     if "sources" in jobs:
         sources = plan["reasons"]["job:sources"]
-        run(RELEASE, "fmt", "--check", "--", *sources)
+        # Check formatter idempotence on scratch copies. Several tools have
+        # intentional formatting, such as generated data or long usage lines.
+        with tempfile.TemporaryDirectory(dir="build") as folder:
+            copies = []
+            for i, source in enumerate(sources):
+                copies.append(shutil.copyfile(source, Path(folder, f"{i}.tin")))
+            run(RELEASE, "fmt", "--", *copies)
+            run(RELEASE, "fmt", "--check", "--", *copies)
         run("python3", "scripts/lint-sources.py", RELEASE, "--", *sources)
     if "library" in jobs:
         run("scripts/check-library.sh", RELEASE)
@@ -95,6 +104,10 @@ def selected(plan, budget):
         run("bash", "tools/tinfold-lib/build.sh")
         run("python3", "benchmarks/incremental/shared_runner.py", "SharedRunner.test_group_arguments",
             "SharedRunner.test_parser_and_gate")
+    if "profiler" in jobs:
+        engine = "build/verify-profiler"
+        run(RELEASE, "build", "--release", "-o", engine, "tools/memory-profiler/engine/main.tin")
+        run("python3", "tools/memory-profiler/test.py", RELEASE, engine)
     if "linux_object_cache" in jobs:
         run("python3", "scripts/object-cache.py", RELEASE)
     if "linux_inspect_elf" in jobs:

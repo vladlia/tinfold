@@ -135,7 +135,7 @@ class Tree:
 
     def resolve(self, path, inputs):
         """Record the symlink and its target, including missing candidates."""
-        if not any(path.startswith(p + "/") or path == p for p in self.links):
+        if not self.links:
             inputs.add(path)
             return path
         seen = set()
@@ -186,7 +186,7 @@ class Tree:
                 # Malformed flags and manifests can be intentional negative cases.
                 ok = False
             peer = join(suite, meta["same_as"][0]).removesuffix(".tin") + ".expect" if meta["same_as"] else ""
-            yield path, Case(frozenset(inputs), peer, interprets(meta, args), tuple(meta["requires"]), not ok)
+            yield path, Case(frozenset(inputs), peer, interprets(meta, args), tuple(meta["requires"]), not ok and not meta["watch"])
 
     def bind(self, suite, src, args, meta, imports, inputs):
         def values(flag):

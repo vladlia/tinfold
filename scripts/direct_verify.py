@@ -139,7 +139,7 @@ def invoke(argv, **kwargs):
 def docker(root, command, image):
     # Anonymous writable container layer. Neither legacy Docker volume is mounted.
     archive = root.parent / "source.tar"
-    subprocess.run(["tar", "-cf", archive, "-C", root, "."], check=True, env=dict(os.environ, COPYFILE_DISABLE="1"))
+    subprocess.run(["tar", "--no-xattrs", "-cf", archive, "-C", root, "."], check=True, env=dict(os.environ, COPYFILE_DISABLE="1"))
     cid = root.parent / "cid"
     opts = [arg for key, value in FLAGS.items() for arg in ("-e", f"{key}={value}")]
     startup = 'mkdir /work/tinfold; cd /work/tinfold; tar -xf -; cmp docker/linux-x64-clang.sh /usr/local/bin/clang; exec "$@"'

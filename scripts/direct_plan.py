@@ -1,14 +1,12 @@
 """One-hop trigger selection. Reading a selected program's imports never queues another scan."""
 from collections import defaultdict
-from pathlib import PurePosixPath
-import subprocess
 
 from direct_inputs import Tree, checked, git, snapshot
 
 MAC, LINUX = "macos-arm64", "linux-x64"
 TABLE = "evals/owners.tsv"
 JOBS = {"fixed_point", "library", "sources", "coverage", "langref", "lsp", "runner",
-        "linux_object_cache", "linux_inspect_elf", "planner"}
+        "linux_object_cache", "linux_inspect_elf", "planner", "profiler", "seed"}
 LLD = {"runtime", "platform", "concurrency", "debugger"}
 POLICY = ("scripts/direct_", "scripts/verify-direct.py", "scripts/module-deps.py",
           "scripts/selfhost.sh", "scripts/qualify-linux-x64.sh", "evals/suites.txt")
@@ -22,14 +20,22 @@ def production(p):
 def mappings(tree):
     table = defaultdict(set)
     owned = set()
+    shared = []
+    entries = set(tree.entries)
     for n, line in enumerate(tree.data(TABLE).decode().splitlines(), 1):
         if not line or line.startswith("#"):
             continue
+        # Consecutive module rows can share the same literal contract list.
         path, role, *keys = line.split("\t")
+        if path == "@checks":
+            shared = [role, *keys]
+            continue
+        if role == "owner" and not keys:
+            keys = shared
         if checked(path) not in tree.files or role not in ("owner", "input") or not keys:
             raise ValueError(f"{TABLE}:{n}: missing input or invalid role for {path}")
         for key in keys:
-            if key not in tree.entries and not (key.startswith("job:") and key[4:] in JOBS):
+            if key not in entries and not (key.startswith("job:") and key[4:] in JOBS):
                 raise ValueError(f"{TABLE}:{n}: unknown check {key}")
             if key in table[path] or (role == "input" and not key.startswith("job:")):
                 raise ValueError(f"{TABLE}:{n}: duplicate or invalid binding {key}")
@@ -65,6 +71,8 @@ def jobs_for(path, used):
         return {"langref"}
     if path == "docs/DIAGNOSTICS.md":
         return {"coverage"}
+    if path.startswith("tools/memory-profiler/"):
+        return {"profiler"}
     if path.startswith("tools/lsp/"):
         return {"lsp"}
     if path.startswith(("compiler/src/", "bootstrap/src/", "runtime/")):
@@ -78,7 +86,9 @@ def jobs_for(path, used):
         return {"runner"}
     if path.endswith(".md") and path.startswith(("docs/", "README.")):
         return set()
-    if path in (TABLE, "tinfold.json") or path in used:
+    if path == "tinfold.json":
+        return {"library"}
+    if path == TABLE or path in used:
         return set()
     return {"full"}
 
@@ -135,7 +145,7 @@ def request(tree, target, cases, triggers):
     reasons, groups, jobs = {}, defaultdict(list), []
     for key in sorted(triggers):
         if key.startswith("job:"):
-            if key.startswith("job:linux_") and target != LINUX:
+            if (key.startswith("job:linux_") and target != LINUX) or (key == "job:profiler" and target != MAC):
                 continue
             jobs.append(key[4:])
         elif key in cases:
@@ -162,11 +172,6 @@ def plan(base, tree, targets):
         return [request(tree, t, {}, {}) for t in targets]
     names = git("diff-tree", "--no-renames", "-r", "-z", "--name-only", base, tree)
     delta = {p.decode() for p in names.split(b"\0") if p}
-    if all(p.startswith("docs/") and p.endswith(".md") and not p.startswith("docs/langref/")
-           and p != "docs/DIAGNOSTICS.md" for p in delta):
-        # Explicit watches on prose must still fire.
-        if not any(git("ls-tree", rev, TABLE) for rev in (base, tree)):
-            return [request(tree, t, {}, {}) for t in targets]
     blobs = {}
     old, new = [Tree(snapshot(rev), blobs) for rev in (base, tree)]
     cases, triggers = select(old, new, delta)
