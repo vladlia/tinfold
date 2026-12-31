@@ -141,7 +141,7 @@ flowchart LR
 ### Rules
 
 - **A damaged reply closes the connection:** two lengths that differ, a length together with chunks, a missing end, or more bytes than announced.
-- **One automatic retry,** only if a *reused* connection closed before any byte of the reply, and only for `GET`, `HEAD`, `PUT`, `DELETE` and `OPTIONS`. A `POST` may have worked, so the program decides.
+- **One automatic retry,** only if a *reused* connection closed before any byte of the reply, and only for `GET`, `HEAD` and `OPTIONS`. A write may have worked, so the program decides.
 - **Redirects** (phase 4) aren't followed unless asked. Then `Authorization` never goes to another server, and `https` never leads to `http`.
 - **Nothing secret in errors.** They name the kind of failure, not the address or headers.
 - **No copy of a request stays.** A request may hold a password or credentials, so the client wipes it with `mem.wipe` as soon as its call ends: by the reply, by failing or timing out, or by `cancel`. It also wipes the request memory before growing it, since growing may move it and leave the old block as it was; a redirect's resolved address and the scratch copy of its request, whether the redirect worked or not; and, when the client closes, the requests of calls that haven't ended. It never touches memory that no request used. TLS encrypts its copy in place. A wipe costs about 7 µs per MiB, about a third of the copy the client makes when it writes the request.
@@ -157,6 +157,16 @@ flowchart LR
 | WebSockets | A protocol of its own |
 
 ## Size and memory
+
+Call `client.buffer_bytes(&cfg, has_tls)` before opening each event-driven pool. Pass false for `open` and true for `open_https` or `open_with_roots`. Invalid configurations and arithmetic overflow return `ClientErr.InvalidConfig`. The result bounds the client value and its configured buffer payloads in bytes. It excludes growable one-shot clients.
+
+- Each active or waiting call reserves a call slot, a host slot and a page-rounded request buffer.
+- Each connection reserves a lane, a second host slot and a page-rounded buffer for `max_head + max_reply + 24576` bytes of reply and parser space.
+- TLS adds a core, steady record storage and page-rounded handshake scratch per connection. Enabling redirects adds one URL buffer and one request scratch buffer per pool.
+
+Use checked arithmetic when multiplying by thread counts and adding other pools. The estimate does not bound process RSS. Account separately for allocator rounding and bookkeeping, arena slack, trust roots and loading them, network loops, socket buffers, resolver and OS allocations, stacks and caller-owned requests, copies and parsed data. These external costs have no bound derived from the client configuration. Budget them separately before accepting a memory ceiling.
+
+Keep redirects at zero for writes that must never be forwarded. A timeout, cancellation or lost connection can leave the result of a write unknown. The application decides how to reconcile it.
 
 | | Expected | Basis |
 | --- | --- | --- |

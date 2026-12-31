@@ -2,7 +2,7 @@
 // Serving through a manifest eliminates path-traversal, symlink-escape, and `realpath`/`open` TOCTOU races.
 import _drop "std:drop"
 import bytes "std:bytes"
-import slice "std:slice"
+import negotiation "std:http/static/negotiation"
 import file "std:file"
 import fmt "std:fmt"
 import fs "std:fs"
@@ -10,6 +10,7 @@ import path "std:path"
 import strbuf "std:strbuf"
 import http "std:http"
 import ht "std:http/types"
+import manifest_mod "std:http/static/manifest"
 import meta "std:meta"
 import num "std:num"
 import vec "std:vec"
@@ -43,13 +44,22 @@ const MIME_TABLE: &<static>Slice[MimeEntry] = meta.publish_slice[MimeEntry](
 );
 
 // One immutable build-time asset entry in a static manifest.
-pub type Asset struct {
-    url_path: &Slice[u8];
-    file_path: &Slice[u8];
-    gz_file_path: &Slice[u8];
-    content_type: &Slice[u8];
-    etag: &Slice[u8];
-    cache_control: &Slice[u8];
+pub type Asset = manifest_mod.Asset;
+
+pub type Embedded = manifest_mod.Embedded;
+
+pub type Manifest = manifest_mod.Manifest;
+
+// Read once at startup. Limits count plain and compressed bytes together.
+pub fun load_manifest(files: &Slice[manifest_mod.Asset], per_asset: usize, total: usize) -> Manifest ! http.HttpErr {
+    return manifest_mod.load(files, per_asset, total);
+}
+
+// The caller keeps the entries and their bytes alive throughout serving.
+pub fun borrow_manifest(
+    items: &Slice[manifest_mod.Embedded], per_asset: usize, total: usize
+) -> Manifest ! http.HttpErr {
+    return manifest_mod.borrow(items, per_asset, total);
 }
 
 // Returns the MIME type for `path`'s extension, or `application/octet-stream`.
@@ -63,7 +73,7 @@ pub fun mime_for(path: &Slice[u8]) -> &Slice[u8] {
 }
 
 // Finds an exact `url_path` match in `manifest`.
-pub fun find_asset<owner>(manifest: &<owner>Slice[Asset], url_path: &Slice[u8]) -> ?&<owner>Asset {
+pub fun find_asset<owner>(manifest: &<owner>Slice[manifest_mod.Asset], url_path: &Slice[u8]) -> ?&<owner>Asset {
     for i in 0..manifest.len {
         if bytes.same[u8](manifest[i].url_path, url_path) {
             return &manifest[i];
@@ -74,10 +84,7 @@ pub fun find_asset<owner>(manifest: &<owner>Slice[Asset], url_path: &Slice[u8]) 
 
 // Whether `Accept-Encoding` advertises `gzip`.
 pub fun accepts_gzip(req: &http.Request) -> bool {
-    ae := http.req_header(req, b"Accept-Encoding") or {
-        return false;
-    };
-    return contains_token_ci(ae, b"gzip");
+    return negotiation.preference(req.headers).gzip > 0;
 }
 
 const READ_CHUNK_BYTES: usize = 65536;
@@ -261,66 +268,99 @@ pub fun serve_file_under(
 // Writes common `Vary`, `ETag` / `If-None-Match` (304), `Cache-Control`, and `Accept-Ranges` headers.
 // Returns `true` if the response was already satisfied with `304 Not Modified`.
 fun write_asset_meta(
-    asset: &Asset,
-    req: &http.Request,
-    res: &!http.Response,
-    has_gz: bool,
-    use_gz: bool
+    asset: &Asset, req: &http.Request, res: &!http.Response, has_gz: bool, use_gz: bool
 ) -> bool ! http.HttpErr {
     if has_gz {
         http.res_header(res, b"Vary", b"Accept-Encoding")?;
     }
-    if asset.etag.len > 0 {
-        etag_buf := [u8; _] { 0; 256 };
-        etag := format_repr_etag(asset.etag, use_gz, &!etag_buf[..]);
-        http.res_header(res, b"ETag", etag)?;
-        if inm := http.req_header(req, b"If-None-Match") {
-            if bytes.same[u8](inm, etag) {
-                http.res_status(res, wire.Status.NotModified);
-                return true;
-            }
-        }
-    }
     if asset.cache_control.len > 0 {
         http.res_header(res, b"Cache-Control", asset.cache_control)?;
+    }
+    etag_buf := [u8; _] { 0; 256 };
+    etag := negotiation.format_repr_etag(asset.etag, use_gz, &!etag_buf[..]) or {
+        return http.HttpErr.HeadersTooLarge;
+    };
+    if etag.len > 0 {
+        http.res_header(res, b"ETag", etag)?;
+    }
+    for h in req.headers {
+        if wire.eq_ignore_ascii_case(h.name, b"If-None-Match") && negotiation.matches(h.value, etag) {
+            http.res_status(res, wire.Status.NotModified);
+            return true;
+        }
     }
     http.res_header(res, b"Accept-Ranges", b"bytes")?;
     return false;
 }
 
-fun serve_full_body(
-    f: &file.File,
-    asset: &Asset,
-    res: &!http.Response,
-    total_len: usize,
-    max_bytes: usize,
-    use_gz: bool
+// Prefer plain bytes for ranges unless the client explicitly excludes them.
+fun select_gzip(req: &http.Request, res: &!http.Response, has_gz: bool, ranged: bool) -> ?bool ! http.HttpErr {
+    pref := negotiation.preference(req.headers);
+    if has_gz && pref.gzip > 0 && (pref.identity == 0 || (!ranged && pref.gzip >= pref.identity)) {
+        return true;
+    }
+    if pref.identity > 0 { return false; }
+    http.res_header(res, b"Vary", b"Accept-Encoding")?;
+    http.res_status(res, wire.Status.NotAcceptable);
+    return none;
+}
+
+fun full_headers(
+    asset: &Asset, res: &!http.Response, total_len: usize, max_bytes: usize, use_gz: bool
 ) -> void ! http.HttpErr {
-    if total_len > max_bytes {
+    if total_len > max_bytes || total_len > res.out.body_limit || res.out.body.len > res.out.body_limit - total_len {
         return http.HttpErr.PayloadTooLarge;
     }
     if use_gz {
         http.res_header(res, b"Content-Encoding", b"gzip")?;
     }
-    http.res_header(res, b"Content-Type", asset.content_type)?;
-    read_exact_into(f, http.res_body(res), total_len)?;
+    mime := if asset.content_type.len > 0 {
+        asset.content_type
+    } else {
+        mime_for(asset.url_path)
+    };
+    http.res_header(res, b"Content-Type", mime)?;
+}
+
+// HEAD uses the same body length. The HTTP reply writer suppresses transmission.
+pub fun serve_manifest(
+    manifest: &Manifest, req: &http.Request, res: &!http.Response, max_bytes: usize
+) -> bool ! http.HttpErr {
+    a := manifest_mod.find(manifest, req.path) or {
+        return false;
+    };
+    asset := Asset {
+        url_path = a.url_path,
+        file_path = b"",
+        gz_file_path = b"",
+        content_type = a.content_type,
+        etag = a.etag,
+        cache_control = a.cache_control,
+    };
+    has_gz := a.gzip is Some;
+    use_gz := select_gzip(req, res, has_gz, false)? or { return true; };
+    if write_asset_meta(&asset, req, res, has_gz, use_gz)? { return true; }
+    body := if use_gz {
+        a.gzip!
+    } else {
+        a.plain
+    };
+    full_headers(&asset, res, body.len, max_bytes, use_gz)?;
+    http.res_write(res, body)?;
+    return true;
 }
 
 // Serves `asset` into `res` with representation-aware `ETag` / `If-None-Match` (304),
 // `Vary: Accept-Encoding`, `Cache-Control`, `Accept-Ranges: bytes`, and optional `.gz` sidecar.
 // Reads into `res`'s body buffer via a bounded 64 KiB chunk without double-buffering the file.
-pub fun serve_asset(
-    asset: &Asset,
-    req: &http.Request,
-    res: &!http.Response,
-    max_bytes: usize
-) -> void ! http.HttpErr {
+pub fun serve_asset(asset: &Asset, req: &http.Request, res: &!http.Response, max_bytes: usize) -> void ! http.HttpErr {
     has_gz := asset.gz_file_path.len > 0;
-    use_gz := has_gz && accepts_gzip(req);
-    if write_asset_meta(asset, req, res, has_gz, use_gz)? {
-        return;
-    }
-    disk_path := if use_gz { asset.gz_file_path } else { asset.file_path };
+    use_gz := select_gzip(req, res, has_gz, false)? or { return; };
+    disk_path := if use_gz {
+        asset.gz_file_path
+    } else {
+        asset.file_path
+    };
     f := file.open(disk_path, file.FileMode.Read) or (_e) {
         return http.HttpErr.NotFound;
     };
@@ -328,7 +368,9 @@ pub fun serve_asset(
     fsize := file.size(&f) or {
         return http.HttpErr.NotFound;
     };
-    serve_full_body(&f, asset, res, fsize, max_bytes, use_gz)?;
+    if write_asset_meta(asset, req, res, has_gz, use_gz)? { return; }
+    full_headers(asset, res, fsize, max_bytes, use_gz)?;
+    read_exact_into(&f, http.res_body(res), fsize)?;
 }
 
 fun if_range_matches(asset: &Asset, req: &http.Request) -> bool {
@@ -356,10 +398,8 @@ pub fun serve_asset_ranged(
         }
     }
     has_gz := asset.gz_file_path.len > 0;
-    use_gz := has_gz && range_hdr is None && accepts_gzip(req);
-    if write_asset_meta(asset, req, res, has_gz, use_gz)? {
-        return;
-    }
+    use_gz := select_gzip(req, res, has_gz, range_hdr is Some)? or { return; };
+    if use_gz { range_hdr = none; }
     disk_path := if use_gz { asset.gz_file_path } else { asset.file_path };
     f := file.open(disk_path, file.FileMode.Read) or (_e) {
         return http.HttpErr.NotFound;
@@ -368,6 +408,7 @@ pub fun serve_asset_ranged(
     total_len := file.size(&f) or {
         return http.HttpErr.NotFound;
     };
+    if write_asset_meta(asset, req, res, has_gz, use_gz)? { return; }
     if hdr := range_hdr {
         match parse_byte_range(hdr, total_len) {
             RangeMatch.Valid(r) -> {
@@ -381,7 +422,8 @@ pub fun serve_asset_ranged(
             RangeMatch.Invalid -> {}
         }
     }
-    serve_full_body(&f, asset, res, total_len, max_chunk_bytes, use_gz)?;
+    full_headers(asset, res, total_len, max_chunk_bytes, use_gz)?;
+    read_exact_into(&f, http.res_body(res), total_len)?;
 }
 
 fun serve_range_slice(
@@ -418,75 +460,4 @@ fun serve_unsatisfiable(res: &!http.Response, total_len: usize) -> void ! http.H
         http.res_header(res, b"Content-Range", &cr)?;
     }
     http.res_status(res, wire.Status.RangeNotSatisfiable);
-}
-
-// Distinct representation ETag: inserts `-gzip` before closing `"` when serving `.gz`.
-fun format_repr_etag(base: &Slice[u8], is_gz: bool, buf: &!Slice[u8]) -> &Slice[u8] {
-    if !is_gz || base.len < 2 || base[base.len - 1] != b'"' || base.len + 5 > buf.len {
-        slice.copy[u8](&!buf[..base.len], base);
-        return buf[..base.len];
-    }
-    prefix_len := base.len - 1;
-    slice.copy[u8](&!buf[..prefix_len], base[..prefix_len]);
-    slice.copy[u8](&!buf[prefix_len..prefix_len + 6], b"-gzip\"");
-    return buf[..prefix_len + 6];
-}
-
-fun contains_token_ci(header: &Slice[u8], token: &Slice[u8]) -> bool {
-    rest := header;
-    for rest.len > 0 {
-        comma := bytes.find_byte(rest, b',') or rest.len;
-        item := rest[..comma];
-        semi := bytes.find_byte(item, b';') or item.len;
-        trimmed := wire.trim_ows(item[..semi]);
-        if wire.eq_ignore_ascii_case(trimmed, token) {
-            if semi == item.len || !is_zero_q(item[semi + 1..]) {
-                return true;
-            }
-        }
-        if comma == rest.len {
-            break;
-        }
-        rest = rest[comma + 1..];
-    }
-    return false;
-}
-
-// Returns true iff `;q=0` / `;q=0.0` / `;q=0.000` explicitly forbids the encoding.
-fun is_zero_q(params: &Slice[u8]) -> bool {
-    rest := params;
-    for rest.len > 0 {
-        semi := bytes.find_byte(rest, b';') or rest.len;
-        part := wire.trim_ows(rest[..semi]);
-        if eq := bytes.find_byte(part, b'=') {
-            k := wire.trim_ows(part[..eq]);
-            if wire.eq_ignore_ascii_case(k, b"q") {
-                return is_zero_qval(wire.trim_ows(part[eq + 1..]));
-            }
-        }
-        if semi == rest.len {
-            break;
-        }
-        rest = rest[semi + 1..];
-    }
-    return false;
-}
-
-fun is_zero_qval(v: &Slice[u8]) -> bool {
-    if v.len == 0 {
-        return false;
-    }
-    saw_digit := false;
-    for b in v {
-        if b == b'.' {
-            continue;
-        }
-        if b >= b'1' && b <= b'9' {
-            return false;
-        }
-        if b == b'0' {
-            saw_digit = true;
-        }
-    }
-    return saw_digit;
 }

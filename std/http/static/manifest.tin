@@ -1,0 +1,173 @@
+// Startup-only loading. Disk entries own all their bytes, including metadata.
+import bytes "std:bytes"
+import fs "std:fs"
+import ht "std:http/types"
+import vec "std:vec"
+
+pub type Asset struct {
+    url_path: &Slice[u8];
+    file_path: &Slice[u8];
+    gz_file_path: &Slice[u8];
+    content_type: &Slice[u8];
+    etag: &Slice[u8];
+    cache_control: &Slice[u8];
+}
+
+pub type Embedded struct {
+    url_path: &Slice[u8];
+    plain: &Slice[u8];
+    gzip: ?&Slice[u8];
+    content_type: &Slice[u8];
+    etag: &Slice[u8];
+    cache_control: &Slice[u8];
+}
+
+type Stored struct {
+    url_path: VecBuffer[u8];
+    plain: VecBuffer[u8];
+    gzip: VecBuffer[u8];
+    has_gzip: bool;
+    content_type: VecBuffer[u8];
+    etag: VecBuffer[u8];
+    cache_control: VecBuffer[u8];
+}
+
+pub type Manifest struct {
+    priv files: VecBuffer[Stored];
+    priv embedded: &Slice[Embedded];
+}
+
+fun read(path: &Slice[u8], limit: usize) -> VecBuffer[u8]<out> ! ht.HttpErr {
+    return fs.load_bounded(path, limit)<out> or (err) {
+        if err == fs.FsReadErr.FileTooLarge {
+            return ht.HttpErr.PayloadTooLarge;
+        }
+        if err == fs.FsReadErr.OutOfMemory {
+            return ht.HttpErr.OutOfMemory;
+        }
+        return ht.HttpErr.ReadFailed;
+    };
+}
+
+fun copy_field(data: &Slice[u8]) -> VecBuffer[u8]<out> ! ht.HttpErr {
+    return vec.from[u8](data)<out> or (_e) {
+        return ht.HttpErr.OutOfMemory;
+    };
+}
+
+fun load_one(a: &Asset, limit: usize) -> Stored<out> ! ht.HttpErr {
+    plain := read(a.file_path, limit)<out>?;
+    gzip := vec.new[u8]()<out>;
+    if a.gz_file_path.len > 0 {
+        gzip = read(a.gz_file_path, limit - plain.len)<out>?;
+    }
+    return Stored {
+        url_path = copy_field(a.url_path)<out>?,
+        plain,
+        gzip,
+        has_gzip = a.gz_file_path.len > 0,
+        content_type = copy_field(a.content_type)<out>?,
+        etag = copy_field(a.etag)<out>?,
+        cache_control = copy_field(a.cache_control)<out>?,
+    };
+}
+
+fun validate(url: &Slice[u8], tag: &Slice[u8], gzip: bool) -> void ! ht.HttpErr {
+    if url.len == 0 || url[0] != b'/' {
+        return ht.HttpErr.InvalidPattern;
+    }
+    if tag.len > 256 || (gzip && tag.len > 251) {
+        return ht.HttpErr.HeadersTooLarge;
+    }
+    if tag.len == 0 {
+        return;
+    }
+    value := if bytes.starts_with[u8](tag, b"W/") {
+        tag[2..]
+    } else {
+        tag
+    };
+    if value.len < 2 || value[0] != b'"' || value[value.len - 1] != b'"' {
+        return ht.HttpErr.BadRequest;
+    }
+    for ch in value[1..value.len - 1] {
+        if ch < 33 || ch == 127 || ch == b'"' {
+            return ht.HttpErr.BadRequest;
+        }
+    }
+}
+
+// Both representations count toward each limit. Subtract before loading the next one.
+pub fun load(files: &Slice[Asset], per_asset: usize, total: usize) -> Manifest ! ht.HttpErr {
+    entries := vec.with_cap[Stored](files.len)<heap> or (_e) {
+        return ht.HttpErr.OutOfMemory;
+    };
+    left := total;
+    for i in 0..files.len {
+        a := &files[i];
+        validate(a.url_path, a.etag, a.gz_file_path.len > 0)?;
+        for j in 0..i {
+            if bytes.same[u8](files[j].url_path, a.url_path) {
+                return ht.HttpErr.DuplicateRoute;
+            }
+        }
+        item := load_one(a, ht.least(per_asset, left))<heap>?;
+        left = left - item.plain.len - item.gzip.len;
+        vec.push[Stored](&!entries, item) or (_e) {
+            return ht.HttpErr.OutOfMemory;
+        };
+    }
+    return Manifest {
+        files = entries,
+        embedded = [],
+    };
+}
+
+pub fun borrow(items: &Slice[Embedded], per_asset: usize, total: usize) -> Manifest ! ht.HttpErr {
+    left := total;
+    for i in 0..items.len {
+        a := &items[i];
+        validate(a.url_path, a.etag, a.gzip is Some)?;
+        for j in 0..i {
+            if bytes.same[u8](items[j].url_path, a.url_path) {
+                return ht.HttpErr.DuplicateRoute;
+            }
+        }
+        gz := a.gzip or b"";
+        limit := ht.least(per_asset, left);
+        if a.plain.len > limit || gz.len > limit - a.plain.len {
+            return ht.HttpErr.PayloadTooLarge;
+        }
+        left = left - a.plain.len - gz.len;
+    }
+    return Manifest {
+        files = vec.new[Stored]()<heap>,
+        embedded = items,
+    };
+}
+
+pub fun find(m: &Manifest, url: &Slice[u8]) -> ?Embedded {
+    for i in 0..m.files.len {
+        a := &m.files[i];
+        if bytes.same[u8](&a.url_path, url) {
+            gz: ?&Slice[u8] = none;
+            if a.has_gzip {
+                gz = &a.gzip;
+            }
+            return Embedded {
+                url_path = &a.url_path,
+                plain = &a.plain,
+                gzip = gz,
+                content_type = &a.content_type,
+                etag = &a.etag,
+                cache_control = &a.cache_control,
+            };
+        }
+    }
+    for a in m.embedded {
+        if bytes.same[u8](a.url_path, url) {
+            return a;
+        }
+    }
+    return none;
+}
