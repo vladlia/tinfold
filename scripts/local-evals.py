@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Native feedback for uncommitted edits. Never publishes verification state."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+from direct_inputs import Tree, git, snapshot
+from direct_jobs import account
+from direct_plan import MAC, LINUX, request, select
+
+
+def changes(base):
+    tracked = git("diff", "--no-renames", "--name-only", "-z", base, "--")
+    added = git("ls-files", "--others", "--exclude-standard", "-z")
+    return {p.decode() for p in (tracked + added).split(b"\0") if p}
+
+
+class WorkingTree(Tree):
+    """Read only changed inputs from disk. Leave Git objects and staging untouched."""
+    def __init__(self, old, delta):
+        self.delta = delta
+        files = old.files.copy()
+        for name in delta:
+            path = Path(name)
+            if path.is_symlink():
+                files[name] = b"120000"
+            elif path.is_file():
+                files[name] = b"100644"
+            else:
+                files.pop(name, None)
+        super().__init__(files, old.blobs)
+
+    def populate(self, paths):
+        super().populate(p for p in paths if p not in self.delta)
+
+    def data(self, path):
+        if path not in self.delta or path not in self.files:
+            return super().data(path)
+        if self.files[path] == b"120000":
+            return os.readlink(path).encode()
+        return Path(path).read_bytes()
+
+
+def selection(base, target, delta):
+    if not delta:
+        return {}, []
+    old = Tree(snapshot(base), {})
+    cases, triggers = select(old, WorkingTree(old, delta), delta)
+    # A full job supersedes evals in CI. Keep direct matches for local feedback.
+    full = triggers.pop("job:full", None)
+    plan = request(base, target, cases, triggers)
+    suites = {group.split("/")[0]: ids for group, ids in plan["cases"].items()
+              if group.endswith("/debug")}
+    return suites, plan["jobs"] + (["full"] if full else [])
+
+
+def build(work, env):
+    compiler, runner = work / "tinfold", work / "evals"
+    # The C seed locates std relative to its own executable.
+    (work / "std").symlink_to(Path.cwd() / "std")
+    cc = work / "cc"
+    cc.write_text('#!/bin/sh\nexec clang "$@" -O0\n')
+    cc.chmod(0o700)
+    subprocess.run([work / "seed", "build", "-o", compiler, "compiler/src/main.tin"],
+                   env=dict(env, CC=str(cc)), check=True)
+    subprocess.run([compiler, "build", "--import-root", "compiler/src", "--import-root", "tools",
+                    "--source-root", "eval-runner/src", "-o", runner, "eval-runner/src/main.tin"],
+                   env=env, check=True)
+    return compiler, runner
+
+
+def evaluate(suites, jobs, work, env):
+    compiler, runner = build(work, env)
+    for suite, ids in sorted(suites.items()):
+        if any("," in name or not name.endswith(".tin") for name in ids):
+            raise ValueError(f"invalid case list for {suite}")
+        only = work / "cases"
+        only.write_text(",".join(ids))
+        for mode, flags in (("debug", []), ("release", ["--release", "--no-panic-snippets"])):
+            print(f"== {suite}/{mode} ({len(ids)})", flush=True)
+            results = work / f"{suite}-{mode}"
+            subprocess.run([runner, "--compiler", compiler, "--suite", "evals/" + suite,
+                            "--only-file", only, "--observations", results, "--jobs", str(jobs),
+                            "--cache-mode=off", *flags], env=env, check=True)
+            account(results, ids)
+
+
+def local(base, target, args):
+    delta = changes(base)
+    if not delta:
+        print("No local changes.")
+        return
+    print("Local native evals only (stage 0). No interpreter, LLD or fixed-point checks.", flush=True)
+    with tempfile.TemporaryDirectory(prefix="tinfold-local-") as temp, ThreadPoolExecutor(1) as pool:
+        work = Path(temp).resolve()
+        env = dict(os.environ, TINFOLD_HOME=str(Path.cwd()), TINFOLD_CACHE_MODE="off",
+                   TINFOLD_JOBS=str(args.jobs), TINFOLD_SHARED_CACHE="none", TINFOLD_TEMP_DIR=str(work),
+                   TMPDIR=str(work), TINFOLD_CACHE_DIR=str(work / "cache"))
+
+        def seed():
+            subprocess.run(["bootstrap/build.sh", "-o", work / "seed"], env=dict(env, CFLAGS="-O0"), check=True)
+
+        # Overlap the C build with planning for likely source edits.
+        early = not args.plan and args.jobs > 1 and any(p.endswith((".tin", ".expect")) for p in delta)
+        pending = pool.submit(seed) if early else None
+        suites, deferred = selection(base, target, delta)
+        if deferred:
+            print("Deferred jobs:", ", ".join(deferred), flush=True)
+        if pending:
+            pending.result()
+        if not suites:
+            print("No directly selected native evals.")
+        elif args.plan:
+            for suite, ids in sorted(suites.items()):
+                for name in ids:
+                    print(f"{suite}/{name}")
+        else:
+            if not pending:
+                seed()
+            evaluate(suites, args.jobs, work, env)
+
+
+def main():
+    start = time.monotonic()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", default="HEAD", help="compare the working tree with this revision")
+    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--plan", action="store_true")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("jobs must be positive")
+    os.chdir(Path(__file__).resolve().parents[1])
+    target = {("Darwin", "arm64"): MAC, ("Linux", "x86_64"): LINUX}.get(
+        (platform.system(), platform.machine()))
+    if not target:
+        parser.error("requires macOS arm64 or Linux x64")
+    base = git("rev-parse", "--verify", "--end-of-options", args.base + "^{tree}").decode().strip()
+    local(base, target, args)
+    print(f"Local elapsed: {time.monotonic() - start:.2f}s")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"local evals: {error}")

@@ -10,6 +10,14 @@ Compute the plan before compiling, starting a container or copying a checkout. W
 
 This is a change in verification policy. A green selection means the declared obligations passed on the selected tree. A full pass means every applicable check passed. Display the distinction on GitHub. Preserve the quick merge gate, normal developer commands and user-requested build outputs. No use of a developer's cache or an installed Tinfold binary as a hidden shortcut.
 
+## Local native feedback
+
+Run `scripts/local-evals.py` in a Git checkout on macOS arm64 or Linux x64. It compares staged, unstaged and nonignored untracked edits with `HEAD`. Use `--base origin/main` to include branch changes, `--plan` to list cases without building, or `--jobs 4` to limit build and runner parallelism.
+
+The command uses the conservative two-tree selector. It can include inactive conditional imports. For likely source changes the C seed builds alongside selection. If cases match, the seed builds an unoptimized stage 0 compiler, which builds the shared eval runner and compiles the selected programs in both debug and release modes. Both modes use the same compiler. All build outputs live in temporary scratch and are discarded on exit.
+
+This is a development check. Stage 0 lacks the interpreter and some self-hosted features. Interpreter-specific fixtures can therefore fail locally. The command reports deferred jobs and leaves interpreter passes, LLD, fixed-point comparisons and verification records to the verifier. A zero-case result only describes the native selection. For example, a documentation change can still require a reference check. Use `python3 -B scripts/test_local_evals.py` for the local selection tests.
+
 ## Why change
 
 On the reference Mac the shared store measured 3.7 GiB and the Docker cache volume 17 GiB after the December 31 runs. The Mac eval store held about 6.4 MiB of pass lists beside 1,268 MiB of grouped programs. Compiler and tool LLVM IR consumed another 1,166 MiB. A size cap alone keeps the cost of producing, transferring and validating these files.
