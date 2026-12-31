@@ -1,0 +1,665 @@
+// Process execution (via std/net/loop), environment management, DirectCc, and filesystem helpers.
+import _drop "std:drop"
+import bytes "std:bytes"
+import dir "std:dir"
+import file "std:file"
+import fs "std:fs"
+import loop "std:net/loop"
+import process "std:process"
+import strbuf "std:strbuf"
+import vec "std:vec"
+import plat "runner/platform"
+import ty "runner/types"
+
+// Runs a short-lived POSIX utility via `@sys_spawn` (inheriting parent PATH and environ).
+pub fun run_tool(args: &Slice[&Slice[u8]]) -> bool {
+    with arena scratch {
+        argv := vec.new[u8]()<scratch>;
+        for i in 0..args.len {
+            vec.extend[u8](&!argv, args[i]) or (_e) {
+                return false;
+            };
+            vec.push[u8](&!argv, 0) or (_e) {
+                return false;
+            };
+        }
+        code := process.spawn(&argv) or {
+            return false;
+        };
+        return code == 0;
+    }
+}
+
+pub fun mkdir_p(path: &Slice[u8]) -> bool {
+    args := [b"/bin/mkdir", b"-p", path];
+    return run_tool(args);
+}
+
+pub fun rm_rf(path: &Slice[u8]) -> bool {
+    args := [b"/bin/rm", b"-rf", path];
+    return run_tool(args);
+}
+
+pub fun chmod_mode(mode: &Slice[u8], path: &Slice[u8]) -> bool {
+    args := [b"/bin/chmod", mode, path];
+    return run_tool(args);
+}
+
+pub fun symlink(target: &Slice[u8], link_path: &Slice[u8]) -> bool {
+    args := [b"/bin/ln", b"-s", target, link_path];
+    return run_tool(args);
+}
+
+pub fun rename_mv(src: &Slice[u8], dst: &Slice[u8]) -> bool {
+    args := [b"/bin/mv", b"-f", src, dst];
+    return run_tool(args);
+}
+
+pub fun touch_path(path: &Slice[u8]) -> bool {
+    args := [b"/usr/bin/touch", path];
+    return run_tool(args);
+}
+
+// Removes immediate child entries of `parent` not modified in the last `mins` minutes.
+pub fun remove_older_mins(parent: &Slice[u8], mins: usize) {
+    with arena scratch {
+        m := strbuf.new()<scratch>;
+        strbuf.push_byte(&!m, b'+');
+        strbuf.push_dec[usize](&!m, mins);
+        args := [&Slice[u8]; 10] {
+            b"/usr/bin/find",
+            parent,
+            b"-mindepth",
+            b"1",
+            b"-maxdepth",
+            b"1",
+            b"-mmin",
+            strbuf.as_slice(&m),
+            b"-exec",
+            b"/bin/rm",
+        };
+        // Build full argv including `-rf {} +`.
+        argv := vec.new[u8]()<scratch>;
+        for i in 0..args.len {
+            vec.extend[u8](&!argv, args[i]) or (_e) {
+                return;
+            };
+            vec.push[u8](&!argv, 0) or (_e) {
+                return;
+            };
+        }
+        tail := [&Slice[u8]; 3] { b"-rf", b"{}", b"+" };
+        for i in 0..tail.len {
+            vec.extend[u8](&!argv, tail[i]) or (_e) {
+                return;
+            };
+            vec.push[u8](&!argv, 0) or (_e) {
+                return;
+            };
+        }
+        _rc := process.spawn(&argv);
+    }
+}
+
+pub fun is_regular_file(path: &Slice[u8]) -> bool {
+    return fs.exists(path) && !dir.is_directory(path);
+}
+
+pub fun file_size(path: &Slice[u8]) -> usize {
+    f := file.open(path, FileMode.Read) or (_e) {
+        return 0;
+    };
+    sz := file.size(&f) or 0;
+    _cl := file.close(f);
+    return sz;
+}
+
+pub fun copy_file(src: &Slice[u8], dst: &Slice[u8]) -> bool {
+    with arena scratch {
+        data := fs.read_file(src)<scratch> or (_e) {
+            return false;
+        };
+        fs.write_file(dst, &data) or (_e) {
+            return false;
+        };
+        return true;
+    }
+}
+
+// Copies a file preserving executable permissions via `/bin/cp -p`.
+// install-home.sh --link uses a launcher to set the default home. Keep its
+// location for discovery, but track the executable that actually runs too.
+pub fun linked_compiler(compiler: &Slice[u8], target: &!strbuf.StrBuf) -> bool {
+    strbuf.push(target, compiler);
+    strbuf.push(target, b".link");
+    if !is_regular_file(strbuf.as_slice(target)) {
+        return false;
+    }
+    with arena scratch {
+        launcher := fs.read_file(compiler)<scratch> or (_err) {
+            return false;
+        };
+        return ty.starts_with(&launcher, b"#!/bin/sh\n# tinfold linked launcher\n");
+    }
+}
+
+pub fun copy_executable(src: &Slice[u8], dst: &Slice[u8]) -> bool {
+    args := [b"/bin/cp", b"-p", src, dst];
+    return run_tool(args);
+}
+
+// Captures the parent process's full environment once at startup (NUL-delimited to preserve multiline values).
+pub fun load_base_env(temp_root: &Slice[u8]) -> ty.BaseEnv<out> {
+    out_env := ty.BaseEnv {
+        pool = vec.new[u8]()<out>,
+        pairs = vec.new[ty.EnvPair]()<out>,
+    };
+    with arena scratch {
+        env_file := fs.join(temp_root, b"parent-env")<scratch>;
+        py_cmd := b"import os,sys\nwith open(sys.argv[1],'wb') as f:\n for k,v in os.environ.items():\n  f.write(os.fsencode(k)+b'='+os.fsencode(v)+b'\\0')\n";
+        py_args := [b"python3", b"-IS", b"-c", py_cmd, strbuf.as_slice(&env_file)];
+        delim: u8 = 0;
+        if !run_tool(py_args) {
+            delim = b'\n';
+            sh_args := [b"/bin/sh", b"-c", b"/usr/bin/env > \"$1\"", b"_", strbuf.as_slice(&env_file)];
+            if !run_tool(sh_args) {
+                return out_env;
+            }
+        }
+        raw := fs.read_file(strbuf.as_slice(&env_file))<scratch> or (_e) {
+            return out_env;
+        };
+        data: &Slice[u8] = &raw;
+        pos: usize = 0;
+        for pos < data.len {
+            lend := pos;
+            for lend < data.len && data[lend] != delim {
+                lend = lend + 1;
+            }
+            line := data[pos..lend];
+            pos = if lend < data.len {
+                lend + 1
+            } else {
+                data.len
+            };
+            if eq := bytes.find_byte(line, b'=') {
+                if eq > 0 {
+                    k := line[0..eq];
+                    if ty.starts_with(k, b"TINFOLD_GATE_") || ty.starts_with(k, b"TINFOLD_SHARED_CACHE") || ty.starts_with(
+                        k,
+                        b"TINFOLD_DOCKER_"
+                    ) {
+                        continue;
+                    }
+                    ns := ty.pool_push(&!out_env.pool, k);
+                    vs := ty.pool_push(&!out_env.pool, line[eq + 1..line.len]);
+                    vec.push[ty.EnvPair](
+                        &!out_env.pairs,
+                        ty.EnvPair {
+                            name = ns,
+                            value = vs,
+                        }
+                    )!;
+                }
+            }
+        }
+    }
+    return out_env;
+}
+
+pub fun set_base_env(benv: &!ty.BaseEnv, name: &Slice[u8], value: &Slice[u8]) {
+    for i in 0..benv.pairs.len {
+        if bytes.same[u8](ty.span_slice(&benv.pool, benv.pairs[i].name), name) {
+            span := ty.pool_push(&!benv.pool, value);
+            benv.pairs[i].value = span;
+            return;
+        }
+    }
+    key := ty.pool_push(&!benv.pool, name);
+    val := ty.pool_push(&!benv.pool, value);
+    vec.push[ty.EnvPair](&!benv.pairs, ty.EnvPair { name = key, value = val })!;
+}
+
+pub fun base_env_get<owner>(benv: &<owner>ty.BaseEnv, name: &Slice[u8]) -> ?&<owner>Slice[u8] {
+    for i in 0..vec.len(&benv.pairs) {
+        if bytes.same[u8](ty.span_slice(&benv.pool, benv.pairs[i].name), name) {
+            return ty.span_slice(&benv.pool, benv.pairs[i].value);
+        }
+    }
+    return none;
+}
+
+// Resolves direct clang + SDKROOT on macOS so child builds bypass the `xcrun` shim.
+pub fun resolve_direct_cc(caps: &plat.HostCaps, benv: &ty.BaseEnv, temp_root: &Slice[u8]) -> ty.DirectCc<out> {
+    none_cc := ty.DirectCc {
+        active = false,
+        pool = vec.new[u8]()<out>,
+        path_env = ty.empty_span(),
+        sdkroot = ty.empty_span(),
+    };
+    if caps.target != plat.TARGET_MACOS_ARM64 {
+        return none_cc;
+    }
+    with arena scratch {
+        c_out := vec.new[u8]()<scratch>;
+        c_err := vec.new[u8]()<scratch>;
+        c_args := [b"-f", b"clang"];
+        if process.run_captured(b"/usr/bin/xcrun", c_args, &!c_out, &!c_err) != 0 {
+            return none_cc;
+        }
+        clang_path := ty.trim_ascii(&c_out);
+        if clang_path.len == 0 {
+            return none_cc;
+        }
+        s_out := vec.new[u8]()<scratch>;
+        s_err := vec.new[u8]()<scratch>;
+        s_args := [b"--show-sdk-path"];
+        if process.run_captured(b"/usr/bin/xcrun", s_args, &!s_out, &!s_err) != 0 {
+            return none_cc;
+        }
+        sdk_path := ty.trim_ascii(&s_out);
+        if sdk_path.len == 0 {
+            return none_cc;
+        }
+        cc_dir := fs.join(temp_root, b"direct-cc")<scratch>;
+        if !mkdir_p(strbuf.as_slice(&cc_dir)) {
+            return none_cc;
+        }
+        cc_link := fs.join(strbuf.as_slice(&cc_dir), b"cc")<scratch>;
+        if !symlink(clang_path, strbuf.as_slice(&cc_link)) {
+            return none_cc;
+        }
+        path_buf := strbuf.new()<scratch>;
+        strbuf.push(&!path_buf, strbuf.as_slice(&cc_dir));
+        if existing := base_env_get(benv, b"PATH") {
+            strbuf.push_byte(&!path_buf, b':');
+            strbuf.push(&!path_buf, existing);
+        }
+        out := ty.DirectCc {
+            active = true,
+            pool = vec.new[u8]()<out>,
+            path_env = ty.empty_span(),
+            sdkroot = ty.empty_span(),
+        };
+        out.path_env = ty.pool_push(&!out.pool, strbuf.as_slice(&path_buf));
+        out.sdkroot = ty.pool_push(&!out.pool, sdk_path);
+        return out;
+    }
+}
+
+// Keep the roots separate so an installed home can link each tree independently.
+fun toolchain_at(home: &Slice[u8], std_root: &!strbuf.StrBuf, runtime_root: &!strbuf.StrBuf) -> bool {
+    with arena scratch {
+        core := fs.join(home, b"std/drop.tin")<scratch>;
+        rt := fs.join(home, b"runtime/tinfold-rt.c")<scratch>;
+        if !is_regular_file(strbuf.as_slice(&core)) || !is_regular_file(strbuf.as_slice(&rt)) {
+            return false;
+        }
+        strbuf.push(std_root, ty.parent_dir(strbuf.as_slice(&core)));
+        strbuf.push(runtime_root, ty.parent_dir(strbuf.as_slice(&rt)));
+        return true;
+    }
+}
+
+pub fun find_toolchain(
+    compiler: &Slice[u8],
+    explicit_home: &Slice[u8],
+    std_root: &!strbuf.StrBuf,
+    runtime_root: &!strbuf.StrBuf
+) -> bool {
+    if explicit_home.len > 0 {
+        return toolchain_at(explicit_home, std_root, runtime_root);
+    }
+    cur := compiler;
+    for cur.len > 0 {
+        p := ty.parent_dir(cur);
+        if p.len == 0 || p.len == cur.len {
+            break;
+        }
+        if toolchain_at(p, std_root, runtime_root) {
+            return true;
+        }
+        cur = p;
+    }
+    return false;
+}
+
+// Finds `tinfold.json` walking upward from `start`.
+pub fun find_manifest_upward(start: &Slice[u8], out: &!strbuf.StrBuf) -> bool {
+    cur := start;
+    for cur.len > 0 {
+        with arena scratch {
+            cand := fs.join(cur, b"tinfold.json")<scratch>;
+            if is_regular_file(strbuf.as_slice(&cand)) {
+                strbuf.push(out, strbuf.as_slice(&cand));
+                return true;
+            }
+        }
+        p := ty.parent_dir(cur);
+        if p.len == 0 || p.len == cur.len {
+            break;
+        }
+        cur = p;
+    }
+    return false;
+}
+
+pub type CopyMode enum[u8] {
+    All = 0;
+    NoLL = 1;
+    SuiteNonCases = 2;
+}
+
+fun want_copy(mode: CopyMode, rel: &Slice[u8], store: &ty.CaseStore) -> bool {
+    if mode == CopyMode.All {
+        return true;
+    }
+    if mode == CopyMode.NoLL {
+        return !ty.has_extension(rel, b"ll");
+    }
+    if ty.has_extension(rel, b"expect") {
+        return false;
+    }
+    for i in 0..vec.len(&store.cases) {
+        if bytes.same[u8](ty.span_slice(&store.pool, store.cases[i].path), rel) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Recursively copies `src` into `dst`, filtering regular files according to `mode`.
+// Directory symlinks stay symlinks to their canonical target.
+pub fun copy_tree(src: &Slice[u8], dst: &Slice[u8], rel_prefix: &Slice[u8], mode: CopyMode, store: &ty.CaseStore) -> bool {
+    if !mkdir_p(dst) {
+        return false;
+    }
+    entries := dir.read_dir(src)<heap> or (_e) {
+        return false;
+    };
+    defer Drop.drop(entries);
+    n := dir.len(&entries);
+    for i in 0..n {
+        name := dir.entry_name(&entries, i);
+        kind := dir.entry_kind(&entries, i);
+        with arena scratch {
+            src_child := fs.join(src, name)<scratch>;
+            dst_child := fs.join(dst, name)<scratch>;
+            rel_child := strbuf.new()<scratch>;
+            if rel_prefix.len > 0 {
+                strbuf.push(&!rel_child, rel_prefix);
+                strbuf.push_byte(&!rel_child, b'/');
+            }
+            strbuf.push(&!rel_child, name);
+            if kind == DirEntryKind.Dir {
+                if !copy_tree(
+                    strbuf.as_slice(&src_child),
+                    strbuf.as_slice(&dst_child),
+                    strbuf.as_slice(&rel_child),
+                    mode,
+                    store
+                ) {
+                    return false;
+                }
+            } else if kind == DirEntryKind.Symlink && dir.is_directory(strbuf.as_slice(&src_child)) {
+                canon := vec.with_cap[u8](4096)<scratch>!;
+                if !fs.canonical_path(strbuf.as_slice(&src_child), &!canon) {
+                    return false;
+                }
+                if !symlink(&canon, strbuf.as_slice(&dst_child)) {
+                    return false;
+                }
+            } else if want_copy(mode, strbuf.as_slice(&rel_child), store) {
+                if mode == CopyMode.NoLL {
+                    if !copy_executable(strbuf.as_slice(&src_child), strbuf.as_slice(&dst_child)) {
+                        return false;
+                    }
+                } else {
+                    if !copy_file(strbuf.as_slice(&src_child), strbuf.as_slice(&dst_child)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Copies all parent environment entries from `benv` into `env_vars`.
+pub fun fill_base_env(env_vars: &!VecBuffer[process.EnvVar], benv: &ty.BaseEnv) {
+    for i in 0..vec.len(&benv.pairs) {
+        env_set(
+            env_vars,
+            ty.span_slice(&benv.pool, benv.pairs[i].name),
+            ty.span_slice(&benv.pool, benv.pairs[i].value)
+        );
+    }
+}
+
+// Upserts `name=value` into `env_vars`.
+pub fun env_set(env_vars: &!VecBuffer[process.EnvVar], name: &Slice[u8], value: &Slice[u8]) {
+    for i in 0..env_vars.len {
+        if bytes.same[u8](env_vars[i].name, name) {
+            env_vars[i].value = value;
+            return;
+        }
+    }
+    vec.push[process.EnvVar](
+        env_vars,
+        process.EnvVar {
+            name,
+            value,
+        }
+    )!;
+}
+
+// Removes `name` from `env_vars` if present.
+pub fun env_remove(env_vars: &!VecBuffer[process.EnvVar], name: &Slice[u8]) {
+    i: usize = 0;
+    for i < env_vars.len {
+        if bytes.same[u8](env_vars[i].name, name) {
+            last := env_vars.len - 1;
+            if i != last {
+                env_vars[i] = env_vars[last];
+            }
+            _p := vec.pop[process.EnvVar](env_vars);
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+pub type SpawnResult<s> struct {
+    ok: bool;
+    timed_out: bool;
+    obs: ty.Observation<s>;
+    err_msg: strbuf.StrBuf<s>;
+}
+
+impl Drop for SpawnResult {
+    fun drop(self: Self) {
+        let SpawnResult{ok: _, timed_out: _, obs, err_msg} = self;
+        Drop.drop(err_msg);
+        Drop.drop(obs);
+    }
+}
+
+fun conn_eq(a: loop.Conn, b: loop.Conn) -> bool {
+    return a.slot == b.slot && a.gen == b.gen;
+}
+
+// Runs `cmd` with null stdin, capturing stdout & stderr concurrently via `std/net/loop`
+// and enforcing `timeout_ms` with SIGKILL on expiration.
+pub fun spawn_and_wait(timeout_ms: usize, cmd: &process.Command) -> SpawnResult<out> {
+    obs := ty.Observation {
+        status_kind = ty.ChildStatusKind.Unknown,
+        status_code = 0,
+        stdout = vec.new[u8]()<out>,
+        stderr = vec.new[u8]()<out>,
+    };
+    err_msg := strbuf.new()<out>;
+    cfg := loop.Config {
+        connections = 4,
+        receive = 65536,
+        send = 64,
+    };
+    l := loop.open(cfg) or (_e) {
+        strbuf.push(&!err_msg, b"failed to open event loop");
+        return SpawnResult {
+            ok = false,
+            timed_out = false,
+            obs,
+            err_msg,
+        };
+    };
+    defer loop.close(l);
+    watched: ?loop.Watch = none;
+    child := loop.start(&!l, cmd, &!watched) or (_e) {
+        strbuf.push(&!err_msg, b"failed to start process");
+        return SpawnResult {
+            ok = false,
+            timed_out = false,
+            obs,
+            err_msg,
+        };
+    };
+    has_out := false;
+    out_conn := loop.Conn {
+        slot = 0,
+        gen = 0,
+    };
+    if f_out := process.take_stdout(&!child) {
+        fd := file.release(f_out);
+        match loop.adopt(&!l, fd, loop.AdoptMode.Read) {
+            Ok(c) -> {
+                has_out = true;
+                out_conn = c;
+            }
+            Err(_e) -> {
+                _cl := file.close(file.adopt(fd));
+                process.stop(&child);
+                _r := process.reap(child);
+                strbuf.push(&!err_msg, b"failed to adopt child stdout pipe");
+                return SpawnResult {
+                    ok = false,
+                    timed_out = false,
+                    obs,
+                    err_msg,
+                };
+            }
+        }
+    }
+    has_err := false;
+    err_conn := loop.Conn {
+        slot = 0,
+        gen = 0,
+    };
+    if f_err := process.take_stderr(&!child) {
+        fd := file.release(f_err);
+        match loop.adopt(&!l, fd, loop.AdoptMode.Read) {
+            Ok(c) -> {
+                has_err = true;
+                err_conn = c;
+            }
+            Err(_e) -> {
+                _cl := file.close(file.adopt(fd));
+                process.stop(&child);
+                _r := process.reap(child);
+                strbuf.push(&!err_msg, b"failed to adopt child stderr pipe");
+                return SpawnResult {
+                    ok = false,
+                    timed_out = false,
+                    obs,
+                    err_msg,
+                };
+            }
+        }
+    }
+    deadline := process.clock_ms() + timeout_ms;
+    _timer := loop.start_timer(&!l, deadline) or (_e) {
+        process.stop(&child);
+        _r := process.reap(child);
+        strbuf.push(&!err_msg, b"failed to start timeout timer");
+        return SpawnResult {
+            ok = false,
+            timed_out = false,
+            obs,
+            err_msg,
+        };
+    };
+    exited := false;
+    out_done := !has_out;
+    err_done := !has_err;
+    timed_out := false;
+    for !(exited && out_done && err_done) {
+        loop.wait(&!l) or (_e) {
+            process.stop(&child);
+            break;
+        };
+        for true {
+            ev := loop.next(&!l) or {
+                break;
+            };
+            match ev {
+                loop.Event.Received(r) -> {
+                    chunk := loop.received(&l, r);
+                    if has_out && conn_eq(r.conn, out_conn) {
+                        vec.extend[u8](&!obs.stdout, chunk)!;
+                    } else if has_err && conn_eq(r.conn, err_conn) {
+                        vec.extend[u8](&!obs.stderr, chunk)!;
+                    }
+                }
+                loop.Event.Ended(c) -> {
+                    loop.abort(&!l, c);
+                }
+                loop.Event.Closed(cl) -> {
+                    if has_out && conn_eq(cl.conn, out_conn) {
+                        out_done = true;
+                    } else if has_err && conn_eq(cl.conn, err_conn) {
+                        err_done = true;
+                    }
+                }
+                loop.Event.Exited(_w) -> {
+                    exited = true;
+                }
+                loop.Event.Expired(_e) -> {
+                    timed_out = true;
+                    process.stop(&child);
+                    break;
+                }
+                _ -> {}
+            }
+        }
+        if timed_out {
+            break;
+        }
+    }
+    ex := process.reap(child);
+    if timed_out {
+        strbuf.push(&!err_msg, b"process exceeded ");
+        strbuf.push_dec[usize](&!err_msg, timeout_ms);
+        strbuf.push(&!err_msg, b" ms");
+        return SpawnResult {
+            ok = false,
+            timed_out = true,
+            obs,
+            err_msg,
+        };
+    }
+    match ex {
+        process.Exit.Status(code) -> {
+            obs.status_kind = ty.ChildStatusKind.Exit;
+            obs.status_code = @cast(i32, code);
+        }
+        process.Exit.Signal(sig) -> {
+            obs.status_kind = ty.ChildStatusKind.Signal;
+            obs.status_code = @cast(i32, sig);
+        }
+    }
+    return SpawnResult {
+        ok = true,
+        timed_out = false,
+        obs,
+        err_msg,
+    };
+}

@@ -4,16 +4,17 @@ import _rows "tables/rows"
 import kernels "driver/kernels"
 import drivercgu "driver/cgu"
 import ircgu "llvm/cgu"
+import tensorparts "driver/tensor_cache"
 import workfiles "driver/cgu_cache"
 import queue "driver/cgu_queue"
 import linker "driver/link"
+import programs "driver/program_cache"
 import runtimes "driver/runtime_object"
 import _toolchain "driver/toolchain"
 import _workfiles "driver/cgu_cache"
 import _runtimes "driver/runtime_object"
 // LLVM emission, native linking, and program execution.
 import messagefmt "diagnostics/format"
-import env "std:env"
 import fmt "std:fmt"
 import fs "std:fs"
 import vec "std:vec"
@@ -252,16 +253,6 @@ fun push_all_panic_msgs(
     }
 }
 
-fun opt_flag(inv: &Invocation, t: Tables) -> &Slice[u8] {
-    if inv.release_small {
-        return t.names.opt_release_small;
-    }
-    if inv.release {
-        return t.names.opt_release;
-    }
-    return t.names.opt_debug;
-}
-
 // Builds a program with its runtime, and for `run` execs it.
 pub fun build_native(
     r: &!Report,
@@ -271,7 +262,8 @@ pub fun build_native(
     arg_base: usize,
     t: Tables,
     runtime_root: &Slice[u8],
-    tool: &Toolchain
+    tool: &Toolchain,
+    entry: &Slice[u8]
 ) -> u8 {
     source := vec.with_cap[u8](t.limits.argv_bytes) or (err) {
         return driverreport.internal(r);
@@ -290,12 +282,13 @@ pub fun build_native(
     }
     command := vec.new[u8]();
     text := vec.new[u8]();
-    pid := runtimes.start(&!command, &!text, &source, opt_flag(inv, t), inv, tool, t);
+    pid := runtimes.start(&!command, &!text, &source, linker.opt_flag(inv, t), inv, tool, t, entry.len > 0);
     rt := PendingRuntime {
         command = &command,
         source = &source,
         text = &text,
         pid,
+        program_entry = entry,
     };
     temporary := vec.new[u8]();
     own_objects := vec.new[u8]();
@@ -322,7 +315,8 @@ pub fun build_native(
     if code != 0 || inv.cmd == Command.Build {
         return code;
     }
-    return exec_program(r, &bin, arg_base);
+    if programs.launch(&bin, out_path, arg_base) { return 0; }
+    return path_error(r, DiagCode.RunFailed, &bin);
 }
 
 // Generates LLVM IR and links it with the runtime into `bin`.
@@ -353,7 +347,7 @@ fun build_program(
     } else {
         workfiles.temp_path(&!paths, tool, t.names.ir_suffix);
     }
-    opt := opt_flag(inv, t);
+    opt := linker.opt_flag(inv, t);
     cgu_n := ircgu.choose_count(p.functions.items, p.live);
     if inv.debugger {
         cgu_n = 1;
@@ -582,7 +576,11 @@ fun build_program(
             }
         }
     }
-    return finish_native(r, p, inv, bin, t, runtime_root, tool, &paths, opt, &!q, &cache_dir, pending, &!rt_body);
+    status := finish_native(r, p, inv, bin, t, runtime_root, tool, &paths, opt, &!q, pending, &!rt_body);
+    if status == 0 {
+        queue.prune_after_build(&q, tool.cache_max_mb);
+    }
+    return status;
 }
 
 fun finish_runtime(
@@ -618,8 +616,6 @@ fun finish_native(
     ir_path: &Slice[u8],
     opt: &Slice[u8],
     q: &!CguQueue,
-    // Where `run` keeps the program, or empty.
-    cache_dir: &Slice[u8],
     pending: &!PendingRuntime,
     rt_body: &!VecBuffer[u8]
 ) -> u8 {
@@ -646,9 +642,6 @@ fun finish_native(
         rt = finish_runtime(pending, runtime_root, rt_body, &!rt_path, q.files.temporary, tool, t);
     }
     compiled := queue.finish(q, t);
-    if inv.cmd != Command.Run || !queue.all_cached(q) {
-        cache_dir = b"";
-    }
     queue.push_objects(q, &!objects);
     if pid := single {
         status := process.wait(pid) or 1;
@@ -660,9 +653,8 @@ fun finish_native(
         runtime_root,
         rt,
         &objects,
+        programs.persistent(pending.program_entry, q),
         opt,
-        cache_dir,
-        runtimes.compiler_identity(&rt_body),
         inv,
         tool,
         bin
@@ -683,9 +675,8 @@ fun link_parts(
     runtime_root: &Slice[u8],
     rt: ?RuntimePart,
     objects: &Slice[u8],
+    entry: &Slice[u8],
     opt: &Slice[u8],
-    cache_dir: &Slice[u8],
-    compiler: &Slice[u8],
     inv: &Invocation,
     tool: &Toolchain,
     bin: &!VecBuffer[u8]
@@ -693,33 +684,23 @@ fun link_parts(
     part := rt or {
         return false;
     };
-    if part.temporary {
-        cache_dir = b"";
+    data := [u8; _] { 0; 192 };
+    sig: ?tensorparts.TensorSignature = none;
+    if entry.len > 0 {
+        sig = tensorparts.TensorSignature { data = &!data[..], probe = false };
     }
     input := LinkInput {
+        signature = sig,
         objects,
         runtime = part.path,
         runtime_root,
         tensor = kernels.features(p.functions.items, p.live, p.code.insts, t),
         opt,
-        cache_dir,
-        compiler,
     };
-    return linker.link(input, bin, inv, tool, t);
-}
-
-// Replaces the compiler with the built program and the program's arguments.
-fun exec_program(r: &!Report, bin: &Slice[u8], arg_base: usize) -> u8 {
-    argv := vec.with_cap[u8](tables.limits().argv_bytes) or (err) {
-        return driverreport.internal(r);
-    };
-    workfiles.push_arg(&!argv, bin);
-    for i in arg_base..env.arg_count() {
-        a := env.arg(i) or (err) {
-            return driverreport.internal(r);
-        };
-        workfiles.push_arg(&!argv, &a);
+    linked := linker.link(input, bin, inv, tool, t, entry);
+    if linked && entry.len > 0 {
+        programs.store(&bin, entry, input.tensor, data[..], tool, t);
     }
-    process.exec(&argv);
-    return path_error(r, DiagCode.RunFailed, bin);
+    tensorparts.after_link(part);
+    return linked;
 }

@@ -34,7 +34,7 @@ echo "==> Building release compiler..."
 build/tinfold-stage1 build --release -o build/tinfold-release compiler/src/main.tin
 
 echo "==> Building release tinfold-lib..."
-build/tinfold-release build --release --import-root compiler/src \
+build/tinfold-release build --release --import-root compiler/src --import-root tools \
     -o build/tinfold-lib-release tools/tinfold-lib/main.tin
 
 echo "==> Building release tinfold-lsp..."

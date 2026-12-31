@@ -392,11 +392,7 @@ suites() {
             if [ "$suite" = mainline ] && [ -n "$gate_only" ]; then
                 set -- "$@" --only "$gate_only"
             fi
-            if [ "$cache_is_shared" = 1 ]; then
-                env -u TINFOLD_CACHE_DIR "$runner" "$@" 2>&1
-            else
-                "$runner" "$@" 2>&1
-            fi
+            "$runner" "$@" 2>&1
         ) || suites_rc=$?
         if [ -n "$er_entry" ] && [ "$suites_rc" -eq 0 ]; then
             er_gen=$(ls -1t "build/evals/$suite-$results/programs" 2>/dev/null | head -n 1 || true)
@@ -532,6 +528,9 @@ if [ "$fresh" = 0 ] && [ "$shared_cache" != none ] && [ -z "${TINFOLD_CACHE_DIR:
 elif [ -z "${TINFOLD_CACHE_DIR:-}" ]; then
     gate_owned_cache="build/cache"
 fi
+case "${TINFOLD_CACHE_MODE:-read-write}" in
+    read-only|off) gate_owned_cache="" ;;
+esac
 if [ "$gate_lock" = wait ] && [ -n "$gate_owned_cache" ] && [ -d "$gate_owned_cache" ]; then
     if [ "$cache_is_shared" = 0 ] || [ "$gate_slots" = 1 ]; then
         find "$gate_owned_cache" -type f -mtime +6 -delete 2> /dev/null || true

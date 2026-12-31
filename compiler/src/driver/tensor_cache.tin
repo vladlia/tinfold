@@ -1,5 +1,7 @@
 // Compiles the native runtime's sources once and reuses them across builds.
+import prune "driver/cache_prune"
 import bytes "std:bytes"
+import cachewords "tables/cache"
 import cachekey "driver/cache_key"
 import workfiles "driver/cgu_cache"
 import fmt "std:fmt"
@@ -7,6 +9,7 @@ import fs "std:fs"
 import process "std:process"
 import tensorwords "tables/tensor"
 import vec "std:vec"
+import sha "std:sha256"
 import _tables "tables"
 import _toolchain "driver/toolchain"
 
@@ -15,6 +18,8 @@ import _toolchain "driver/toolchain"
 pub type RuntimePart struct {
     path: &Slice[u8];
     temporary: bool;
+    // Wait until linking finishes before eviction can remove an input.
+    prune_mb: ?usize;
 }
 
 // A source to compile: `command` applies to the preprocessor and the compiler,
@@ -65,6 +70,7 @@ fun part(path: &Slice[u8], temporary: bool) -> RuntimePart {
     return RuntimePart {
         path,
         temporary,
+        prune_mb = none,
     };
 }
 
@@ -147,13 +153,13 @@ pub fun place(
     t: Tables
 ) -> ?RuntimePart {
     has_cache := entry_path(src, body, runtime_root, path, tool, t);
-    if has_cache && fs.exists(&path) {
+    if has_cache && cachewords.reads(tool.cache_mode) && workfiles.verified(&path) {
         return part(&path, false);
     }
     if !write_expanded(body, text) {
         return none;
     }
-    if has_cache {
+    if has_cache && cachewords.writes(tool.cache_mode) {
         partial := vec.new[u8]();
         workfiles.partial_path(&!partial, &path);
         if workfiles.write_file_ok(&partial, b"") {
@@ -161,8 +167,10 @@ pub fun place(
                 remove(&partial, t);
                 return none;
             }
-            if workfiles.move_file(&partial, &path, t) {
-                return part(&path, false);
+            if workfiles.publish_object(&partial, &path, t) {
+                stored := part(&path, false);
+                stored.prune_mb = tool.cache_max_mb;
+                return stored;
             }
             vec.clear[u8](path);
             fmt.push_slice[u8](path, &partial);
@@ -175,9 +183,32 @@ pub fun place(
     return compile_temporary(src, text, &path, t);
 }
 
+// A lookup expands the exact same sources as a link, without compiling them.
+pub type TensorSignature struct {
+    data: &!Slice[u8];
+    probe: bool;
+}
+
+fun sign(sig: TensorSignature, src: RuntimeSource, body: &Slice[u8]) {
+    comptime if @has_feature("floats") {
+        cmd := sha.hash(src.command);
+        flags := sha.hash(src.flags);
+        digest := sha.hash(body);
+        offset: usize = 0;
+        if bytes.same[u8](src.suffix, tensorwords.shader_suffix()) { offset = 96; }
+        for i in 0..32 {
+            sig.data[offset + i] = cmd[i];
+            sig.data[offset + 32 + i] = flags[i];
+            sig.data[offset + 64 + i] = digest[i];
+        }
+    }
+}
+
 // Compiles `src`, or finds the result of an earlier build. `out` receives the
 // result's name.
-pub fun compile(src: RuntimeSource, lib: &Slice[u8], out: &!VecBuffer[u8], tool: &Toolchain, t: Tables) -> ?RuntimePart {
+pub fun compile(
+    src: RuntimeSource, lib: &Slice[u8], out: &!VecBuffer[u8], tool: &Toolchain, t: Tables, sig: ?TensorSignature
+) -> ?RuntimePart {
     text := vec.new[u8]();
     workfiles.temp_path(&!text, tool, tensorwords.preprocessed_suffix());
     pid := start(src, &text) or {
@@ -189,15 +220,30 @@ pub fun compile(src: RuntimeSource, lib: &Slice[u8], out: &!VecBuffer[u8], tool:
         body := fs.read_file(&text) or (err) {
             return none;
         };
+        if capture := sig {
+            sign(capture, src, &body);
+            if capture.probe {
+                remove(&text, t);
+                return part(b"", false);
+            }
+        }
         result = place(src, &body, &text, lib, out, tool, t);
     }
     remove(&text, t);
     return result;
 }
 
+pub fun after_link(part: RuntimePart) {
+    if mb := part.prune_mb {
+        prune.published(part.path, mb);
+    }
+}
+
 // Removes a part that no cache holds.
 pub fun release(part: RuntimePart, t: Tables) {
     if part.temporary {
         remove(part.path, t);
+    } else {
+        after_link(part);
     }
 }

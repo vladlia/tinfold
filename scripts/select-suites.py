@@ -17,7 +17,7 @@ import sys
 
 SUITES_FILE = "evals/suites.txt"
 # Files that decide what runs or how. A change to one selects every suite.
-SHARED = (SUITES_FILE, "scripts/select-suites.py", "eval-runner/*")
+SHARED = (SUITES_FILE, "scripts/select-suites.py", "eval-runner/*", "tools/runner/*")
 
 
 def read_suites(text, sources=None):

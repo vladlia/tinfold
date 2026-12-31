@@ -1,51 +1,137 @@
-// Reuses linked programs for `run`. A link command that names only cached files
-// names their contents, so the command identifies the program. The system also
-// checks a new executable when it first starts, which costs more than a link.
-import cachekey "driver/cache_key"
-import cachewords "tables/cache"
-import workfiles "driver/cgu_cache"
+// Only post-parse keys can select a linked program. Verify it before any use.
+import env "std:env"
 import fmt "std:fmt"
 import fs "std:fs"
+import process "std:process"
+import sha "std:sha256"
 import vec "std:vec"
+import words "tables/cache"
+import identity "driver/compiler_id"
+import work "driver/cgu_cache"
+import prune "driver/cache_prune"
+import kernels "driver/kernels"
+import _tensors "driver/tensor_cache"
 import _tables "tables"
+import _queue "driver/cgu_queue"
+import _tool "driver/toolchain"
 
-// Appends the path of the program that `command` links, whose tools
-// `compiler` identifies.
-pub fun push_entry(out: &!VecBuffer[u8], cache_dir: &Slice[u8], compiler: &Slice[u8], command: &Slice[u8]) {
-    key := cachekey.add_field(cachekey.new_key(), compiler);
-    key = cachekey.add_field(key, command);
-    fmt.push_slice[u8](out, cache_dir);
-    fmt.push_slice[u8](out, cachewords.program_leaf());
-    cachekey.push_key(out, key);
-}
-
-// Whether the program can start. A use restarts its lifetime, and only then is
-// the answer certain: another build can remove an old program at any moment.
-fun claim(program: &Slice[u8]) -> bool {
+pub fun hit(path: &Slice[u8], mode: words.CacheMode, dest: &Slice[u8]) -> bool {
+    if !words.reads(mode) || !work.verified(path) { return false; }
+    marker := vec.new[u8]();
+    work.digest_path(path, &!marker);
     argv := vec.new[u8]();
-    fmt.push_slice[u8](&!argv, cachewords.claim());
-    workfiles.push_arg(&!argv, program);
-    return workfiles.run(&argv);
+    words.claim(&!argv, mode, dest.len > 0);
+    work.push_arg(&!argv, path);
+    work.push_arg(&!argv, &marker);
+    if dest.len > 0 { work.push_arg(&!argv, dest); }
+    return work.run(&argv);
 }
 
-pub fun has(entry: &Slice[u8]) -> bool {
-    return fs.exists(entry) && claim(entry);
-}
-
-// Removes programs that no run used lately.
-fun expire(cache_dir: &Slice[u8]) {
+fun pin(src: &Slice[u8], dest: &Slice[u8], command: &Slice[u8]) -> bool {
     argv := vec.new[u8]();
-    fmt.push_slice[u8](&!argv, cachewords.expire());
-    workfiles.push_arg(&!argv, cache_dir);
-    _done := workfiles.run(&argv);
+    fmt.push_slice[u8](&!argv, command);
+    work.push_arg(&!argv, src);
+    work.push_arg(&!argv, dest);
+    return work.run(&argv);
 }
 
-// Moves the program linked at `partial` to `entry`. False when it stays there,
-// also because the cache's file system does not run programs.
-pub fun store(partial: &Slice[u8], entry: &Slice[u8], cache_dir: &Slice[u8], t: Tables) -> bool {
-    if !claim(partial) || !workfiles.move_file(partial, entry, t) {
-        return false;
+// Keep the private binary available even if cache publication fails.
+fun publish(bin: &Slice[u8], path: &Slice[u8], tool: &Toolchain, t: Tables) {
+    if path.len == 0 || !words.writes(tool.cache_mode) { return; }
+    sum := identity.file_digest(bin) or { return; };
+    partial := vec.new[u8]();
+    if !pin(bin, path, words.link_new()) {
+        // Existing entry or another filesystem. Replace atomically via a sibling.
+        work.partial_path(&!partial, path);
+        if !pin(bin, &partial, words.pin()) || !work.move_file(&partial, path, t) { return; }
     }
-    expire(cache_dir);
-    return true;
+    work.save_digest(path, sum[..], t);
+    prune.published(path, tool.cache_max_mb);
+}
+
+pub fun launch(bin: &Slice[u8], out: &Slice[u8], arg_base: usize) -> bool {
+    if out.len > 0 { return pin(bin, out, words.pin()); }
+    argv := vec.new[u8]();
+    work.push_arg(&!argv, bin);
+    for i in arg_base..env.arg_count() {
+        a := env.arg(i) or (_err) { return false; };
+        work.push_arg(&!argv, &a);
+    }
+    process.exec(&argv);
+    return false;
+}
+
+// A macOS debug map may refer to the original object files.
+pub fun persistent(entry: &Slice[u8], q: &CguQueue) -> &Slice[u8] {
+    if entry.len == 0 { return b""; }
+    for i in 0..q.units.len {
+        unit := q.units[i];
+        if !unit.cached && unit.object.start == unit.output.start {
+            return b"";
+        }
+    }
+    return entry;
+}
+
+// The operation mask is known only after MIR. Treat it solely as a hint:
+// even a stale mask must select the same graph and current expanded inputs.
+fun hint(path: &Slice[u8], out: &!VecBuffer[u8]) {
+    fmt.push_slice[u8](out, path);
+    fmt.push_slice[u8](out, b".mask");
+}
+
+fun specialized(out: &!VecBuffer[u8], path: &Slice[u8], mask: usize, data: &Slice[u8], tool: &Toolchain) {
+    comptime if @has_feature("floats") {
+        h := sha.new();
+        sha.update(&!h, path[path.len - 64..path.len]);
+        tag := [@cast(u8, mask)];
+        sha.update(&!h, tag[..]);
+        sha.update(&!h, tool.target.tensor.libraries);
+        sha.update(&!h, data);
+        sum := sha.finish(h);
+        hex := sha.to_hex(&sum);
+        fmt.push_slice[u8](out, path[0..path.len - 64]);
+        fmt.push_slice[u8](out, hex[..]);
+    }
+}
+
+pub fun store(bin: &Slice[u8], path: &Slice[u8], mask: usize, data: &Slice[u8], tool: &Toolchain, t: Tables) {
+    if !words.writes(tool.cache_mode) { return; }
+    if mask == 0 {
+        publish(bin, path, tool, t);
+        return;
+    }
+    dest := vec.new[u8]();
+    specialized(&!dest, path, mask, data, tool);
+    publish(bin, &dest, tool, t);
+    marker := vec.new[u8]();
+    hint(path, &!marker);
+    partial := vec.new[u8]();
+    work.partial_path(&!partial, &marker);
+    tag := [@cast(u8, mask)];
+    if work.write_file_ok(&partial, tag[..]) {
+        _ok := work.move_file(&partial, &marker, t);
+    }
+}
+
+pub fun tensor_hit(
+    dest: &!VecBuffer[u8], path: &Slice[u8], root: &Slice[u8], test: bool, tool: &Toolchain, t: Tables,
+    out: &Slice[u8]
+) -> bool {
+    if !words.reads(tool.cache_mode) { return false; }
+    marker := vec.new[u8]();
+    hint(path, &!marker);
+    tag := fs.load_bounded(&marker, 1) or (_err) { return false; };
+    if tag.len != 1 || tag[0] == 0 || tag[0] > 15 { return false; }
+    mask := @cast(usize, tag[0]);
+    data := [u8; _] { 0; 192 };
+    sig := TensorSignature { data = &!data[..], probe = true };
+    scratch := vec.new[u8]();
+    if tool.target.metal {
+        _shader := kernels.compile_shader(mask, root, &!scratch, tool, t, sig) or { return false; };
+    }
+    build := kernels.KernelBuild { mask, test, shared = false };
+    _host := kernels.compile_runtime(build, root, &!scratch, tool, t, sig) or { return false; };
+    specialized(dest, path, mask, data[..], tool);
+    return hit(&dest, tool.cache_mode, out);
 }

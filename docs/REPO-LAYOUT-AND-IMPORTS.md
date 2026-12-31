@@ -235,7 +235,7 @@ Per `DECISIONS.md §1`, the C11 seed stays minimal — it only needs to compile 
 ### 6.2 Rollout hazards to handle explicitly
 
 - **`scripts/selfhost.sh` warm/fast modes (`selfhost.sh:545-575`):** Fast mode (`--fast`) invokes the previous `build/release2/tinfold` directly without a seed fallback. In PR 1 and PR 2, invalidate the warm compiler / provenance cache when crossing the syntax or layout boundary, and verify fresh, warm, and fast selfhost paths with a pre-migration compiler binary present.
-- **Token-aware codemod (PR 1):** Do not use global regex replacement. The codemod must know each file's unit root and cover `import`, `@test import`, legacy `@import`, code generators (`eval-runner/src/group.tin`, `test_cmd.tin`), `.expect` files, and Python test harnesses.
+- **Token-aware codemod (PR 1):** Do not use global regex replacement. The codemod must know each file's unit root and cover `import`, `@test import`, legacy `@import`, code generators (`tools/runner/group.tin`, `test_cmd.tin`), `.expect` files, and Python test harnesses.
 
 ---
 
