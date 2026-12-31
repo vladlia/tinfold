@@ -284,12 +284,15 @@ def check_programs(tree):
     source = tree.root / "kept.tin"
     cache = tree.root / "programs"
 
-    def run(what, text):
+    def run(what, text, *, expect_hit=False):
         source.write_text(f'import io "std:io"\n\nfun main() {{\n    io.printlnf("{text}", [])!;\n}}\n')
-        command = [tree.root / "build/tinfold", "run", f"--cache-dir={cache}", f"--temp-dir={tree.temp}", source]
+        command = [tree.root / "build/tinfold", "run", "--verbose", f"--cache-dir={cache}",
+                   f"--temp-dir={tree.temp}", source]
         settings = {k: v for k, v in os.environ.items() if not k.startswith("TINFOLD_")}
-        output = subprocess.run(command, env=settings, capture_output=True, text=True, check=True).stdout
-        check(output == f"{text}\n", f"{what} printed {output!r}")
+        result = subprocess.run(command, env=settings, capture_output=True, text=True, check=True)
+        check(result.stdout == f"{text}\n", f"{what} printed {result.stdout!r}")
+        if expect_hit:
+            check("ms executable cache hit" in result.stderr, f"{what} missed the cache\n{result.stderr}")
         tree.check_empty(what)
         # A use changes the time, so only a new file counts as linked again.
         return {path.name: path.stat().st_ino for path in cache.glob("*/run-*")
@@ -297,7 +300,7 @@ def check_programs(tree):
 
     first = run("a first run", "one")
     check(len(first) == 1, f"a run kept {len(first)} programs")
-    check(run("a repeated run", "one") == first, "a repeated run linked the program again")
+    check(run("a repeated run", "one", expect_hit=True) == first, "a repeated run linked the program again")
     check(len(run("a changed program", "two")) == 2, "a changed program was reused")
     with tree.header.open("a") as header:
         header.write("#define TF_PROGRAM_PROBE 1\n")
