@@ -10,7 +10,7 @@ trap 'rm -rf "${work:?}"' EXIT
 {
     (cd "$repo/lib" && find std -name '*.tin' | LC_ALL=C sort)
     (cd "$repo/libs" && find . -name '*.tin' | sed 's|^\./||' | LC_ALL=C sort)
-} | awk '{ sub(/\.tin$/, ""); print "import _m" NR " \"" $0 "\"" } END { print "\nfun main() {\n}" }' > "$work/all.tin"
+} | awk '{ sub(/\.tin$/, ""); sub(/\//, ":"); print "import _m" NR " \"" $0 "\"" } END { print "\nfun main() {\n}" }' > "$work/all.tin"
 "$compiler" check --check-library --manifest "$repo/tinfold.json" "$work/all.tin"
 
 # The flag has to find a mistake that a normal check doesn't look at. A compiler uses the
@@ -19,7 +19,7 @@ mkdir "$work/build"
 cp "$compiler" "$work/build/tinfold"
 cp -R "$repo/lib" "$work/lib"
 printf 'pub fun wrong() -> usize {\n    return true;\n}\n' > "$work/lib/std/unused_mistake.tin"
-printf 'import _unused "std/unused_mistake"\n\nfun main() {\n}\n' > "$work/one.tin"
+printf 'import _unused "std:unused_mistake"\n\nfun main() {\n}\n' > "$work/one.tin"
 "$work/build/tinfold" check "$work/one.tin"
 if "$work/build/tinfold" check --check-library "$work/one.tin" 2> "$work/errors"; then
     printf '%s\n' '--check-library missed a mistake in the library' >&2

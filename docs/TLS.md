@@ -33,16 +33,16 @@ We connected with only this cipher and X25519 on 24 December 2026. All of these 
 
 | Module | Contents | Size (*estimate*) |
 | --- | --- | --- |
-| `std/crypto/chacha`, `poly1305` | The cipher and its check value | 250 lines |
-| `std/crypto/x25519` | Key exchange | 150 |
-| `std/crypto/hkdf` | Keys from secrets | 60 |
-| `std/crypto/rsa`, `ecdsa`, `curves`, `modulus`, `digest`, `der`, and `std/sha512` | [Checking signatures](#checking-signatures) | 1,425, done |
-| `std/crypto/x509` | Reading and checking certificates | 550 |
-| `std/tls` | Handshake and records | 800 |
+| `std:crypto/chacha`, `poly1305` | The cipher and its check value | 250 lines |
+| `std:crypto/x25519` | Key exchange | 150 |
+| `std:crypto/hkdf` | Keys from secrets | 60 |
+| `std:crypto/rsa`, `ecdsa`, `curves`, `modulus`, `digest`, `der`, and `std:sha512` | [Checking signatures](#checking-signatures) | 1,425, done |
+| `std:crypto/x509` | Reading and checking certificates | 550 |
+| `std:tls` | Handshake and records | 800 |
 
 About 2,500 lines, and perhaps 100 KB in a program that uses `https`. A program that doesn't has none of it, because unused functions aren't linked.
 
-`std/crypto` checks signatures and does key exchange, which has uses besides TLS: Firebase's tokens need `rsa`.
+`std:crypto` checks signatures and does key exchange, which has uses besides TLS: Firebase's tokens need `rsa`.
 
 ## Speed
 
@@ -56,14 +56,14 @@ Measured with `--release` on Apple Silicon (verified against RFC 8439, RFC 7748,
 | Checking an RSA-2048 signature (prepared key) | ~12 µs | ~10 µs | — |
 | Checking an ECDSA signature, P-256 and P-384 | 0.04 and 0.15 ms | 0.03 and 0.32 ms | — |
 
-ChaCha20-Poly1305 uses portable 8-wide `u32` SIMD intrinsics software-pipelined with 4-way radix-$2^{44}$ Poly1305, and `std/crypto/roots` keeps a prepared key per authority so chain checks avoid re-precomputing `rsa.Key`. **A new connection therefore costs less than 1 ms of processor time** (two X25519 operations plus signature checks). The network takes much longer: to Google, the handshake took 27 to 40 ms in our test. After that, a kept connection costs only the cipher.
+ChaCha20-Poly1305 uses portable 8-wide `u32` SIMD intrinsics software-pipelined with 4-way radix-$2^{44}$ Poly1305, and `std:crypto/roots` keeps a prepared key per authority so chain checks avoid re-precomputing `rsa.Key`. **A new connection therefore costs less than 1 ms of processor time** (two X25519 operations plus signature checks). The network takes much longer: to Google, the handshake took 27 to 40 ms in our test. After that, a kept connection costs only the cipher.
 
 ## API
 
 TLS never touches a socket. It turns bytes into other bytes, so it works with the [event loop](NET.md), with plain sockets, and in tests without a network.
 
 ```tin
-import tls "std/tls"
+import tls "std:tls"
 
 s := tls.connect(b"example.com", &roots)?;   // a Session, with its own buffers
 defer tls.close(s);                          // forgetting it is an error (E0415)
@@ -85,9 +85,9 @@ tls.is_open(&s);                             // the server is checked, and data 
 ## Checking signatures
 
 ```tin
-import digest "std/crypto/digest"
-import ecdsa "std/crypto/ecdsa"
-import rsa "std/crypto/rsa"
+import digest "std:crypto/digest"
+import ecdsa "std:crypto/ecdsa"
+import rsa "std:crypto/rsa"
 
 key := rsa.key(n, e)?;                       // none for a weak or senseless key
 rsa.verify_pkcs1(&key, digest.Hash.Sha256, message, signature)   // RS256
@@ -128,7 +128,7 @@ The evals keep the cases that matter most.
 
 ## Checking the server
 
-`chain.check(certs, host, now, &roots)` in `std/crypto/chain` does steps 1 to 5, as in [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280). `std/crypto/x509` reads one certificate, and `std/crypto/roots` the trusted authorities. Step 6 belongs to `std/tls`.
+`chain.check(certs, host, now, &roots)` in `std:crypto/chain` does steps 1 to 5, as in [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280). `std:crypto/x509` reads one certificate, and `std:crypto/roots` the trusted authorities. Step 6 belongs to `std:tls`.
 
 1. Each certificate is signed by the next one, up to an authority in the system's file. At most 6, with at most 64 KiB in total.
 2. Today is within the dates of each.
@@ -148,7 +148,7 @@ The certificates after the first may come in any order, and each path through th
 | macOS | `/etc/ssl/cert.pem`, part of the system: 123 authorities, 323 KB |
 | Debian and Ubuntu | `/etc/ssl/certs/ca-certificates.crt`, from the package `ca-certificates` |
 
-- **The certificates stay in memory as DER,** 133 KiB for macOS's 123, with an index of a hash of each subject, its start and its length. A certificate is read when a server needs it. Keeping only places in the file would need reading at an offset, which `std/file` doesn't have. Loading takes 0.45 ms and 2.3 MB at most, as with webpki (0.45 ms, 2.2 MB).
+- **The certificates stay in memory as DER,** 133 KiB for macOS's 123, with an index of a hash of each subject, its start and its length. A certificate is read when a server needs it. Keeping only places in the file would need reading at an offset, which `std:file` doesn't have. Loading takes 0.45 ms and 2.3 MB at most, as with webpki (0.45 ms, 2.2 MB).
 - **Another file:** `SSL_CERT_FILE`, or `tls.roots(path)` in the program, which wins. Both read and check it the same way.
 - **An authority that someone adds to the Mac's keychain isn't seen,** such as one of a company's proxy. They set the file instead.
 - **We don't pin Google's certificates.** Google [asks not to](https://pki.goog/faq/), because they change.
@@ -160,7 +160,7 @@ The certificates after the first may come in any order, and each path through th
 | `random.fill(&!bytes)?` | Keys. It uses [`getentropy`](https://man7.org/linux/man-pages/man3/getentropy.3.html), which both systems have. If it fails, there is no connection |
 | `time.unix_now()`, `time.date_of(unix)` and `time.unix_of(date)` | A certificate's dates, in UTC from 1970 to 9999. An earlier date gives `none`, and the certificate is then refused |
 | `mem.wipe(&!bytes)` | Overwrites a secret, and the optimizer may not remove it. It can't reach copies |
-| `hmac.key(secret)`, `hmac.sign` and `hmac.verify` in `std/crypto/hmac` | HMAC-SHA-256, the base of HKDF. `verify` compares in constant time. A key hashes its padded blocks once, so each tag after that costs two fewer compressions. Against Rust's `hmac` 0.12 with `sha2` 0.10 in software on an M-series Mac, a million 68-byte tags with a prepared key take 2,250 M cycles against 1,730 M, and 160 MB takes 1,720 M against 1,430 M, with the same memory (1.6 and 18.4 MB). The rest is code generation: each block zeroes about 800 bytes of temporaries, and its 16 reads keep their bounds checks because `compress` takes a slice |
+| `hmac.key(secret)`, `hmac.sign` and `hmac.verify` in `std:crypto/hmac` | HMAC-SHA-256, the base of HKDF. `verify` compares in constant time. A key hashes its padded blocks once, so each tag after that costs two fewer compressions. Against Rust's `hmac` 0.12 with `sha2` 0.10 in software on an M-series Mac, a million 68-byte tags with a prepared key take 2,250 M cycles against 1,730 M, and 160 MB takes 1,720 M against 1,430 M, with the same memory (1.6 and 18.4 MB). The rest is code generation: each block zeroes about 800 bytes of temporaries, and its 16 reads keep their bounds checks because `compress` takes a slice |
 
 Each uses a row of the [builtin table](DECISIONS.md#6-names-live-in-data-tables). The Rust seed has them too, because the interpreter is part of the compiler and uses them.
 
@@ -192,7 +192,7 @@ Evals never use the network.
 
 ## HTTPS for servers
 
-`std/http` could serve `https` itself, with the same records and handshake. It would also need a private key: reading it, signing without leaking it through timing, and changing certificates while running.
+`std:http` could serve `https` itself, with the same records and handshake. It would also need a private key: reading it, signing without leaking it through timing, and changing certificates while running.
 
 **Not now.** For the TinStudy server, DigitalOcean does this in front of it. It comes last, when a program needs it.
 
@@ -201,9 +201,9 @@ Evals never use the network.
 | Phase | What | Useful by itself |
 | --- | --- | --- |
 | 1, done | Random bytes, time of day, `@wipe` | Yes |
-| 2, done | `std/crypto`: signatures, `hmac`, `hkdf`, `aead` (ChaCha20-Poly1305), `x25519` | Checks Firebase's tokens |
-| 3, done | Certificates (`x509`, `chain`, `roots`, `host`) and `std/base64` | Checks a server's chain |
-| 4, done | `std/tls` (TLS 1.3 client, `TLS_CHACHA20_POLY1305_SHA256`, X25519) | `https` in the [HTTP client](HTTP-CLIENT.md) |
+| 2, done | `std:crypto`: signatures, `hmac`, `hkdf`, `aead` (ChaCha20-Poly1305), `x25519` | Checks Firebase's tokens |
+| 3, done | Certificates (`x509`, `chain`, `roots`, `host`) and `std:base64` | Checks a server's chain |
+| 4, done | `std:tls` (TLS 1.3 client, `TLS_CHACHA20_POLY1305_SHA256`, X25519) | `https` in the [HTTP client](HTTP-CLIENT.md) |
 | 5 | The separate review | Needed before real passwords |
 | 6 | AES-128-GCM, and faster multiplication | More servers, more speed |
 | 7 | HTTPS for servers | |

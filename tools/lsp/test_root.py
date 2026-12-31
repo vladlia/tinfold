@@ -201,14 +201,44 @@ def test_imports_without_a_name():
     """An import can take its name from its path, and can say that the module is one of the library."""
     lib = "pub fun two() -> usize {\n    return 2;\n}\n"
     files = {"tinfold.json": json.dumps({"deps": {"kit": {"path": "tool"}}}), "tool/text.tin": lib, "tool/words.tin": lib,
-             "far.tin": 'import text "lib:kit/text"\n\npub fun far() -> usize {\n    return text.two();\n}\n',
+             "far.tin": 'import text "kit:text"\n\npub fun far() -> usize {\n    return text.two();\n}\n',
              "main.tin": 'import // Counts.\n    "tool/text"\n\nfun main() {\n    _n := text.two();\n}\n'}
     with project(files) as p:
         p.open("main.tin")
         p.apply(p.ask("rename", "main.tin", ":= |text", newName="words")["result"]["changes"])
         assert (p.root / "main.tin").read_text() == files["main.tin"].replace('    "tool', ' words    "tool').replace("text.two", "words.two")
         p.check()
-        assert [f for f, _, _ in p.uses("main.tin", "text.|two", declaration=False)] == ["far.tin", "main.tin"]
+        assert [f for f, _, _ in p.uses("main.tin", "text.|two", declaration=False)] == ["main.tin"]
+
+
+def test_namespace_paths():
+    """A slash and a colon select different modules even with the same logical path."""
+    source = ('import local "image/png"\nimport ext "image:png"\n'
+              'fun main() { _n := local.size() + ext.size(); }\n')
+    files = {"tinfold.json": json.dumps({"deps": {"image": {"path": "../dep"}}}),
+             "image/png.tin": "pub fun size() -> usize { return 1; }\n",
+             "../dep/png.tin": "pub fun size() -> usize { return 2; }\n",
+             "main.tin": source}
+    with project(files) as p:
+        p.open("main.tin")
+        assert p.problems("main.tin") == [], p.problems("main.tin")
+        for alias, target in (("local", p.root / "image/png.tin"), ("ext", p.root.parent / "dep/png.tin")):
+            assert p.ask("definition", "main.tin", alias + ".|size")["result"]["uri"] == to_uri(target)
+        p.edit("main.tin", 'import "image"\n')
+        names = {item["label"] for item in p.ask("completion", "main.tin", '"image|')["result"]}
+        assert {"image/png", "image:png"} <= names, names
+
+    # Both names can even refer to a single physical file. References still
+    # follow the selected module, including when the external import is second.
+    files["tinfold.json"] = json.dumps({"deps": {"image": {"path": "image"}}})
+    with project(files) as p:
+        p.open("main.tin")
+        for alias in ("local", "ext"):
+            needle = alias + ".|size"
+            assert p.uses("main.tin", needle, declaration=False) == [
+                ("main.tin", 2, p.place("main.tin", needle)["character"])]
+        p.open("image/png.tin")
+        assert len(p.uses("image/png.tin", "fun |size", declaration=False)) == 2
 
 
 def test_values_with_branches():
@@ -267,8 +297,8 @@ def test_workspace_symbols():
 
 FIXES = """// Counts what it is given.
 
-import vec "std/vec"
-import bytes "std/bytes"
+import vec "std:vec"
+import bytes "std:bytes"
 
 fun main() {
     count: usize = 3;
@@ -296,22 +326,22 @@ def test_quick_fixes():
             assert problem["message"] not in [d["message"] for d in p.problems("main.tin")], action
             p.check()
         assert p.problems("main.tin") == [], p.problems("main.tin")
-        assert "std/vec" not in p.texts["main.tin"] and "_count: usize" in p.texts["main.tin"]
+        assert "std:vec" not in p.texts["main.tin"] and "_count: usize" in p.texts["main.tin"]
         # An import goes as a whole, and the code that shares its lines stays.
         rest = "fun main() {}\n"
-        for unused, left in [('import vec "std/vec" ', ""), ('import\n    vec\n    "std/vec" // Lists.\n', ""),
-                             ('import "std/vec"\n', ""), ('import vec "std/vec" /* Lists\nand more. */\n', "/* Lists\nand more. */\n")]:
+        for unused, left in [('import vec "std:vec" ', ""), ('import\n    vec\n    "std:vec" // Lists.\n', ""),
+                             ('import "std:vec"\n', ""), ('import vec "std:vec" /* Lists\nand more. */\n', "/* Lists\nand more. */\n")]:
             p.write("main.tin", unused + rest)
             p.edit("main.tin", unused + rest)
             action, = fixes("|vec")
             p.apply(action["edit"]["changes"])
             assert (p.root / "main.tin").read_text().lstrip() == left + rest, unused
         # A name that stands for a module of the library or of the root.
-        for text, module in [("// Runs.\nfun main() {\n    _a := vec.new[u8]();\n}\n", "std/vec"),
-                             ('import vec "std/vec"\n\nfun main() {\n    _a := vec.new[u8]();\n    _b := text.size();\n}\n', "tool/text")]:
+        for text, module in [("// Runs.\nfun main() {\n    _a := vec.new[u8]();\n}\n", "std:vec"),
+                             ('import vec "std:vec"\n\nfun main() {\n    _a := vec.new[u8]();\n    _b := text.size();\n}\n', "tool/text")]:
             p.write("main.tin", text)
             p.edit("main.tin", text)
-            action = next(a for a in fixes(":= |" + module.split("/")[1] + "."[:0]) if module in a["title"])
+            action = next(a for a in fixes(":= |" + module.replace(":", "/").split("/")[-1]) if module in a["title"])
             p.apply(action["edit"]["changes"])
             p.edit("main.tin", (p.root / "main.tin").read_text())
             assert p.problems("main.tin") == [], (p.texts["main.tin"], p.problems("main.tin"))
@@ -379,13 +409,13 @@ def test_searches_give_way():
 
 def test_libraries():
     manifest = json.dumps({"name": "app", "source_root": "src", "deps": {"tool": {"path": "../tool"}}})
-    main = 'import text "tool/text"\nimport near "near"\n\nfun main() {\n    _n := text.two() + near.three();\n}\n'
+    main = 'import text "tool:text"\nimport near "near"\n\nfun main() {\n    _n := text.two() + near.three();\n}\n'
     files = {
         "tinfold.json": manifest, "src/main.tin": main,
-        "src/near.tin": 'import text "tool/text"\n\npub fun three() -> usize {\n    return text.two() + 1;\n}\n',
+        "src/near.tin": 'import text "tool:text"\n\npub fun three() -> usize {\n    return text.two() + 1;\n}\n',
         "../tool/tinfold.json": json.dumps({"name": "tool", "source_root": "code"}),
         "../tool/code/one.tin": "pub fun one() -> usize {\n    return 1;\n}\n",
-        "../tool/code/text.tin": 'import one "tool/one"\n\npub fun two() -> usize {\n    return one.one() + 1;\n}\n'}
+        "../tool/code/text.tin": 'import one "tool:one"\n\npub fun two() -> usize {\n    return one.one() + 1;\n}\n'}
     with project(files) as p:
         p.check("src/main.tin")
         p.open("src/main.tin")
@@ -398,9 +428,11 @@ def test_libraries():
         # A file of the library finds its neighbours by the name of its own package.
         p.open("../tool/code/text.tin")
         assert p.ask("definition", "../tool/code/text.tin", "one.|one")["result"]["uri"].endswith("tool/code/one.tin")
+        callers = p.uses("../tool/code/text.tin", "fun |two", declaration=False)
+        assert [f for f, _, _ in callers] == ["src/main.tin", "src/near.tin"], callers
         p.edit("src/main.tin", main.replace('"near"', '"to"'))
         offered = [i["label"] for i in p.ask("completion", "src/main.tin", 'near "to|')["result"]]
-        assert sorted(offered) == ["tool/one", "tool/text"], offered
+        assert sorted(offered) == ["tool:one", "tool:text"], offered
         # An error in the manifest is shown, and the rest of the file still works.
         p.edit("src/main.tin", main)
         p.write("tinfold.json", '{"deps": 3')
@@ -430,7 +462,7 @@ def test_home():
         (home / "tool").mkdir()
         (home / "tool/text.tin").write_text("pub fun two() -> usize {\n    return 2;\n}\n")
         (home / "config.json").write_text(json.dumps({"deps": {"tool": {"path": str(home / "tool")}}}))
-        main = 'import text "tool/text"\n\nfun main() {\n    _n := text.two();\n}\n'
+        main = 'import text "tool:text"\n\nfun main() {\n    _n := text.two();\n}\n'
         with project({"main.tin": main}, home=str(home), libraryRoot="") as p:
             p.open("main.tin")
             assert p.problems("main.tin") == [], p.problems("main.tin")

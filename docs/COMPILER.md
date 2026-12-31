@@ -16,7 +16,7 @@ tinfold <run|check|build|lint> [--source-root <dir>] [--color=always|never] [--r
 - **`--release`:** builds with `-O2`, leaves out the checks that [`--prove-checks`](PROOFS.md) proves, and omits embedded panic source snippets. [Release traces](RUNTIME.md#6-report-format)
 - **`--release-small`:** as `--release`, but with `-Os` (~20% smaller `__text` than `-O2`).
 - **`--interpret`:** with `run`, runs the program in the [interpreter](INTERPRETER.md) instead of building it. It is a prototype: a program that needs an operation it doesn't have yet stops with exit status 3. It can't be combined with `--release`, `--release-small`, `--debugger`, `--no-overflow-checks`, `--prove-checks=remove`, `--prove-checks=audit`, `--mem-hooks` or a profiler (`E0901`).
-- **`--no-overflow-checks`:** opt-in flag (off by default in both debug and release) that lowers integer `+`, `-`, and `*` as wrapping arithmetic without `E0604` overflow traps. `std/num.checked_*`, division/modulo by zero (`E0605`), bounds checks (`E0601`), and stack-depth checks (`E0607`) remain intact.
+- **`--no-overflow-checks`:** opt-in flag (off by default in both debug and release) that lowers integer `+`, `-`, and `*` as wrapping arithmetic without `E0604` overflow traps. `std.num.checked_*`, division/modulo by zero (`E0605`), bounds checks (`E0601`), and stack-depth checks (`E0607`) remain intact.
 - **`--prove-checks`:** looks for a proof that an index, range, `usize` arithmetic or cast check can't fail. `mir/prove.tin` runs after the other check elision and reads one function at a time. The search (`mir/prove/search.tin`) writes down each proof (`mir/prove/proof.tin`), and a check is dropped only if a separate checker accepts it (`mir/prove/check.tin`). The checker doesn't search. It has its own rules for what each instruction does (`mir/prove/meaning.tin`) and first compares the tables that both use with the program (`mir/prove/audit_tables.tin`), so a mistake in the search costs speed and not a check. `--verbose` reports refused proofs as `rejected`, which means that one of the two has a bug. [Rules of a proof](PROOFS.md)
   - **`off`:** looks for no proofs and keeps these checks. This is the default of a debug build.
   - **`remove`:** leaves the proved checks out. This is the default with `--release` and `--release-small`.
@@ -24,7 +24,7 @@ tinfold <run|check|build|lint> [--source-root <dir>] [--color=always|never] [--r
 - **`--verbose`:** logs each phase with milliseconds since start. [Self-hosting](COMPILER.md#self-hosting-fixed-point)
 - **`--warn-copy=<bytes>`:** sets the most bytes that a copy may have without a [warning](DIAGNOSTICS.md#89-warnings). The default is 256, and 0 turns the warning off.
 - **`--check-library`:** also checks the library functions that the program doesn't use. Without it, a mistake in one of them shows up only in a program that uses it. `scripts/check-library.sh` checks the whole library this way, and the gate runs it.
-- **`--mem-hooks`:** enables `std/mem.set_hook` / `clear_hook` at runtime; without it, hook calls are compiled out with zero overhead. [Memory hooks](RUNTIME.md#allocation-hooks-and-profiling)
+- **`--mem-hooks`:** enables `std.mem.set_hook` / `clear_hook` at runtime; without it, hook calls are compiled out with zero overhead. [Memory hooks](RUNTIME.md#allocation-hooks-and-profiling)
 - **`--mem-profile[=summary|verbose|arena-chunks|copies|trace]`:** instruments the generated program. `summary` prints memory event totals and execution time, `verbose` also logs each event, and `arena-chunks` prints the distribution of peak backing chunks by arena declaration. `copies` ranks source locations by the bytes they copy. `trace` writes an address-bearing binary trace to the file named by `TINFOLD_MEM_TRACE`. A bare `--mem-profile` selects `summary`. [Memory profiling](RUNTIME.md#profilers)
 - **`--cpu-profile[=summary|folded]`:** samples native stacks (`SA_SIGINFO` `ucontext_t` `__pc` + `__fp`) at 1000 Hz using both wall-clock (`ITIMER_REAL`) and CPU (`ITIMER_PROF`) timers, symbolizes recorded PCs at exit via the in-process DWARF 4 reader, and prints an aligned summary table or FlameGraph folded stacks to `stderr`. [Profiling](RUNTIME.md#profilers)
 - **Exit codes:** 0 for success, 1 for rejected source, 2 for a driver or tool failure, and 3 for a panic no worker caught.
@@ -72,7 +72,7 @@ identical bytes.
 | `syntax/flow_dred.tin`, `syntax/flow_aggregate.tin`, `syntax/flow_indexes.tin`, `syntax/flow_index_requests.tin` | Recursive retractions, group updates and index selection |
 | `syntax/flow_transitive.tin` | Structural recognition of binary transitive closure and runtime selection of dense graph evaluation |
 | `mir/flow_purity.tin`, `mir/flow_mode.tin` | Resolved rule and query call graphs, append-only specialization |
-| `lib/std/flow.tin`, `lib/std/flow/` (repository root) | B+ tree storage, secondary indexes, signed deltas, aggregate journals and step publication |
+| `libs/data/flow.tin`, `libs/data/flow/` (repository root) | B+ tree storage, secondary indexes, signed deltas, aggregate journals and step publication |
 | `check/flow.tin`, `check/flow_query.tin`, `check/struct_layout.tin` | Inline row resolution, row layout, key validation and Flow API checks |
 | `driver/fmt.tin`, `format/` | Standalone source validation and formatting |
 | `syntax/ast.tin`, `syntax/astdecl.tin`, `syntax/asttype.tin` | Syntax tree nodes and type references |
@@ -99,7 +99,7 @@ identical bytes.
 
 The [language reference](LANGUAGE.md) describes the accepted syntax and semantics. The compiler checks moves and cleanup obligations, derives function summaries for borrow invalidation and escapes, checks match coverage and type layouts, and lowers valid programs to MIR. [Ownership](MEMORY.md#ownership-and-drop) · [Borrow checking](MEMORY.md#borrow-checking) · [Diagnostics](DIAGNOSTICS.md)
 
-**Library functions are checked on demand.** The checker lowers every function of the program itself. A function from `lib/` without type parameters is lowered only when a call or a function address in lowered code leads to it (`check/used.tin`), as generic functions and methods are. The signatures, types, constants and implementations of each loaded module are always checked.
+**Library functions are checked on demand.** The checker lowers every function of the program itself. A standard or external library function without type parameters is lowered only when a call or a function address in lowered code leads to it (`check/used.tin`), as generic functions and methods are. The signatures, types, constants and implementations of each loaded module are always checked.
 
 The parser and checker use static trait dispatch to keep recursive calls across files free of import cycles. The body parser implements `BodyGrammar` for expressions and blocks. The checker implements `Lowering` for expressions, value types and constants.
 
@@ -122,7 +122,7 @@ Block lowering runs cleanup only when the block registered a defer. Destructor r
 - **Two targets:** `macos-arm64` and `linux-x64`. A build targets its host unless `--target` or `TINFOLD_TARGET` names the other one, which needs a C compiler that can cross-compile (`--cc`, `TINFOLD_CC`). [tables/target.tin](../compiler/src/tables/target.tin) holds everything that differs: flags, libraries, debug bundles and the tensor runtime. The emitted IR depends on the source and `--target`, never on the host. Only an [`asm` block](ASSEMBLY.md) in `lib/` differs between targets, so the compiler's own IR is byte-identical on both hosts. Other code for one instruction set belongs in `lib/runtime`. [Linux target](LINUX-X64.md)
 - **Build settings:** `--cache-dir`, `--temp-dir` and `--jobs` choose the object cache, the directory for temporary files and how many Clang processes run at once. Each has an environment variable (`TINFOLD_CACHE_DIR`, `TINFOLD_TEMP_DIR`, `TINFOLD_JOBS`) that the flag overrides.
 - **Code quality:** there is no register allocation. Every MIR operation loads its operands from the frame and stores its result back.
-- **Policy and runtime limits:** compiler AST, type, MIR, source, site, and IR buffers grow dynamically via `std/vec`; only diagnostic rendering, subprocess argv, and runtime stack-trace caps remain fixed in `tables.tin`.
+- **Policy and runtime limits:** compiler AST, type, MIR, source, site, and IR buffers grow dynamically via `std:vec`; only diagnostic rendering, subprocess argv, and runtime stack-trace caps remain fixed in `tables.tin`.
 - **Cost of unwinding:** a three-instruction check follows every call and panicking instruction, and each `defer` adds a cleanup block. The compiler binary grew about 30% from it. A deferred call may only name what is declared before the `defer`.
 
 ## Kept programs
@@ -138,7 +138,7 @@ Block lowering runs cleanup only when the block registered a defer. Destructor r
 
 Every `build` and `run` creates `<temp-dir>/tinfold-<pid>-<time>/`, readable only by the user, and writes its temporary files there. Nothing may stay behind:
 
-- `std/fs.temp_dir` creates the directory and starts a detached process that waits for the owner to end, by any cause, and then removes the directory. `run` replaces the compiler with the program under the same process number, so the directory lasts as long as the program.
+- `std.fs.temp_dir` creates the directory and starts a detached process that waits for the owner to end, by any cause, and then removes the directory. `run` replaces the compiler with the program under the same process number, so the directory lasts as long as the program.
 - A directory that can't be created gives E0903.
 - `scripts/selfhost.sh` gives its builds and evals an empty temporary directory and fails if anything is left in it.
 
@@ -148,11 +148,11 @@ A program's directory of its own also keeps `run` fast: macOS scans a new execut
 
 The seed supports the language constructs used by `compiler/src`. It trusts its input. Source loading, parsing, and lowering can report errors they encounter, while the Tinfold compiler owns language correctness checks such as ownership, borrow validity, and stable source diagnostics. [Project decisions](DECISIONS.md)
 
-The seed parses an imported module without its function bodies, and lowers a function only when lowered code refers to it. It leaves out a declaration whose types it doesn't have, such as one that takes an `i64` or `f64`. That lets the compiler import a module such as `std/str` for the part it uses.
+The seed parses an imported module without its function bodies, and lowers a function only when lowered code refers to it. It leaves out a declaration whose types it doesn't have, such as one that takes an `i64` or `f64`. That lets the compiler import a module such as `std:str` for the part it uses.
 
 **The seed leaves out the interpreter.** `driver/engine.tin` calls it only `if @has_feature("floats")`, which the seed doesn't have. So stage 0 rejects `--interpret`, and `interp/` can use features beyond the seed's. Stage 0 has every feature, so stage 1 has the interpreter.
 
-`where` clauses and `<s>` storage names are parsed and ignored. A tuple is a struct with fields `0`, `1` and so on, and `char` is a `u32`, which `std/fmt` therefore prints as a number.
+`where` clauses and `<s>` storage names are parsed and ignored. A tuple is a struct with fields `0`, `1` and so on, and `char` is a `u32`, which `std:fmt` therefore prints as a number.
 
 The seed interprets typed MIR, preserves target byte order and alignment, and models borrows with evaluator storage identities and offsets. Its accepting paths include consuming struct patterns. The seed schedules automatic destruction alongside explicit defers, in reverse registration order. Frame flags skip cleanup after a move. Explicit and automatic drops share per-type MIR functions for handwritten destructors, aggregates, buffers and heap closures. The seed uses interpreter storage for buffers regardless of allocation scope. Only the native compiler checks ownership and implements panic unwinding. [Ownership](MEMORY.md#ownership-and-drop)
 
@@ -297,7 +297,7 @@ Generated IR defines what depends on the program: the name tables, the trace lim
 
 ### 10. SIMD
 
-Clang can auto-vectorize loops over slices at `-O2` after promoting frame slots. For explicit control, [std/simd and std/tensor](SIMD.md) use typed `@simd_*` intrinsics registered in the builtin table. They share the fixed-signature MIR call representation with system operations. The backend emits vector IR directly, without a runtime call.
+Clang can auto-vectorize loops over slices at `-O2` after promoting frame slots. For explicit control, [std:simd and ml:tensor](SIMD.md) use typed `@simd_*` intrinsics registered in the builtin table. They share the fixed-signature MIR call representation with system operations. The backend emits vector IR directly, without a runtime call.
 
 Four FP32 lanes use `<4 x float>`. Comparisons sign-extend vector predicates into full mask words. Selection truncates them back to predicates. The public broadcast wrapper validates its lane at compile time. Lowering masks the internal index before extraction to keep LLVM indices defined. Explicit FMA maps to `llvm.fma`. The compiler emits no reassociation or contraction flags for ordinary arithmetic.
 

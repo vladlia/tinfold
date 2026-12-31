@@ -1,10 +1,10 @@
-# HTTP/1.1 (`std/http`)
+# HTTP/1.1 (`std:http`)
 
-`std/http` is an HTTP/1.1 server and wire protocol library. It runs on the [event loop](NET.md): a few network threads serve any number of clients, and **a slow or idle client never holds up another one**.
+`std:http` is an HTTP/1.1 server and wire protocol library. It runs on the [event loop](NET.md): a few network threads serve any number of clients, and **a slow or idle client never holds up another one**.
 
 ## 1. Design principles
 
-- **Ergonomic API & panic isolation (Go):** Route registration puts the handler last ([Decisions](DECISIONS.md#7-smaller-conventions)) so trailing closures read naturally (`http.get(&!r, "/") |req, res| { ... }?`). Each request runs inside a `std/worker.run` recovery boundary; a panicking handler unwinds cleanly, emits `500 Internal Server Error`, and leaves its network thread and all other clients alone.
+- **Ergonomic API & panic isolation (Go):** Route registration puts the handler last ([Decisions](DECISIONS.md#7-smaller-conventions)) so trailing closures read naturally (`http.get(&!r, "/") |req, res| { ... }?`). Each request runs inside a `std.worker.run` recovery boundary; a panicking handler unwinds cleanly, emits `500 Internal Server Error`, and leaves its network thread and all other clients alone.
 - **Zero-copy slices, typed enums & linear ownership (Rust):** Parsed request metadata (`target`, `path`, `query`, `headers`, `body`, `params`) are zero-copy `&Slice[u8]` views into the bytes as they were received. `Method`, `Status`, `Version`, and `HttpErr` are typed enums/errors. `Router` and `Server` are linear owners whose destructors release stored closures and the listening socket.
 - **Bounded limits & zero-alloc fast path (Zig):** Every wire limit (`max_header_bytes`, `max_body_bytes`, `max_keepalive_requests`, `MAX_HEADERS`, `MAX_PARAMS`) is explicit and enforced before allocating. A thread reuses its buffers, so a request that arrives whole causes **no heap or arena allocation** in the server.
 - **Arena-per-request, flat structs & data tables (Odin):** Each request dispatches inside a lexical `with arena req { ... }` block so dynamic handler scratch allocations are reclaimed in bulk in O(1). Wire types are flat value structs, and status reasons, method names, and MIME mappings live in static data tables.
@@ -23,16 +23,16 @@
 | `http/room.tin` | Which clients give way when others wait for a slot or a place |
 | `http/engine.tin` | Turns events of the loop into requests and replies |
 
-Callers that only need server routing import `std/http`. Callers that name `Method`/`Status`/`Version` enum variants directly (or use the wire parser/serializer standalone) also import `std/http/proto`:
+Callers that only need server routing import `std:http`. Callers that name `Method`/`Status`/`Version` enum variants directly (or use the wire parser/serializer standalone) also import `std:http/proto`:
 
 ```tin
-import http "std/http"
-import proto "std/http/proto"
+import http "std:http"
+import proto "std:http/proto"
 ```
 
-## 3. Wire protocol: `std/http/proto`
+## 3. Wire protocol: `std:http/proto`
 
-`std/http/proto` is pure library code over `&Slice[u8]` and `&!VecBuffer[u8]`. Parsing performs **zero allocations**.
+`std:http/proto` is pure library code over `&Slice[u8]` and `&!VecBuffer[u8]`. Parsing performs **zero allocations**.
 
 ### 3.1 Constants and errors
 
@@ -186,7 +186,7 @@ pub fun write_response(
    - Duplicate `Content-Length` headers or invalid/overflowing values return `ProtoErr.InvalidContentLength` (`400 Bad Request`).
 5. **Keep-alive:** Defaults to `true` for `Version.Http11` and `false` for `Version.Http10`. Any `Connection` header token matching `close` (case-insensitive) sets `keep_alive = false`; for `Version.Http10`, a `keep-alive` token (without `close`) sets `keep_alive = true`.
 
-## 4. Server & router: `std/http`
+## 4. Server & router: `std:http`
 
 ### 4.1 Re-exports and `HttpErr`
 
@@ -290,12 +290,12 @@ Behavior:
 - `res_text` sets `Content-Type: text/plain; charset=utf-8` (if not already set) and writes `text` to the body.
 - `res_json` sets `Content-Type: application/json; charset=utf-8` (if not already set) and writes `json` to the body.
 - `res_bytes` sets `Content-Type` to `content_type` (if not already set) and writes `data` to the body.
-- `res_body` returns `&!VecBuffer[u8]` so callers can format directly into the response buffer with `std/fmt.format` without an intermediate copy.
+- `res_body` returns `&!VecBuffer[u8]` so callers can format directly into the response buffer with `std.fmt.format` without an intermediate copy.
 - Nothing is written to the TCP socket until the handler returns normally; if the handler panics or returns an `HttpErr`, the server discards the partial `Response` buffers and emits a clean error response. For `204 No Content`, `304 Not Modified`, and `HEAD` requests, no body bytes are transmitted on the wire (`204` also omits `Content-Length`).
 
 ### 4.4 Handlers and Router
 
-Handlers take `(&Request, &!Response)` and return `void ! HttpErr`. Registration functions accept `&fun(...)` as their **last** parameter and copy the closure to the heap via `std/closure.heap` (mapping `AllocErr` to `HttpErr.OutOfMemory`).
+Handlers take `(&Request, &!Response)` and return `void ! HttpErr`. Registration functions accept `&fun(...)` as their **last** parameter and copy the closure to the heap via `std.closure.heap` (mapping `AllocErr` to `HttpErr.OutOfMemory`).
 
 ```tin
 pub type BeforeHook = fun<heap>(&Request, &!Response) -> bool ! HttpErr;
@@ -347,7 +347,7 @@ pub fun use_finish(r: &!Router, hook: &fun(&FinishInfo) -> void) -> void ! HttpE
 
 #### Middleware (`use_before` and `use_after`)
 
-`Router` supports zero-allocation request/response middleware hooks copied to the heap at registration via `std/closure.heap` (trailing-closure friendly: `http.use_before(&!r) |req, res| { ... }?`):
+`Router` supports zero-allocation request/response middleware hooks copied to the heap at registration via `std.closure.heap` (trailing-closure friendly: `http.use_before(&!r) |req, res| { ... }?`):
 
 0. **`use_first`:** Checks a request before its body has arrived. It returns a status to refuse the request, which closes the connection, or `none`. It runs each time that more of the request arrives, so it may run once or several times, and must only decide. `body` is empty until all of it is there, which `Content-Length` tells apart from a request without one. Access rules belong here, because a refused client can't make the server keep a body.
    **`use_light`** marks a path whose requests never wait for a [place](#52-slots-and-places), such as a health check. A body gets a 413 at once. The reply must fit into the send buffer and can't come later, otherwise it becomes a 500.
@@ -356,7 +356,7 @@ pub fun use_finish(r: &!Router, hook: &fun(&FinishInfo) -> void) -> void ! HttpE
    - Returning `true` continues to the next `before` hook and then to route dispatch (matched route, `405`, or `not_found`).
    - Returning `false` short-circuits remaining `before` hooks and route dispatch (e.g. after writing `401 Unauthorized` to `res`); `after` hooks still run before `res` is flushed so logging and metrics observe short-circuited responses.
 2. **`use_after` (`AfterHook`):** Runs in registration order after route dispatch (or after a `before` short-circuit), before `res` is serialized and flushed to the socket.
-3. **Errors & panic isolation:** Both `before` and `after` hooks execute inside the per-request lexical arena (`with arena req`) and inside the `std/worker.run` panic-isolation boundary, performing **no per-request heap or arena allocations**. If any hook or route handler returns an `HttpErr` or panics, remaining hooks are skipped, the partial `Response` is discarded, and the server emits a clean error (`500 Internal Server Error` + `Connection: close` on panic).
+3. **Errors & panic isolation:** Both `before` and `after` hooks execute inside the per-request lexical arena (`with arena req`) and inside the `std.worker.run` panic-isolation boundary, performing **no per-request heap or arena allocations**. If any hook or route handler returns an `HttpErr` or panics, remaining hooks are skipped, the partial `Response` is discarded, and the server emits a clean error (`500 Internal Server Error` + `Connection: close` on panic).
 
 #### Observing immediate replies
 
@@ -374,7 +374,7 @@ Each observer has its own panic boundary. Observers run in registration order, i
 
 #### Serving files from a directory
 
-Use `std/http/static.serve_file_under(res, root, rel_path, cache_control, max_bytes)` only with a **trusted, immutable, symlink-free asset tree**. The regular-file check follows links, so a symlink can escape the root. Pass a decoded relative path. `is_safe_http_rel` rejects empty or absolute paths, NUL, backslash and dot or dot-dot segments. The caller decides how to handle raw percent signs and path length.
+Use `std.http.static.serve_file_under(res, root, rel_path, cache_control, max_bytes)` only with a **trusted, immutable, symlink-free asset tree**. The regular-file check follows links, so a symlink can escape the root. Pass a decoded relative path. `is_safe_http_rel` rejects empty or absolute paths, NUL, backslash and dot or dot-dot segments. The caller decides how to handle raw percent signs and path length.
 
 An unsafe path, missing file or directory returns `false` with the response untouched, so the handler can try another name. A hit sets status 200, uses `mime_for`, adds nonempty cache control and reads the body in bounded chunks. Oversized files return `HttpErr.PayloadTooLarge`.
 
@@ -488,9 +488,9 @@ A client takes a **slot**, which is cheap: a send buffer, and room for one head.
 
 Of several that are too late, the one whose request began first is closed. So clients that stop in the middle of a request can delay another one by about a second, not by `head_ms` or `stall_ms`. One that keeps sending a body slowly, or takes its reply slowly, can hold a place for up to `transfer_ms`.
 
-### 5.3 Panic isolation (`std/worker.run`)
+### 5.3 Panic isolation (`std.worker.run`)
 
-Today's `std/worker.run` takes a plain (non-capturing) function `work: fun(A) -> R`. `std/http` dispatches stored closures through a small argument struct and top-level trampoline:
+Today's `std.worker.run` takes a plain (non-capturing) function `work: fun(A) -> R`. `std:http` dispatches stored closures through a small argument struct and top-level trampoline:
 
 ```tin
 type DispatchArg struct {
@@ -522,7 +522,7 @@ handler_err := worker.run(
 
 - When a handler panics, `worker.run` unwinds the handler's frames and runs its defers/destructors before returning `Panic`.
 - Because `Response` is buffered until `worker.run` succeeds, no partial response is ever written to the socket; the client receives a complete `500 Internal Server Error` with `Connection: close`.
-- `std/http` does **not** replace the process-wide `std/panic` reporter; applications may install their own thread-safe reporter via `panic.set_reporter`.
+- `std:http` does **not** replace the process-wide `std:panic` reporter; applications may install their own thread-safe reporter via `panic.set_reporter`.
 
 ## 6. Memory, arena, and concurrency contract
 
@@ -541,7 +541,7 @@ handler_err := worker.run(
 **Concurrency contract:**
 - `http.serve` lends `&Router` as a shared read-only borrow to all network threads ([Scoped threads](RUNTIME.md#3-scoped-threads)).
 - Route closures may capture copyable values, read-only `&T`, `&Mutex[T]`, `&Atomic[T]`, `&Sender[T]`, or `&Receiver[T]`.
-- Route closures must **not** capture `&!T` for state that threads share; use `std/mutex.Mutex[T]` or `std/atomic.Atomic[T]` instead.
+- Route closures must **not** capture `&!T` for state that threads share; use `std.mutex.Mutex[T]` or `std.atomic.Atomic[T]` instead.
 
 ## 7. Answering later
 
@@ -599,10 +599,10 @@ Using `later_body` after the server went on is an error (`E0419`), and so is a t
 ## 8. Complete usage example
 
 ```tin
-import atomic "std/atomic"
-import fmt "std/fmt"
-import http "std/http"
-import proto "std/http/proto"
+import atomic "std:atomic"
+import fmt "std:fmt"
+import http "std:http"
+import proto "std:http/proto"
 
 fun main() {
     hits := atomic.new[usize](0);
@@ -635,11 +635,11 @@ fun main() {
 
 Not part of this version:
 
-- **`std/net`:** IPv6 and DNS.
-- **`std/http`:**
+- **`std:net`:** IPv6 and DNS.
+- **`std:http`:**
   - `Transfer-Encoding: chunked` request body decoding and opt-in streaming response writer.
   - Route prefix groups.
   - Percent-decoding (`%XX`) and `application/x-www-form-urlencoded` parsing helpers.
   - Built-in static file handler (to simplify `examples/http/file_server.tin`).
-  - HTTP/1.1 client (`std/http/client`).
+  - HTTP/1.1 client (`std:http/client`).
   - TLS (HTTPS) once a TLS library or binding is available.

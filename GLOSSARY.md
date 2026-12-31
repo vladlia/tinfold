@@ -8,7 +8,7 @@ The Tinfold language, its self-hosting compiler and its runtime.
 The root namespace for a Tinfold program’s modules. The entry module can name it, and it defaults to `user`.
 
 **Library namespace**:
-The namespace of an installed Tinfold library, named by its path under the library root. The standard library’s namespace is `std`.
+The registered name before the colon in a library import. For example, `image:png` selects the `image` library. The standard library’s namespace is `std`. Bare paths stay within the importing unit.
 
 **Parent alias**:
 A fully qualified name published by a module in its immediate parent namespace. A parent alias refers to the same module or declaration as its target.
@@ -82,7 +82,7 @@ _Avoid_: Thread-local heap, tcache
 ## Concurrency
 
 **Thread**:
-An OS thread running a function, started with `std/thread`. Its entry is a recovery boundary. [Threads](docs/RUNTIME.md#threads-and-synchronization)
+An OS thread running a function, started with `std:thread`. Its entry is a recovery boundary. [Threads](docs/RUNTIME.md#threads-and-synchronization)
 _Avoid_: Worker, task
 
 **Scoped thread**:

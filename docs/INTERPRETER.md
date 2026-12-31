@@ -28,7 +28,7 @@ source ─► check ─► MIR ─► interpreter
 
 - **Checked MIR is the source.** It already contains cleanup, `defer`, traps and source positions, so no language rule is implemented twice.
 - **The interpreter reads the same MIR cells as the compiler.** It needs no second instruction stream.
-- **Library code** such as `std/vec` runs in the interpreter like any other code.
+- **Library code** such as `std:vec` runs in the interpreter like any other code.
 - **It is part of the compiler,** in `compiler/src/interp/`, and other Tinfold programs can use it as a library.
 - **Every flag also exists as a field** of the library's settings, with the same defaults and checks.
 
@@ -53,7 +53,7 @@ The last two bytes are padding. For example, `Binary Mul` with `callee = 2`, wid
 - The loop handles common adjacent operations together, including a comparison and its branch, arithmetic and a copy, or a slice access and a jump. It preserves every write, step charge and jump limit. Recordings still stop separately. Successful operations can skip a following cleanup marker.
 - Arithmetic uses the operand width and the processor’s floating-point operations. Allocation, I/O, synchronization and panic handling can return to the outer driver, which has access to the whole machine.
 - A panic or recorded step already has its MIR position. Cleanup follows the target of the next `UnwindCheck`.
-- Panic traces start at the failing instruction and follow saved call sites to the current worker or `main`. Panic reporters and `std/stack.capture` share function names and source locations. As in the [native runtime](RUNTIME.md#5-stack-traces-stdstack), panic text shows the first 16 and last 4 frames of long traces. The reporter receives up to 256 frames, retaining the last 4 on overflow. MIR retains source locations even when a native executable lacks debug information. The recursion depth at stack overflow depends on each engine’s frame sizes.
+- Panic traces start at the failing instruction and follow saved call sites to the current worker or `main`. Panic reporters and `std.stack.capture` share function names and source locations. As in the [native runtime](RUNTIME.md#5-stack-traces-stdstack), panic text shows the first 16 and last 4 frames of long traces. The reporter receives up to 256 frames, retaining the last 4 on overflow. MIR retains source locations even when a native executable lacks debug information. The recursion depth at stack overflow depends on each engine’s frame sizes.
 
 ## 4. Memory
 
@@ -246,11 +246,11 @@ These historical measurements used the earlier bytecode prototype on the Mac abo
 | Memory for that | 6 MB | 16 MiB |
 
 - **The same programs take 2.5 to 6 times as long as a debug build,** without the build.
-- **Running a Lesson's cases takes under 0.1 ms.** Nearly all of the rest is checking. `judge` reads the input and writes the answer without `std/fmt` and `std/io`: a `main` that imported them took 12 to 13 ms and 13 MB.
+- **Running a Lesson's cases takes under 0.1 ms.** Nearly all of the rest is checking. `judge` reads the input and writes the answer without `std:fmt` and `std:io`: a `main` that imported them took 12 to 13 ms and 13 MB.
 - The [mainline gap list](../evals/mainline/interpreter-gaps.txt), bootstrap and ML have no listed gaps.
 - **Floats round as in a compiled program,** because the processor computes them in the same width. The compile-time evaluator still has its own software floats, which round differently.
 - **Folding temporaries matters.** A constant or copy that is read once becomes an operand of the instruction that reads it. This was specific to the bytecode prototype.
-- **Memory doesn't grow with the length of a run.** A loop that frees what it allocates, prints, or recovers from panics peaks at about 9 MB after 1,000 rounds and after 100,000. Nearly all of that is for checking `std/fmt` and `std/io`: the interpreter adds about 0.1 MB, and an empty program needs 2 MB.
+- **Memory doesn't grow with the length of a run.** A loop that frees what it allocates, prints, or recovers from panics peaks at about 9 MB after 1,000 rounds and after 100,000. Nearly all of that is for checking `std:fmt` and `std:io`: the interpreter adds about 0.1 MB, and an empty program needs 2 MB.
 - **Panics cost nothing until one happens.** Cleanup blocks run only when the interpreter unwinds the stack.
 - **The stack starts small and grows** up to the 8 MiB of a compiled program. The report and cleanup of its own [overflow](RUNTIME.md#stacks) have another 1 MiB, which is given back when the panic is caught.
 - **Counting costs nothing measurable:** the same programs take as long with it as before.

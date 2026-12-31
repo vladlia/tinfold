@@ -7,7 +7,7 @@
 `if` works as both a statement and an expression (`x := if cond { a } else { b };`). Comma-separated condition clauses evaluate left to right, combining optional unwrapping, plain bindings, and boolean checks:
 
 ```tin run name=if_clauses
-import io "std/io"
+import io "std:io"
 
 fun lookup(k: usize) -> ?usize {
     if k == 1 {
@@ -37,7 +37,7 @@ fun main() {
 - `_` wildcard (cannot discard a linear payload).
 
 ```tin run name=match_expr
-import io "std/io"
+import io "std:io"
 
 fun classify(n: usize) -> &str {
     return match n {
@@ -68,7 +68,7 @@ Tinfold has one loop keyword, `for`, in four forms:
 Attach a label `'outer:` to break or continue an enclosing loop (`break 'outer;`, `continue 'outer;`).
 
 ```tin run name=labeled_loops
-import io "std/io"
+import io "std:io"
 
 fun main() {
     found: usize = 0;
@@ -94,7 +94,7 @@ fun main() {
 `defer call(...);` and `defer { ... }` register cleanup at the current lexical scope. Pending defers and automatic `Drop` destructors run in reverse registration (LIFO) order on normal exit, `return`, `?`, `break`, `continue`, or panic unwind. Control flow cannot escape a `defer` body (`E0443`).
 
 ```tin run name=defer_order
-import io "std/io"
+import io "std:io"
 
 fun main() {
     defer {

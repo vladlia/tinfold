@@ -9,7 +9,7 @@ A file is a sequence of top-level declarations. Line comments start with `//` an
 ```
 module app
 
-import "std/io"
+import "std:io"
 import scanner "support/scanner"
 
 pub type Color enum[u8] {
@@ -50,7 +50,7 @@ fun main() { ... }
 | `type Name trait { ... }` / `impl Trait for Type { ... }` | Declare or implement a nominal trait. [Trait rules](LANGUAGE.md#traits) |
 | `@test fun name(...)` | A runtime test taking no arguments or one mutable `&!test.T` context. Returns `void` or `void ! E`. [Test signatures and assertions](LIBRARIES.md#61-runtime-unit-tests-test--stdtest) |
 | `@test(comptime) fun name()` | A parameterless test evaluated at compile time during `tinfold test`. |
-| `@test import test "std/test"` | Loads a module only when testing. The alias is local to the file. |
+| `@test import test "std:test"` | Loads a module only when testing. The alias is local to the file. |
 | `fun name[T](params) -> R { ... }` | A function, generic when it has type parameters. `pub` exports it from its module. Call-site type arguments may be omitted when inferable from arguments or expected return type (mainline compiler). |
 
 Structs and enums take type parameters. Use `pub type` to expose a type or trait through its original name. Each nominal declaration has an identity within its file. An alias preserves that identity.
@@ -360,15 +360,29 @@ In a pattern, `Event.Point(p)` binds the entire synthesized struct. A qualified 
 
 ### Module paths and visibility
 
-A file's canonical module path comes from its path relative to its source root. Strip `.tin`, use dots between path segments, and prefix the result with the program namespace. For example, `main.tin` under `module app` is `app.main`. The entry file alone may declare `module name`. The default program root is `user`. The entry file's directory is the default source root. Pass `--source-root <dir>` to select a different containing directory. The working directory does not determine the namespace.
+The entry file alone may declare `module name`. The default program namespace is `user`. A program module's qualified name starts with this namespace followed by its path relative to the source root, with dots between segments and no `.tin`. For example, `main.tin` under `module app` is `app.main`. Select the root with `--source-root <dir>` or the manifest's `source_root`. Without either, the compiler uses the entry file's directory.
 
-Installed modules take their canonical names from their path under `lib/`. Program imports search the source root, then the library root. `lib:` and imports from installed files select the library root. `std/` selects the toolchain's standard library. An import loads one file and accepts an optional `.tin` suffix. Repeated slashes and `.` segments are normalized. Absolute filesystem paths, `..`, and files outside the selected root are rejected. The program and a library cannot share a root name.
+An import loads one file. The colon selects a [library namespace](LIBRARIES.md#canonical-module-identity-and-import-resolution).
 
-Import a dependency before using its qualified names. Use a local import binding or the canonical path. A shorthand import binds the last path segment. An explicit binding can avoid a local name collision. The program namespace and `std` cannot be shadowed. A leading dot starts lookup at the outermost root. Quote non-identifier path segments with backticks, as in `` user.`00_empty` ``. A file module can also have children. A declaration and a child module cannot occupy the same name.
+| Import | In a program with the default namespace | Qualified name |
+| --- | --- | --- |
+| `import "std:fs"` | Standard library | `std.fs` |
+| `import png "image:png"` | Registered `image` library | `image.png` |
+| `import local "image/png"` | Program module | `user.image.png` |
+
+A bare path stays in the importing unit. Programs search [named modules](SANDBOX.md#3-named-modules), the source root, then each `--import-root` in order. Inside a library, a bare path starts at that library's source root, even in a nested file. A library may also name itself. For example, inside `std`, `"fs"` and `"std:fs"` load the same module. Libraries cannot import program files. Standard modules can only import standard modules. External libraries may also import `std` and their own declared dependencies.
+
+A program can load both `"image/png"` and `"image:png"`. Their declarations have distinct identities. A local `"std/vec"` has ordinary program privileges. The program namespace itself cannot be `std` or the name of a library loaded by the program.
+
+The same rules apply to `import`, `@test import` and legacy `@import`. At most one colon is allowed. The namespace must match `[a-z][a-z0-9_-]*`. The old `lib:` prefix is reserved and rejected. Migrate `"lib:std/io"` to `"std:io"` and `"ml/tensor"` to `"ml:tensor"` for library imports.
+
+Paths are relative and use forward slashes. Repeated slashes and `.` segments collapse, and a single trailing `.tin` is optional. The stem must be nonempty and cannot end in `/` or `.tin`. Absolute paths, backslashes, `..` segments and symlinks escaping the selected root are invalid.
+
+Import a dependency before using its qualified names. Use a local import binding or the canonical path. A shorthand import binds the last path segment without its namespace or suffix, so `import "std:http/client.tin"` binds `client`. An explicit binding can avoid a local name collision. The program namespace and `std` cannot be shadowed. A leading dot starts lookup at the outermost root. Quote non-identifier path segments with backticks, as in `` user.`00_empty` ``. A file module can also have children. A declaration and a child module cannot occupy the same name.
 
 A nominal declaration has one identity in its file. `pub` exposes its original name; `pub fun` signatures cannot expose private types (`E0470`). Struct fields are public by default; marking a field `priv` restricts construction, reads, writes, and borrows of that field to the defining module (`E0469`). `pub alias parent.Name = target` publishes a declaration or module in the immediate parent to importers and adds no local binding; an unprefixed `alias` is private to its file. The target can be a private declaration in the same file or an accessible public declaration. Aliases preserve target identity and have their own visibility. An alias can precede its target declaration or the import that makes its target accessible. Direct imports expose the publishing module's public aliases. A transitive dependency needs an explicit forwarding alias. Duplicate publications, alias cycles, and declarations shadowing `std`, the program namespace, or built-in type names (`E0321`, `E0319`) are rejected.
 
-Only standard-library modules can publish outermost aliases. The compiler loads core modules (`std/drop`, `std/iter` and `std/nullable`), so `.Drop`, `std.Drop`, `std.Iter`, `std.Iterable`, `std.Nullable` and `std.NullableRef` are available. Unqualified `Drop` can be shadowed. [Drop name resolution](MEMORY.md#drop-name-resolution)
+Only standard-library modules can publish outermost aliases. The compiler loads core modules (`std:drop`, `std:iter` and `std:nullable`), so `.Drop`, `std.Drop`, `std.Iter`, `std.Iterable`, `std.Nullable` and `std.NullableRef` are available. Unqualified `Drop` can be shadowed. [Drop name resolution](MEMORY.md#drop-name-resolution)
 
 During migration, public standard-library types still support bare names. Use qualified names for declarations in other files. A bare name means the type from a library module that the file imports, if there is one, whatever the rest of the program imports. In a program, a library module's private type never hides another module's public type. The compiler and standard library can resolve shared internal types through a transitional index. The compiler recognizes compiler source by layout: a `compiler/src` source root whose checkout also holds `lib/runtime`. Any checkout can therefore build another.
 
@@ -389,7 +403,7 @@ A generic declaration can require a copyable type with `T: Copy`. The compiler d
 - **Integers:** unsigned `u8`, `u16`, `u32`, `u64`, `usize` and signed `i8`, `i16`, `i32`, `i64`, `isize`, with checked arithmetic (and arithmetic right shift on signed types). Unary `-` negates signed integers (checked) and unary `~` computes bitwise NOT. Overflow, division by zero, and failed `@cast` conversions panic; `@cast(T, expr)` converts between any numeric types and from fieldless `enum` values to integers.
 - **[Named bit fields](BIT-FIELDS.md)** pack fields into one unsigned word, low bits first. In `type Flags bits[u8] { ready: bool; lane: usize(3); }`, `lane` reads as `usize` and accepts values from 0 to 7. Any unsigned type or transparent unsigned alias can serve as the word or an integer field. A bare integer takes its full width. Individual fields cannot be borrowed. Cast to or from the exact backing type with `@cast`. Field updates preserve spare bits and equality compares the entire word.
 - **Integer literals** use decimal digits, hexadecimal with `0x`, or binary with `0b`. Single underscores can separate digits of the same literal, as in `1_000`, `0xFF_00` and `0b1010_0101`. A separator cannot follow a prefix or end a literal.
-- **Floats:** IEEE-754 `f32` and `f64` with decimal literals (`3.14`, `1.5e-3`, defaulting to `f64`), `+`, `-`, `*`, `/`, `%`, unary `-`, comparisons, and `@cast` conversions. A cast to an integer drops the fraction, and panics if the integer type can't hold the result or the float is a NaN. `std/num` has `f64_bits`, `f64_from_bits` and the same for `f32`.
+- **Floats:** IEEE-754 `f32` and `f64` with decimal literals (`3.14`, `1.5e-3`, defaulting to `f64`), `+`, `-`, `*`, `/`, `%`, unary `-`, comparisons, and `@cast` conversions. A cast to an integer drops the fraction, and panics if the integer type can't hold the result or the float is a NaN. `std:num` has `f64_bits`, `f64_from_bits` and the same for `f32`.
 - **Type aliases & constants:** `type Name = Target;` (or `pub type Name = Target;`) declares a transparent type alias, and `const NAME: T = expr;` (or `pub const`) declares a top-level constant evaluated at compile time ([Comptime](COMPTIME.md)). Other modules write `module.NAME` for a `pub` one, wherever a constant can stand.
 - **Characters:** `char` holds one Unicode scalar value (`0..=0x10FFFF` without the surrogates `0xD800..=0xDFFF`) in 4 bytes. `==`, `!=`, `<`, `<=`, `>` and `>=` compare scalar values. Arithmetic, indexing and range loops reject it. `@cast(u32, c)` gives the scalar value, and a cast to a narrower integer is checked. No cast produces a `char`: use `char.from_u32(n)`, which returns `?char`, or `char.from_u8(b)`. [Strings and characters](STRINGS.md)
 - **Strings:** `&str` borrows valid UTF-8 text. It has the layout of `&Slice[u8]`, and the two never convert implicitly: `str.from_utf8(bytes)` checks bytes and `str.as_bytes(s)` returns them. `s.len` counts bytes. A `match` or `is` on a `&str` takes string literal patterns, as in `"build" | "check" -> { ... }`, and needs a wildcard arm. `s[lo..hi]` is a `&str` and panics when an end is out of range or inside a character (E0613), while `str.slice(s, lo, hi)` returns `none`. Indexing one element is E0593. `==`, `<` and the other comparisons work on the bytes, which is also scalar value order. `str` has no size, so it is always written behind `&` (E0594). `&!str` is text that can change in place: `str.from_utf8_mut(&!buf)` checks bytes and lends them, and `str.make_ascii_uppercase`, `str.reverse_in_place` and the like keep the text valid. It is move-only, passing it to a function lends it, and `text[..]` reads it as a `&str`. A write to the bytes under a live `&str` is rejected. [Text borrows](MEMORY.md#text-borrows)
@@ -430,7 +444,7 @@ List elements evaluate left to right. Slice elements must be copyable (E0520). R
 
 ### Map literals
 
-Import `std/map`. Write `Map[K, V] { key: value, ... }` or `[key: value, ...]`. The expected map type supplies both types when available. Otherwise the first key and value supply them independently, with untyped integers defaulting to `usize`.
+Import `std:map`. Write `Map[K, V] { key: value, ... }` or `[key: value, ...]`. The expected map type supplies both types when available. Otherwise the first key and value supply them independently, with untyped integers defaulting to `usize`.
 
 ```tin
 scores := Map[&Slice[u8], i32] { b"alice": 100, b"bob": 85 }!;
@@ -469,7 +483,7 @@ A non-generic top-level function name is a non-capturing function value. Use the
 
 ### Closures
 
-**Partly implemented** in the Tinfold compiler and the seed: literals and captures, the trailing form, the three function types and their conversions, calls through locals, fields and indexes, `closure.heap`, `&fun` callbacks in `std` (sorting, `col.fold`, `col.each`, the map `*_by` lookups, every `drop_with`, `chan.free_with` and `recovery.discard_pending`), and checks E0473–E0476, E0478, E0418, E0420 and E0539. Planned: precise effect summaries, result tags and the remaining checks, closures for `worker.run`, `thread.spawn`, `thread.spawn_in`, `map.new_with` and `set.new_with`, `std/inspect`, and inlining. [Decision](DECISIONS.md#10-closures)
+**Partly implemented** in the Tinfold compiler and the seed: literals and captures, the trailing form, the three function types and their conversions, calls through locals, fields and indexes, `closure.heap`, `&fun` callbacks in `std` (sorting, `col.fold`, `col.each`, the map `*_by` lookups, every `drop_with`, `chan.free_with` and `recovery.discard_pending`), and checks E0473–E0476, E0478, E0418, E0420 and E0539. Planned: precise effect summaries, result tags and the remaining checks, closures for `worker.run`, `thread.spawn`, `thread.spawn_in`, `map.new_with` and `set.new_with`, `std:inspect`, and inlining. [Decision](DECISIONS.md#10-closures)
 
 A closure is a function value that captures values from where it's created. There are three function types, and a parameter's type says which values it accepts:
 
@@ -489,7 +503,7 @@ A plain function converts implicitly to both closure types. Nothing converts bac
 - otherwise a non-escaping closure.
 
 **Creating a closure never allocates.** A literal builds its callable object in a frame slot.
-- **Keeping one.** Code that keeps a closure copies it with `closure.heap(f)` from `std/closure`, which returns `fun<heap>(T) -> R ! AllocErr`. It's backed by an intrinsic, because it works for every closure signature.
+- **Keeping one.** Code that keeps a closure copies it with `closure.heap(f)` from `std:closure`, which returns `fun<heap>(T) -> R ! AllocErr`. It's backed by an intrinsic, because it works for every closure signature.
 - **Writing a literal where `fun<heap>` is expected** performs that copy. The literal always has type `fun<heap>(T) -> R ! AllocErr`, even when it captures nothing and can't fail, so adding a capture never changes what compiles:
 
 ```tin
@@ -552,14 +566,14 @@ total := col.fold(&v, zero) |acc, x| { return acc + x; };
 - **`&fun` (stored, copied with `closure.heap`):** `thread.spawn`, which maps a failed copy to `ThreadErr.SpawnFailed`; `map.new_with` and `set.new_with`, which return `! AllocErr`. `thread.spawn` keeps its `arg` parameter, which is still how move-only data reaches a thread.
 - **Plain functions:** `map.new`, `map.with_cap`, `set.new`, `set.with_cap` (infallible), `mem.set_hook` and `panic.set_reporter`.
 
-### Inspecting values: `std/inspect`
+### Inspecting values: `std:inspect`
 
 **Designed; not implemented yet.** [Decision](DECISIONS.md#10-closures) · [Runtime lookup](RUNTIME.md#allocation-hooks-and-profiling)
 
-`std/inspect` shows a value's size and bytes and where memory lives. It's for tests, debugging and evals, and it's safe: every view it returns is a read-only borrow tied to its source.
+`std:inspect` shows a value's size and bytes and where memory lives. It's for tests, debugging and evals, and it's safe: every view it returns is a read-only borrow tied to its source.
 
 ```tin
-import inspect "std/inspect"
+import inspect "std:inspect"
 
 pub type Storage enum { Static; Frame; Heap; LocalArena; ThreadArena; }
 
@@ -600,7 +614,7 @@ The result is `any ! AllocErr`. A helper can return `any<out> ! AllocErr`
 to use the caller's arena. Match the result exactly like an implicit `any`.
 See [arena snapshots](analysis/SCOPED-ANY.md).
 
-### Formatting text with `std/fmt`
+### Formatting text with `std:fmt`
 
 `format(out: &!VecBuffer[u8], pattern: &Slice[u8], args: &Slice[any]) -> void ! FormatErr`
 appends formatted bytes to `out`.
@@ -620,9 +634,9 @@ fmt.format(&!out, b"{1}: {} {{ok}}", [42, "count"])!; // count: 42 {ok}
 
 `fmt.debug(&!out, &value)` appends a diagnostic representation to a String. It prints `<opaque>` for enums with destructors, redacts private fields, limits traversal to 16 levels, 64 children per container and 1,024 nodes, and may expose public data. See [structural formatting](analysis/DYNAMIC-VALUES-INI.md#2-structural-debug-output).
 
-For configuration files, [std/ini](analysis/DYNAMIC-VALUES-INI.md#3-typed-ini) can decode directly into a struct or build a searchable document. Both paths borrow strings from the input.
+For configuration files, [std:ini](analysis/DYNAMIC-VALUES-INI.md#3-typed-ini) can decode directly into a struct or build a searchable document. Both paths borrow strings from the input.
 
-`std/io` prints text: `print`, `println`, `eprint` and `eprintln` take a `&str`, and the `printf` family formats with `format_str`. Use `write_stdout` and `write_stderr` for bytes. In `std/fs`, `read_to_string` and `write_string` read and write text files. Paths, program arguments and file contents can hold any bytes, so the other functions of `std/fs`, `std/env` and `std/process` take and return bytes.
+`std:io` prints text: `print`, `println`, `eprint` and `eprintln` take a `&str`, and the `printf` family formats with `format_str`. Use `write_stdout` and `write_stderr` for bytes. In `std:fs`, `read_to_string` and `write_string` read and write text files. Paths, program arguments and file contents can hold any bytes, so the other functions of `std:fs`, `std:env` and `std:process` take and return bytes.
 
 For all-or-nothing formatting, format into a separate buffer and append it to the destination after formatting succeeds.
 
@@ -665,13 +679,13 @@ Function declarations may carry `@` tags immediately before `pub fun` or `fun`:
 
 - `@inline`: instructs the native backend to inline calls to the function (emits LLVM `alwaysinline` for zero-cost `std/` wrappers; panic stack traces preserve inlined frames via DWARF 4 `DW_TAG_inlined_subroutine` metadata).
 - `@cold`: instructs the native backend to mark the function `cold noinline` so slow paths (growth, fallback sorts) stay out of hot loops.
-- `@internal`: grants the function body permission to call restricted `@` intrinsics. Only valid in a standard library module (`std/...`) that declares `enable @internals` at the top of the file (`E0440`, `E0441`).
+- `@internal`: grants the function body permission to call restricted `@` intrinsics. Only valid in a standard library module (origin `Standard`) that declares `enable @internals` at the top of the file (`E0440`, `E0441`).
 
 Struct declarations pack their fields by descending alignment by default (preserving declaration order among fields of equal alignment) to avoid unnecessary inter-field padding; inline enum variant structs and tuples pack by the same rule. Reflection (`@fields`, `meta.type_info`) keeps fields in declaration order while reporting each field's actual byte offset.
 
 - `@c_layout`: placed immediately before `pub type` or `type` on a `struct` declaration, disables field reordering and lays out fields in exact declaration order matching the C ABI (for FFI and runtime-boundary structs such as `PanicReport`, `PanicSite`, `Frame`, and `MemEvent`). Applying `@c_layout` to any other declaration or repeating it is a parse error (`E0208`).
 
-Platform and compiler primitives are `@name(...)` intrinsics (such as `@sys_*`, `@mem_*`, `@meta_*`, `@panic_*`, `@stack_capture`, `@buf_*`, `@checked_*`, `@wrapping_add`, `@wrapping_sub`, `@wrapping_mul`, `@mul_high`, `@ctz`, `@clz`, `@f32_bits`, `@f64_bits` and their inverses, `@f32_sqrt`, `@f64_sqrt`, `@atomic_*`, `@thread_*`, `@chan_*`, `@mutex_*`). Their names and signatures are rows of the builtin table (`compiler/src/tables.tin`). Except for `@cast`, `@panic`, and the compiler-level reflection forms in [Comptime](COMPTIME.md), calling an `@` intrinsic outside an `@internal` function is a compile error (`E0442`). User code uses the safe standard library modules (`std/buf`, `std/vec`, `std/num`, `std/fs`, `std/io`, `std/env`, `std/process`, `std/mem`, `std/random`, `std/meta`, `std/panic`, `std/worker`, `std/stack`, `std/atomic`, `std/thread`, `std/chan`, `std/mutex`). [LLVM lowering](COMPILER.md#llvm-lowering) · [Memory hooks](RUNTIME.md#allocation-hooks-and-profiling)
+Platform and compiler primitives are `@name(...)` intrinsics (such as `@sys_*`, `@mem_*`, `@meta_*`, `@panic_*`, `@stack_capture`, `@buf_*`, `@checked_*`, `@wrapping_add`, `@wrapping_sub`, `@wrapping_mul`, `@mul_high`, `@ctz`, `@clz`, `@f32_bits`, `@f64_bits` and their inverses, `@f32_sqrt`, `@f64_sqrt`, `@atomic_*`, `@thread_*`, `@chan_*`, `@mutex_*`). Their names and signatures are rows of the builtin table (`compiler/src/tables.tin`). Except for `@cast`, `@panic`, and the compiler-level reflection forms in [Comptime](COMPTIME.md), calling an `@` intrinsic outside an `@internal` function is a compile error (`E0442`). User code uses the safe standard library modules (`std:buf`, `std:vec`, `std:num`, `std:fs`, `std:io`, `std:env`, `std:process`, `std:mem`, `std:random`, `std:meta`, `std:panic`, `std:worker`, `std:stack`, `std:atomic`, `std:thread`, `std:chan`, `std:mutex`). [LLVM lowering](COMPILER.md#llvm-lowering) · [Memory hooks](RUNTIME.md#allocation-hooks-and-profiling)
 
 ### Assembly
 
@@ -704,11 +718,11 @@ fun mul_add(a: u64, b: u64, c: u64) -> (u64, u64) {
 - **The compiler checks** each instruction against the target's table: its operands, the names, registers read before they're written, flags read before they're set, and labels. A block can't call or return.
 - **Only `@internal` functions** may hold blocks, and not generic ones, methods or closures.
 
-[SIMD and tensor kernels](SIMD.md) describes the `std/simd` and `std/tensor` interfaces over `@simd_*` intrinsics.
+[SIMD and tensor kernels](SIMD.md) describes the `std:simd` and `ml:tensor` interfaces over `@simd_*` intrinsics.
 
 ## Compile-time evaluation and reflection
 
-**Designed** (staged across 1A–3B). `comptime` evaluates ordinary functions over checked, pre-optimization MIR at compile time with no `const fn` color, supports explicit static data publication (`std/meta`), `comptime if`/`comptime for`, `[const N: usize]` const generics, and nominal, `priv`-safe reflection (`@fields`, `@variants`, `@field`, `@field_mut`, `@variant`, `std/meta`). See [Comptime, const generics, and reflection](COMPTIME.md) for the complete specification, and [Lexeme literals](LEXEME-LITERALS.md) for the `@[...]` lexeme-literal design.
+**Designed** (staged across 1A–3B). `comptime` evaluates ordinary functions over checked, pre-optimization MIR at compile time with no `const fn` color, supports explicit static data publication (`std:meta`), `comptime if`/`comptime for`, `[const N: usize]` const generics, and nominal, `priv`-safe reflection (`@fields`, `@variants`, `@field`, `@field_mut`, `@variant`, `std:meta`). See [Comptime, const generics, and reflection](COMPTIME.md) for the complete specification, and [Lexeme literals](LEXEME-LITERALS.md) for the `@[...]` lexeme-literal design.
 
 ## Traits
 
@@ -717,7 +731,7 @@ fun mul_add(a: u64, b: u64, c: u64) -> (u64, u64) {
 A wrapper can reserve a valid value of its own as a sentinel. Define `impl Nullable[T] for Wrapper` with `fun from_none() -> Self` and `fun into_opt(self: Self) -> ?T`. The type argument specifies the associated type `Item`. Each wrapper can have only one implementation. The standard library provides a four-byte unsigned index with a configurable sentinel.
 
 ```tin
-import nullable "std/nullable"
+import nullable "std:nullable"
 
 fun parent(x: OptU32[0]) -> ?u32 {
     return x?;
@@ -886,13 +900,13 @@ Maps and sets use a flat SwissTable-style open-addressed layout with a 7/8 (87.5
 
 #### Comparison, ordering, and hash traits
 
-`std/cmp` defines `Eq` (`fun eq(a: Self, b: Self) -> bool`) and `Ord` (`fun less(a: Self, b: Self) -> bool`), and `std/hash` defines `Hash` (`fun hash(v: Self) -> usize`). All integer primitives (`u8`..`u64`, `usize`, `i8`..`i64`, `isize`), `bool`, `char`, `Slice[u8]` (including `&Slice[u8]`), and `&str` implement `Eq` and `Ord`; all unsigned integer primitives (`u8`..`u64`, `usize`), `bool`, `char`, `Slice[u8]`, and `&str` implement `Hash`.
+`std:cmp` defines `Eq` (`fun eq(a: Self, b: Self) -> bool`) and `Ord` (`fun less(a: Self, b: Self) -> bool`), and `std:hash` defines `Hash` (`fun hash(v: Self) -> usize`). All integer primitives (`u8`..`u64`, `usize`, `i8`..`i64`, `isize`), `bool`, `char`, `Slice[u8]` (including `&Slice[u8]`), and `&str` implement `Eq` and `Ord`; all unsigned integer primitives (`u8`..`u64`, `usize`), `bool`, `char`, `Slice[u8]`, and `&str` implement `Hash`.
 
-`std/hash` also provides the 64-bit FNV-1a hash (`fnv1a`), the integer finalizer `mix`, and `Hashed[T]` for values with a precomputed hash. Use `of_bytes`, `of_usize`, or `wrap` to construct a hashed value. `Hashed[T]` implements `Hash` (returning the stored hash) and `Eq` (comparing the hash first, then `T.eq`, so collisions still store distinct keys).
+`std:hash` also provides the 64-bit FNV-1a hash (`fnv1a`), the integer finalizer `mix`, and `Hashed[T]` for values with a precomputed hash. Use `of_bytes`, `of_usize`, or `wrap` to construct a hashed value. `Hashed[T]` implements `Hash` (returning the stored hash) and `Eq` (comparing the hash first, then `T.eq`, so collisions still store distinct keys).
 
 ```tin
-import hash "std/hash"
-import map "std/map"
+import hash "std:hash"
+import map "std:map"
 
 fun counts() {
     m := map.new[hash.Hashed[&Slice[u8]], usize]();
@@ -900,21 +914,21 @@ fun counts() {
 }
 ```
 
-`std/set` (`Set[K: Copy + Hash + Eq]`), `std/sort` (`sort`, `sort_range`, `stable_sort`, `is_sorted` over `[T: Copy + Ord]`), and `std/search` (`lower_bound`, `upper_bound`, `binary_search`, `floor_index` over `[T: Copy + Ord]`) all specialize statically through `Hash`, `Eq`, and `Ord` with zero function-pointer overhead.
+`std:set` (`Set[K: Copy + Hash + Eq]`), `std:sort` (`sort`, `sort_range`, `stable_sort`, `is_sorted` over `[T: Copy + Ord]`), and `std:search` (`lower_bound`, `upper_bound`, `binary_search`, `floor_index` over `[T: Copy + Ord]`) all specialize statically through `Hash`, `Eq`, and `Ord` with zero function-pointer overhead.
 
 ### Container construction
 
 `vec.new`, `vec.with_cap`, and `vec.alloc` construct an empty, reserved, or zero-initialized vector in the selected scope. Initialized slots use `none` for optionals, including fields of the active zero-tag variant and the success payload of a result. Allocation rejects types without a valid initial value, including references, functions, non-null handles and enums with no zero variant (E0547). Use `vec.with_cap` and push valid elements, or allocate optional elements. Growth uses the vector's original allocator. It leaves the new spare capacity uninitialized, on the heap and in an arena: a slot is written before it counts as an element. `vec.clear` retains capacity and invalidates element views. Chunked buffers keep existing elements in place when allocating new chunks. Queues use ring buffers.
 
-### Timing with `std/time`
+### Timing with `std:time`
 
-`std/time` wraps `std/process.clock_ms` in typed monotonic measurement helpers: `Instant`, `Duration`, `Timed[T]`, `now`, `since`, `elapsed`, `elapsed_ms`, `from_ms`, `from_secs`, `as_ms`, `as_secs`, and `measure[T](work)`.
+`std:time` wraps `std.process.clock_ms` in typed monotonic measurement helpers: `Instant`, `Duration`, `Timed[T]`, `now`, `since`, `elapsed`, `elapsed_ms`, `from_ms`, `from_secs`, `as_ms`, `as_secs`, and `measure[T](work)`.
 
 `time.unix_now()` gives the time of day as seconds since 1970. Someone can set that clock, so it can jump: use it for dates and expiry, never to measure. `time.date_of(unix)` turns it into a `Date` in UTC, and `time.unix_of(date)` turns a date back, or gives `none` for one that doesn't exist, such as April 31. Dates run from 1970 to 9999.
 
 ### Secrets
 
-- **`random.fill(&!bytes)`** in `std/random` fills bytes with random ones from the system that are good enough for keys. After `RandomErr.NoRandomness`, don't use the bytes. In the [sandbox](SANDBOX.md#7-repeatable-runs) they are the same in each run.
-- **`mem.wipe(&!bytes)`** in `std/mem` overwrites a key or password with zeros. Unlike an ordinary loop, no optimizer removes it when nothing reads the bytes again. It doesn't reach copies: reserve a vector's full size before a secret goes in, because growing leaves the old bytes behind.
+- **`random.fill(&!bytes)`** in `std:random` fills bytes with random ones from the system that are good enough for keys. After `RandomErr.NoRandomness`, don't use the bytes. In the [sandbox](SANDBOX.md#7-repeatable-runs) they are the same in each run.
+- **`mem.wipe(&!bytes)`** in `std:mem` overwrites a key or password with zeros. Unlike an ordinary loop, no optimizer removes it when nothing reads the bytes again. It doesn't reach copies: reserve a vector's full size before a secret goes in, because growing leaves the old bytes behind.
 
 See the standard-library source for the collection and utility APIs: [vectors](../lib/std/vec.tin), [maps](../lib/std/map.tin), [sets](../lib/std/set.tin), [queues](../lib/std/queue.tin), [chunked buffers](../lib/std/chunked.tin), [sorting](../lib/std/sort.tin), [binary search](../lib/std/search.tin), [comparison traits](../lib/std/cmp.tin), [hashing](../lib/std/hash.tin), [characters](../lib/std/char.tin), [strings](../lib/std/str.tin), [timing](../lib/std/time.tin), and [iteration adapters](../lib/std/col.tin).

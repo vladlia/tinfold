@@ -1,10 +1,10 @@
 # JSON, constant-time bytes, and SHA-256
 
-This document describes the streaming JSON codec (`std/json`, `std/json/reader`, `std/json/codec`), constant-time byte comparison and slice helpers (`std/bytes`), and SHA-256 (`std/sha256`).
+This document describes the streaming JSON codec (`std:json`, `std:json/reader`, `std:json/codec`), constant-time byte comparison and slice helpers (`std:bytes`), and SHA-256 (`std:sha256`).
 
-## `std/json` and `std/json/codec`
+## `std:json` and `std:json/codec`
 
-### Types and limits (`std/json`)
+### Types and limits (`std:json`)
 
 - `JsonErr`: `UnexpectedEof`, `InvalidToken`, `InvalidEscape`, `InvalidNumber`, `NestingTooDeep`, `LimitExceeded`, `MissingField`, `AllocFailed`.
 - `Limits`: configurable bounds for streaming decoding (`0` disables a limit):
@@ -15,9 +15,9 @@ This document describes the streaming JSON codec (`std/json`, `std/json/reader`,
 - `default_limits() -> Limits`: returns the defaults above.
 - `Raw`: `{ bytes: &Slice[u8] }` — a validated, unmodified slice of raw JSON bytes. Decodes without unescaping or copying; encodes verbatim.
 
-The pool-backed DOM (`parse`, `JsonDoc`, `JsonVal`) uses 32-bit offsets and spans (`Span`: 8 B, `JsonEntry`: 12 B, `JsonNode`: 16 B) — bounding `strings` at 4 GiB, `entries` at 48 GiB, `elems` at 16 GiB, and `nodes` at 64 GiB (returning `JsonErr.AllocFailed` before extending past those aggregate limits). Containers with up to 8 elements or entries buffer on the stack before spilling into scratch storage, and structural pools (`nodes`, `entries`, `elems`) grow proportionally from `cur.pos` (capped at 4× and remaining input bytes) like the string pool so large documents avoid intermediate doubling waste while whitespace-heavy documents stay small. Like the string pool, a document whose structural values all precede a huge trailing whitespace/string tail can reserve up to 4× instead of 2×. The streaming `JsonWriter` in `std/json` remains unchanged.
+The pool-backed DOM (`parse`, `JsonDoc`, `JsonVal`) uses 32-bit offsets and spans (`Span`: 8 B, `JsonEntry`: 12 B, `JsonNode`: 16 B) — bounding `strings` at 4 GiB, `entries` at 48 GiB, `elems` at 16 GiB, and `nodes` at 64 GiB (returning `JsonErr.AllocFailed` before extending past those aggregate limits). Containers with up to 8 elements or entries buffer on the stack before spilling into scratch storage, and structural pools (`nodes`, `entries`, `elems`) grow proportionally from `cur.pos` (capped at 4× and remaining input bytes) like the string pool so large documents avoid intermediate doubling waste while whitespace-heavy documents stay small. Like the string pool, a document whose structural values all precede a huge trailing whitespace/string tail can reserve up to 4× instead of 2×. The streaming `JsonWriter` in `std:json` remains unchanged.
 
-### Streaming reader (`std/json/reader`, `std/json/unescape`, and `std/json/skip`)
+### Streaming reader (`std:json/reader`, `std:json/unescape`, and `std:json/skip`)
 
 Low-level RFC 8259 streaming primitives operating directly on the caller's mutable buffer `buf: &!Slice[u8]` and a small stack `ReadState`:
 
@@ -27,19 +27,19 @@ Low-level RFC 8259 streaming primitives operating directly on the caller's mutab
 - `read_string(buf: &!Slice[u8], st: &!ReadState) -> &Slice[u8] ! JsonErr`: unescapes JSON escapes and UTF-16 surrogate pairs in place inside `buf` and returns a `&Slice[u8]` view of `buf` (zero writes when a string has no escapes).
 - `begin_array`, `next_array_elem`, `begin_object`, `next_object_key`
 - `skip.skip_value` and `skip.read_raw`: validate and skip/capture a complete JSON value without mutating `buf` (using `json.scan_plain_ascii` with decoded-length limit accounting).
-- `std/json/unescape`: in-place escape and UTF-8 unescaping (`read_string_slow`, `parse_hex4`).
-- `std/json/scan`: `linux-x64` SSE2 16-byte plain-ASCII scanner with a bit-identical pure-Tinfold fallback.
+- `std:json/unescape`: in-place escape and UTF-8 unescaping (`read_string_slow`, `parse_hex4`).
+- `std:json/scan`: `linux-x64` SSE2 16-byte plain-ASCII scanner with a bit-identical pure-Tinfold fallback.
 
-### Reflection codec (`std/json/codec`)
+### Reflection codec (`std:json/codec`)
 
 - `decode[T](buf: &!Slice[u8]) -> T ! JsonErr` and `decode_with[T](buf: &!Slice[u8], limits: json.Limits) -> T ! JsonErr`:
   - Decode straight into `T` without building a `JsonDoc`. Strings are unescaped in place in `buf` and returned as `&Slice[u8]` views.
 - `decode_into[T](dst: &!T, buf: &!Slice[u8]) -> void ! JsonErr` and `decode_into_with[T](dst: &!T, buf: &!Slice[u8], limits: json.Limits) -> void ! JsonErr`:
   - Decode directly into a caller-initialized `dst`, preserving the arena backing of any `VecBuffer` or `Map` fields inside `dst` (so containers holding `&Slice[u8]` views into `buf` live in the caller's arena, never the heap). Existing container contents are cleared and omitted optional fields are reset to `none` so a destination can be safely reused across messages.
 - `to_json[T](val: &T, out: &!StrBuf) -> void ! AllocErr`:
-  - Encodes `bool`, all signed/unsigned integers (exact 64-bit), `f32`/`f64` (shortest round-tripping decimal via `std/json/float` using binary32/binary64 boundaries), `&Slice[u8]`, `&str`, `json.Raw`, `?T` (omitted when `none` in struct fields; `null` at top level), `VecBuffer[T]`, `&Slice[T]`, `Map[K, V]` (for `&Slice[u8]`, `&str`, and integer keys), structs (including non-Copy fields via `@field_ref`), and enums (fieldless and payload, including non-Copy payloads).
+  - Encodes `bool`, all signed/unsigned integers (exact 64-bit), `f32`/`f64` (shortest round-tripping decimal via `std:json/float` using binary32/binary64 boundaries), `&Slice[u8]`, `&str`, `json.Raw`, `?T` (omitted when `none` in struct fields; `null` at top level), `VecBuffer[T]`, `&Slice[T]`, `Map[K, V]` (for `&Slice[u8]`, `&str`, and integer keys), structs (including non-Copy fields via `@field_ref`), and enums (fieldless and payload, including non-Copy payloads).
   - Unsupported types fail compilation with `E0724` (`type cannot be written as JSON` / `type cannot be read from JSON`) instead of writing `null`. Structs with more than 256 fields also fail compilation with `E0724`.
-- Extension traits: `JsonEncode`, `JsonDecode`, `JsonRead`, `JsonReadInto`, and `JsonDefault` on `std/json/codec`.
+- Extension traits: `JsonEncode`, `JsonDecode`, `JsonRead`, `JsonReadInto`, and `JsonDefault` on `std:json/codec`.
 - Legacy DOM entry points `from_json` and `from_json_val` remain available for existing callers.
 
 ### Performance vs Rust `serde_json 1.0.157` (Apple M5, `--release`, median of 5 runs)
@@ -55,7 +55,7 @@ Low-level RFC 8259 streaming primitives operating directly on the caller's mutab
 | Typed (`codec.decode_into`) | `strings` (401 KiB) | 1,641.1 MB/s | 1,797.8 MB/s | 0.91× | 2,464 KiB | 2,128 KiB |
 | Typed (`codec.decode_into`) | `small` (249 B) | 964.6 MB/s | 738.5 MB/s | 1.31× | 1,200 KiB | 1,296 KiB |
 
-Release binary size: **212 KiB** (`std/json` + `std/json/codec`) vs **558 KiB** (`serde_json`). Peak memory is process peak memory footprint (`time -l`).
+Release binary size: **212 KiB** (`std:json` + `std:json/codec`) vs **558 KiB** (`serde_json`). Peak memory is process peak memory footprint (`time -l`).
 
 Remaining gaps:
 
@@ -64,7 +64,7 @@ Remaining gaps:
 - macOS `arm64` uses portable 8-byte SWAR (`scan_words[64]`) because `asm_vectors.tin` lacks NEON `cmgt`/`cmhi`/`shrn`; `linux-x64` uses SSE2 16-byte blocks (`AVX2` 32-byte scanning is deferred until profiling shows a win over SSE2 on representative plain runs).
 - `decode_into` still mutates a caller-provided copy of the input buffer for in-place unescaping; read-only zero-copy decoding (`decode_ro_into` / `parse_borrowed`) is deferred.
 
-Numbers are read once, by `std/json/number`, and rounded to the nearest value by `std/str/float`. Two 64-bit steps with a 128-bit power of ten decide almost every number. Ties and numbers near the limits of `f64` use exact decimal arithmetic. `serde_json` rounds exactly only with its `float_roundtrip` feature, which these measurements enable. Best of 15 to 40 parses with `json.parse`, one parse for peak memory:
+Numbers are read once, by `std:json/number`, and rounded to the nearest value by `std:str/float`. Two 64-bit steps with a 128-bit power of ten decide almost every number. Ties and numbers near the limits of `f64` use exact decimal arithmetic. `serde_json` rounds exactly only with its `float_roundtrip` feature, which these measurements enable. Best of 15 to 40 parses with `json.parse`, one parse for peak memory:
 
 | Workload | Tinfold | Rust `serde_json` | Tinfold peak mem | Rust peak mem |
 | --- | --- | --- | --- | --- |
@@ -114,7 +114,7 @@ changed by +0.2% for DOM, −1.7% for typed round trips, −0.2% for floats
 and +0.8% for strings. Median process RSS stayed the same in all four.
 All checksums matched Rust.
 
-## `std/bytes`
+## `std:bytes`
 
 Added alongside `same`, `starts_with`, and ASCII classifiers:
 
@@ -122,7 +122,7 @@ Added alongside `same`, `starts_with`, and ASCII classifiers:
 - `fill[T: Copy](dst: &!Slice[T], value: T)` and `copy[T: Copy](dst: &!Slice[T], src: &Slice[T])`: bulk slice fill and copy.
 - `read_u32_be`, `write_u32_be`, `read_u64_be`, `write_u64_be`: big-endian integer encoding/decoding on byte slices.
 
-## `std/sha256`
+## `std:sha256`
 
 Pure-Tinfold FIPS 180-4 SHA-256 with zero heap allocations:
 
@@ -130,4 +130,4 @@ Pure-Tinfold FIPS 180-4 SHA-256 with zero heap allocations:
 - `hash(data: &Slice[u8]) -> [u8; 32]`: one-shot digest.
 - `to_hex(digest: &[u8; 32]) -> [u8; 64]`: stack-allocated lowercase ASCII hex encoding.
 
-`std/sha512` has `hash(data) -> [u8; 64]` for SHA-512 and `hash_384(data) -> [u8; 48]` for SHA-384, for data that is all in memory.
+`std:sha512` has `hash(data) -> [u8; 64]` for SHA-512 and `hash_384(data) -> [u8; 48]` for SHA-384, for data that is all in memory.

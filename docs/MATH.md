@@ -1,4 +1,4 @@
-# `std/math`: Generic Numeric Math Library
+# `std:math`: Generic Numeric Math Library
 
 **Status:** Increment 1 implemented (`lib/std/math.tin`, `lib/std/math/ops.tin`); Increments 2–3 planned
 
@@ -11,17 +11,17 @@ This specification defines `lib/std/math.tin`:
 - Nominal trait constraints on type parameters so invalid combinations fail at compile time with `E0529` — in particular, `math.abs` rejects unsigned integers (`u8`, `u16`, `u32`, `u64`, `usize`) and `math.sqrt` rejects integers.
 - Zero runtime overhead through static monomorphization and `@inline` forwarding.
 
-## 2. Module Placement: `std/math` vs `std/num`
+## 2. Module Placement: `std:math` vs `std:num`
 
 The new API lives in a dedicated **`lib/std/math.tin`** module rather than expanding `lib/std/num.tin`:
 
-1. **Seed boundary ([Decisions §1](DECISIONS.md#1-seed-expressive-and-trusting-the-tinfold-compiler-complete-and-checking)):** `compiler/src` imports `std/num` across ~25 modules (`symbols.tin`, `check/lower.tin`, `comptime/*`, `interp/*`, `driver/*`, `syntax/*`). Everything in `std/num.tin` must remain accepted by the C11 seed in `bootstrap/`. Putting trait-constrained float/math APIs in `std/math` keeps the seed untouched.
-2. **Separation of concerns:** `std/num` stays focused on low-level machine/radix primitives (`checked_*`, `wrapping_*`, `mul_high`, `ctz`/`clz`, `f32_bits`/`f64_bits`, `f32_sqrt`/`f64_sqrt`, `align_up`, `parse_uint`). `std/math` builds the typed mathematical API on top of `std/num`.
-3. **Unchanged `std/num` and `std/cmp`:** `num.max[T]` stays in `std/num` for existing callers (including the compiler), and `std/cmp.Ord` stays unchanged. `math.max` does not reuse `num.max` because `num.max` returns the right operand whenever `left > right` is false (operand-order-dependent on NaN and opposite signed zeros).
+1. **Seed boundary ([Decisions §1](DECISIONS.md#1-seed-expressive-and-trusting-the-tinfold-compiler-complete-and-checking)):** `compiler/src` imports `std:num` across ~25 modules (`symbols.tin`, `check/lower.tin`, `comptime/*`, `interp/*`, `driver/*`, `syntax/*`). Everything in `std/num.tin` must remain accepted by the C11 seed in `bootstrap/`. Putting trait-constrained float/math APIs in `std:math` keeps the seed untouched.
+2. **Separation of concerns:** `std:num` stays focused on low-level machine/radix primitives (`checked_*`, `wrapping_*`, `mul_high`, `ctz`/`clz`, `f32_bits`/`f64_bits`, `f32_sqrt`/`f64_sqrt`, `align_up`, `parse_uint`). `std:math` builds the typed mathematical API on top of `std:num`.
+3. **Unchanged `std:num` and `std:cmp`:** `num.max[T]` stays in `std:num` for existing callers (including the compiler), and `std.cmp.Ord` stays unchanged. `math.max` does not reuse `num.max` because `num.max` returns the right operand whenever `left > right` is false (operand-order-dependent on NaN and opposite signed zeros).
 
 ## 3. Trait Hierarchy & Surface Area
 
-Tinfold supports nominal traits with associated types, static monomorphized dispatch, and an orphan rule ([Language](LANGUAGE.md#coherence-and-orphan-rule)): external modules cannot implement a `std/math` trait for primitive types, though user modules *may* implement a `std/math` trait for their own nominal structs or declare their own traits for primitives. All primitive implementations live in `lib/std/math.tin` alongside the trait declarations (not relying on the compiler-internal cross-`std` exception in `check/lower.tin:2170`).
+Tinfold supports nominal traits with associated types, static monomorphized dispatch, and an orphan rule ([Language](LANGUAGE.md#coherence-and-orphan-rule)): external modules cannot implement a `std:math` trait for primitive types, though user modules *may* implement a `std:math` trait for their own nominal structs or declare their own traits for primitives. All primitive implementations live in `lib/std/math.tin` alongside the trait declarations (not relying on the compiler-internal cross-`std` exception in `check/lower.tin:2170`).
 
 Tinfold traits do **not** have supertraits (`T: Float` does not imply `T: Signed + Number`; generic algorithms needing multiple bounds list them explicitly with `+`). To keep implementation repetition small ([Decisions §13](DECISIONS.md#13-what-every-solution-optimizes-for)), each trait holds only the minimal width- or representation-dependent primitives, while derived operations are shared generic functions:
 
@@ -34,7 +34,7 @@ Tinfold traits do **not** have supertraits (`T: Float` does not imply `T: Signed
 
 ### Canonical Call Style and `E0532` Compatibility
 
-Tinfold's concrete method lookup (`f64.abs(x)`) considers all transitively imported public traits ([Language](LANGUAGE.md#trait-dispatch)). Adding `std/math` to an import graph can make a concrete `f64.abs(x)` call ambiguous (`E0532`) if another visible trait also defines `abs` on `f64`.
+Tinfold's concrete method lookup (`f64.abs(x)`) considers all transitively imported public traits ([Language](LANGUAGE.md#trait-dispatch)). Adding `std:math` to an import graph can make a concrete `f64.abs(x)` call ambiguous (`E0532`) if another visible trait also defines `abs` on `f64`.
 - **Canonical spelling:** call the generic module wrappers (`math.abs(x)`, `math.min(a, b)`, `math.sqrt(x)`). These dispatch through the wrapper's explicit trait bound and remain unambiguous even when another trait defines `abs` on `f64`.
 - **Escape hatch:** `math.Signed.abs[f64](x)` (trait-qualified dispatch) also avoids `E0532`.
 - **Zero-argument generic constructors:** functions with no value parameter (e.g. `math.nan[f32]()`, `math.infinity[f64]()`) infer `T` from expected return type when present (e.g. `x: f64 = math.nan();`, per `check/lower.tin:2732–2736`); when no type context exists, pass an explicit type argument or use `math.Float.nan[f32]()`.
@@ -243,4 +243,4 @@ Arm64 disassembly confirms every Increment 1 operation inlines to direct hardwar
 ## 7. Open Questions
 
 1. **`signum`:** Omit from `Signed` (since int `signum(0) == 0` conflicts with Rust float `0.0_f64.signum() == 1.0`), or define `signum` separately on `SignedInt` and `Float`?
-2. **TinStudy allowlist:** Should `std/math` be added to TinStudy's allowed stdlib modules alongside `std/num` once Increment 1 lands?
+2. **TinStudy allowlist:** Should `std:math` be added to TinStudy's allowed stdlib modules alongside `std:num` once Increment 1 lands?

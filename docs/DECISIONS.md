@@ -9,9 +9,11 @@ These are the standing decisions for the Tinfold toolchain. Follow them in every
 - **Correctness lives in the Tinfold compiler.** The full-featured compiler implements every check. When it compiles itself, those checks run over its own source, so the compiler's correctness is verified by the compiler, not by the seed.
 - **Adding a feature to the seed:** Add a language feature to the seed when it makes the compiler source cleaner, such as `break`/`continue`. Implement only its accepting path, add a positive bootstrap eval, and implement the feature, including its checks, in the Tinfold compiler too.
 - **The interpreter is the exception.** The seed compiles the parts of `compiler/src` that build a compiler, and [leaves out `interp/`](COMPILER.md#c11-seed). Code there can use all of Tinfold.
-- **Features that don't help the compiler source** (for example `std/mem` hooks) land in the Tinfold compiler only.
+- **Features that don't help the compiler source** (for example `std:mem` hooks) land in the Tinfold compiler only.
 
 ## 2. Library namespaces and eval suites
+
+Use `namespace:path` for a library import and a bare path for a file within the current program or library. The seed only needs bare paths and `std:`. The self-hosted compiler resolves external namespaces through the [library registry](LIBRARIES.md#canonical-module-identity-and-import-resolution).
 
 Standard library and C/Metal runtime code live under `lib/` (`lib/std/` and `lib/runtime/`), while first-party external source libraries live under `libs/` (`libs/ml/`, `libs/data/` and `libs/firebase/`), mirrored by `evals/`:
 
@@ -19,9 +21,9 @@ Standard library and C/Metal runtime code live under `lib/` (`lib/std/` and `lib
 | --- | --- | --- |
 | — | `evals/bootstrap/` | The seed's contract: positive cases for every feature the seed supports, which is the language `compiler/src` is written in. No rejection or instrumentation cases. |
 | `lib/std/` | `evals/mainline/` | Core language, compiler, runtime, and general-purpose standard library (collections, OS/IO, concurrency, `simd`, `tensor_rt`, `http`, `json`, `test`). Always runs on every gate. |
-| `libs/ml/` | `evals/ml/` | External ML and LLM inference library (`ml/tensor`, `ml/llm`, `ml/gguf`, `ml/bpe`, `ml/safetensors`). Runs automatically when ML, tensor, SIMD, or native runtime files change. |
-| `libs/data/` | `evals/data/` | External relational dataflow library (`data/flow`). Runs automatically when `libs/data/` or its compiler hooks change. |
-| `libs/firebase/` | `evals/firebase/` | External Firebase Authentication library (`firebase/auth`). Runs automatically when `libs/firebase/`, or the `std` crypto, base64 or JSON code under it, change. |
+| `libs/ml/` | `evals/ml/` | External ML and LLM inference library (`ml:tensor`, `ml:llm`, `ml:gguf`, `ml:bpe`, `ml:safetensors`). Runs automatically when ML, tensor, SIMD, or native runtime files change. |
+| `libs/data/` | `evals/data/` | External relational dataflow library (`data:flow`). Runs automatically when `libs/data/` or its compiler hooks change. |
+| `libs/firebase/` | `evals/firebase/` | External Firebase Authentication library (`firebase:auth`). Runs automatically when `libs/firebase/`, or the `std` crypto, base64 or JSON code under it, change. |
 
 - The Tinfold compiler must pass `evals/bootstrap/` and `evals/mainline/` on every gate, and any optional suite selected for the change. `compiler-evals.sh` runs `bootstrap` and `mainline` by default; `--suite <name>` picks one (including `ml` or `data`).
 - **Full verification.** Standalone `scripts/selfhost.sh` runs `bootstrap` and `mainline` (all language themes, `std/`, and `diag_*` cases in `mainline`), plus `scripts/diagnostics-coverage.sh`, `lint`, and `fmt` across all libraries (`lib/std` and every library under `libs/`) and suites. Optional suites listed in [suites.txt](../evals/suites.txt) (`ml`, `data`, `firebase`) run only when the change since `origin/main` touches the suite or one of its trigger patterns. `TINFOLD_EVAL_SUITES=all` runs every suite, and `=none` skips optional ones.
@@ -30,7 +32,7 @@ Standard library and C/Metal runtime code live under `lib/` (`lib/std/` and `lib
 - **The gate reuses only what a change can't affect.** A passed eval case (debug, release, or interpret) is not run again while the compiler, runtime/toolchain (or `interpreter-gaps.txt` for interpret), runner, isolation mode, expectation, and every transitive dependency it reaches stay the same (cases using `same_as`, `toolchain=`, `scratch=`, `source_root=entry`, `env=`, toolchain selection flags, `--import-root`, `--manifest`, `--lib`, `--home`, debugger commands, or listed in `interpreter-gaps.txt` always execute live). Shared group binaries are kept under the same rule. The seed chain is skipped while its sources and results are unchanged. The runner's summary counts the reused results. `--fresh` reuses nothing, and `tinfold-evals` reuses nothing without `--reuse <directory>`.
 - The seed must pass `evals/bootstrap/` only, both interpreted and compiled through C.
 - **Cases share programs.** The runner builds up to 32 sources with equal arguments into one program, with a module for each source, and runs each case by selecting its `main`. A case that expects exact stderr, which can hold a whole stack trace, always has its own program. Any other case that needs one sets `isolate=true`. A group that does not build is a failure. `tinfold-evals --isolate` builds every case separately.
-- **No temporary file outlives its process.** Builds write only to [their own directory](COMPILER.md#temporary-files). An eval that writes files creates a directory with `std/fs.temp_dir`, or uses `scratch=`. The gate fails when a file is left.
+- **No temporary file outlives its process.** Builds write only to [their own directory](COMPILER.md#temporary-files). An eval that writes files creates a directory with `std.fs.temp_dir`, or uses `scratch=`. The gate fails when a file is left.
 - **Platform cases live in `evals/mainline/platform/<token>/`** and run only where the host has the platform or capability the directory names: `macos-arm64`, `linux-x64`, `metal`, `arm64-simd` or `x64-simd`. A `requires=<token>` line in an expectation adds one more. The runner counts the skipped cases, and an unknown token is an error. Put a case there only when its behavior exists on one platform.
 - `scripts/docker-linux-x64.sh` runs the Linux gate in a container: self-hosting with the selected suites (`evals/suites.txt`, or all with `--all-suites` / `TINFOLD_EVAL_SUITES=all`) and `--stage3` when compiler/runtime/seed/compiler-imported stdlib inputs changed (or `--stage3` is passed), the object caches, the language server, checks of the ELF files, and the themes that depend on the linker again with LLD, sharing immutable verified Linux artifacts and step/eval reuse caches across volumes via `/shared-cache` (bypassed with `--fresh`).
 - **Verify main asynchronously.** A single runner shared by worktrees on this Mac checks the newest main commit on both platforms. A newer commit supersedes the previous run. Verification reports failures separately and never holds the merge lock.
@@ -49,7 +51,7 @@ Standard library and C/Metal runtime code live under `lib/` (`lib/std/` and `lib
 - The Tinfold compiler has to be able to produce standalone executables, so nothing the language or `lib/std` exposes may rely on an interpreter-only host function.
 - Platform and runtime operations are compiler intrinsics written `@name(...)` (like `@cast`, `@import`, `@mem_set_hook`), each with a defined native lowering. Everything else is ordinary library code in `lib/std`.
 - Without language globals, intrinsic state (such as the memory hook slot) lives in a static slot the compiler owns, or, once threads land, in the per-thread context (§9). Interpreters keep the same state in their evaluator.
-- The legacy `host_*` builtins are gone. `std/io`, `std/fs`, `std/env` and `std/process` are library code over the `@sys_*` intrinsics. Don't add `host_*` builtins.
+- The legacy `host_*` builtins are gone. `std:io`, `std:fs`, `std:env` and `std:process` are library code over the `@sys_*` intrinsics. Don't add `host_*` builtins.
 
 ## 4. Language and library contracts
 
@@ -68,7 +70,7 @@ Both compilers use the command name `tinfold`. The seed hosts the compiler, and 
 
 ## 6. Names live in data tables
 
-- Don't spell out the names the compiler knows across the code. That covers keywords and directives, built-in functions, intrinsics and their signatures, primitive and built-in error types, driver flags, the module search path, and well-known library names (`main`, `std/io`, `print_bytes`, `len`, `MemEvent` and its fields, `Slice`, `VecBuffer`, `0x`).
+- Don't spell out the names the compiler knows across the code. That covers keywords and directives, built-in functions, intrinsics and their signatures, primitive and built-in error types, driver flags, the module search path, and well-known library names (`main`, `std:io`, `print_bytes`, `len`, `MemEvent` and its fields, `Slice`, `VecBuffer`, `0x`).
 - Each list is a table of rows holding the key data: a name plus its token kind, operation, signature shapes, type kind or variant. Code looks a name up and dispatches on the resulting enum.
 - MIR refers to a built-in by its row index. The VM and the native backend map it back through the same table.
 - Where each compiler keeps them:
@@ -131,7 +133,7 @@ Tinfold has closures that take parameters and capture their environment. A **non
 - **Trailing closures are syntax.** `)` followed by `|params|` and `{` starts a trailing closure in any position. `f(args) |x| { ... }` means exactly `f(args, |x| { ... })`, and a `?` or `or` after it applies to the call. In `f(x) | y` and `f() || g()`, no `{` follows the parameters, so those keep their current meaning. Evals check both forms give the same compile results.
 - **Control flow stays inside.** `return` and `?` leave the closure, and `break` and `continue` can't reach a loop outside it.
 - **Inlining and specialization.** A closure literal passed to a closure parameter of an `@inline` function is inlined in MIR. The functions it is forwarded to unchanged, as `sort` forwards to `introsort` and `heapsort`, are specialized once per literal. The borrow check runs before inlining, so `@inline` never changes whether a program compiles. Panic traces preserve inlined frames via DWARF 4 `DW_TAG_inlined_subroutine` metadata.
-- **Inspection.** `std/inspect` reports sizes, raw bytes and where a value or its target lives (frame, static data, heap, local arena or thread arena), so evals check closure layouts and placement directly. [Inspecting values](LANGUAGE.md#inspecting-values-stdinspect)
+- **Inspection.** `std:inspect` reports sizes, raw bytes and where a value or its target lives (frame, static data, heap, local arena or thread arena), so evals check closure layouts and placement directly. [Inspecting values](LANGUAGE.md#inspecting-values-stdinspect)
 - **Both compilers.** The seed implements the accepting path because `std` and the compiler will use closures. Every check lives in the Tinfold compiler, with positive, negative, exact-message and allocation evals.
 
 **Why this shape?**
@@ -146,8 +148,8 @@ Tinfold has closures that take parameters and capture their environment. A **non
 **Status:** designed (Stage 0 specification in [Comptime](COMPTIME.md); staged across 1A–3B). [Comptime](COMPTIME.md) · [Diagnostics](DIAGNOSTICS.md#851-comptime-const-generics-and-reflection-e07xx)
 
 - **One keyword (`comptime`), no `const fn` color, no `#` sigils.** Ordinary functions run at compile time over checked, pre-optimization MIR when every executed operation (including `Drop.drop` and `defer`) is in the comptime allowlist, bounded by deterministic instruction, depth, scratch-memory, and expansion budgets.
-- **Explicit static publication.** Static data is published explicitly via `std/meta` (`publish_slice`, `publish_value`) rather than blanket `<out>` → `<static>` retagging, rejecting `&!`, non-static borrows, linear/`Drop` owners, and callables.
-- **Public `std/meta` wrappers, respecting `E0442`.** Value queries live in `std/meta` over `@meta_*` intrinsics; structural forms (`comptime if`, `comptime for`, `@fields`, `@variants`, `@field`, `@field_mut`, `@variant`) are language forms.
+- **Explicit static publication.** Static data is published explicitly via `std:meta` (`publish_slice`, `publish_value`) rather than blanket `<out>` → `<static>` retagging, rejecting `&!`, non-static borrows, linear/`Drop` owners, and callables.
+- **Public `std:meta` wrappers, respecting `E0442`.** Value queries live in `std:meta` over `@meta_*` intrinsics; structural forms (`comptime if`, `comptime for`, `@fields`, `@variants`, `@field`, `@field_mut`, `@variant`) are language forms.
 - **Nominal, `priv`-safe reflection.** Field/variant descriptors are opaque compiler-known bindings that never escape `comptime for`; `@field` / `@field_mut` / struct-literal `comptime for` enforce `E0469` at the lexical expansion site; `FieldInfo` always exposes `is_priv`.
 - **Seed policy (§1).** The C11 seed adds only the accepting-path on-demand evaluation and static-data support needed by `compiler/src` and `lib/std`; all rejection checks, budgets, and diagnostics (`E0701`–`E0722`) live in the Tinfold compiler.
 - **Tooling ships with syntax.** Every stage that adds syntax updates `compiler/src/format/`, `compiler/src/lint/`, `compiler/src/ide/`, `tools/tree-sitter-tinfold/`, and `tools/zed/` in the same stage.
@@ -158,9 +160,9 @@ Tinfold has closures that take parameters and capture their environment. A **non
 
 - **Syntax as immutable data.** `@[...]` is a primary expression producing `&<static>Slice[meta.Lexeme]` at both comptime and runtime, scanned as one opaque outer token (`TokenKind.LexemeLiteral`) with balanced `()`, `[]`, `{}` delimiters.
 - **Trailing argument.** `f @[body]` and `f(x) @[body]` are ordinary calls with the literal as the final positional argument. Postfix operators apply to the call result.
-- **DSL-neutral public vocabulary.** `std/meta.LexemeKind` exposes seven categories (`Word`, `Integer`, `Float`, `String`, `Punct`, `Open`, `Close`), exact undecoded source `text`, an opaque `SourceSpan`, and `joint: bool` adjacency. Single-char `Punct` + `joint` and keyword-free `Word` ensure Tinfold grammar growth never breaks embedded DSLs.
+- **DSL-neutral public vocabulary.** `std.meta.LexemeKind` exposes seven categories (`Word`, `Integer`, `Float`, `String`, `Punct`, `Open`, `Close`), exact undecoded source `text`, an opaque `SourceSpan`, and `joint: bool` adjacency. Single-char `Punct` + `joint` and keyword-free `Word` ensure Tinfold grammar growth never breaks embedded DSLs.
 - **Span-accurate comptime diagnostics.** `meta.error_at(span, msg)` and `meta.error(msg)` are comptime-only diverging calls (`E0724`, `E0725`, `E0710` if runtime-reachable).
-- **Formatting, binary size, and seed.** `tinfold fmt` preserves `@[...]` interiors verbatim; `llvm/data.tin` must not emit comptime-only lexeme blobs into runtime binaries; the C11 seed accepts the shared `std/meta` declarations and leaves literal scanning and diagnostics to the Tinfold compiler.
+- **Formatting, binary size, and seed.** `tinfold fmt` preserves `@[...]` interiors verbatim; `llvm/data.tin` must not emit comptime-only lexeme blobs into runtime binaries; the C11 seed accepts the shared `std:meta` declarations and leaves literal scanning and diagnostics to the Tinfold compiler.
 
 ## 13. What every solution optimizes for
 

@@ -35,7 +35,7 @@ The tested GPU flushes subnormals even with fast math disabled. Staging checks b
 
 ### Automatic resident batching
 
-With an explicit `import r "std/tensor/resident"`, two adjacent calls can share a GPU submission. The compiler recognizes this pattern with any named import alias.
+With an explicit `import r "ml:tensor/resident"`, two adjacent calls can share a GPU submission. The compiler recognizes this pattern with any named import alias.
 
 ```tin
 r.matmul(&a, &b, &!tmp)!;
@@ -87,7 +87,7 @@ A GPU program can crash with SIGSEGV or SIGBUS while several GPU programs run at
 
 ### Runtime memory budgets
 
-Import `std/tensor/config` as `cfg`. The three limits are byte counts. A zero limit disables allocations from that pool. Read and save the old limits before temporarily changing them.
+Import `ml:tensor/config` as `cfg`. The three limits are byte counts. A zero limit disables allocations from that pool. Read and save the old limits before temporarily changing them.
 
 ```tin
 saved := cfg.budget();
@@ -125,13 +125,13 @@ These are payload limits. Page rounding, allocator metadata, application allocat
 
 ### Programmatic backend selection
 
-[Runnable example](../examples/tensor/policy.tin) · [Configuration](../lib/std/tensor/config.tin)
+[Runnable example](../examples/tensor/policy.tin) · [Configuration](../libs/ml/tensor/config.tin)
 
 In a production binary, set policy on the calling thread before its first operation. This also works between calls. Use `t.Backend.Auto`, `Scalar`, `Vector`, `Sme2` or `Gpu`. The four arguments are the allowlist, denylist, forced backend and trace level, in that order.
 
 ```tin
-import t "std/tensor"
-import cfg "std/tensor/config"
+import t "ml:tensor"
+import cfg "ml:tensor/config"
 
 // Use Metal on the first dispatch. Fail if the operation cannot use it.
 cfg.configure([t.Backend.Auto], [], t.Backend.Gpu, cfg.Trace.Off)?;
@@ -232,7 +232,7 @@ Full mode runs three square products of zeros on the actual pipeline, using the 
 
 ### Resident FP32 matrices
 
-[The resident example](../examples/tensor/resident.tin) chains a fused bias and ReLU product with another matrix multiplication. Import `std/tensor/resident` as `r` for this API.
+[The resident example](../examples/tensor/resident.tin) chains a fused bias and ReLU product with another matrix multiplication. Import `ml:tensor/resident` as `r` for this API.
 
 ```tin
 a := r.upload(left, rows, depth)!;
@@ -313,9 +313,9 @@ Keep streaming state inside an ABI-managed kernel with private ZA state. Use [LL
 
 ## Phase 2. Packed execution
 
-[Runnable example](../examples/tensor/packed.tin) · [Packed types](../lib/std/tensor/packed.tin) · [Blocked kernels](../lib/std/tensor/blocked.tin)
+[Runnable example](../examples/tensor/packed.tin) · [Packed types](../libs/ml/tensor/packed.tin) · [Blocked kernels](../libs/ml/tensor/blocked.tin)
 
-**Implemented subset.** Import `std/tensor/packed` as `p` and `std/tensor` as `t`. Both sides accept ordinary FP32 views, packed owners and shared packed views. The compiler selects the orientation through the `LeftInput` and `RightInput` traits. Use `p.pack_lhs[T]`, `p.pack_rhs[T]`, `p.lhs_view[T]` and `p.rhs_view[T]`. The `borrow_lhs` and `borrow_rhs` constructors take an exact block slice, rows and columns. Project the stored blocks with `lhs_blocks` or `rhs_blocks`. Choose T from the table below. There is no implicit quantization.
+**Implemented subset.** Import `ml:tensor/packed` as `p` and `ml:tensor` as `t`. Both sides accept ordinary FP32 views, packed owners and shared packed views. The compiler selects the orientation through the `LeftInput` and `RightInput` traits. Use `p.pack_lhs[T]`, `p.pack_rhs[T]`, `p.lhs_view[T]` and `p.rhs_view[T]`. The `borrow_lhs` and `borrow_rhs` constructors take an exact block slice, rows and columns. Project the stored blocks with `lhs_blocks` or `rhs_blocks`. Choose T from the table below. There is no implicit quantization.
 
 Ordinary FP32 products without a depth block retain automatic CPU/GPU dispatch. Ordinary products with explicit depth blocking and scratch requests retain checked CPU loops. For a nonempty packed product the compiler supplies the actual block widths from typed slices. The [runtime](../lib/runtime/tensor-panels.h) checks spans, typed block counts and destination overlap before dispatch. The serialized format does not constrain hardware vector length. `lanes(1)` selects scalar accumulation. Native kernels choose physical output tiles independently of logical schedule hints. They traverse depth in order and apply bias and ReLU once.
 
@@ -341,7 +341,7 @@ tensor logits[i, j] {
 
 Start with an owning linear packed matrix backed by a vector of blocks and a Copy read-only view tied to its owner. Use private fields and constructors. Make orientation and block type part of the type. Store logical rows, columns and the backing block slice. An owner projects to a shared view during evaluation. Moving or dropping it while a view is live follows the same rules as `Mat`. A borrowed constructor validates the storage span before publishing a view.
 
-The four-value groups below define a portable storage format only. Combine or split blocks for physical loads, decoding and accumulation without changing serialized layout. Use the [existing block encodings](SIMD.md) and depth-major order of [tile_packed](../lib/std/tensor.tin).
+The four-value groups below define a portable storage format only. Combine or split blocks for physical loads, decoding and accumulation without changing serialized layout. Use the [existing block encodings](SIMD.md) and depth-major order of [tile_packed](../libs/ml/tensor.tin).
 
 | Orientation | Shape | Depth | Grouped extent | Block index | Lane |
 | --- | --- | --- | --- | --- | --- |
@@ -424,7 +424,7 @@ Next allow a pointwise producer feeding an ordered reduction and a reduction fee
 
 ### 3D. Multi-pass kernels
 
-[std/tensor/normalize](../lib/std/tensor/normalize.tin) provides explicit CPU row kernels, independent of region recognition. `softmax(view)` computes the ordered maximum, writes exponentials into the final output while summing them in order, then divides each by that sum. `layer_norm(view, epsilon)` uses an ordered mean, a second pass summing squared centered values, population variance divided by N, then division by the square root of variance plus epsilon. Epsilon is caller-supplied. There is no affine transform or clamping. Both return a fresh FP32 matrix. A nonempty batch of empty rows returns EmptyReduction. Nonfinite arithmetic follows FP32 rules, including NaN rows for a softmax with positive infinity or all negative infinity.
+[ml:tensor/normalize](../libs/ml/tensor/normalize.tin) provides explicit CPU row kernels, independent of region recognition. `softmax(view)` computes the ordered maximum, writes exponentials into the final output while summing them in order, then divides each by that sum. `layer_norm(view, epsilon)` uses an ordered mean, a second pass summing squared centered values, population variance divided by N, then division by the square root of variance plus epsilon. Epsilon is caller-supplied. There is no affine transform or clamping. Both return a fresh FP32 matrix. A nonempty batch of empty rows returns EmptyReduction. Nonfinite arithmetic follows FP32 rules, including NaN rows for a softmax with positive infinity or all negative infinity.
 
 `exp` uses FP32 range reduction, a degree-seven polynomial and split power-of-two scaling. `exp4` applies the same operations lane by lane. NaNs propagate, values at or below −104 map to +0 and values at or above 89 map to +infinity. [The numerical sweep](../benchmarks/tensor/check_exp.py) enforces a two-ULP tolerance on a 1/1024 grid from −104 to 89. The measured maximum on the M5 Max was one ULP. An all-input error bound remains open.
 

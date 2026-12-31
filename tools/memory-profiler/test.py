@@ -207,9 +207,9 @@ def scope_tree(replay, directory):
 def record_live(compiler, replay, directory):
     source = directory / "record.tin"
     source.write_text("""
-import buf "std/buf"
-import file "std/file"
-import io "std/io"
+import buf "std:buf"
+import file "std:file"
+import io "std:io"
 
 fun main() {
     heap := heap_alloc[u8](32768)!;

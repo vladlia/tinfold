@@ -416,37 +416,27 @@ static void strip_tin_ext(char *s) {
     if (len > slen && strcmp(s + len - slen, NAME_SOURCE_SUFFIX) == 0) s[len - slen] = '\0';
 }
 
-static bool is_std_rel_path(const char *rel) {
-    size_t rlen = strlen(NAME_STD_ROOT);
-    if (strncmp(rel, NAME_STD_ROOT, rlen) != 0) return false;
-    return rel[rlen] == '/' || strcmp(rel + rlen, NAME_SOURCE_SUFFIX) == 0;
-}
-
-static void parent_dir(const char *path, char *out, size_t cap) {
-    const char *sl = strrchr(path, '/');
-    if (!sl) {
-        snprintf(out, cap, ".");
-        return;
-    }
-    size_t n = (sl == path) ? 1 : (size_t)(sl - path);
-    if (n + 1 > cap) n = cap - 1;
-    memcpy(out, path, n);
-    out[n] = '\0';
-}
-
-static bool normalize_import(Text path, char *out_rel, size_t cap, bool *out_lib_only, Diag *diag) {
+/* A bare path stays in the importing unit. The seed only needs std and the program. */
+static bool normalize_import(Text path, char *out_rel, size_t cap, bool *standard, Diag *diag) {
     Str sp = path.text;
-    bool lib_only = false;
-    if (str_starts_with(sp, NAME_LIB_PREFIX)) {
-        size_t plen = strlen(NAME_LIB_PREFIX);
-        sp.ptr += plen;
-        sp.len -= (uint32_t)plen;
-        lib_only = true;
+    const char *colon = memchr(sp.ptr, ':', sp.len);
+    if (colon) {
+        Str ns = {sp.ptr, (uint32_t)(colon - sp.ptr)};
+        sp.ptr = colon + 1;
+        sp.len -= ns.len + 1;
+        if (!ns.len || memchr(sp.ptr, ':', sp.len)) goto invalid;
+        if (str_starts_with(path.text, NAME_LIB_PREFIX)) {
+            diag_set(diag, "LEGACY_IMPORT", path.span, "replace 'lib:std/path' with 'std:path'");
+            return false;
+        }
+        if (!str_eq_cstr(ns, NAME_STD_ROOT)) {
+            diag_set(diag, "UNSUPPORTED_NAMESPACE", path.span,
+                     "the seed only supports the std namespace, found '%.*s'", (int)ns.len, ns.ptr);
+            return false;
+        }
+        *standard = true;
     }
-    if (sp.len > 0 && sp.ptr[0] == '/') {
-        diag_set(diag, "UNKNOWN_MODULE", path.span, "unknown module `%.*s`", (int)path.text.len, path.text.ptr);
-        return false;
-    }
+    if (!sp.len || sp.ptr[0] == '/' || memchr(sp.ptr, '\\', sp.len) || memchr(sp.ptr, 0, sp.len)) goto invalid;
     size_t pos = 0;
     uint32_t i = 0;
     while (i < sp.len) {
@@ -455,72 +445,44 @@ static bool normalize_import(Text path, char *out_rel, size_t cap, bool *out_lib
         uint32_t slen = i - start;
         if (i < sp.len) i++;
         if (slen == 0 || (slen == 1 && sp.ptr[start] == '.')) continue;
-        if (slen == 2 && sp.ptr[start] == '.' && sp.ptr[start + 1] == '.') {
-            diag_set(diag, "UNKNOWN_MODULE", path.span, "unknown module `%.*s`", (int)path.text.len, path.text.ptr);
-            return false;
-        }
-        if (pos > 0 && pos + 1 < cap) out_rel[pos++] = '/';
-        if (pos + slen >= cap) return false;
+        if (slen == 2 && sp.ptr[start] == '.' && sp.ptr[start + 1] == '.') goto invalid;
+        if (pos + (pos != 0) + slen >= cap) goto invalid;
+        if (pos) out_rel[pos++] = '/';
         memcpy(out_rel + pos, sp.ptr + start, slen);
         pos += slen;
     }
-    if (pos == 0) {
-        diag_set(diag, "UNKNOWN_MODULE", path.span, "unknown module `%.*s`", (int)path.text.len, path.text.ptr);
-        return false;
-    }
-    out_rel[pos] = '\0';
+    Str stem = {out_rel, (uint32_t)pos};
     size_t suflen = strlen(NAME_SOURCE_SUFFIX);
-    if (pos < suflen || strcmp(out_rel + pos - suflen, NAME_SOURCE_SUFFIX) != 0) {
-        if (pos + suflen >= cap) return false;
-        memcpy(out_rel + pos, NAME_SOURCE_SUFFIX, suflen + 1u);
-    }
-    *out_lib_only = lib_only;
+    if (str_ends_with(stem, NAME_SOURCE_SUFFIX)) stem.len -= (uint32_t)suflen;
+    if (!stem.len || out_rel[stem.len - 1] == '/' || str_ends_with(stem, NAME_SOURCE_SUFFIX)) goto invalid;
+    if (stem.len + suflen >= cap) goto invalid;
+    memcpy(out_rel + stem.len, NAME_SOURCE_SUFFIX, suflen + 1);
     return true;
+
+invalid:
+    diag_set(diag, "INVALID_IMPORT_PATH", path.span, "invalid import path '%.*s'", (int)path.text.len, path.text.ptr);
+    return false;
 }
 
-static bool resolve_module_path(const CompileState *st, Text path, const char *base_dir, char *out_canon, size_t cap) {
-    char rel[PATH_MAX];
-    bool explicit_lib = false;
-    if (!normalize_import(path, rel, sizeof(rel), &explicit_lib, st->diag)) return false;
-    bool standard = is_std_rel_path(rel);
-    bool installed = (base_dir && st->library_root[0] && path_starts_with_dir(base_dir, st->library_root));
-    char candidate[PATH_MAX], found[PATH_MAX];
-    if (!standard && !installed && !explicit_lib) {
-        int n = snprintf(candidate, sizeof(candidate), "%s/%s", st->program_root, rel);
-        if (n > 0 && (size_t)n < sizeof(candidate) &&
-            os_realpath(candidate, found, sizeof(found)) &&
-            path_starts_with_dir(found, st->program_root) &&
-            !(st->library_root[0] && path_starts_with_dir(found, st->library_root)) &&
-            !os_is_dir(found)) {
-            snprintf(out_canon, cap, "%s", found);
-            return true;
-        }
-    }
-    if (st->library_root[0]) {
-        int n = snprintf(candidate, sizeof(candidate), "%s/%s", st->library_root, rel);
-        if (n > 0 && (size_t)n < sizeof(candidate) && os_realpath(candidate, found, sizeof(found))) {
-            char sub[PATH_MAX];
-            if (strip_prefix_dir(found, st->library_root, sub, sizeof(sub)) && !os_is_dir(found)) {
-                bool sub_std = is_std_rel_path(sub);
-                if (!standard || sub_std) {
-                    snprintf(out_canon, cap, "%s", found);
-                    return true;
-                }
-            }
-        }
-    }
-    diag_set(st->diag, "UNKNOWN_MODULE", path.span, "unknown module `%.*s`", (int)path.text.len, path.text.ptr);
+static bool resolve_module_path(const CompileState *st, Text path, bool *standard, char *out_canon, size_t cap) {
+    char rel[PATH_MAX], candidate[PATH_MAX];
+    if (!normalize_import(path, rel, sizeof(rel), standard, st->diag)) return false;
+    const char *root = *standard ? st->std_root : st->program_root;
+    int n = snprintf(candidate, sizeof(candidate), "%s/%s", root, rel);
+    if (root[0] && n > 0 && (size_t)n < sizeof(candidate) &&
+        os_realpath(candidate, out_canon, cap) && path_starts_with_dir(out_canon, root) &&
+        !os_is_dir(out_canon)) return true;
+    diag_set(st->diag, "UNKNOWN_MODULE", path.span, "unknown module '%.*s'", (int)path.text.len, path.text.ptr);
     return false;
 }
 
 static bool compile_module(
-    CompileState *st, Str source, const char *base_dir,
-    const char *logical_path, const char *relative_path, bool is_root,
+    CompileState *st, Str source, bool standard, const char *relative_path, bool is_root,
     ModuleId *out_mod, bool *out_has_entry, FnId *out_entry
 );
 
-static bool load_sibling_module(CompileState *st, Text path, const char *canonical, ModuleId *out_mod) {
-    Sym csym = intern_cstr(&st->intern, canonical);
+static bool load_sibling_module(CompileState *st, Text path, const char *canonical, bool standard, ModuleId *out_mod) {
+    uint64_t csym = pair_key(standard, intern_cstr(&st->intern, canonical));
     uint32_t existing = 0;
     if (u64map_get(&st->loaded_by_path, csym, &existing)) {
         *out_mod = existing;
@@ -542,24 +504,18 @@ static bool load_sibling_module(CompileState *st, Text path, const char *canonic
     }
     u64map_put(&st->loading, csym, 1);
 
-    char inst_rel[PATH_MAX], prog_rel[PATH_MAX], pdir[PATH_MAX];
-    const char *logical = NULL;
-    const char *relative = "";
-    if (st->library_root[0] && strip_prefix_dir(canonical, st->library_root, inst_rel, sizeof(inst_rel))) {
-        strip_tin_ext(inst_rel);
-        logical = inst_rel;
-        relative = inst_rel;
-    } else if (strip_prefix_dir(canonical, st->program_root, prog_rel, sizeof(prog_rel))) {
-        strip_tin_ext(prog_rel);
-        relative = prog_rel;
-    } else {
-        snprintf(prog_rel, sizeof(prog_rel), "%s", canonical);
-        strip_tin_ext(prog_rel);
-        relative = prog_rel;
+    /* Keep extensionless std/... identities for seed intrinsics and type layout. */
+    char relative[PATH_MAX];
+    const char *root = standard ? st->std_root : st->program_root;
+    size_t prefix = standard ? strlen(NAME_STD_ROOT "/") : 0;
+    if (standard) memcpy(relative, NAME_STD_ROOT "/", prefix);
+    if (!strip_prefix_dir(canonical, root, relative + prefix, sizeof(relative) - prefix)) {
+        diag_set(st->diag, "UNKNOWN_MODULE", path.span, "module path too long");
+        return false;
     }
-    parent_dir(canonical, pdir, sizeof(pdir));
+    strip_tin_ext(relative);
     ModuleId mid = 0;
-    bool ok = compile_module(st, src, pdir, logical, relative, false, &mid, NULL, NULL);
+    bool ok = compile_module(st, src, standard, relative, false, &mid, NULL, NULL);
     u64map_del(&st->loading, csym);
     if (!ok) return false;
     u64map_put(&st->loaded_by_path, csym, mid);
@@ -577,11 +533,9 @@ static bool known_types_ok(CompileState *st, bool on_demand, bool ok) {
 }
 
 static bool compile_module(
-    CompileState *st, Str source, const char *base_dir,
-    const char *logical_path, const char *relative_path, bool is_root,
+    CompileState *st, Str source, bool standard, const char *relative_path, bool is_root,
     ModuleId *out_mod, bool *out_has_entry, FnId *out_entry
 ) {
-    bool in_library = (logical_path != NULL);
     bool on_demand = !is_root;
 
     ArenaMark mark = arena_mark(&st->scratch);
@@ -598,7 +552,7 @@ static bool compile_module(
     }
 
     Sym ns_sym;
-    if (in_library) {
+    if (standard) {
         ns_sym = types_module_name(&st->types, str_from_cstr(relative_path));
     } else {
         Buf nb;
@@ -625,9 +579,9 @@ static bool compile_module(
     memset(&env, 0, sizeof(env));
     env.source = source;
     env.namespace_sym = ns_sym;
-    if (logical_path) {
-        size_t ll = strlen(logical_path);
-        env.library_path.ptr = arena_strdup(&st->meta, logical_path, ll);
+    if (standard) {
+        size_t ll = strlen(relative_path);
+        env.library_path.ptr = arena_strdup(&st->meta, relative_path, ll);
         env.library_path.len = (uint32_t)ll;
     }
     for (uint32_t i = 0; i < decls.count; i++) {
@@ -656,11 +610,12 @@ static bool compile_module(
         switch (d->kind) {
             case DECL_IMPORT: {
                 char canon[PATH_MAX];
-                if (!resolve_module_path(st, d->u.import_decl.path, base_dir, canon, sizeof(canon))) {
+                bool child_std = standard;
+                if (!resolve_module_path(st, d->u.import_decl.path, &child_std, canon, sizeof(canon))) {
                     ok = false; break;
                 }
                 ModuleId child = 0;
-                if (!load_sibling_module(st, d->u.import_decl.path, canon, &child)) {
+                if (!load_sibling_module(st, d->u.import_decl.path, canon, child_std, &child)) {
                     ok = false; break;
                 }
                 Sym asym = intern_str(&st->intern, d->u.import_decl.alias.text.ptr, d->u.import_decl.alias.text.len);
@@ -852,22 +807,22 @@ static bool compile_module(
     return true;
 }
 
-static char g_library_root_override[PATH_MAX];
+static char g_std_root_override[PATH_MAX];
 
-void check_set_library_root(const char *path) {
+void check_set_std_root(const char *path) {
     if (!path || !path[0]) {
-        g_library_root_override[0] = '\0';
+        g_std_root_override[0] = '\0';
         return;
     }
-    if (!os_realpath(path, g_library_root_override, sizeof(g_library_root_override))) {
-        snprintf(g_library_root_override, sizeof(g_library_root_override), "%s", path);
+    if (!os_realpath(path, g_std_root_override, sizeof(g_std_root_override))) {
+        snprintf(g_std_root_override, sizeof(g_std_root_override), "%s", path);
     }
 }
 
-static void find_library_root(char *out, size_t cap) {
+static void find_std_root(char *out, size_t cap) {
     out[0] = '\0';
-    if (g_library_root_override[0]) {
-        snprintf(out, cap, "%s", g_library_root_override);
+    if (g_std_root_override[0]) {
+        snprintf(out, cap, "%s", g_std_root_override);
         return;
     }
     char exe[PATH_MAX], canon[PATH_MAX];
@@ -876,12 +831,12 @@ static void find_library_root(char *out, size_t cap) {
     char cur[PATH_MAX];
     snprintf(cur, sizeof(cur), "%s", canon);
     for (;;) {
-        char probe[PATH_MAX], libdir[PATH_MAX];
-        int nl = snprintf(libdir, sizeof(libdir), "%s/%s", cur, NAME_LIB_DIRECTORY);
-        if (nl > 0 && (size_t)nl < sizeof(libdir)) {
-            int np = snprintf(probe, sizeof(probe), "%s/%s", libdir, NAME_RUNTIME_SOURCE);
+        char probe[PATH_MAX], stddir[PATH_MAX];
+        int nl = snprintf(stddir, sizeof(stddir), "%s/%s", cur, NAME_STD_DIRECTORY);
+        if (nl > 0 && (size_t)nl < sizeof(stddir)) {
+            int np = snprintf(probe, sizeof(probe), "%s/%s", stddir, NAME_STD_CORE);
             if (np > 0 && (size_t)np < sizeof(probe) && os_file_exists(probe) && !os_is_dir(probe)) {
-                if (!os_realpath(libdir, out, cap)) snprintf(out, cap, "%s", libdir);
+                if (!os_realpath(stddir, out, cap)) snprintf(out, cap, "%s", stddir);
                 return;
             }
         }
@@ -959,7 +914,7 @@ bool check_compile(Str source, const char *base_dir, const char *entry_path, Pro
     if (!os_realpath(bdir, st.program_root, sizeof(st.program_root))) {
         snprintf(st.program_root, sizeof(st.program_root), ".");
     }
-    find_library_root(st.library_root, sizeof(st.library_root));
+    find_std_root(st.std_root, sizeof(st.std_root));
     st.program_namespace = str_from_cstr(NAME_USER_ROOT);
 
     /* Copy root source into meta arena so SourceRefs into module 0 stay valid */
@@ -971,7 +926,7 @@ bool check_compile(Str source, const char *base_dir, const char *entry_path, Pro
     const char *relative = NAME_ENTRY_STEM;
     if (entry_path && entry_path[0]) {
         Sym esym = intern_cstr(&st.intern, entry_path);
-        u64map_put(&st.loading, esym, 1);
+        u64map_put(&st.loading, pair_key(false, esym), 1);
         if (strip_prefix_dir(entry_path, st.program_root, rel, sizeof(rel))) {
             strip_tin_ext(rel);
             relative = rel;
@@ -981,7 +936,7 @@ bool check_compile(Str source, const char *base_dir, const char *entry_path, Pro
     seed_log("compile start");
     bool has_entry = false;
     FnId entry = 0;
-    bool ok = compile_module(&st, root_src, base_dir, NULL, relative, true, NULL, &has_entry, &entry);
+    bool ok = compile_module(&st, root_src, false, relative, true, NULL, &has_entry, &entry);
     while (ok && st.referenced.len > 0) {
         FnId fn = st.referenced.data[--st.referenced.len];
         ok = ct_ensure_function_lowered(&st, fn);

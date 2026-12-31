@@ -1,6 +1,6 @@
 # Tinfold unified enums
 
-This specification unifies Tinfold's `enum` and `union` declarations into a single `enum` construct with optional explicit tag representation, optional discriminants, single-payload variants, and inline struct variants, while integrating cleanly with `comptime` and `std/meta`.
+This specification unifies Tinfold's `enum` and `union` declarations into a single `enum` construct with optional explicit tag representation, optional discriminants, single-payload variants, and inline struct variants, while integrating cleanly with `comptime` and `std:meta`.
 
 `error` declarations (`type ParseErr error { ... }`) remain separate because of their dedicated `T ! E` error-channel semantics.
 
@@ -8,7 +8,7 @@ This specification unifies Tinfold's `enum` and `union` declarations into a sing
 
 ## 1. Motivation and design pillars
 
-1. **One sum-type construct.** Today `enum` and `union` duplicate AST nodes, checker tables, `std/meta` reflection types (`EnumInfo`/`UnionInfo`), and variant syntax, even though `@variants[T]()` already treats them uniformly and a payloadless `union` already compiles to a 1-byte tag.
+1. **One sum-type construct.** Today `enum` and `union` duplicate AST nodes, checker tables, `std:meta` reflection types (`EnumInfo`/`UnionInfo`), and variant syntax, even though `@variants[T]()` already treats them uniformly and a payloadless `union` already compiles to a 1-byte tag.
 2. **Inline struct variants without boilerplate.** Multi-field variants (such as AST nodes like `TypeRef`, `Expr`, and `Stmt`) should not require declaring a separate single-use `struct` for every variant.
 3. **Zero-cost fieldless enums preserved.** An `enum` whose variants carry no payloads remains a flat scalar unsigned integer with explicit `[uN]` representation, `comptime` discriminants, integer `@cast`, and ordering.
 4. **Uniform `comptime` reflection.** Desugaring inline struct variants to synthesized `struct` payload types means existing `@variants[T]()`, `@fields[T]()`, `@field`, and `comptime for` struct initializers compose with zero new reflection primitives.
@@ -138,7 +138,7 @@ An `enum` is **fieldless** iff none of its variants has a payload (neither `: T`
   - A final `A = 255;` on `enum[u8]` is **valid** (no subsequent variant needs a successor).
   - `A = 255; B;` on `enum[u8]` is **rejected** at `B` with a secondary span pointing to `A` (`DiscriminantOverflow`).
 - **Duplicate discriminants:** Rejected with `E0320` (secondary span on earlier variant).
-- **Index vs discriminant:** Declaration `index` (`0..variants_len - 1`) and numeric `discriminant` (`v.tag`) are kept strictly distinct across match coverage, drop dispatch, LLVM switches, and `std/meta` reflection.
+- **Index vs discriminant:** Declaration `index` (`0..variants_len - 1`) and numeric `discriminant` (`v.tag`) are kept strictly distinct across match coverage, drop dispatch, LLVM switches, and `std:meta` reflection.
 - **Generic discriminants:** A discriminant expression on a generic `enum` may depend on const generic parameters (`const N: usize`) and is validated per instantiation. Self-referential layout queries (e.g., `type Bad enum[usize] { A = comptime meta.size_of[Bad](); }`) are rejected by the existing comptime cycle detector (`E0701`).
 
 ### 3.3 Tag extraction (`@enum_tag`) and structural equality
@@ -232,7 +232,7 @@ Byte layout:
 
 ---
 
-## 5. Comptime and `std/meta` integration
+## 5. Comptime and `std:meta` integration
 
 ### 5.1 Synthesized struct type for inline struct variants
 
@@ -249,7 +249,7 @@ Each inline struct variant `V { f1: T1; f2: T2; }` of `E` synthesizes an interna
     - `comptime for f in @fields[v.Payload]() { ... @field(p, f) ... }` (and `@field_mut(p, f)` when matching `&!E`) reflects over every field with zero new reflection intrinsics.
     - `@variant(E, v)(v.Payload { comptime for f in @fields[v.Payload]() { @field(f) = ...; } })` constructs the variant generically.
 
-### 5.2 `std/meta` schema and tag stability
+### 5.2 `std:meta` schema and tag stability
 
 In [lib/std/meta.tin](file:///Users/vlad/src/tinfold/lib/std/meta.tin):
 - **Tag stability:** Preserve surviving `TypeKind` numeric values (`Enum = 5`, leave `6` unused/reserved, `Error = 7`, ...), and preserve surviving `TypeDetail` discriminants explicitly (`Enum: EnumInfo = 5; Error: ErrorInfo = 7; ...`). (`EnumInfo` and `EnumVariantInfo` themselves change layout, so the stability guarantee is specifically numeric tag stability.)
@@ -273,9 +273,9 @@ pub type EnumInfo struct {
 ```
 
 - `error` types keep `TypeDetail.Error` (`ErrorInfo`) and unit-variant `@variants` descriptor behavior (`v.has_payload == false`, `v.is_struct == false`).
-- **Typed tag enum in `std/meta` and `TypeDetail` transition:**
+- **Typed tag enum in `std:meta` and `TypeDetail` transition:**
   - When declared `type JsonNode enum[JsonKind] { ... }`, `EnumInfo.repr` is `meta.type_id[JsonKind]()` (a `TypeKind.Enum` with `has_payloads == false`), and each variant's `discriminant` is inherited from `JsonKind`.
-  - In **Stage 1** (before the `std/meta` schema switch), `meta.type_info[E]()` on a typed-tag payload enum reports `TypeDetail.Enum` using the old `EnumInfo` schema with `EnumInfo.repr == meta.type_id[TagEnum]()`.
+  - In **Stage 1** (before the `std:meta` schema switch), `meta.type_info[E]()` on a typed-tag payload enum reports `TypeDetail.Enum` using the old `EnumInfo` schema with `EnumInfo.repr == meta.type_id[TagEnum]()`.
   - In **Stage 2** (atomic schema switch), both `TypeKind.Union` (leaving numeric `6` unassigned/reserved in `TypeKind`) and `TypeDetail.Union` are removed together, and `TypeDetail` is declared `pub type TypeDetail enum[TypeKind] { ... }` (1-to-1 bijection with the surviving `TypeKind` variants). Any transitional `union` declarations still accepted during Stage 2 reflect as `TypeKind.Enum` / `TypeDetail.Enum` (`has_payloads = true` if any variant has a payload) until Stage 3 removes `union`. The `meta_info.tin` writer always derives the physical tag from the matched variant's actual `EnumDef` discriminant (including when variant declarations are intentionally reordered).
 - `@variants[T]()` accepts `enum` and `error` (`E0722` otherwise; `E0722` wording updated once `union` is removed).
 - Variant descriptor properties: `v.name`, `v.index`, `v.tag`, `v.has_payload`, `v.is_struct`, `v.Payload` (valid only when `v.has_payload` is `true`).
@@ -394,10 +394,10 @@ Auto-completion must classify the **enclosing syntactic context before handling 
   - Suggests **only unmentioned** `DefKind.Field` children plus trailing `..` iff `..` is not yet present and all remaining unmentioned fields (using substituted field types) may be omitted under §3.4's ownership rule.
 - **Whole-payload dot completion (`p.|` for `E.V(p)` / `@variant(v)(p)`):**
   - `p` carries the synthesized `EnumName.VariantName` struct type with substituted generic field types, suggesting its `DefKind.Field` children while keeping go-to-def/references anchored to the original variant field declarations.
-- **Comptime / `std/meta` completion (`meta_completion.tin`):**
+- **Comptime / `std:meta` completion (`meta_completion.tin`):**
   - On `@variants[E]()` descriptor `v.`: suggests `name`, `index`, `tag`, `has_payload`, and `is_struct` in value position; suggests `Payload` in type position / `v.Payload {` head when the descriptor is known to carry a payload (conservatively omitting `Payload` for unit-only enums and outside `comptime if v.has_payload` on mixed enums).
   - In `@`-intrinsic position: includes `@enum_tag` (`(e: E | &E | &!E) -> repr_ty`).
-  - Switches `std/meta` completions (`EnumInfo.has_payloads`, `EnumVariantInfo.payload`/`is_struct`; removes `UnionInfo`/`UnionVariantInfo`/`TypeKind.Union`/`TypeDetail.Union`) atomically in Stage 2.
+  - Switches `std:meta` completions (`EnumInfo.has_payloads`, `EnumVariantInfo.payload`/`is_struct`; removes `UnionInfo`/`UnionVariantInfo`/`TypeKind.Union`/`TypeDetail.Union`) atomically in Stage 2.
 
 ### 7.3 Hover, navigation, signature help, and symbols (`tools/lsp/navigation.tin`, `signature.tin`)
 - **Hover:**
@@ -424,13 +424,13 @@ Auto-completion must classify the **enclosing syntactic context before handling 
 Each stage must build cleanly and pass `scripts/selfhost.sh` + `scripts/diagnostics-coverage.sh`:
 
 1. **Stage 0 — Compatibility audit:**
-   - Inventory all unit-only `union`s (verifying none rely on lacking `<`/`@cast`), existing unit constructor spellings, generic unions, and `std/meta` consumers (`TypeKind.Union`, `TypeDetail.Union`, `UnionInfo`) before changing behavior.
+   - Inventory all unit-only `union`s (verifying none rely on lacking `<`/`@cast`), existing unit constructor spellings, generic unions, and `std:meta` consumers (`TypeKind.Union`, `TypeDetail.Union`, `UnionInfo`) before changing behavior.
 2. **Stage 1 — Unified `enum` syntax & checker + transitional `union`:**
    - Implement unified `enum` (optional `[repr_ty]`, single/inline-struct payloads, `@enum_tag`, parenthesized `is` destructuring, `v.Payload { ... }`, unified `EnumDecl`/`EnumDef`) in `compiler/src/` while keeping `union` as a transitional keyword preserving unit-only `union` behavior until Stage 2.
    - Update formatter (`compiler/src/format/`), lint (`compiler/src/lint/`), IDE/LSP (`compiler/src/ide/`), intrinsic tables (`compiler/src/tables/`), tree-sitter grammar, and Zed syntax highlighting.
-   - Keep `std/meta`'s existing public `EnumInfo` schema untouched in Stage 1 so existing reflection consumers and fixtures remain green: for new payload enums in Stage 1, `meta.type_info[E]()` reports `TypeDetail.Enum` with the existing `repr`, variant names, discriminants, and indices, while compiler-level `@variants[E]()` descriptors expose `v.Payload` and `v.is_struct` immediately. The new `EnumInfo`/`EnumVariantInfo` schema and raw `TypeDetail` tag assertions land atomically in Stage 2.
+   - Keep `std:meta`'s existing public `EnumInfo` schema untouched in Stage 1 so existing reflection consumers and fixtures remain green: for new payload enums in Stage 1, `meta.type_info[E]()` reports `TypeDetail.Enum` with the existing `repr`, variant names, discriminants, and indices, while compiler-level `@variants[E]()` descriptors expose `v.Payload` and `v.is_struct` immediately. The new `EnumInfo`/`EnumVariantInfo` schema and raw `TypeDetail` tag assertions land atomically in Stage 2.
    - Update `docs/LANGUAGE.md`, `docs/MEMORY.md`, and `docs/DIAGNOSTICS.md` for the new `enum` contract.
-3. **Stage 2 — Atomic `std/meta` switch & `union` → `enum` migration:**
+3. **Stage 2 — Atomic `std:meta` switch & `union` → `enum` migration:**
    - Switch `lib/std/meta.tin` (`EnumInfo`/`EnumVariantInfo`, preserved `TypeKind`/`TypeDetail` tags) and `compiler/src/check/meta_info.tin` atomically with all reflection consumers and fixtures.
    - Migrate `compiler/src/`, `lib/`, and `evals/` from `union` to `enum` (adding only the corresponding accepting paths to the Rust seed `bootstrap/src/` as `compiler/src` and `lib/std` adopt them, with positive `evals/bootstrap/enums/` cases).
    - Update `docs/COMPTIME.md`.
@@ -533,7 +533,7 @@ Positive:
   - `enum[u8] { A; B: Empty; C: usize; }` → 16 / 8.
 - `enum_comptime_deterministic_bytes`: publishes values of a nested payload enum (active small variant leaving padding + inactive tail bytes) via `meta.publish_value` and asserts every padding/tail byte is zero directly.
 
-### E. Comptime and `std/meta` reflection
+### E. Comptime and `std:meta` reflection
 
 Positive:
 - `enum_comptime_eval_and_publish`: fieldless and payload enums (including inline struct variants and sparse tags) constructed, matched, and `@enum_tag`'d in `comptime`, then published via `meta.publish_value` / `meta.publish_slice`.

@@ -1,8 +1,8 @@
 # Gzip and DEFLATE decompression
 
-**Status:** Phase 1 implemented and benchmarked (`std/crc32`, `std/deflate`, and `std/gzip`, decode-only).
+**Status:** Phase 1 implemented and benchmarked (`std:crc32`, `std:deflate`, and `std:gzip`, decode-only).
 
-Pure-Tinfold decompression for [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951) (DEFLATE) and [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952) (gzip), with zero external dependencies. Designed to support archive extraction (paired with a future `std/tar`) and HTTP response decompression (`std/http/client`).
+Pure-Tinfold decompression for [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951) (DEFLATE) and [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952) (gzip), with zero external dependencies. Designed to support archive extraction (paired with a future `std:tar`) and HTTP response decompression (`std:http/client`).
 
 ## Goals and contracts
 
@@ -19,14 +19,14 @@ Follows [DECISIONS.md](DECISIONS.md) §3 (no host functions), §5 (system libc o
 ## Scope
 
 ### In scope (Phase 1)
-- **`std/crc32`**: IEEE 802.3 CRC-32 (polynomial `0xEDB88320`, initial state `0xffffffff`, final XOR `0xffffffff`), incremental `Hasher` and one-shot `hash`, matching `std/sha256` idioms.
-- **`std/deflate`**: RFC 1951 inflate — stored blocks (type 0), fixed Huffman (type 1), dynamic Huffman (type 2). Streaming `Decoder<s>` and one-shot `decompress` / `decompress_into`.
-- **`std/gzip`**: RFC 1952 gzip decompression — single and concatenated multi-member streams, full header parsing (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`), and per-member trailer verification (`CRC32` and `ISIZE` mod $2^{32}$). Streaming `Decoder<s>` and one-shot `decompress` / `decompress_into`.
+- **`std:crc32`**: IEEE 802.3 CRC-32 (polynomial `0xEDB88320`, initial state `0xffffffff`, final XOR `0xffffffff`), incremental `Hasher` and one-shot `hash`, matching `std:sha256` idioms.
+- **`std:deflate`**: RFC 1951 inflate — stored blocks (type 0), fixed Huffman (type 1), dynamic Huffman (type 2). Streaming `Decoder<s>` and one-shot `decompress` / `decompress_into`.
+- **`std:gzip`**: RFC 1952 gzip decompression — single and concatenated multi-member streams, full header parsing (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`), and per-member trailer verification (`CRC32` and `ISIZE` mod $2^{32}$). Streaming `Decoder<s>` and one-shot `decompress` / `decompress_into`.
 
 ### Out of scope (deferred until needed)
 - **Compression (encode):** No caller needs to produce `.gz` output yet.
-- **`std/zlib` (RFC 1950):** Thin 2-byte header + Adler-32 wrapper over `std/deflate`, deferred until a caller needs `Content-Encoding: deflate` or zlib streams.
-- **`std/tar` and `std/http/client` integration:** Separate follow-up designs once `std/gzip` is implemented, tested, and benchmarked.
+- **`std:zlib` (RFC 1950):** Thin 2-byte header + Adler-32 wrapper over `std:deflate`, deferred until a caller needs `Content-Encoding: deflate` or zlib streams.
+- **`std:tar` and `std:http/client` integration:** Separate follow-up designs once `std:gzip` is implemented, tested, and benchmarked.
 - **Hardware CRC-32 `asm` blocks:** Benchmark portable 1 KiB and 8 KiB tables first; add target-specific `asm` blocks only if profiling against `crc32fast` and `zlib-rs` justifies them.
 
 ## Module layout
@@ -41,13 +41,13 @@ lib/std/deflate.tin         Public DEFLATE streaming & one-shot APIs and resumab
 lib/std/gzip.tin            RFC 1952 framing, header/trailer state machine, multi-member reset
 ```
 
-Unused modules and functions are not linked, so binaries that do not import `std/gzip` pay zero bytes.
+Unused modules and functions are not linked, so binaries that do not import `std:gzip` pay zero bytes.
 
 ## API design
 
 ### Errors
 
-A single shared `FlateErr` error enum lives in `std/deflate` and is transparently aliased by `std/gzip` (`pub type GzipErr = deflate.FlateErr`), following `std/http/client.tin`:
+A single shared `FlateErr` error enum lives in `std:deflate` and is transparently aliased by `std:gzip` (`pub type GzipErr = deflate.FlateErr`), following `std/http/client.tin`:
 
 ```tin
 pub type FlateErr error {
@@ -80,12 +80,12 @@ pub type FlateErr error {
 }
 ```
 
-### `std/crc32`
+### `std:crc32`
 
-Matches `std/sha256` conventions (`Hasher` is a small `Copy` value, zero allocations):
+Matches `std:sha256` conventions (`Hasher` is a small `Copy` value, zero allocations):
 
 ```tin
-import crc32 "std/crc32"
+import crc32 "std:crc32"
 
 h := crc32.new();
 crc32.update(&!h, chunk1);
@@ -119,10 +119,10 @@ pub fun default_limits() -> Limits {
 - Reaching `max_out` exactly is valid: the decoder still consumes EOB, empty blocks, trailers, and empty subsequent members, returning `LimitExceeded` only when an additional output byte must be emitted.
 - Callers reading untrusted streams should also bound total compressed input bytes upstream, since an output cap alone does not bound work spent decoding empty members.
 
-### One-shot API (`std/gzip` and `std/deflate`)
+### One-shot API (`std:gzip` and `std:deflate`)
 
 ```tin
-import gzip "std/gzip"
+import gzip "std:gzip"
 
 with arena job {
     // Uses default_limits() with `max_out` overridden:
@@ -135,16 +135,16 @@ with arena job {
 gzip.decompress_into(compressed, &!dst, limits)?;                 // -> void ! GzipErr
 ```
 
-`std/deflate` exposes the parallel raw-DEFLATE forms taking `max_out: usize`:
+`std:deflate` exposes the parallel raw-DEFLATE forms taking `max_out: usize`:
 - `deflate.decompress(src: &Slice[u8], max_out: usize) -> VecBuffer[u8]<out> ! FlateErr`
 - `deflate.decompress_into(src: &Slice[u8], dst: &!VecBuffer[u8], max_out: usize) -> void ! FlateErr`
 
 One-shot contracts:
 - `decompress_into` always clears `dst` before decoding and clears `dst` on error (retaining its capacity and original allocator) so callers never see partial unverified output.
-- One-shot `deflate.decompress` / `decompress_into` reject non-empty trailing bytes after the final DEFLATE block with `TrailingData` (whereas streaming `deflate.step` stops at `Status.Done` with exact `Step.read` so wrappers like `std/gzip` can read their trailer).
+- One-shot `deflate.decompress` / `decompress_into` reject non-empty trailing bytes after the final DEFLATE block with `TrailingData` (whereas streaming `deflate.step` stops at `Status.Done` with exact `Step.read` so wrappers like `std:gzip` can read their trailer).
 - Empty input (`src.len == 0`) fails with `UnexpectedEof` in both `deflate` and `gzip` (distinct from a valid compressed stream whose decoded output is 0 bytes).
 
-### Streaming API (`std/deflate` and `std/gzip`)
+### Streaming API (`std:deflate` and `std:gzip`)
 
 Neither module touches files or sockets. Both expose an explicitly backed, move-only `Decoder<s>` and a pull/push byte-slice `step` function:
 
@@ -213,13 +213,13 @@ Streaming contracts:
 
 ### 1. Resumable state machines
 
-Both `std/deflate` and `std/gzip` use explicit private `Phase` enums (matching `std/http/chunks.tin`) so streaming can pause cleanly at any byte boundary — input exhaustion or output saturation — and resume without re-parsing:
+Both `std:deflate` and `std:gzip` use explicit private `Phase` enums (matching `std/http/chunks.tin`) so streaming can pause cleanly at any byte boundary — input exhaustion or output saturation — and resume without re-parsing:
 
-- **`std/deflate` phases:**
+- **`std:deflate` phases:**
   `BlockHeader` → (`StoredLen` → `StoredData` | `DynCounts` → `DynPrecodeLens` → `DynCodeLens` → `DecodeSymbol` ↔ `CopyMatch`) → `BlockHeader` (if `!bfinal`) or `Done`; `Failed` on any error.
   - Inside `DecodeSymbol`, partial multi-step state is explicit (`DecodeSubPhase`: `LitLen`, `LenExtra`, `Dist`, `DistExtra`) so `NeedInput` between length extra bits and distance extra bits never loses progress or re-consumes bits.
   - Inside `CopyMatch`, `match_rem` and `match_dist` persist across `NeedOutput` calls.
-- **`std/gzip` phases:**
+- **`std:gzip` phases:**
   `MemberHeader` → `ExtraLen` → `ExtraData` → `Name` → `Comment` → `HeaderCrc` → `Payload` → `Trailer` → `NextMember` → (`MemberHeader` | `Done`); `Failed` on any error.
 
 ### 2. Bit reader and input-byte ownership
@@ -230,7 +230,7 @@ Both `std/deflate` and `std/gzip` use explicit private `Phase` enums (matching `
   - Before returning `NeedOutput` or `Done`, and before transitioning to `StoredLen`, compute `whole = nbits >> 3`.
   - Any `rewind = min(whole, src_pos)` whole bytes that came from the *current* `src` slice are returned to the caller by decrementing `src_pos -= rewind` and dropping the top `rewind * 8` bits from `bits` (`nbits -= rewind * 8`, `bits &= (1 << nbits) - 1`).
   - For byte alignment (`StoredLen`), discard the remaining `nbits & 7` padding bits; if any whole bytes remained from an earlier `step` call, `read_aligned_byte` drains them from `bits` before reading `src[src_pos]`.
-  - Result: `Step.read` is exact to the byte at DEFLATE end-of-stream, so `std/gzip` reads its 8-byte trailer directly from `src[st.read..]`.
+  - Result: `Step.read` is exact to the byte at DEFLATE end-of-stream, so `std:gzip` reads its 8-byte trailer directly from `src[st.read..]`.
 - **Fast refill (measured optimization layered over the core):**
   - When `src.len - src_pos >= 8` and `nbits <= 56`, load 8 bytes via `bytes.read_word_le(src, src_pos)`, claim `take = (63 - nbits) >> 3` bytes (at most 7), mask the loaded word to `take * 8` bits (`(1 << (take * 8)) - 1`, avoiding shift-by-64 since Tinfold masks shift counts modulo 64), OR shifted by `nbits` into `bits`, advance `src_pos` by `take`, and set `nbits = nbits + (take * 8)`.
   - Invariant: `bits` always has zero bits above bit `nbits - 1` (and when masking for `nbits == 64`, handle `nbits == 64` explicitly without shifting by 64). A single refill guarantees `nbits >= 56`, which exceeds the RFC 1951 worst-case single-match consumption of **48 bits** (15-bit litlen + 5-bit len extra + 15-bit dist + 13-bit dist extra).
@@ -259,7 +259,7 @@ Both `std/deflate` and `std/gzip` use explicit private `Phase` enums (matching `
   4. Keeps `decompress_into` completely safe under constrained arenas (no forged `ISIZE` causing premature `OutOfMemory`).
 - **Profile-driven acceleration:** After correctness is complete and benchmarked against Rust, if profiling shows the L1-resident `window -> dst` copy or ring-buffer wraparound is a measurable bottleneck on one-shot workloads, we can add a measured fast-path directly into contiguous output (sharing the same table/block decoder) and document the before/after speedup.
 
-### 5. CRC-32 (`std/crc32`)
+### 5. CRC-32 (`std:crc32`)
 
 - IEEE 802.3 CRC-32: reflected polynomial `0xEDB88320`, init `0xffffffff`, final XOR `0xffffffff`.
 - Comptime-generated lookup table via ordinary loops published with `meta.publish_slice` (verify static placement in release IR with zero stack copy).
@@ -267,10 +267,10 @@ Both `std/deflate` and `std/gzip` use explicit private `Phase` enums (matching `
 
 ## Implementation order
 
-1. `std/crc32` — implementation, unit evals, and standalone benchmark vs Rust `crc32fast`.
-2. `std/deflate/huffman` — canonical table builder, strict validation, comptime fixed tables, worst-case (852 / 594 / 128) and malformed-tree evals.
-3. `std/deflate` — bit reader, resumable state machine, streaming `open`/`reset`/`step`, and one-shot `decompress`/`decompress_into`.
-4. `std/gzip` — RFC 1952 header/trailer framing, multi-member reset, streaming and one-shot APIs.
+1. `std:crc32` — implementation, unit evals, and standalone benchmark vs Rust `crc32fast`.
+2. `std:deflate/huffman` — canonical table builder, strict validation, comptime fixed tables, worst-case (852 / 594 / 128) and malformed-tree evals.
+3. `std:deflate` — bit reader, resumable state machine, streaming `open`/`reset`/`step`, and one-shot `decompress`/`decompress_into`.
+4. `std:gzip` — RFC 1952 header/trailer framing, multi-member reset, streaming and one-shot APIs.
 5. Comprehensive eval suite (native `macos-arm64`, `linux-x64` Docker, `--engine interpret`) and differential check against Rust `flate2`.
 6. Benchmark and profile (`--cpu-profile`, `--mem-profile`) against Rust `crc32fast`, `flate2` (`miniz_oxide`), and `flate2` (`zlib-rs`); land measured optimizations until targets are met or any remaining gap is documented.
 
@@ -282,7 +282,7 @@ Compared against pinned Rust `crc32fast 1.5.6`, `flate2 1.1.11` with `miniz_oxid
 
 1. **Baseline (v0):** Slice-by-8 CRC-32, field-accessed `decode_fast`, byte-wise overlapping match copy (`dist < 8`), 16 KiB intermediate chunk buffer in `decompress_into`. CPU profile (`--cpu-profile=summary`): `crc32.update` 33.3%, `copy_match_in_window` 29.0%, `decode_fast` 27.0%, `flush_window`+`copy` 1.6%.
 2. **Round 1–2 (pure portable Tinfold):** Slice-by-16 CRC-32 with balanced 4-level XOR tree (2.35 → 5.05 GB/s), register-hoisted `decode_fast`, contiguous window inner loop, wide 8-byte match copies (`dist == 1, 2, 4, 3/5/6/7, >= 8`) with `bytes.fill` for long RLE runs, opportunistic 2nd direct literal (`source_tar` deflate 593 → 902 MB/s, `short_dist` 1,280 → 1,979 MB/s).
-3. **Round 3 (final):** Added `crc32x` (`WRr` 32-bit `w`-view operand codes) and `pmull`/`pmull2`/`eor`/`eor3`/`fmov dN, xM` (`.1q`/`.1d` vector arrangements) to compiler `asm` blocks, 8-stream (128 B/iter) NEON PMULL + `eor3` folding with comptime fold keys (`FOLD_KEYS`) and 2-instruction `crc32x` tail reduction in `std/crc32` (5.05 → **~65 GiB/s** on Apple M5, **15.8 ms** vs Rust `crc32fast` **15.4–26.7 ms** on 1 GiB; `linux-x64` and `--interpret` run portable ~5 GB/s slice-by-16 because x86-64 `crc32` is Castagnoli CRC-32C, not IEEE CRC-32), constant-length root slices (`ll_tbl[0..512]`, `window[0..65536]`) for bounds-check elimination, branchless Fabian Giesen refill (masked once on exit), 6-line `asm macos-arm64` 16-byte `ldp`/`stp` match copy (`copy16`, with pure-Tinfold fallback), and direct `window -> dst` flush in `decompress_into`.
+3. **Round 3 (final):** Added `crc32x` (`WRr` 32-bit `w`-view operand codes) and `pmull`/`pmull2`/`eor`/`eor3`/`fmov dN, xM` (`.1q`/`.1d` vector arrangements) to compiler `asm` blocks, 8-stream (128 B/iter) NEON PMULL + `eor3` folding with comptime fold keys (`FOLD_KEYS`) and 2-instruction `crc32x` tail reduction in `std:crc32` (5.05 → **~65 GiB/s** on Apple M5, **15.8 ms** vs Rust `crc32fast` **15.4–26.7 ms** on 1 GiB; `linux-x64` and `--interpret` run portable ~5 GB/s slice-by-16 because x86-64 `crc32` is Castagnoli CRC-32C, not IEEE CRC-32), constant-length root slices (`ll_tbl[0..512]`, `window[0..65536]`) for bounds-check elimination, branchless Fabian Giesen refill (masked once on exit), 6-line `asm macos-arm64` 16-byte `ldp`/`stp` match copy (`copy16`, with pure-Tinfold fallback), and direct `window -> dst` flush in `decompress_into`.
 
 ### Throughput comparison (MB/s unless noted)
 
@@ -329,7 +329,7 @@ All tests live in `evals/mainline/crc32/` and `evals/mainline/gzip/` and run on 
    - Illegal symbols 286/287/30/31 and unused branch of single-symbol tree (`InvalidSymbol`); distance exceeding current-member history (`InvalidDistance`).
    - Zip bomb exceeding `max_out` and oversized optional headers exceeding `max_header` (`LimitExceeded`); constrained-arena allocation failure (`OutOfMemory`).
 4. **Memory & reuse:**
-   - Streaming `open` + `reset` across 100 streams with `std/mem` hook confirming **zero allocations** after `open`.
+   - Streaming `open` + `reset` across 100 streams with `std:mem` hook confirming **zero allocations** after `open`.
    - `decompress_into` confirming `dst` is cleared on error and retains its allocator/capacity.
    - One-shot `decompress` inside `with arena` confirming full arena reclamation on exit.
 5. **Differential check (dev script):**
@@ -339,6 +339,6 @@ All tests live in `evals/mainline/crc32/` and `evals/mainline/gzip/` and run on 
 
 | Phase | Deliverable |
 | --- | --- |
-| 1 (this spec) | `std/crc32`, `std/deflate`, `std/gzip` (decode-only), evals, Rust benchmark comparison |
-| 2 (follow-up) | `std/tar` reader over `std/gzip` streaming decoder (with strict path-safety checks) |
-| 3 (follow-up) | Optional `std/http/client` `Content-Encoding: gzip` support (enforcing `max_reply` on decompressed bytes) |
+| 1 (this spec) | `std:crc32`, `std:deflate`, `std:gzip` (decode-only), evals, Rust benchmark comparison |
+| 2 (follow-up) | `std:tar` reader over `std:gzip` streaming decoder (with strict path-safety checks) |
+| 3 (follow-up) | Optional `std:http/client` `Content-Encoding: gzip` support (enforcing `max_reply` on decompressed bytes) |

@@ -41,7 +41,7 @@ def attention_program(resident):
         }
         r.download(&out,&!readback)!;"""
     src = src.replace("        a.grouped(shape,n-1,&query,keys,values,&!y)!;",body)
-    return 'import r "ml/tensor/resident"\n'+src.replace("if y[i]", "if readback[i]")
+    return 'import r "ml:tensor/resident"\n'+src.replace("if y[i]", "if readback[i]")
 
 
 OUTPUTS = """
@@ -90,7 +90,7 @@ def source(label):
         return attention_program(label=="resident")
     header = (HERE/"native.tin").read_text().split("fun product(")[0]
     header = re.sub(r"^import (r|bytes|p) .*\n","",header,flags=re.M)
-    header += 'import d "ml/tensor/decoder"\nimport num "std/num"\n'
+    header += 'import d "ml:tensor/decoder"\nimport num "std:num"\n'
     read = """
     check := vec.alloc[f32](hidden)!;
     rotation := vec.alloc[f32](rotary)!;
@@ -110,10 +110,10 @@ def source(label):
     if label=="loop":
         setup,call = LOOP,REPEAT
     elif label=="batch":
-        header += 'import b "ml/tensor/batch"\n'
+        header += 'import b "ml:tensor/batch"\n'
         setup,call = BATCH,APPLY
     else:
-        header += 'import r "ml/tensor/resident"\n'
+        header += 'import r "ml:tensor/resident"\n'
         setup = "gate := r.upload(data,m,n)!;\n    dst := r.zeros(m,n)!;"
         call = "r.swiglu_into(&gate,&gate,&!dst)!;"
         read = "r.download(&dst,&!output)!;"

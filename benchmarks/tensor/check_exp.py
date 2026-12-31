@@ -8,10 +8,10 @@ import sys
 compiler = sys.argv[1] if len(sys.argv) > 1 else "build/release2/tinfold"
 src = Path("build/tensor_exp.tin")
 src.write_text("""
-import n "ml/tensor/normalize"
-import s "std/simd"
-import io "std/io"
-import strbuf "std/strbuf"
+import n "ml:tensor/normalize"
+import s "std:simd"
+import io "std:io"
+import strbuf "std:strbuf"
 
 fun main() {
     for i in 0..197633 {

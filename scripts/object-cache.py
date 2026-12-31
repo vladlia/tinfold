@@ -280,7 +280,7 @@ def check_programs(tree):
     cache = tree.root / "programs"
 
     def run(what, text):
-        source.write_text(f'import io "std/io"\n\nfun main() {{\n    io.printlnf("{text}", [])!;\n}}\n')
+        source.write_text(f'import io "std:io"\n\nfun main() {{\n    io.printlnf("{text}", [])!;\n}}\n')
         command = [tree.root / "build/tinfold", "run", f"--cache-dir={cache}", f"--temp-dir={tree.temp}", source]
         output = subprocess.run(command, capture_output=True, text=True, check=True).stdout
         check(output == f"{text}\n", f"{what} printed {output!r}")

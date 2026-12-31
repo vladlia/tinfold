@@ -9,7 +9,7 @@ Tinfold uses a free-function call style everywhere (`mod.fn(&x)`, `Type.op(&x)`)
 A non-generic top-level function name is a non-capturing function value of type `fun(T1, T2) -> R` (omitting `-> R` means `void`). Generic declarations cannot be used directly as function values.
 
 ```tin run name=function_values
-import io "std/io"
+import io "std:io"
 
 fun add(a: usize, b: usize) -> usize {
     return a + b;
@@ -49,8 +49,8 @@ Creating a closure literal never allocates; storing one on the heap uses `closur
 When a call's last parameter is a callable, a block-bodied closure literal may follow the closing `)`. `f(args) |x| { ... }` is identical to `f(args, |x| { ... })`.
 
 ```tin run name=trailing_closure
-import col "std/col"
-import io "std/io"
+import col "std:col"
+import io "std:io"
 
 fun main() {
     arr: [

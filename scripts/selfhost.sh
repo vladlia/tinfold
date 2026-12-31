@@ -514,7 +514,7 @@ same_as_proof() {
 
 # What the seed chain reads (conservative transitive std closure, fail-closed), and what it made.
 source_key() {
-    deps_key --lib lib --extra "$seed" --extra scripts/clang-debug-compiler.sh compiler/src
+    deps_key --lib lib --extra scripts/module-deps.py --extra "$seed" --extra scripts/clang-debug-compiler.sh compiler/src
 }
 result_key() {
     python3 scripts/input-key.py --base "$repo" build/stage2/tinfold build/stage2/tinfold.ll \
@@ -541,6 +541,14 @@ sources=$(source_key)
 
 t_chain=$(date +%s)
 proven=build/evals/proven
+# Check both the import grammar and toolchain layout before trusting a warm
+# compiler. A branch switch can leave incompatible binaries in build/.
+warm_compiler() {
+    [ -x build/release2/tinfold ] || return 1
+    printf 'import _drop "std:drop"\nfun main() {}\n' > "$work/probe.tin"
+    build/release2/tinfold check --home="$repo" "$work/probe.tin" > "$work/probe.log" 2>&1
+}
+
 chain=unchanged
 if [ "$serial$fresh" = 00 ] && [ -e "$proven" ] && [ "$sources $(result_key 2> /dev/null)" = "$(cat "$proven")" ]; then
     say "stage2 + release2 unchanged since the seed chain last built them"
@@ -548,14 +556,14 @@ elif [ "$serial$fresh" = 00 ] && [ "$shared_cache" != none ] && python3 scripts/
     mkdir -p build/evals
     echo "$sources $(result_key)" > "$proven"
     say "stage2 + release2 materialized from shared cache"
-elif [ "$gate_mode" = fast ] && [ "$serial" = 0 ] && [ -x build/release2/tinfold ]; then
+elif [ "$gate_mode" = fast ] && [ "$serial" = 0 ] && warm_compiler; then
     say "fast mode: seedless fixed point via previous release2 (3 builds)"
     rm -f "$proven"
     stage build/fast1/tinfold "$repo/build/release2/tinfold" build --release
     both build/fast1/tinfold build/stage2/tinfold build/release2/tinfold
     same build/release2/tinfold.ll build/fast1/tinfold.ll
     chain=fast
-elif [ "$serial" = 0 ] && [ -x build/release2/tinfold ]; then
+elif [ "$serial" = 0 ] && warm_compiler; then
     rm -f "$proven"
     proof > "$work/proof.log" 2>&1 &
     pid_proof=$!

@@ -1,6 +1,6 @@
 # Async networking
 
-**Status:** `std/ring` and `std/net/loop` (event loop, sockets, timers, process watch, `Stop`, channels, handover, `serve` and `serve_on`) are implemented, and [`std/http`](HTTP.md) runs on them. The echo benchmark isn't implemented yet.
+**Status:** `std:ring` and `std:net/loop` (event loop, sockets, timers, process watch, `Stop`, channels, handover, `serve` and `serve_on`) are implemented, and [`std:http`](HTTP.md) runs on them. The echo benchmark isn't implemented yet.
 
 An event loop for `std`: nonblocking sockets, timers, child processes and lock-free channels between threads. [HTTP](HTTP.md) and the [TinStudy server in Tinfold](TINSTUDY-TINFOLD-SERVER.md) build on it.
 
@@ -14,7 +14,7 @@ An event loop for `std`: nonblocking sockets, timers, child processes and lock-f
 4. **A slow client never affects another one.** Each connection has its own buffers with fixed limits. There is no shared pool that one client could use up, and nothing waits for a client.
 5. **Memory is reserved once and never grows.** The heap isn't used.
 
-Not included: TLS, DNS, IPv6, UDP and Windows. The blocking functions in `std/net` stay for simple programs.
+Not included: TLS, DNS, IPv6, UDP and Windows. The blocking functions in `std:net` stay for simple programs.
 
 ## 2. What other languages do
 
@@ -30,7 +30,7 @@ Not included: TLS, DNS, IPv6, UDP and Windows. The blocking functions in `std/ne
 This echo server uses a single thread. [Network threads](#8-network-threads) shows the usual setup.
 
 ```tin
-import net "std/net/loop"
+import net "std:net/loop"
 
 l := net.open(net.Config { connections = 1024, receive = 65536, send = 65536 })?;
 defer net.close(l);
@@ -121,11 +121,11 @@ A mark alone doesn't keep the loop awake. It counts only if there is something t
 - A send buffer is touched only by a connection whose client is slower than its replies.
 - When a buffer that used 64 KiB or more is empty, or its connection closes, its pages go back to the system.
 
-Buffers must therefore be reserved without being filled with zeros, which needs a `std/vec` function for raw bytes.
+Buffers must therefore be reserved without being filled with zeros, which needs a `std:vec` function for raw bytes.
 
 ## 6. Channels
 
-`std/ring` is a lock-free queue of byte records in shared arena memory, with one sender and one receiver. Because `Sender` and `Receiver` are reserved built-in type names for `std/chan`, `std/ring` names its ends `RingSender` and `RingReceiver`.
+`std:ring` is a lock-free queue of byte records in shared arena memory, with one sender and one receiver. Because `Sender` and `Receiver` are reserved built-in type names for `std:chan`, `std:ring` names its ends `RingSender` and `RingReceiver`.
 
 ```tin
 pub type RingErr error { TooLarge; Closed; }
@@ -169,15 +169,15 @@ pub fun capacity(to: &RingSender) -> usize
 
 The steps are sequentially consistent, so either the sleeper sees the change or the other side sees the flag. While a loop is busy, channels cost no system calls.
 
-**Why not `std/chan`?** It takes a lock, blocks its thread and allocates on the heap. In a C test on Apple silicon, a ring took about 20 ns per message and a locked queue about 25 ns. The real gain is that a thread waits for everything in one place.
+**Why not `std:chan`?** It takes a lock, blocks its thread and allocates on the heap. In a C test on Apple silicon, a ring took about 20 ns per message and a locked queue about 25 ns. The real gain is that a thread waits for everything in one place.
 
 ### What the compiler needs (implemented)
 
-- **`std/ring` shared-memory primitives and borrow rules:** `@arena_alloc_bytes`, `@shared_bytes_mut`, `@shared_bytes_ref`, and `@borrow_end` let `RingSender` and `RingReceiver` mutate shared arena bytes through `Atomic`-style concurrency, end record borrows on `commit`/`release` (`E0419`), remain non-copyable (`E0411`) and non-sendable to owned threads (`E0421`), and move into scoped threads while enforcing that the ring's arena outlives the scope (`E0423`). Scoped write checking skips read-only held borrows, and `mem.replace` / `take_sender` pointee extraction drops the container's local slot while keeping the arena origin.
-- **A stack size for new threads:** `std/thread.spawn_with_stack` and `std/thread.spawn_in_with_stack` (over `@thread_spawn_stack` and `@thread_spawn_in_stack`) accept a `usize` byte size (`0` = default 8 MiB, minimum `std/thread.min_stack_size()` = 256 KiB, rounded up to the OS page size; smaller or invalid sizes return `ThreadErr.SpawnFailed`).
+- **`std:ring` shared-memory primitives and borrow rules:** `@arena_alloc_bytes`, `@shared_bytes_mut`, `@shared_bytes_ref`, and `@borrow_end` let `RingSender` and `RingReceiver` mutate shared arena bytes through `Atomic`-style concurrency, end record borrows on `commit`/`release` (`E0419`), remain non-copyable (`E0411`) and non-sendable to owned threads (`E0421`), and move into scoped threads while enforcing that the ring's arena outlives the scope (`E0423`). Scoped write checking skips read-only held borrows, and `mem.replace` / `take_sender` pointee extraction drops the container's local slot while keeping the arena origin.
+- **A stack size for new threads:** `std.thread.spawn_with_stack` and `std.thread.spawn_in_with_stack` (over `@thread_spawn_stack` and `@thread_spawn_in_stack`) accept a `usize` byte size (`0` = default 8 MiB, minimum `std.thread.min_stack_size()` = 256 KiB, rounded up to the OS page size; smaller or invalid sizes return `ThreadErr.SpawnFailed`).
 - **`with arena name(size, limit)`:** caps total bytes allocated from a lexical arena to `limit` bytes (evaluated once as `usize` on entry); any allocation or in-place growth over the limit returns `AllocErr`, while zero-byte allocations succeed and earlier allocations stay intact.
 
-The multi-worker prototype (`evals/mainline/concurrency/ring_worker_prototype.tin`) passes: a runtime-chosen worker count started recursively like `std/http` (using a stack-linked `MainNode` per recursive frame so main's ends need no heap allocation and never alias a vector parameter), two rings per worker in a bounded arena, 256 KiB worker stacks, bidirectional traffic, and a panic in one worker that closes its ends via `Drop`.
+The multi-worker prototype (`evals/mainline/concurrency/ring_worker_prototype.tin`) passes: a runtime-chosen worker count started recursively like `std:http` (using a stack-linked `MainNode` per recursive frame so main's ends need no heap allocation and never alias a vector parameter), two rings per worker in a bounded arena, 256 KiB worker stacks, bidirectional traffic, and a panic in one worker that closes its ends via `Drop`.
 
 ## 7. System layer
 

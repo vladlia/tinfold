@@ -29,10 +29,10 @@ U32_MAX = (1 << 32) - 1
 ARGUMENTS = [(0, 0), (1, 3), (3, 1), (4, 2), (2, 5), (0, BIG), (BIG, 1),
              (U32_MAX, U32_MAX), (U32_MAX + 1, U32_MAX + 1), (BIG, 2)]
 
-PRELUDE = """import io "std/io"
-import mem "std/mem"
-import vec "std/vec"
-import worker "std/worker"
+PRELUDE = """import io "std:io"
+import mem "std:mem"
+import vec "std:vec"
+import worker "std:worker"
 
 type Pair struct {
     at: usize;

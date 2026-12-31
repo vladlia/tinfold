@@ -7,7 +7,7 @@
 Tuples `(T1, T2, ...)` group heterogeneous values, indexed by `.0`, `.1`, and so on. They support mutation, borrows, structural `==`/`!=`, generic inference, and automatic element `Drop`.
 
 ```tin run name=tuples_demo
-import io "std/io"
+import io "std:io"
 
 fun swap(a: usize, b: usize) -> (usize, usize) {
     return (b, a);
@@ -31,7 +31,7 @@ fun main() {
 - **Slices `&Slice[T]` and `&!Slice[T]`:** Fat pointers `(ptr, len)`. Shared subslices use `s[lo..hi]`, `s[lo..]`, `s[..hi]`, `s[..]`. Mutable subslices require explicit `&!`: `&!s[lo..hi]`, `&!s[..]`.
 
 ```tin run name=arrays_and_slices
-import io "std/io"
+import io "std:io"
 
 fun sum(xs: &Slice[usize]) -> usize {
     total: usize = 0;
@@ -61,7 +61,7 @@ fun main() {
 Structs group named fields. Fields are public by default; mark a field `priv` to restrict access to its defining module (`E0469`). Struct fields are packed by descending alignment by default; add `@c_layout` before `type` to preserve declaration order for C ABI interop.
 
 ```tin run name=structs_demo
-import io "std/io"
+import io "std:io"
 
 type Point struct {
     x: i32;
@@ -88,7 +88,7 @@ fun main() {
 An enum declares unit variants, single-payload variants, and inline struct variants. The default tag type is `u8`; an explicit unsigned integer type (`enum[u16]`) or matching fieldless enum (`enum[Kind]`) may follow `enum`. Read the tag with `@enum_tag(e)`.
 
 ```tin run name=enums_demo
-import io "std/io"
+import io "std:io"
 
 type Shape enum {
     Dot;
@@ -129,10 +129,10 @@ fun main() {
 <a id="any-type"></a>
 ## `any`
 
-A copyable expression wraps implicitly where `any` is expected (used by `std/fmt` argument slices). A `match` on `any` uses typed arms (`usize(n) -> ...`) and requires a wildcard arm.
+A copyable expression wraps implicitly where `any` is expected (used by `std:fmt` argument slices). A `match` on `any` uses typed arms (`usize(n) -> ...`) and requires a wildcard arm.
 
 ```tin run name=any_demo
-import io "std/io"
+import io "std:io"
 
 fun describe(v: any) {
     match v {

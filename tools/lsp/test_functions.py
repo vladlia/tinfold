@@ -68,10 +68,10 @@ def test_bare_values():
 def test_integer_wrappers():
     with root.project({"main.tin": MAIN}) as p:
         p.open("main.tin")
-        for prefix, term in [("", "wrapping_mul"), ('import num "std/num"\n', "num.wrapping_mul")]:
+        for prefix, term in [("", "wrapping_mul"), ('import num "std:num"\n', "num.wrapping_mul")]:
             p.edit("main.tin", prefix + MAIN)
             rows = query(p, query=term)["items"]
-            assert [(r["module"], r["name"]) for r in rows] == [("std/num", "wrapping_mul")] * 2, rows
+            assert [(r["module"], r["name"]) for r in rows] == [("std:num", "wrapping_mul")] * 2, rows
             assert bool(rows[0]["importEdit"]) == (not prefix), rows
             assert query(p, query="UM.wrapPING_m")["items"] == rows
             assert query(p, query=".wrapping_mul")["items"] == rows
@@ -84,7 +84,7 @@ def test_integer_wrappers():
             if expected:
                 parts = hit["items"][0]["callPlan"]["parts"]
                 assert ({"hole": "T"} in parts) == (args in ("2", "2, 3")), parts
-        p.edit("main.tin", 'import arithmetic "std/num"\n' + MAIN.replace("usize", "i64"))
+        p.edit("main.tin", 'import arithmetic "std:num"\n' + MAIN.replace("usize", "i64"))
         assert query(p, query="arithmetic.wrapping_mul", scope="imported")["items"]
         assert not query(p, query="arithmetic.mul_high")["items"]
 
@@ -313,7 +313,7 @@ fun main() {{}}
             p.open("main.tin")
             assert bool(query(p, "_a := |xs", query="probe")["items"]) == (size == 2)
     for prefix, call in (("&", "_n := vec.len"), ("&!", "vec.clear")):
-        code = f"""import vec "std/vec"
+        code = f"""import vec "std:vec"
 fun main() {{ xs := vec.new[usize](); {call}[usize]({prefix}xs); }}
 """
         with root.project({"main.tin": code, "other.tin": f"pub fun probe(x: {prefix}Slice[usize]) {{}}\n"}) as p:
@@ -379,11 +379,11 @@ fun main() {}
 
 
 def test_impl_evidence():
-    code = 'import vec "std/vec"\nfun main() { xs := vec.new[usize](); _n := vec.len[usize](&xs); }\n'
+    code = 'import vec "std:vec"\nfun main() { xs := vec.new[usize](); _n := vec.len[usize](&xs); }\n'
     with root.project({"main.tin": code}) as p:
         p.open("main.tin")
         items = query(p, "&|xs", query="len")["items"]
-        assert any(i["module"] == "std/col" and i["name"] == "len" and "C: Len" in i["signature"]
+        assert any(i["module"] == "std:col" and i["name"] == "len" and "C: Len" in i["signature"]
                    for i in items), items
 
 
@@ -430,10 +430,11 @@ def test_manifest_context():
         return json.dumps({"name": "app", "source_root": "src", "deps": {"tool": {"path": "../" + folder}}})
 
     files = {"tinfold.json": manifest("one"), "src/main.tin": MAIN,
-             "src/ops.tin": 'import t "tool/types"\npub fun probe(_x: t.Value) {}\n'}
+             "src/ops.tin": 'import t "tool:types"\npub fun probe(_x: t.Value) {}\n'}
     for folder, ty in (("one", "usize"), ("two", "bool")):
         files[f"../{folder}/tinfold.json"] = json.dumps({"name": "tool", "source_root": "src"})
-        files[f"../{folder}/src/types.tin"] = f"pub type Value = {ty};\n"
+        files[f"../{folder}/src/types.tin"] = 'import inner "inner"\npub type Value = inner.Value;\n'
+        files[f"../{folder}/src/inner.tin"] = f"pub type Value = {ty};\n"
     with root.project(files) as p:
         p.open("src/main.tin")
         for folder in ("one", "two", "one"):
@@ -536,18 +537,18 @@ def test_multi_arg():
     # A broken import must not hide the complete arguments to the left of the caret.
     expr = '"x = {}", [x]'
     body = 'fun main() {\n    x: usize = 13;\n    ' + expr + '\n}\n'
-    missing = 'import bad "std/missing"\n'
+    missing = 'import bad "std:missing"\n'
     with root.project({"main.tin": MAIN}) as p:
         p.open("main.tin")
-        for snippet in (missing + body, body + missing, 'bad <= @import("std/missing");\n' + body):
-            source = 'import "std/io"\n' + snippet
+        for snippet in (missing + body, body + missing, 'bad <= @import("std:missing");\n' + body):
+            source = 'import "std:io"\n' + snippet
             p.edit("main.tin", source)
             result = query(p, expr + "|", query="printf")
-            assert any(i["name"] == "printf" and i["module"] == "std/io" for i in result["items"]), result
+            assert any(i["name"] == "printf" and i["module"] == "std:io" for i in result["items"]), result
             assert result["exprRange"]["end"] == {"line": source[:source.index(expr)].count("\n"), "character": 17}, result
 
     text = (
-        'import vec "std/vec"\n'
+        'import vec "std:vec"\n'
         'fun combine(a: i64, b: i64) -> i64 { return a + b; }\n'
         'fun combine3(a: i64, b: i64, c: i64) -> i64 { return a + b + c; }\n'
         'fun make(x: i64) -> i64 { return x; }\n'
@@ -575,7 +576,7 @@ def test_multi_arg():
         names = [i["name"] for i in res["items"]]
         assert names[:2] == ["combine", "combine3"], names
         push_res = query(p, "v, b'x'|", query="push", scope="imported")
-        push = next(i for i in push_res["items"] if i["name"] == "push" and i["module"] == "std/vec")
+        push = next(i for i in push_res["items"] if i["name"] == "push" and i["module"] == "std:vec")
         assert push["callPlan"]["parts"] == [
             {"text": "vec.push("},
             {"expression": True, "index": 0, "borrow": "mutRef"},
@@ -621,7 +622,7 @@ def test_multi_arg():
         # Caret at the start of the first expression (or inside a string with `}` / `;`) still finds the full list.
         first_res = query(p, "_c := |1, s", scope="local")
         assert first_res["argRanges"] == conv_res["argRanges"], first_res
-        p.edit("main.tin", 'import "std/io"\nfun main() {\n    x: usize = 1;\n    "x = {}", [x]\n}\n')
+        p.edit("main.tin", 'import "std:io"\nfun main() {\n    x: usize = 1;\n    "x = {}", [x]\n}\n')
         fmt_res = query(p, '"x = |{}", [x]', query="printf")
         assert len(fmt_res["argRanges"]) == 2 and any(i["name"] == "printf" for i in fmt_res["items"]), fmt_res
 

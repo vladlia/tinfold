@@ -197,7 +197,7 @@ def test_tagged_docs(client: LspClient, root: Path):
 
 def test_trailing_lexemes(client: LspClient, root: Path):
     doc = {"uri": to_uri(root / "trailing.tin")}
-    src = """import meta "std/meta"
+    src = """import meta "std:meta"
 fun count(ts: &Slice[meta.Lexeme]) -> usize { return ts.len; }
 fun plus(n: usize, ts: &Slice[meta.Lexeme]) -> usize { return n + ts.len; }
 fun main() {
@@ -266,7 +266,7 @@ fun main() {
     print("[PASS] trailing lexeme navigation, rename, signature help, formatting and recovery")
 
 
-TYPE_SOURCE = """import vec "std/vec"
+TYPE_SOURCE = """import vec "std:vec"
 type Id = u64;
 type Color enum { Red; Blue; }
 // Counts bytes.
@@ -302,7 +302,7 @@ def request_at_marker(client, doc, src):
 
 def test_scoped_any(client: LspClient, root: Path):
     doc = {"uri": to_uri(root / "snapshots.tin")}
-    src = '''import mem "std/arena"
+    src = '''import mem "std:arena"
 fun save(n: usize) -> any<out> ! AllocErr {
     return mem.any(n)<out>;
 }
@@ -349,10 +349,10 @@ fun main() {
 
 def test_ini(client: LspClient, root: Path):
     doc = {"uri": to_uri(root / "config.tin")}
-    src = r'''import cfg "std/ini"
-import "std/map"
-import "std/fmt"
-import "std/str"
+    src = r'''import cfg "std:ini"
+import "std:map"
+import "std:fmt"
+import "std:str"
 type Server struct { port: u16; }
 type Config struct { server: Server; }
 fun main() {
@@ -406,7 +406,7 @@ fun main() {
 
 def test_comptime_maps(client: LspClient, root: Path):
     doc = {"uri": to_uri(root / "static_maps.tin")}
-    src = '''import maps "std/map.tin"
+    src = '''import maps "std:map.tin"
 type Code enum { Ok = 1; }
 const EMPTY: &<static>Map[u8, bool] = comptime [:];
 fun main() {
@@ -532,7 +532,7 @@ def test_types_and_source(client: LspClient, root: Path):
     print("[PASS] type hovers and whole declarations")
 
 
-NAMES_SOURCE = """import vec "std/vec"
+NAMES_SOURCE = """import vec "std:vec"
 type P struct { x: usize; }
 type D trait { fun dub(self: &Self) -> usize; }
 impl D for P { fun dub(self: &P) -> usize { return self.x; } }
@@ -727,8 +727,8 @@ fun main() {
 
 def test_trailing_signature_context(client: LspClient, root: Path):
     doc = {"uri": to_uri(root / "signature_context.tin")}
-    src = """import meta "std/meta"
-import slice "std/slice"
+    src = """import meta "std:meta"
+import slice "std:slice"
 fun plus(n: usize, ts: &Slice[meta.Lexeme]) -> usize { return n + ts.len; }
 fun main() {
     _a := plus /* comment */ (1) @[x];
@@ -1175,8 +1175,8 @@ def test_import_lists(binary: str, root: Path):
                 "textDocument": doc, "position": {"line": line, "character": at}, **params})[0]
         return found, ask
 
-    client = session({"solution": ["std/num", "kit"], "nested/solution": [], "linked": ["link"]})
-    source = 'import num "std/num"\nimport kit "kit"\nfun f() -> u32 {\n    s := kit.square(num.max[u32](2, 3));\n    return s.side;\n}\n'
+    client = session({"solution": ["std:num", "kit"], "nested/solution": [], "linked": ["link"], "invalid": ["std:vec,kit", "std:vec.tin"]})
+    source = 'import num "std:num"\nimport kit "kit"\nfun f() -> u32 {\n    s := kit.square(num.max[u32](2, 3));\n    return s.side;\n}\n'
     found, ask = open_file(client, "solution.tin", source)
     assert found == [], found
     assert ask("textDocument/definition", 3, "square")["uri"] == to_uri(root / "kit.tin")
@@ -1204,15 +1204,17 @@ def test_import_lists(binary: str, root: Path):
     assert linked == [], linked
     assert ask("textDocument/definition", 1, "side")["uri"] == to_uri(root / "shapes.tin")
 
-    found, ask = open_file(client, "other.tin", 'import vec "std/v"\n')
-    offered = [i["label"] for i in ask("textDocument/completion", 0, "std/v", after=True)]
-    assert "std/vec" in offered, offered
+    denied, _ = open_file(client, "invalid.tin", 'import vec "std:vec"\n')
+    assert [d["code"] for d in denied] == ["E0326"], denied
+    found, ask = open_file(client, "other.tin", 'import vec "std:v"\n')
+    offered = [i["label"] for i in ask("textDocument/completion", 0, "std:v", after=True)]
+    assert "std:vec" in offered, offered
     client.notify("textDocument/didChange", {
         "textDocument": {"uri": to_uri(root / "solution.tin"), "version": 2},
         "contentChanges": [{"text": 'import x ""\nfun f() {}\n'}]})
     items, _ = client.request("textDocument/completion", {
         "textDocument": {"uri": to_uri(root / "solution.tin")}, "position": {"line": 0, "character": 10}})
-    assert sorted(i["label"] for i in items) == ["kit", "std/num"], items
+    assert sorted(i["label"] for i in items) == ["kit", "std:num"], items
 
     # The import resolves from `nested`, but the module is still `nested/solution`.
     (root / "nested" / "near.tin").write_text("pub fun near() {}\n")
@@ -1277,7 +1279,7 @@ def test_assertions(binary: str, root: Path, snippets: bool):
                    if n.get("method") == "textDocument/publishDiagnostics" and n["params"]["uri"] == doc["uri"]]
         return [d for d in updates[-1] if d["severity"] == 1]
 
-    imp = '@test import test "std/test"\n'
+    imp = '@test import test "std:test"\n'
     body = imp + "@test fun example(t: &!test.T) { "
     methods = ["eq", "expect", "ne", "eq_str", "eq_slice", "approx_f64", "err", "ok",
                "fail", "log", "failed", "temp_dir"]
@@ -1299,10 +1301,10 @@ def test_assertions(binary: str, root: Path, snippets: bool):
     assert not errors(), errors()
     assert "v" in labels(body + "v: i32 = 1; test.eq(t, v, v|); }")
     assert labels(imp + "@test fun example(t: &!test.|) {}") == ["T"]
-    assert "std/test" in labels('@test import test "std/te|"')
+    assert "std:test" in labels('@test import test "std:te|"')
     assert "@test" in labels("@te|")
     assert "@test" not in labels(body + "@te| }")
-    assert "same" in labels('@test import test "std/bytes"\n@test fun f() { test.| }')
+    assert "same" in labels('@test import test "std:bytes"\n@test fun f() { test.| }')
     for src in [
         body + 's := b"test.|"; }', body + "// test.|\n}", body + "/* | */ }",
         body + "} fun ordinary() { test.| }", imp + "@test(comptime) fun ct() { test.| }",
@@ -1313,10 +1315,10 @@ def test_assertions(binary: str, root: Path, snippets: bool):
     ]:
         assert not {"eq", "test.eq"}.intersection(labels(src)), src
 
-    renamed = '@test import check "std/test"\n@test fun other(ctx: &!check.T) { '
+    renamed = '@test import check "std:test"\n@test fun other(ctx: &!check.T) { '
     assert labels(renamed + "check.eq(|); }")[0] == "ctx"
     assert labels(renamed + "|")[0] == "check.eq"
-    assert labels('@test import "std/test"\n@test fun foo(t: &!test.T) { | }')[0] == "test.eq"
+    assert labels('@test import "std:test"\n@test fun foo(t: &!test.T) { | }')[0] == "test.eq"
     call = body + "test.e|q[i32](t, 1, 2); }"
     assert "want: V" in ask(call, "textDocument/hover")["contents"]["value"]
     assert ask(call, "textDocument/definition")["uri"].endswith("/std/test.tin")
@@ -1340,7 +1342,7 @@ def test_assertions(binary: str, root: Path, snippets: bool):
         assert ask(body + "test.eq|; }")[0]["insertText"].endswith(")$0")
         auto = ask("@test fun example() { | }")[0]
         assert [e["newText"] for e in auto["additionalTextEdits"]] == [
-            '@test import test "std/test"\n', "t: &!test.T"]
+            '@test import test "std:test"\n', "t: &!test.T"]
         assert auto["additionalTextEdits"][1]["range"]["start"] == {"line": 0, "character": 18}
         shortcut = ask(renamed + "/* 🐦 */ ctx.| }")
         assert shortcut[0]["insertText"].startswith("eq(ctx, ")
@@ -1478,7 +1480,7 @@ def run_tests(binary: str):
 
         # 3b. Tier-2 lint warning with DiagnosticTag.Unnecessary (unused import / local)
         lint_src = (
-            'import vec "std/vec"\n'
+            'import vec "std:vec"\n'
             'import helper "helper"\n'
             "\n"
             "pub fun check_lint(a: i64) -> i64 {\n"
@@ -1539,7 +1541,7 @@ def run_tests(binary: str):
 
         # 5. Clean rich document for hover, definition, documentSymbol, signatureHelp, completions
         rich_src = (
-            'import vec "std/vec"\n'
+            'import vec "std:vec"\n'
             'import helper "helper"\n'
             "\n"
             "// A 2D point.\n"
@@ -1622,8 +1624,8 @@ def run_tests(binary: str):
         print("[PASS] textDocument/signatureHelp (activeParameter=1)")
 
         # 6. Completions:
-        # 6a. `std/` import path completion + explicit `textEdit` range
-        imp_src = 'import j "std/ve\n' + rich_src
+        # 6a. `std:` import path completion + explicit `textEdit` range
+        imp_src = 'import j "std:ve\n' + rich_src
         client.notify(
             "textDocument/didChange",
             {"textDocument": {"uri": main_uri, "version": 5}, "contentChanges": [{"text": imp_src}]},
@@ -1634,15 +1636,15 @@ def run_tests(binary: str):
         )
         latencies["completion"] = comp_ms
         std_labels = {c["label"] for c in comp_std}
-        assert "std/vec" in std_labels, std_labels
-        vec_item = next(c for c in comp_std if c["label"] == "std/vec")
+        assert "std:vec" in std_labels, std_labels
+        vec_item = next(c for c in comp_std if c["label"] == "std:vec")
         assert vec_item.get("textEdit") == {
             "range": {"start": {"line": 0, "character": 10}, "end": {"line": 0, "character": 16}},
-            "newText": "std/vec",
+            "newText": "std:vec",
         }, vec_item
 
-        # 6a2. Full `std/` prefix check
-        imp_src_all = 'import j "std/\n' + rich_src
+        # 6a2. Full `std:` prefix check
+        imp_src_all = 'import j "std:\n' + rich_src
         client.notify(
             "textDocument/didChange",
             {"textDocument": {"uri": main_uri, "version": 51}, "contentChanges": [{"text": imp_src_all}]},
@@ -1652,7 +1654,7 @@ def run_tests(binary: str):
             {"textDocument": {"uri": main_uri}, "position": {"line": 0, "character": 14}},
         )
         std_all_labels = {c["label"] for c in comp_std_all}
-        assert {"std/vec", "std/json", "std/stream", "std/dir", "std/ini"}.issubset(std_all_labels), std_all_labels
+        assert {"std:vec", "std:json", "std:stream", "std:dir", "std:ini"}.issubset(std_all_labels), std_all_labels
 
         # 6b. Local import path completion
         imp_local_src = 'import h "\n' + rich_src
@@ -1892,7 +1894,7 @@ def run_tests(binary: str):
         ctx_uri = to_uri(ctx_path)
         ctx_base = (
             'import helper "helper"\n'
-            'import vec "std/vec"\n'
+            'import vec "std:vec"\n'
             "\n"
             "pub type MyErr error {\n"
             "    Boom;\n"
@@ -2099,7 +2101,7 @@ def run_tests(binary: str):
         ct_path = Path(tmp) / "comptime_ctx.tin"
         ct_uri = ct_path.as_uri()
         ct_base = (
-            'import meta "std/meta"\n'
+            'import meta "std:meta"\n'
             "\n"
             "type Color enum[u8] {\n"
             "    Red = 1;\n"
@@ -2121,11 +2123,11 @@ def run_tests(binary: str):
             {"textDocument": {"uri": ct_uri, "languageId": "tinfold", "version": 1, "text": ct_base}},
         )
         client.wait_diagnostics(ct_uri)
-        # Wait briefly for Tier-2 semantic cache to populate `import meta "std/meta"`
+        # Wait briefly for Tier-2 semantic cache to populate `import meta "std:meta"`
         client.request("textDocument/documentSymbol", {"textDocument": {"uri": ct_uri}})
 
         ct_src = (
-            'import meta "std/meta"\n'
+            'import meta "std:meta"\n'
             "\n"
             "type Color enum[u8] {\n"
             "    Red = 1;\n"

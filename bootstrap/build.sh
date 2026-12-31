@@ -312,7 +312,7 @@ if [ "$RUN_TEST" -eq 1 ]; then
         */*) ;;
         *) TEST_BIN="./$TEST_BIN" ;;
     esac
-    exec "$TEST_BIN" "$ROOT_DIR/lib"
+    exec "$TEST_BIN" "$ROOT_DIR/lib/std"
 fi
 
 # Relink if executable is missing or any linked object is newer than it.

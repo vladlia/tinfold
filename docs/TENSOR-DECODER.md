@@ -2,7 +2,7 @@
 
 ## Resident gated DeltaNet
 
-The [delta operator](../lib/std/tensor/delta.tin) processes one causal
+The [delta operator](../libs/ml/tensor/delta.tin) processes one causal
 batch of projected FP32 rows. A four-tap depthwise convolution retains
 three inputs per channel. SiLU and L2 normalization produce grouped
 query and key heads. Each 128-wide key head serves an integral number
@@ -16,7 +16,7 @@ gating. The scan keeps a row of the state in SIMD registers across
 positions. Intermediate matrices stay on the device. Publish the output,
 updated state and convolution history together after successful completion.
 On failure the caller can retry the same prefix on the host. The resident
-[API](../lib/std/tensor/delta_resident.tin) allows successive calls
+[API](../libs/ml/tensor/delta_resident.tin) allows successive calls
 without reading the state back. The runtime swaps the three completed
 buffers into their resident handles. Immutable handles and aliases with
 any destination are rejected.
@@ -38,7 +38,7 @@ all three destinations unchanged.
 
 ### Projected scan
 
-The [resident API](../lib/std/tensor/delta_resident.tin) also accepts
+The [resident API](../libs/ml/tensor/delta_resident.tin) also accepts
 an FP32 input matrix and five BF16 weight snapshots. If the input has
 I columns and the result has O, the weights have shapes [I,C], [I,V],
 [I,H], [I,H] and [V,O]. H is the value head count, V = 128 × H and
@@ -86,7 +86,7 @@ batch policy and recurrent work estimate. Single rows continue on the
 host. The adapter must publish the committed caches before switching
 back to host execution.
 
-The [hybrid API](../lib/std/tensor/hybrid.tin) takes one shape descriptor,
+The [hybrid API](../libs/ml/tensor/hybrid.tin) takes one shape descriptor,
 an ordered slice of layers and an equally long slice of mutable state.
 The stack needs both kinds of mixer. All layers use the same residual
 width and feed-forward size, both divisible by four. Attention uses
@@ -153,7 +153,7 @@ See [measurements](../examples/llm/PERFORMANCE.md#gpu-resident-qwen-continuation
 
 ## Resident stream prefill
 
-[stream_stack](../lib/std/tensor/stream_stack.tin) runs one FP32 prefix
+[stream_stack](../libs/ml/tensor/stream_stack.tin) runs one FP32 prefix
 starting at position zero. It supports four streams, two normalization
 iterations for mixing, paired output projections, 96-wide shared KV with
 16 rotary pairs, two routed experts and one shared expert. The
@@ -172,7 +172,7 @@ Pipeline limits are checked at execution. No device names enter the decision.
 Automatic stream prefill uses SIMD matrix reductions and online causal
 attention. Even with strict product precision, these FP32 operations can
 round differently from ordered host attention. Use `cfg.batching(false)`
-from `std/tensor/config` before generation to disable automatic stream
+from `ml:tensor/config` before generation to disable automatic stream
 submission on the calling thread. Restore batching when done.
 
 One command buffer expands the stream bank in place. Each lane reads
@@ -190,16 +190,16 @@ cache slice as both keys and values to grouped attention. It supplies the
 rotation table to `transform.rotate_suffix` and reverses the rotation on
 the head outputs. The prefix outside the rotary coordinates is unchanged.
 
-[streams.reduce](../lib/std/tensor/streams.tin) consumes a linear projection
+[streams.reduce](../libs/ml/tensor/streams.tin) consumes a linear projection
 of contiguous stream rows. For N streams, pass N coefficients for the final
 contraction or N × (N + 2) coefficients for input gates, output gates and a
 square mixing matrix. The caller supplies scales, offsets, epsilon and
 normalization iterations. `streams.expand` writes separate output rows, so
 every output sees the same original streams. Both use caller-owned scratch.
 
-[routing.sqrtsoftplus_pair](../lib/std/tensor/routing.tin) ranks by biased
+[routing.sqrtsoftplus_pair](../libs/ml/tensor/routing.tin) ranks by biased
 scores, computes weights from unbiased scores and returns the two IDs in
-ascending order. [transform.weighted_into](../lib/std/tensor/transform.tin)
+ascending order. [transform.weighted_into](../libs/ml/tensor/transform.tin)
 writes or adds a scaled contribution. Both routed models reuse it for
 single-row experts. The decoder adds NanoWhale's shared expert last.
 
@@ -229,9 +229,9 @@ expression still uses the general loop lowering. The accelerated form uses
 a one-row matrix view, which borrows the original activation storage.
 
 ```tin
-import t "std/tensor"
-import p "std/tensor/packed"
-import d "std/tensor/decoder"
+import t "ml:tensor"
+import p "ml:tensor/packed"
+import d "ml:tensor/decoder"
 
 // Once per weight matrix, from an existing FP32 view.
 weights := p.projection[t.Block](&checkpoint)!;
@@ -279,7 +279,7 @@ BF16 uses separate scalar, vector, SME2 and offline Metal load paths.
 It bypasses the decoded FP16 cache. The scalar fallback for explicit packing
 uses the same exact widening rule.
 
-Use std/tensor/config.projection_workers(limit) on the calling thread.
+Use `ml.tensor.config.projection_workers(limit)` on the calling thread.
 Zero selects automatically, one stays on the caller, and larger values cap
 the number of jobs. The automatic bound is the minimum of online CPUs,
 64-column tiles and one job plus one per 2 MiB of weights for single-row
@@ -288,7 +288,7 @@ policy clears the cap. This is a scheduling limit, not a thread reservation.
 The caller owns weights and output. Runtime cache budgets do not cover
 those allocations or system worker stacks.
 
-The following functions in std/tensor/decoder operate on a single FP32 row.
+The following functions in `ml:tensor/decoder` operate on a single FP32 row.
 They validate sizes and overlap before writing caller-owned output.
 
 | Function | Contract |
@@ -339,7 +339,7 @@ Milestone 1 supplies GEMV, packed weights, BF16 and caller-buffer row operations
 
 ## Milestone 2 — causal grouped-query attention
 
-Use `std/tensor/attention` after projection and rotation, before output
+Use `ml:tensor/attention` after projection and rotation, before output
 projection. A call borrows one layer of queries [rows, heads, width] and
 keys and values [positions, kv_heads, width]. Equal KV slices implement
 shared representation. Query row r sees positions 0 through start+r.
@@ -358,8 +358,8 @@ reordered reductions. It never changes the semantics of `grouped`.
 ### Calling the operation
 
 ```tin
-import a "std/tensor/attention"
-import vec "std/vec"
+import a "ml:tensor/attention"
+import vec "std:vec"
 
 // Allocate once for at most chunk rows and capacity positions.
 s := a.Shape { heads = 9, kv_heads = 3, width = 64 };
@@ -423,14 +423,14 @@ are unspecified on failure. Use `grouped` for consecutive, contiguous queries.
 
 ### Activations and selection
 
-`std/tensor/decoder` supplies scalar `sigmoid`, `softplus` and `log1p`
+`ml:tensor/decoder` supplies scalar `sigmoid`, `softplus` and `log1p`
 and their caller-buffer `_into` forms. Equal input and output spans are
 valid. Partial overlap fails before a write. Sigmoid evaluates the
 exponential on the nonpositive side. Softplus adds the positive part to
 `log1p(exp(-abs(x)))`. Log1p preserves signed zero, returns negative infinity
 at −1 and NaN below −1. SiLU keeps its original FP32 rounding order.
 
-`std/tensor/select.argmax(scores)` returns the lowest index of a maximum.
+`ml.tensor.select.argmax(scores)` returns the lowest index of a maximum.
 `top_k_into(scores, ids)` takes k from the output length. Numeric values
 rank ahead of NaNs. Equal values and NaNs retain ascending index order.
 An empty input returns `EmptyReduction`. On nonempty input, zero k or
@@ -440,7 +440,7 @@ output buffer as a heap.
 
 ### Indexed movement
 
-`std/tensor/indexed` accepts strided FP32 views. `gather(src, ids, dst)`
+`ml:tensor/indexed` accepts strided FP32 views. `gather(src, ids, dst)`
 reads source rows in caller order, including repeats. `scatter(src, ids,
 dst)` assigns one destination per source row and rejects duplicates.
 `scatter_add(src, ids, scales, dst)` adds each scaled source to the existing
@@ -459,7 +459,7 @@ copy according to memory and lookup frequency.
 
 ### Grouped products
 
-`std/tensor/grouped.product(src, weights, jobs, dst)` takes borrowed
+`ml.tensor.grouped.product(src, weights, jobs, dst)` takes borrowed
 input and output matrices and a slice of prepared weights of the same type.
 Every `Job` selects a weight index, input start row, output start row and
 row count. Empty jobs are ignored. Nonempty jobs may share input rows.
@@ -477,7 +477,7 @@ single-token and batched projections and tied embedding lookup.
 
 ## Shared resident weights and greedy output
 
-[std/tensor/snapshots](../lib/std/tensor/snapshots.tin) captures projections
+[ml:tensor/snapshots](../libs/ml/tensor/snapshots.tin) captures projections
 and gains from a prepared stack. A loaded model owns the plan. Each new
 session retains the same underlying matrices and supplies fresh keys and
 values. There is no global lookup by shape, model name or host address.
@@ -561,7 +561,7 @@ See [measurements](../examples/llm/PERFORMANCE.md#pipelined-greedy-continuation)
 
 ## Resident top-two MoE
 
-[std/tensor/moe](../lib/std/tensor/moe.tin) implements a top-two
+[ml:tensor/moe](../libs/ml/tensor/moe.tin) implements a top-two
 stack with RMSNorm, rotary grouped-query attention, full router softmax,
 two renormalized SwiGLU experts and residuals. Ties favor smaller expert
 indices. Combine the selected outputs in expert order. Different scoring
@@ -573,7 +573,7 @@ rules, shared experts and other top-k values need separate handling.
   in multiples of four, hidden widths divisible by 16 and head dimensions
   32, 48, 64 or 128. The application supplies shapes and honors a zero
   recommendation. No chip or checkpoint names enter dispatch.
-* [Resident uploads](../lib/std/tensor/resident.tin) copy packed FP32
+* [Resident uploads](../libs/ml/tensor/resident.tin) copy packed FP32
   projections in depth-major order. Each expert stack has layout
   [expert, input, output]. An unfinished stack can only accept the next
   contiguous slice or be dropped. The last validated write enables reads.
@@ -640,7 +640,7 @@ rules, shared experts and other top-k values need separate handling.
 
 ### Strided prompt batches
 
-Import `std/tensor/batch` for `rms_norm_into`, `softmax_into`,
+Import `ml:tensor/batch` for `rms_norm_into`, `softmax_into`,
 `swiglu_into` and `rope_into`. Inputs are borrowed FP32 views and the
 last argument is a mutable view of the same shape. Gain is a slice of
 one row. SwiGLU takes a second view matching the gate. Partial overlap
@@ -650,7 +650,7 @@ from the output. Empty batches are valid. RMSNorm and softmax require
 nonempty rows when the batch contains any rows.
 
 ```tin
-import b "std/tensor/batch"
+import b "ml:tensor/batch"
 
 // One token per row. Rotate the last 32 of 96 features.
 // cos and sin each have 16 columns and include absolute position start.
@@ -665,7 +665,7 @@ keeps each reduction in feature order. Small batches stay on the caller.
 
 ### Resident layers and pending cache rows
 
-Use `std/tensor/resident` for the same four operations over contiguous
+Use `ml:tensor/resident` for the same four operations over contiguous
 resident matrices. RMSNorm takes a one-row resident gain. Each operation
 requires a distinct destination. Allocate the matrices once. `write_rows`
 replaces whole rows at the given offset after checking capacity.
@@ -675,7 +675,7 @@ needs at least `min(2, query_rows) × heads × (start + query_rows)`
 FP32 elements. Its contents are unspecified after use.
 
 ```tin
-import r "std/tensor/resident"
+import r "ml:tensor/resident"
 
 // start is the committed token count. q holds only this chunk.
 r.write_rows(&!keys, start, pending_keys)!;
@@ -693,13 +693,13 @@ observation point. A later CPU operation can read the same matrices.
 
 ### Resident BF16 feed-forward blocks
 
-`std/tensor/resident` can keep three packed projections and both FP32
+`ml:tensor/resident` can keep three packed projections and both FP32
 endpoints alive across calls. Upload snapshots the original depth-major
 BF16 groups, including lane padding. The source can be modified or released
 after upload. Each handle releases its resident allocation on drop.
 
 ```tin
-import r "std/tensor/resident"
+import r "ml:tensor/resident"
 
 // x and out are resident FP32 matrices. Layer weights are packed.BFloatWeights.
 gate := r.upload_bf16(&layer.gate)!;
@@ -719,7 +719,7 @@ resident copies. The standard selector applies its existing GPU work
 threshold to the full chain of M × H × (2K + N) MACs, with individual
 span checks. This estimate does not reserve memory. Execution checks the
 current thread policy, shapes, bindings, staging budget and numerical
-eligibility again. `std/tensor/config.batching(false)` disables automatic
+eligibility again. `ml.tensor.config.batching(false)` disables automatic
 grouping. Individual products still use ordinary dispatch.
 
 Metal encodes gate, up, SwiGLU and down in one command buffer. No host
@@ -736,7 +736,7 @@ include the unmasked selector and a comparison with SME2 masked.
 
 ### Resident decoder stacks
 
-Use `std/tensor/resident.plan_blocks(rows, width, hidden, heads, kv, capacity)`
+Use `ml.tensor.resident.plan_blocks(rows, width, hidden, heads, kv, capacity)`
 before preparing a dense, pre-norm stack. For planning, pass the known
 prompt length as the reuse horizon. Each block has seven packed BF16
 projections, two FP32 gains and two mutable cache matrices (FP32 by default). The
@@ -746,7 +746,7 @@ migration logic](../lib/std/llm/blocks.tin).
 
 For a new fast stack, call
 `prefill_rows(prompt, width, hidden, heads, kv, capacity, layers)` in
-`std/tensor/resident`. Supply the actual prompt length and the full KV
+`ml:tensor/resident`. Supply the actual prompt length and the full KV
 capacity, including space for generation. Zero declines resident prefill.
 The estimate includes padded BF16 snapshots, gains, KV caches, activation
 and angle buffers, existing resident usage and the staging budget. A
@@ -1189,7 +1189,7 @@ uses the existing CPU selector, including SME2 where eligible. These
 were faster than forced Metal at the measured full model shapes. The
 scalar policy serializes the row loop. The other CPU policies share
 the host row kernel. A strict GPU request selects the precompiled
-Metal implementation. Use the existing `std/tensor/config` policy and
+Metal implementation. Use the existing `ml:tensor/config` policy and
 budgets. No new switches are needed.
 
 Standalone resident GPU attention encodes score, normalization and value passes
@@ -1239,7 +1239,7 @@ owns its caches and releases heap-backed buffers on exit, including on
 failure. The model keeps immutable weight snapshots and one slot each
 for input rows, cosine, sine and logits. KV and history stay private.
 
-[`std/tensor/workspace`](../lib/std/tensor/workspace.tin) checks out
+[`ml:tensor/workspace`](../libs/ml/tensor/workspace.tin) checks out
 an exact-length FP32 vector by exchanging owners. A hit preserves
 contents, so the operation must write the active region before reading
 it. A miss allocates a replacement on the heap before releasing the old

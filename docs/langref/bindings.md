@@ -14,7 +14,7 @@ Declare locals with `x := expr;` (type inferred) or `x: T = expr;` (explicit typ
 - **Left-to-right operand evaluation:** Operands of binary operators, call arguments, array/tuple elements, range bounds, indexing `s[i]`, slicing `s[lo..hi]`, and `s[i] = x` all evaluate strictly left to right.
 
 ```tin run name=parallel_assign
-import io "std/io"
+import io "std:io"
 
 fun main() {
     a: usize = 1;
@@ -34,7 +34,7 @@ fun main() {
 `let Pair { first, second } = pair;` consumes an intact struct local inside its defining module, moving its fields out individually (required when implementing `Drop.drop` for a linear owner; see [Ownership and Drop](memory-and-scopes.md#ownership-and-drop)).
 
 ```tin run name=let_destructure
-import io "std/io"
+import io "std:io"
 
 type Pair struct {
     first: usize;

@@ -5,7 +5,7 @@
 
 ## 1. Motivation and Design Goals
 
-Today Tinfold represents text as raw byte slices (`&Slice[u8]`) and growable byte buffers (`VecBuffer[u8]` / `StrBuf`). That conflates arbitrary binary data with UTF-8 text: callers can slice or mutate mid-codepoint without compile-time protection, string literals cannot be distinguished from byte buffers in overload-free generic APIs (`fmt`, `Map` keys, `io`), and everyday text operations require manual `std/utf8` plumbing.
+Today Tinfold represents text as raw byte slices (`&Slice[u8]`) and growable byte buffers (`VecBuffer[u8]` / `StrBuf`). That conflates arbitrary binary data with UTF-8 text: callers can slice or mutate mid-codepoint without compile-time protection, string literals cannot be distinguished from byte buffers in overload-free generic APIs (`fmt`, `Map` keys, `io`), and everyday text operations require manual `std:utf8` plumbing.
 
 This specification introduces first-class UTF-8 string and Unicode scalar character types that fit Tinfold's standing contracts:
 
@@ -14,7 +14,7 @@ This specification introduces first-class UTF-8 string and Unicode scalar charac
 3. **Explicit allocation scopes, no hidden allocations.** Owned `String<s>` is arena- or heap-scoped via `<out>` / `<heap>` / `<arena>`, is move-only (`Drop`), and reports allocation failure through `AllocErr`.
 4. **No O(1) character indexing traps.** Indexing `&str` with `s[i]` is a compile-time error; callers explicitly choose checked byte-range slicing (`s[lo..hi]`), byte access (`str.as_bytes(s)[i]`), or zero-allocation iterators (`str.chars(s)`, `str.char_indices(s)`).
 5. **Clear separation between text and bytes.** Once migrated (Stage 2B), `"..."` produces `&<static>str`, while raw static byte slices use `b"..."` (`&<static>Slice[u8]`), symmetric with `'a'` (`char`) vs `b'a'` (`u8`).
-6. **Systems-grade standard library.** `std/str` and `std/char` build on `std/utf8` and provide iterators, splitting, searching, trimming, replacement, parsing, formatting, and `Eq`/`Ord`/`Hash` implementations.
+6. **Systems-grade standard library.** `std:str` and `std:char` build on `std:utf8` and provide iterators, splitting, searching, trimming, replacement, parsing, formatting, and `Eq`/`Ord`/`Hash` implementations.
 
 ---
 
@@ -22,7 +22,7 @@ This specification introduces first-class UTF-8 string and Unicode scalar charac
 
 ### 2.1 `char` — Unicode Scalar Value
 
-- **Kind:** Built-in primitive type (`TypeKind.Char`, registered in `compiler/src/tables.tin` and `bootstrap/src/tables.c` as a primitive type name, not a reserved keyword, so `import char "std/char"` remains valid).
+- **Kind:** Built-in primitive type (`TypeKind.Char`, registered in `compiler/src/tables.tin` and `bootstrap/src/tables.c` as a primitive type name, not a reserved keyword, so `import char "std:char"` remains valid).
 - **Domain:** Every valid Unicode scalar value: `0x0000..=0xD7FF` and `0xE000..=0x10FFFF`. UTF-16 surrogates (`0xD800..=0xDFFF`) and values `> 0x10FFFF` are invalid and cannot be constructed in safe code.
 - **Traits:** `Copy`, `Eq`, `Ord`, `Hash`, `DropSafe` (trivially sendable across threads per [Runtime](RUNTIME.md#threads-and-synchronization)).
 - **Layout & Niche:**
@@ -41,7 +41,7 @@ This specification introduces first-class UTF-8 string and Unicode scalar charac
 
 ### 2.2 `&str` and `&!str` — Borrowed UTF-8 String Views
 
-- **Kind:** Built-in unsized/view type (`TypeKind.Str`, registered in the primitive/type tables rather than as a reserved lexer keyword so `import str "std/str"` remains valid). Always appears behind `&` or `&!`.
+- **Kind:** Built-in unsized/view type (`TypeKind.Str`, registered in the primitive/type tables rather than as a reserved lexer keyword so `import str "std:str"` remains valid). Always appears behind `&` or `&!`.
   - `&<owner>str`: shared, immutable UTF-8 view (`Copy`, `Eq`, `Ord`, `Hash`).
   - `&!<owner>str` *(Stage 3)*: mutable UTF-8 view, deliberately non-`Copy` (a stronger restriction than `&!Slice[T]`, which currently permits copying, so mutable text views have single-handle discipline alongside the text-borrow invalidation rule in §6.2).
 - **Layout (identical to slices):**
@@ -62,11 +62,11 @@ This specification introduces first-class UTF-8 string and Unicode scalar charac
   - `s.len` returns the **byte length** (`usize`), O(1).
   - Direct indexing `s[i]` is a compile-time error (`StrIndexDisallowed`, suggesting `str.as_bytes(s)[i]` or `str.chars(s)`).
   - Range slicing `s[lo..hi]`, `s[lo..]`, `s[..hi]`, `s[..]` always yields `&<owner>str`, and explicit mutable range slicing `&!s[lo..hi]` on a `&!<owner>str` yields `&!<owner>str`, verifying `lo <= hi <= s.len` **and** that both `lo` and `hi` lie on UTF-8 character boundaries; violations trap at runtime with `PanicStrBoundary`.
-  - Safe code cannot write raw bytes into `&!str`; in-place mutations go through `std/str` functions that preserve valid UTF-8.
+  - Safe code cannot write raw bytes into `&!str`; in-place mutations go through `std:str` functions that preserve valid UTF-8.
 
 ### 2.3 `String<s>` — Owned Growable UTF-8 String
 
-- **Kind:** Standard-library owning struct in `std/str` (re-exported via `pub alias std.String = String`):
+- **Kind:** Standard-library owning struct in `std:str` (re-exported via `pub alias std.String = String`):
   ```tinfold
   pub type String<s> struct {
       priv buf: VecBuffer[u8]<s>;
@@ -149,7 +149,7 @@ Per [Lexeme literals](LEXEME-LITERALS.md), `@[...]` preserves its existing DSL-n
 
 ### 4.2 Trait Implementations and Collections
 
-Existing `std/cmp.Eq`, `std/cmp.Ord`, and `std/hash.Hash` take `Self` by value (`fun eq(a: Self, b: Self) -> bool`, `fun hash(v: Self) -> usize`), and [Language](LANGUAGE.md) requires primitive impls to live in the trait-defining module (orphan rule). Furthermore, `Map[K, V]` and `Set[K]` require `K: Copy`.
+Existing `std.cmp.Eq`, `std.cmp.Ord`, and `std.hash.Hash` take `Self` by value (`fun eq(a: Self, b: Self) -> bool`, `fun hash(v: Self) -> usize`), and [Language](LANGUAGE.md) requires primitive impls to live in the trait-defining module (orphan rule). Furthermore, `Map[K, V]` and `Set[K]` require `K: Copy`.
 
 Therefore:
 - **`char`** and **`&str`** implement `Eq` and `Ord` in `lib/std/cmp.tin`, and `Hash` in `lib/std/hash.tin`.
@@ -157,7 +157,7 @@ Therefore:
 - **`Map[&str, V]` and `Set[&str]`** work out of the box (with `str.copy<arena>` to allocate durable borrowed `&<arena>str` keys in an enclosing arena, analogous to `slice.from`, and `map.get_ref_by` / `map.get_mut_by` for custom lookups). Owned `String` keys are deferred to a future borrowed-key / by-ref trait extension.
 - **No implicit `Iterable` on `&str`:** Callers always choose the iteration unit explicitly (`str.chars`, `str.bytes`, `str.lines`).
 
-| Type | `Copy` | `Drop` | `Eq` / `Ord` (`std/cmp`) | `Hash` (`std/hash`) |
+| Type | `Copy` | `Drop` | `Eq` / `Ord` (`std:cmp`) | `Hash` (`std:hash`) |
 | :--- | :---: | :---: | :---: | :---: |
 | `char` | Yes | — | Yes | Yes |
 | `&str` | Yes | — | Yes | Yes |
@@ -170,7 +170,7 @@ Therefore:
 
 Conventions ([Decisions](DECISIONS.md) §7): data first, options second, closure last; explicit `<out>` allocation scopes; explicit `<owner>` loan parameters declared on every returning view function; Markdown doc comments on every `pub` item.
 
-### 5.1 `std/char`
+### 5.1 `std:char`
 
 ```tinfold
 pub fun from_u32(n: u32) -> ?char
@@ -203,9 +203,9 @@ pub fun to_digit(c: char, radix: u32) -> ?u32 // radix must be in 2..=36; return
 pub fun is_whitespace(c: char) -> bool
 ```
 
-### 5.2 `std/str` — Validation and Conversion (Built on `std/utf8`)
+### 5.2 `std:str` — Validation and Conversion (Built on `std:utf8`)
 
-`std/str` and `std/utf8` share a single internal UTF-8 validator/decoder so error classification and lossy repair never drift.
+`std:str` and `std:utf8` share a single internal UTF-8 validator/decoder so error classification and lossy repair never drift.
 
 ```tinfold
 pub type Utf8Err error {
@@ -227,7 +227,7 @@ pub fun from_utf8_owned<s>(buf: VecBuffer[u8]<s>) -> String<s> ! Utf8Err
 // - On invalid UTF-8, leaves `*pending` unchanged (`Some(buf)`) and returns `Utf8Err`.
 pub fun from_utf8_owned_pending<s>(pending: &!?VecBuffer[u8]<s>) -> ?String<s> ! Utf8Err
 pub fun from_utf8_lossy(bytes: &Slice[u8]) -> String<out> ! AllocErr
-// Replaces each maximal invalid prefix (matching `std/utf8.repair`) with U+FFFD, propagating `AllocErr`.
+// Replaces each maximal invalid prefix (matching `std.utf8.repair`) with U+FFFD, propagating `AllocErr`.
 
 // Stage 3:
 pub fun from_utf8_mut<owner>(bytes: &!<owner>Slice[u8]) -> &!<owner>str ! Utf8Err
@@ -248,7 +248,7 @@ pub fun into_bytes<s>(s: String<s>) -> VecBuffer[u8]<s>
    - For `k >= 2`, any byte outside `0x80..=0xBF` → `InvalidContinuation`.
 Thus `E2 41` reports `InvalidContinuation` (the available second byte `0x41` is already invalid), while `E2 82` at EOF reports `TruncatedSequence`. `first_invalid_utf8` always reports the **start offset of the invalid sequence**.
 
-### 5.3 `std/str` — Inspection and Slicing
+### 5.3 `std:str` — Inspection and Slicing
 
 ```tinfold
 pub fun len(s: &str) -> usize
@@ -269,7 +269,7 @@ pub fun last_char(s: &str) -> ?char
 pub fun nth_char(s: &str, n: usize) -> ?char
 ```
 
-### 5.4 `std/str` — Zero-Allocation Iterators
+### 5.4 `std:str` — Zero-Allocation Iterators
 
 **Iterator loan tracking:** A struct that holds one borrowed `&str` needs no loan parameter, because the checker follows the stored view (§6.2). That holds for two stored views as well, so no loan tags are needed on the iterator types.
 - Single-borrow iterators (`CharIter`, `RevCharIter`, `CharIndexIter`, `LineIter`, `SplitCharIter`, `SplitWhitespaceIter`) depend only on the source `<owner>` and land in **Stage 1B**.
@@ -317,7 +317,7 @@ impl Iter for LineIter {
 ```
 Crucially, `it: &!Self` borrows the iterator only for the duration of `next`, while the returned `?&str` carries the loan of the original text. A yielded line can therefore **outlive the iterator itself** while remaining tied to (and invalidated by mutation/drop of) the underlying `<owner>` storage.
 
-### 5.5 `std/str` — Searching, Prefix/Suffix, and Trimming
+### 5.5 `std:str` — Searching, Prefix/Suffix, and Trimming
 
 ```tinfold
 pub fun same(a: &str, b: &str) -> bool
@@ -344,7 +344,7 @@ pub fun trim_char<owner>(s: &<owner>str, ch: char) -> &<owner>str
 pub fun trim_by<owner>(s: &<owner>str, pred: &fun(char) -> bool) -> &<owner>str
 ```
 
-### 5.6 `std/str` — Owned `String<s>` Construction, Mutation, and Transforms
+### 5.6 `std:str` — Owned `String<s>` Construction, Mutation, and Transforms
 
 ```tinfold
 // Construction, durable arena copy, & explicit view (Stage 1B / 2A)
@@ -419,8 +419,8 @@ pub fun parse_f64(s: &str) -> ?f64
 - **Text vs. binary formatting boundary:**
   - `fmt.format(out: &!VecBuffer[u8], pattern: &Slice[u8], args: &Slice[any])` remains the byte-oriented formatter. Since Stage 1A it writes a `char` as UTF-8.
   - `fmt.format_str(out: &!String<s>, pattern: &str, args: &Slice[any]) -> void ! FormatErr` and `fmt.format_string(pattern: &str, args: &Slice[any]) -> String<out> ! FormatErr` format **validated text**: they accept `char`, `&str`, integers, and `bool`, and **reject** raw `&Slice[u8]` (`FormatErr.UnsupportedType`) so invalid bytes cannot silently corrupt a `String` (callers must validate with `str.from_utf8` or convert with `str.from_utf8_lossy`). On error, `out` remains valid UTF-8 containing the prefix written before the error.
-- **`std/io` (Stage 2B):** `io.print`, `io.println`, `io.eprint`, `io.eprintln`, `io.printf`, `io.printlnf`, `io.eprintf`, `io.eprintlnf` take `&str` (using `fmt.format_str`); `io.write_stdout` / `io.write_stderr` remain `&Slice[u8]` for binary I/O.
-- **`std/fs` (Stage 2B):**
+- **`std:io` (Stage 2B):** `io.print`, `io.println`, `io.eprint`, `io.eprintln`, `io.printf`, `io.printlnf`, `io.eprintf`, `io.eprintlnf` take `&str` (using `fmt.format_str`); `io.write_stdout` / `io.write_stderr` remain `&Slice[u8]` for binary I/O.
+- **`std:fs` (Stage 2B):**
   ```tinfold
   pub type FsTextErr error {
       IoFailure;    // mapped from `IoErr` during open/stat/read
@@ -445,10 +445,10 @@ Per [Decisions](DECISIONS.md) §6, all new names live in `compiler/src/tables.ti
   - `@str_from_bytes_unchecked<owner>(bytes: &<owner>Slice[u8]) -> &<owner>str`
   - `@str_from_bytes_mut_unchecked<owner>(bytes: &!<owner>Slice[u8]) -> &!<owner>str` *(Stage 3)*
   - `@str_as_bytes<owner>(s: &<owner>str) -> &<owner>Slice[u8]`
-  - `@str_as_bytes_mut_unchecked<owner>(s: &!<owner>str) -> &!<owner>Slice[u8]` *(Stage 3, trusted `std/str` only for in-place UTF-8 transforms)*
-  - `@arena_alloc_bytes_mut(count: usize)<out> -> &!<out>Slice[u8] ! AllocErr` *(trusted `std/str` construction only for `concat_view` / `join_view`: allocation is writable only while initializing valid UTF-8, retains no escaping mutable alias, and freezes via `@str_from_bytes_unchecked(buf[..])` as the final expression; see [STRING-ERGONOMICS.md](STRING-ERGONOMICS.md#34-storage-proof--text-immutability-soundness))*
+  - `@str_as_bytes_mut_unchecked<owner>(s: &!<owner>str) -> &!<owner>Slice[u8]` *(Stage 3, trusted `std:str` only for in-place UTF-8 transforms)*
+  - `@arena_alloc_bytes_mut(count: usize)<out> -> &!<out>Slice[u8] ! AllocErr` *(trusted `std:str` construction only for `concat_view` / `join_view`: allocation is writable only while initializing valid UTF-8, retains no escaping mutable alias, and freezes via `@str_from_bytes_unchecked(buf[..])` as the final expression; see [STRING-ERGONOMICS.md](STRING-ERGONOMICS.md#34-storage-proof--text-immutability-soundness))*
   - `@char_from_u32_unchecked(n: u32) -> char`
-- Everything else in `std/str` and `std/char` is ordinary Tinfold code.
+- Everything else in `std:str` and `std:char` is ordinary Tinfold code.
 
 ### 6.2 Borrow Checking and Text-Borrow Invalidation (Extension to `DECISIONS.md` §9)
 
@@ -464,7 +464,7 @@ subslice of the same owner's text remains live (`E0484`, covered by
 arena stays writable (`str_concat_view`). The arena tag establishes storage
 lifetime. It does not establish that every writable alias has disappeared.
 `join_view` keeps the mutable bytes local and returns immediately after freezing
-them. The unchecked append helpers are private to `std/str/build`, where
+them. The unchecked append helpers are private to `std:str/build`, where
 `append` and `join` check capacity before the first write.
 
 - **Text-borrow invalidation (shared `&str` and mutable `&!str`):**
@@ -484,8 +484,8 @@ Following [Comptime](COMPTIME.md) §1B:
   - Rejects runtime calls (`E0710`), mutable `&!str` views, and owning `String` values (pass `str.as_str(&s)`).
   - Preserves typed relocations when `&<static>str` is stored inside published structs/arrays.
   - Charges comptime scratch-memory and instruction budgets; comptime `PanicStrBoundary` fails compilation with a comptime trap diagnostic.
-- Public `std/meta.TypeKind` adds `Char` and `Str` (and `MutStr` in Stage 3) alongside compiler-internal `TypeKind`.
-- Layout tests use `meta.size_of` / `meta.align_of` (from `lib/std/meta.tin`), not the unimplemented `std/inspect`.
+- Public `std.meta.TypeKind` adds `Char` and `Str` (and `MutStr` in Stage 3) alongside compiler-internal `TypeKind`.
+- Layout tests use `meta.size_of` / `meta.align_of` (from `lib/std/meta.tin`), not the unimplemented `std:inspect`.
 
 ### 6.4 Diagnostics
 
@@ -498,7 +498,7 @@ Exact diagnostic codes are assigned at implementation time and verified by `scri
 ### 6.5 Rust Seed Policy (`bootstrap/`) and Tooling
 
 Per [Decisions](DECISIONS.md) §1:
-- **Seed (`bootstrap/`):** Gains accepting paths as soon as the transitive source closure needed for self-hosting (including imported `lib/std/` modules) uses `char`, `b"..."`, `'...'`, `&str`, or the `@str_*` / `@char_*` intrinsics. All validation, rejection diagnostics, text-borrow invalidation, and boundary traps live exclusively in the Tinfold compiler. Stage 1A needs no `char` in the seed: it skips the `impl ... for char` blocks in `std/cmp` and `std/hash`, whose type it does not know, and nothing in the compiler's own closure uses them. The seed does support `u32`, and from Stage 1B it reads `&str` as `&Slice[u8]` with `@str_as_bytes` and `@str_from_bytes_unchecked` as copies.
+- **Seed (`bootstrap/`):** Gains accepting paths as soon as the transitive source closure needed for self-hosting (including imported `lib/std/` modules) uses `char`, `b"..."`, `'...'`, `&str`, or the `@str_*` / `@char_*` intrinsics. All validation, rejection diagnostics, text-borrow invalidation, and boundary traps live exclusively in the Tinfold compiler. Stage 1A needs no `char` in the seed: it skips the `impl ... for char` blocks in `std:cmp` and `std:hash`, whose type it does not know, and nothing in the compiler's own closure uses them. The seed does support `u32`, and from Stage 1B it reads `&str` as `&Slice[u8]` with `@str_as_bytes` and `@str_from_bytes_unchecked` as copies.
 - **Tooling (shipped with each syntax stage):** `tinfold fmt`, `tinfold lint`, `tinfold-lsp`, Tree-sitter, Zed, and `tinstudy` are updated in the same stage as any new syntax (`'...'`, `b"..."`, `\u{...}`, `\xHH`).
 
 ---
@@ -507,10 +507,10 @@ Per [Decisions](DECISIONS.md) §1:
 
 | Stage | Scope |
 | :--- | :--- |
-| **1A** | `char` primitive, `'...'` literals (with `'label` disambiguation), `\u{...}` and `\xHH` escapes, `b"..."` byte string literals, unchanged DSL-neutral `@[...]` lexeme capture, `char` niche (`?char` / `??char` / aggregates), `meta.TypeKind.Char`, `std/char` (with byte-writing `encode_utf8 -> ?usize`), and `std/cmp` / `std/hash` impls for `char`. |
+| **1A** | `char` primitive, `'...'` literals (with `'label` disambiguation), `\u{...}` and `\xHH` escapes, `b"..."` byte string literals, unchanged DSL-neutral `@[...]` lexeme capture, `char` niche (`?char` / `??char` / aggregates), `meta.TypeKind.Char`, `std:char` (with byte-writing `encode_utf8 -> ?usize`), and `std:cmp` / `std:hash` impls for `char`. |
 | **1B** | Immutable `&str` (16-byte slice layout + optional niches), text-borrow invalidation rule (`TextBorrowInvalidated`), `meta.TypeKind.Str`, `meta.publish_str`, `str.copy`, validated construction (`from_utf8`, `is_utf8`, `first_invalid_utf8`), `as_bytes`, checked slicing & `PanicStrBoundary`, `==`/`<`/`Hash`, and single-loan iterators (`chars`, `rev_chars`, `char_indices`, `lines`, `split_char`, `split_whitespace`, `split_once`, `rsplit_once`). `"..."` stays `&<static>Slice[u8]`. |
 | **2A** | Backing-preserving ownership transfers on `<s>` parameters, `String<s>` with `priv buf`, explicit `str.as_str`, `from_utf8_owned` / `from_utf8_owned_pending` / `from_utf8_lossy`, fallible mutation (`push`, `push_char`, `pop_char`, `truncate`, `insert_str`, `remove_char`), allocating transforms (`reversed`, `to_ascii_*`, `repeat`, `join`, `replace`, `replace_n`), `parse_*`, and `fmt.format_str` / `fmt.format_string`. |
-| **2B** | Flip `"..."` default type to `&<static>str` and enable `&str` string-literal `match` patterns; add seed accepting paths; migrate `std/io`, `std/fs`, `std/env`, `std/process`, `meta.Lexeme.text`, and `compiler/src/` (using `b"..."` where raw bytes are intended); keep `StrBuf` as an explicit byte builder until callers are audited. |
+| **2B** | Flip `"..."` default type to `&<static>str` and enable `&str` string-literal `match` patterns; add seed accepting paths; migrate `std:io`, `std:fs`, `std:env`, `std:process`, `meta.Lexeme.text`, and `compiler/src/` (using `b"..."` where raw bytes are intended); keep `StrBuf` as an explicit byte builder until callers are audited. |
 | **3** | Mutable `&!str` views (`from_utf8_mut`, `as_mut_str`, `slice_mut`, `reverse_in_place`, `make_ascii_*`), multi-loan iterators (`split`, `rsplit`, `split_n`), SWAR/Two-Way search optimization, optional Unicode tables, and raw string literals (`r"..."`, `r#"..."#`). |
 
 ### 7.1 Progress

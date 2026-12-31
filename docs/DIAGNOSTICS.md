@@ -253,7 +253,7 @@ E0104 replaces `LexInvalidHex`, which also covered bad decimal literals. Message
 | E0305 | ``duplicate field `{name}` `` | as E0303 | none | `decl/duplicate_struct_field` |
 | E0306 | ``invalid enum representation `{type}` `` | primary: the type | `use an unsigned integer type or, for a payload enum, a fieldless enum` | `decl/enum_repr` |
 | E0307 | ``cannot find module `{path}` `` | primary: the path string | none | `decl/unknown_module` |
-| E0307 | same, for an unknown `std/` module | same | none | `decl/unknown_std_module` |
+| E0307 | same, for an unknown `std:` module | same | none | `decl/unknown_std_module` |
 | E0308 | ``import cycle through `{path}` `` | primary: the import that closes the cycle | one `{path} imports {path}` note per edge of the cycle | `decl/import_cycle` |
 | E0309 | ``duplicate implementation of trait `{trait}` for `{type}` `` | primary: `conflicting implementation`; secondary: `first implemented here` | none | `decl/duplicate_impl`, `decl/namespace_duplicate_impl`, `types/inline_impl`, `types/inline_impl_alias`, `types/inline_impl_generic` |
 | E0310 | ``orphan implementation of trait `{trait}` for `{type}` `` | primary: the impl | `implement a trait in either the trait's module or the target type's module` | `decl/orphan_impl` |
@@ -273,6 +273,7 @@ E0104 replaces `LexInvalidHex`, which also covered bad decimal literals. Message
 | E0324 | ``cannot implement `Drop` for a fieldless enum`` | implementation target | none | `enum/fieldless_drop` |
 | E0325 | ``duplicate relation `{a}` in flow `{b}` `` | `a`: repeat (`declared again here`); sec: first (`first declared here`) | none | `flow/duplicate_rel` |
 | E0326 | `` `{module}` can't import `{path}` `` | primary: the path string | `it can import only {names}`, or `it can't import any module` | `modules/diag_import_list_unlisted`, `modules/diag_import_list_empty`, `modules/diag_import_list_entry`, `modules/diag_import_list_legacy`, `modules/diag_import_list_absent` |
+| E0327 | `` `lib:` imports were removed. Use `namespace:path` instead of `{path}` `` | primary: the path string | none | `modules/diag_decl_legacy_prefix` |
 
 Functions, import bindings, types, and traits share the names declared in their file. Alias destinations must be unique across the loaded modules.
 
@@ -288,8 +289,8 @@ Functions, import bindings, types, and traits share the names declared in their 
 | E0404 | `` `{name}` is a local, not a function `` | primary: the callee; secondary: the local, `declared here` | none | `names/call_local`, `names/call_optional_function` |
 | E0405 | ``unknown module alias `{alias}` `` | primary: the alias | none | `names/unknown_alias` |
 | E0406 | ``module `{alias}` has no member `{name}` `` | primary: the member | none | `names/unknown_member` |
-| E0406 | same, for a `std/` module | same | none | `names/unknown_std_member` |
-| E0406 | same, for `std/io` | same | none | `names/unknown_io_member` |
+| E0406 | same, for a `std:` module | same | none | `names/unknown_std_member` |
+| E0406 | same, for `std:io` | same | none | `names/unknown_io_member` |
 | E0407 | `` `{alias}.{name}` is private `` | primary: the member; secondary in the module's file, `declared here without pub` | none | `names/private_member` |
 | E0408 | ``unknown type `{name}` `` | primary: the type name | none | `names/unknown_type`, `names/namespace_alias_not_local`, `names/namespace_not_imported`, `names/namespace_transitive`, `names/unknown_trait_bound`, `names/unknown_trait_impl` |
 | E0408 | same, for a bare private type from another module | same | none | `names/namespace_private_bare` |
@@ -516,7 +517,7 @@ These codes cover [closures](LANGUAGE.md#closures). Rows marked planned belong t
 | E0536 | ``monomorphization recursion limit exceeded for `{a}` `` | recursive generic call | none | `types/polymorphic_recursion` |
 | E0537 | ``cannot dereference `{type}` `` | the `*` operator | none | `types/deref_invalid` |
 | E0538 | ``result error type `{type}` must be an `error` type`` | error type | none | `types/result_error_not_error`, `types/result_error_alias`, `types/result_error_generic`, `types/result_error_fun_type` |
-| E0540 | `` `inspect.{name}` needs a pointer-like value, found `{type}` `` | the argument | planned with [`std/inspect`](LANGUAGE.md#inspecting-values-stdinspect); `pointer-like types are borrows, VecBuffer and function values` | planned |
+| E0540 | `` `inspect.{name}` needs a pointer-like value, found `{type}` `` | the argument | planned with [`std:inspect`](LANGUAGE.md#inspecting-values-stdinspect); `pointer-like types are borrows, VecBuffer and function values` | planned |
 | E0541 | ``empty range pattern `{range}` `` | primary: the range | none | `types/empty_range_pattern` |
 | E0542 | ``alternatives must bind the same names with the same types`` | primary: the binding | none | `types/is_binding_in_or` |
 | E0543 | ``pattern binding in `is` is only allowed in an `if` or `for` condition`` | primary: the binding | none | `types/is_binding_context` |
@@ -585,7 +586,7 @@ These codes cover [closures](LANGUAGE.md#closures). Rows marked planned belong t
 | E0496 | ``owned value `{name}` is initialized inside a loop without being consumed`` | primary: the initialization; secondary: `declared here` | `consume it before the next iteration, or initialize it only on a path that breaks or returns` | `ownership/diag_uninit_linear_in_loop` |
 | E0496 | ``cannot initialize outer local `{name}` inside `defer` `` | primary: the assignment; secondary: `declared here` | ``initialize `{name}` before registering `defer` `` | `ownership/diag_uninit_defer_init` |
 | E0597 | `cannot infer map key and value types; use Map[K, V] { ... }` | the literal or entry | supply both types | `collections/diag_map_needs_type` |
-| E0598 | `map literals require an import of std/map` | the literal | import `std/map` | `collections/diag_map_needs_import` |
+| E0598 | `map literals require an import of std:map` | the literal | import `std:map` | `collections/diag_map_needs_import` |
 | E0599 | `duplicate key in map literal` | the repeated key | keep one entry for that key | `collections/diag_duplicate_map_key`, `collections/diag_duplicate_map_bytes` |
 
 #### 8.5.1 Comptime, const generics, and reflection (E07xx)
@@ -720,8 +721,8 @@ A panic runs the trap: it reports, then unwinds through every frame's defers. [P
 | E0916 | `unsupported host platform` | none (cases run on supported hosts) |
 | E0917 | ``invalid job count `{text}` (expected a number from 1)`` | `driver/jobs_zero`, `driver/jobs_environment` |
 | E0918 | ``invalid limit `{value}` (expected a number from 1)`` | `interpreter/diag_sandbox_bad_limit` |
-| E0919 | ``invalid module `{text}` (expected `<name>=<file>`)`` | `modules/diag_module_invalid`, `modules/diag_module_invalid_name` |
-| E0920 | ``module name `{name}` is already in use`` | `modules/diag_module_name_repeated`, `modules/diag_module_name_library`, `modules/diag_module_name_entry` |
+| E0919 | ``invalid module `{text}` (expected `<name>=<file>`)`` | `modules/diag_module_invalid`, `modules/diag_module_invalid_name`, `modules/diag_module_name_library` |
+| E0920 | ``module name `{name}` is already in use`` | `modules/diag_module_name_repeated`, `modules/diag_module_name_entry` |
 | E0921 | ``invalid import list `{text}` (expected `<module>=<name>,<name>`)`` | `modules/diag_import_list_invalid`, `modules/diag_import_list_invalid_name`, `modules/diag_import_list_invalid_prefix` |
 | E0922 | ``import list for `{module}`, which is not the entry file or a `--module` `` | `modules/diag_import_list_target` |
 | E0923 | ``more than one import list for `{module}` `` | `modules/diag_import_list_repeated` |
@@ -732,7 +733,6 @@ A panic runs the trap: it reports, then unwinds through every frame's defers. [P
 | E0928 | ``cannot record `{module}`, which is not a module of the program`` | `interpreter/diag_record_module` |
 | E0929 | ``invalid manifest `{path}` `` | `libraries/diag_invalid_manifest` |
 | E0930 | ``library name `{name}` is reserved`` | `libraries/diag_reserved_lib_name` |
-| E0931 | ``program directory `{name}` collides with registered library `{name}` `` | `libraries/diag_lib_dir_collision` |
 | E0932 | ``dependency `{name}` is not cached locally (run `tinfold lib fetch`)`` | `libraries/diag_offline_dep_missing` |
 | E0933 | ``lockfile entry for `{name}` is missing or stale (run `tinfold lib fetch`)`` | `libraries/diag_stale_lockfile` |
 | E0934 | ``conflicting dependency specs for `{name}` (pin it in the root `tinfold.json`)`` | none (reserved for multi-manifest conflict resolution) |

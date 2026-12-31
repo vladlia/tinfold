@@ -800,7 +800,7 @@ static bool p_type_declaration(Parser *p, bool has_c_layout, uint32_t c_layout_s
 static bool p_import_keyword_decl(Parser *p, Decl *out) {
     if (!p_expect(p, TOK_IMPORT_KW, NULL)) return false;
     bool has_explicit = false;
-    Text explicit_alias;
+    Text explicit_alias = {0};
     if (p->current.kind != TOK_STRING) {
         if (!p_text(p, TOK_IDENT, &explicit_alias)) return false;
         has_explicit = true;
@@ -811,9 +811,10 @@ static bool p_import_keyword_decl(Parser *p, Decl *out) {
     Text alias = explicit_alias;
     if (!has_explicit) {
         Str rel = spelling;
-        if (str_starts_with(rel, NAME_LIB_PREFIX)) {
-            rel.ptr += 4;
-            rel.len -= 4;
+        const char *colon = memchr(rel.ptr, ':', rel.len);
+        if (colon) {
+            rel.len -= (uint32_t)(colon + 1 - rel.ptr);
+            rel.ptr = colon + 1;
         }
         /* rsplit('/') find non-empty && != "." */
         Str base = {rel.ptr, 0};
@@ -830,7 +831,7 @@ static bool p_import_keyword_decl(Parser *p, Decl *out) {
             end = i - 1;
         }
         if (str_ends_with(base, NAME_SOURCE_SUFFIX)) {
-            base.len -= 4;
+            base.len -= (uint32_t)strlen(NAME_SOURCE_SUFFIX);
         }
         alias.text = base;
         alias.span = tok.span;

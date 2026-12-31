@@ -160,7 +160,7 @@ if "gpu" in available:
     for mode in ("optout", "observation"):
         source = Path("build/batch-" + mode + ".tin")
         if mode == "optout":
-            text = 'import cfg "ml/tensor/config"\n' + template.replace(
+            text = 'import cfg "ml:tensor/config"\n' + template.replace(
                 "fun main() {", "fun main() { cfg.batching(false);")
         else:
             text = template.replace("    r.matmul(&tmp,",

@@ -242,10 +242,10 @@ typedef struct {
     ComptimeFrameVec comptime_env;
 
     /* Module path loading & cycle tracking */
-    U64Map loaded_by_path; /* Sym canonical_path -> ModuleId */
-    U64Map loading;        /* Sym canonical_path -> 1 */
+    U64Map loaded_by_path; /* pair_key(standard, canonical_path) -> ModuleId */
+    U64Map loading;        /* pair_key(standard, canonical_path) -> 1 */
     char program_root[4096];
-    char library_root[4096];
+    char std_root[4096];
     Str program_namespace;
 } CompileState;
 
@@ -378,7 +378,7 @@ typedef struct {
 } Lowerer;
 
 /* Top-level entry point */
-void check_set_library_root(const char *path);
+void check_set_std_root(const char *path);
 bool check_compile(Str source, const char *base_dir, const char *entry_path, Program *out_prog, Diag *diag);
 
 /* module.c */
