@@ -119,7 +119,7 @@ All checksums matched Rust.
 Added alongside `same`, `starts_with`, and ASCII classifiers:
 
 - `same_constant_time(left: &Slice[u8], right: &Slice[u8]) -> bool`: compares equal-length byte slices without branching on byte values, for token verification.
-- `fill[T: Copy](dst: &!Slice[T], value: T)` and `copy[T: Copy](dst: &!Slice[T], src: &Slice[T])`: bulk slice fill and copy.
+- `fill[T: Copy](dst: &!Slice[T], value: T)` fills the destination with one value. To copy elements from another slice, use `slice.copy(dst, src)` from [`std:slice`](../std/slice.tin).
 - `read_u32_be`, `write_u32_be`, `read_u64_be`, `write_u64_be`: big-endian integer encoding/decoding on byte slices.
 
 ## `std:sha256`

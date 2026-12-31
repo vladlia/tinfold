@@ -867,7 +867,9 @@ The standard containers' existing `Iterable` implementations yield values and re
 
 `Map[K: Copy, V]` and `Set[K: Copy]` require copyable keys. Vector, queue, and chunked-buffer element types can be move-only. By-value iteration over standard containers and slices requires `Copy` on the elements it reads. Borrowed traversal and operations that transfer owners, such as `pop` and `take_by`, support move-only elements.
 
-`vec.extend`, `vec.fill`, `chunked.extend`, and `slice.from` copy existing elements. `fmt.push_slice` inherits the requirement through `vec.extend`. `vec.clear` uses the same bound to discard elements in constant time. By-value lookup, indexing, comparison, sorting, and searching helpers require `Copy` when they read existing elements or pass an item to a comparator by value. [Copy and Drop](LANGUAGE.md#copy)
+Use `slice.copy(dst, src)` from `std:slice` to copy into an existing mutable slice, or `slice.copy(&!items[offset..], src)` to start at an offset. It copies `src.len` elements without allocating and leaves the rest of the destination unchanged. A shorter destination panics before any write. Use the same call for byte slices.
+
+`vec.extend`, `vec.fill`, `chunked.extend`, `slice.copy`, and `slice.from` copy existing elements. `fmt.push_slice` inherits the requirement through `vec.extend`. `vec.clear` uses the same bound to discard elements in constant time. By-value lookup, indexing, comparison, sorting, and searching helpers require `Copy` when they read existing elements or pass an item to a comparator by value. [Copy and Drop](LANGUAGE.md#copy)
 
 ### Destruction
 

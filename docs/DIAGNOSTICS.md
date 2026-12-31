@@ -420,7 +420,7 @@ These codes cover [closures](LANGUAGE.md#closures). Rows marked planned belong t
 | E0501 | ``expected `{expected}`, found `{found}` `` | primary: the value | none | `types/mismatch_local`, `types/arena_size_not_usize`, `types/array_element_mismatch`, `types/condition_not_bool`, `types/dead_branch_still_checked`, `types/function_value_mismatch`, `types/mismatch_operand`, `types/suffix_mismatch`, `types/suffix_mixed`, `ast/suffix_type` |
 | E0501 | same, for incompatible anonymous types | primary: the value | none | `types/inline_identity`, `bits/diag_inline_word`, `bits/diag_inline_order`, `bits/diag_inline_field`, `bits/diag_inline_width`, `bits/diag_inline_record` |
 | E0501 | same, for a qualified match arm from a different type | primary: the arm’s type | none | `types/namespace_match_owner` |
-| E0501 | same, for an argument | same | none | `types/mismatch_arg`, `types/trailing_lexeme_arg`, `types/infer_conflict`, `types/mem_hook_bad_sig`, `types/shared_to_mut_ref`, `types/simd_width`, `types/simd_intrinsics`, `types/float_sqrt` |
+| E0501 | same, for an argument | same | none | `types/mismatch_arg`, `types/slice_copy_mismatch`, `types/trailing_lexeme_arg`, `types/infer_conflict`, `types/mem_hook_bad_sig`, `types/shared_to_mut_ref`, `types/simd_width`, `types/simd_intrinsics`, `types/float_sqrt` |
 | E0501 | same, for a return value | same | none | `types/mismatch_return` |
 | E0501 | same, for a field initializer | same | none | `types/mismatch_field` |
 | E0501 | same, for an assignment | same | none | `types/mismatch_assign` |
