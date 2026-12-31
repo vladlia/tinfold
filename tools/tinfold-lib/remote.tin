@@ -1,0 +1,639 @@
+// Pure-Tinfold GitHub HTTPS + gzip + tar dependency fetcher and lockfile writer.
+import bytes "std/bytes"
+import dir "std/dir"
+import env "std/env"
+import fmt "std/fmt"
+import fs "std/fs"
+import gzip "std/gzip"
+import http "std/http/client"
+import io "std/io"
+import json "std/json"
+import vec "std/vec"
+import rootpaths "driver/paths"
+import tar "tar"
+import treehash "tree_hash"
+
+type DepSpec struct {
+    name: VecBuffer[u8];
+    github: VecBuffer[u8];
+    req_ref: VecBuffer[u8];
+    subdir: VecBuffer[u8];
+}
+
+impl Drop for DepSpec {
+    fun drop(self: Self) {
+        let DepSpec{name, github, req_ref, subdir} = self;
+        Drop.drop(subdir);
+        Drop.drop(req_ref);
+        Drop.drop(github);
+        Drop.drop(name);
+    }
+}
+
+type LockedEntry struct {
+    name: VecBuffer[u8];
+    github: VecBuffer[u8];
+    req_ref: VecBuffer[u8];
+    rev: VecBuffer[u8];
+    sha256: VecBuffer[u8];
+    subdir: VecBuffer[u8];
+}
+
+impl Drop for LockedEntry {
+    fun drop(self: Self) {
+        let LockedEntry{name, github, req_ref, rev, sha256, subdir} = self;
+        Drop.drop(subdir);
+        Drop.drop(sha256);
+        Drop.drop(rev);
+        Drop.drop(req_ref);
+        Drop.drop(github);
+        Drop.drop(name);
+    }
+}
+
+fun write_err(msg: &Slice[u8]) {
+    io.write_stderr(msg) or (_err) {
+        return;
+    };
+}
+
+fun is_hex40(s: &Slice[u8]) -> bool {
+    if s.len != 40 {
+        return false;
+    }
+    for i in 0..40 {
+        c := s[i];
+        ok := (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun trim_ws(s: &Slice[u8]) -> &Slice[u8] {
+    lo: usize = 0;
+    hi := s.len;
+    for lo < hi && (s[lo] == b' ' || s[lo] == b'\t' || s[lo] == b'\r' || s[lo] == b'\n') {
+        lo = lo + 1;
+    }
+    for hi > lo && (s[hi - 1] == b' ' || s[hi - 1] == b'\t' || s[hi - 1] == b'\r' || s[hi - 1] == b'\n') {
+        hi = hi - 1;
+    }
+    return s[lo..hi];
+}
+
+fun clone_slice(s: &Slice[u8]) -> VecBuffer[u8] {
+    out := vec.new[u8]()<heap>;
+    vec.extend[u8](&!out, s)!;
+    return out;
+}
+
+fun find_manifest_dir(cwd: &Slice[u8], out: &!VecBuffer[u8]) -> bool {
+    cur := clone_slice(cwd);
+    for cur.len > 0 {
+        probe := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return false;
+        };
+        rootpaths.join(&cur, b"tinfold.json", b"", &!probe) or (_err) {
+            return false;
+        };
+        if fs.exists(&probe) {
+            vec.clear[u8](out);
+            vec.extend[u8](out, &cur) or (_err) {
+                return false;
+            };
+            return true;
+        }
+        end := rootpaths.parent_end(&cur);
+        if end == 0 {
+            break;
+        }
+        cur_slice: &Slice[u8] = &cur;
+        next := clone_slice(cur_slice[0..end]);
+        Drop.drop(cur);
+        cur = next;
+    }
+    return false;
+}
+
+fun dep_already_seen(list: &VecBuffer[DepSpec], name: &Slice[u8]) -> bool {
+    for i in 0..list.len {
+        item := &list[i];
+        if bytes.same[u8](&item.name, name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun collect_github_deps(manifest_path: &Slice[u8], out: &!VecBuffer[DepSpec]) -> bool {
+    if !fs.exists(manifest_path) {
+        return true;
+    }
+    data := fs.read_file(manifest_path) or (_err) {
+        return false;
+    };
+    if data.len == 0 {
+        return true;
+    }
+    doc := json.parse(&data) or (_err) {
+        write_err(b"tinfold-lib: invalid manifest JSON\n");
+        return false;
+    };
+    deps_val := json.object_get(&doc, json.root(&doc), b"deps") or {
+        return true;
+    };
+    n := json.object_len(&doc, deps_val);
+    for i in 0..n {
+        name := json.object_key(&doc, deps_val, i) or {
+            continue;
+        };
+        val := json.object_val(&doc, deps_val, i) or {
+            continue;
+        };
+        gh_v := json.object_get(&doc, val, b"github") or {
+            continue;
+        };
+        gh := json.as_str(&doc, gh_v) or {
+            continue;
+        };
+        rf_v := json.object_get(&doc, val, b"ref") or {
+            continue;
+        };
+        rf := json.as_str(&doc, rf_v) or {
+            continue;
+        };
+        sub: &Slice[u8] = b"";
+        if sv := json.object_get(&doc, val, b"subdir") {
+            if ss := json.as_str(&doc, sv) {
+                sub = ss;
+            }
+        }
+        if !dep_already_seen(out, name) {
+            vec.push[DepSpec](
+                out,
+                DepSpec {
+                    name = clone_slice(name),
+                    github = clone_slice(gh),
+                    req_ref = clone_slice(rf),
+                    subdir = clone_slice(sub),
+                }
+            ) or (_err) {
+                return false;
+            };
+        }
+    }
+    return true;
+}
+
+fun build_auth_header(out: &!VecBuffer[u8]) -> bool {
+    tok_opt := env.get(b"GITHUB_TOKEN") or (_err) {
+        return false;
+    };
+    tok := tok_opt or {
+        return false;
+    };
+    if tok.len == 0 {
+        return false;
+    }
+    fmt.push_slice[u8](out, b"Bearer ");
+    fmt.push_slice[u8](out, &tok);
+    return true;
+}
+
+fun resolve_github_rev(github: &Slice[u8], req_ref: &Slice[u8], out_rev: &!VecBuffer[u8]) -> bool {
+    if is_hex40(req_ref) {
+        vec.clear[u8](out_rev);
+        vec.extend[u8](out_rev, req_ref) or (_err) {
+            return false;
+        };
+        return true;
+    }
+    url_buf := vec.new[u8]();
+    fmt.push_slice[u8](&!url_buf, b"https://api.github.com/repos/");
+    fmt.push_slice[u8](&!url_buf, github);
+    fmt.push_slice[u8](&!url_buf, b"/commits/");
+    fmt.push_slice[u8](&!url_buf, req_ref);
+    auth := vec.new[u8]();
+    has_auth := build_auth_header(&!auth);
+    hdrs2 := [
+        http.Header {
+            name = b"User-Agent",
+            value = b"tinfold-lib/0.1",
+        },
+        http.Header {
+            name = b"Accept",
+            value = b"application/vnd.github.sha",
+        },
+    ];
+    hdrs3 := [
+        http.Header {
+            name = b"User-Agent",
+            value = b"tinfold-lib/0.1",
+        },
+        http.Header {
+            name = b"Accept",
+            value = b"application/vnd.github.sha",
+        },
+        http.Header {
+            name = b"Authorization",
+            value = &auth,
+        },
+    ];
+    req := http.request(http.Method.Get, &url_buf);
+    req.headers = if has_auth {
+        hdrs3
+    } else {
+        hdrs2
+    };
+    cfg := http.default_config();
+    cfg.redirects = 5;
+    cfg.timeout_ms = 30000;
+    rep := http.send_with(&cfg, &req) or (_err) {
+        write_err(b"tinfold-lib: failed to resolve GitHub ref `");
+        write_err(github);
+        write_err(b"@");
+        write_err(req_ref);
+        write_err(b"`\n");
+        return false;
+    };
+    if rep.status != 200 {
+        write_err(b"tinfold-lib: GitHub API returned non-200 resolving `");
+        write_err(github);
+        write_err(b"@");
+        write_err(req_ref);
+        write_err(b"`\n");
+        return false;
+    }
+    sha := trim_ws(&rep.body);
+    if !is_hex40(sha) {
+        write_err(b"tinfold-lib: unexpected commit SHA from GitHub API\n");
+        return false;
+    }
+    vec.clear[u8](out_rev);
+    vec.extend[u8](out_rev, sha) or (_err) {
+        return false;
+    };
+    return true;
+}
+
+fun download_and_extract(github: &Slice[u8], rev: &Slice[u8], snap_dir: &Slice[u8]) -> bool {
+    marker := vec.new[u8]();
+    fmt.push_slice[u8](&!marker, snap_dir);
+    fmt.push_slice[u8](&!marker, b"/.complete");
+    if fs.exists(&marker) {
+        return true;
+    }
+    auth := vec.new[u8]();
+    has_auth := build_auth_header(&!auth);
+    url_buf := vec.new[u8]();
+    if has_auth {
+        fmt.push_slice[u8](&!url_buf, b"https://api.github.com/repos/");
+        fmt.push_slice[u8](&!url_buf, github);
+        fmt.push_slice[u8](&!url_buf, b"/tarball/");
+        fmt.push_slice[u8](&!url_buf, rev);
+    } else {
+        fmt.push_slice[u8](&!url_buf, b"https://codeload.github.com/");
+        fmt.push_slice[u8](&!url_buf, github);
+        fmt.push_slice[u8](&!url_buf, b"/tar.gz/");
+        fmt.push_slice[u8](&!url_buf, rev);
+    }
+    hdrs1 := [
+        http.Header {
+            name = b"User-Agent",
+            value = b"tinfold-lib/0.1",
+        },
+    ];
+    hdrs2 := [
+        http.Header {
+            name = b"User-Agent",
+            value = b"tinfold-lib/0.1",
+        },
+        http.Header {
+            name = b"Authorization",
+            value = &auth,
+        },
+    ];
+    req := http.request(http.Method.Get, &url_buf);
+    req.headers = if has_auth {
+        hdrs2
+    } else {
+        hdrs1
+    };
+    cfg := http.default_config();
+    cfg.redirects = 5;
+    cfg.max_reply = 64 * 1024 * 1024;
+    cfg.timeout_ms = 120000;
+    rep := http.send_with(&cfg, &req) or (_err) {
+        write_err(b"tinfold-lib: failed to download archive for `");
+        write_err(github);
+        write_err(b"@");
+        write_err(rev);
+        write_err(b"`\n");
+        return false;
+    };
+    if rep.status != 200 {
+        write_err(b"tinfold-lib: GitHub archive download returned non-200\n");
+        return false;
+    }
+    raw_tar := gzip.decompress(&rep.body, 256 * 1024 * 1024) or (_err) {
+        write_err(b"tinfold-lib: failed to decompress gzip archive\n");
+        return false;
+    };
+    src_dir := vec.new[u8]();
+    fmt.push_slice[u8](&!src_dir, snap_dir);
+    fmt.push_slice[u8](&!src_dir, b"/src");
+    skipped := vec.new[u8]();
+    if !tar.extract_github_tar(&raw_tar, &src_dir, &!skipped) {
+        write_err(b"tinfold-lib: failed to extract tar archive\n");
+        return false;
+    }
+    if skipped.len > 0 {
+        skip_path := vec.new[u8]();
+        fmt.push_slice[u8](&!skip_path, snap_dir);
+        fmt.push_slice[u8](&!skip_path, b"/.skipped-symlinks");
+        fs.write_file(&skip_path, &skipped) or (_err) {
+            return false;
+        };
+    }
+    fs.write_file(&marker, b"ok\n") or (_err) {
+        return false;
+    };
+    return true;
+}
+
+fun lookup_locked_entry(
+    lock_path: &Slice[u8],
+    name: &Slice[u8],
+    github: &Slice[u8],
+    req_ref: &Slice[u8],
+    subdir: &Slice[u8],
+    out_rev: &!VecBuffer[u8],
+    out_sha: &!VecBuffer[u8]
+) -> bool {
+    if !fs.exists(lock_path) {
+        return false;
+    }
+    data := fs.read_file(lock_path) or (_err) {
+        return false;
+    };
+    if data.len == 0 {
+        return false;
+    }
+    doc := json.parse(&data) or (_err) {
+        return false;
+    };
+    deps_val := json.object_get(&doc, json.root(&doc), b"deps") or {
+        return false;
+    };
+    entry := json.object_get(&doc, deps_val, name) or {
+        return false;
+    };
+    l_gh := json.as_str(
+        &doc,
+        json.object_get(&doc, entry, b"github") or {
+            return false;
+        }
+    ) or {
+        return false;
+    };
+    l_ref := json.as_str(
+        &doc,
+        json.object_get(&doc, entry, b"ref") or {
+            return false;
+        }
+    ) or {
+        return false;
+    };
+    l_rev := json.as_str(
+        &doc,
+        json.object_get(&doc, entry, b"rev") or {
+            return false;
+        }
+    ) or {
+        return false;
+    };
+    l_sha := json.as_str(
+        &doc,
+        json.object_get(&doc, entry, b"sha256") or {
+            return false;
+        }
+    ) or {
+        return false;
+    };
+    l_sub: &Slice[u8] = b"";
+    if sv := json.object_get(&doc, entry, b"subdir") {
+        if ss := json.as_str(&doc, sv) {
+            l_sub = ss;
+        }
+    }
+    if !bytes.same[u8](l_gh, github) || !bytes.same[u8](l_ref, req_ref) || !bytes.same[u8](l_sub, subdir) {
+        return false;
+    }
+    if !is_hex40(l_rev) || l_sha.len != 64 {
+        return false;
+    }
+    vec.clear[u8](out_rev);
+    vec.extend[u8](out_rev, l_rev) or (_err) {
+        return false;
+    };
+    vec.clear[u8](out_sha);
+    vec.extend[u8](out_sha, l_sha) or (_err) {
+        return false;
+    };
+    return true;
+}
+
+fun write_lock_file(lock_path: &Slice[u8], entries: &VecBuffer[LockedEntry]) -> bool {
+    out := vec.new[u8]();
+    w := json.writer(&!out);
+    json.begin_obj(&!w) or (_err) {
+        return false;
+    };
+    json.field_key(&!w, b"deps") or (_err) {
+        return false;
+    };
+    json.begin_obj(&!w) or (_err) {
+        return false;
+    };
+    for i in 0..entries.len {
+        e := &entries[i];
+        json.field_key(&!w, &e.name) or (_err) {
+            return false;
+        };
+        json.begin_obj(&!w) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"github", &e.github) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"ref", &e.req_ref) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"rev", &e.rev) or (_err) {
+            return false;
+        };
+        json.field_str(&!w, b"sha256", &e.sha256) or (_err) {
+            return false;
+        };
+        if e.subdir.len > 0 {
+            json.field_str(&!w, b"subdir", &e.subdir) or (_err) {
+                return false;
+            };
+        }
+        json.end_obj(&!w) or (_err) {
+            return false;
+        };
+    }
+    json.end_obj(&!w) or (_err) {
+        return false;
+    };
+    json.end_obj(&!w) or (_err) {
+        return false;
+    };
+    vec.push[u8](&!out, b'\n') or (_err) {
+        return false;
+    };
+    fs.write_file(lock_path, &out) or (_err) {
+        write_err(b"tinfold-lib: failed to write lockfile\n");
+        return false;
+    };
+    return true;
+}
+
+// Fetches all GitHub dependencies declared in `tinfold.json` (or `config.json` when
+// `global_scope` is true) plus transitive GitHub dependencies, populates `$TINFOLD_HOME/deps/`,
+// and writes `tinfold.lock` (or `config.lock`).
+pub fun fetch_all(home_dir: &Slice[u8], global_scope: bool, force_update: bool, target_name: &Slice[u8]) -> bool {
+    cwd := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    _ok := fs.canonical_path(b".", &!cwd);
+    manifest_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    lock_path := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+        return false;
+    };
+    if global_scope {
+        rootpaths.join(home_dir, b"config.json", b"", &!manifest_path) or (_err) {
+            return false;
+        };
+        rootpaths.join(home_dir, b"config.lock", b"", &!lock_path) or (_err) {
+            return false;
+        };
+    } else {
+        mdir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return false;
+        };
+        if !find_manifest_dir(&cwd, &!mdir) {
+            return true;
+        }
+        rootpaths.join(&mdir, b"tinfold.json", b"", &!manifest_path) or (_err) {
+            return false;
+        };
+        rootpaths.join(&mdir, b"tinfold.lock", b"", &!lock_path) or (_err) {
+            return false;
+        };
+    }
+    queue := vec.new[DepSpec<_>]()<heap>;
+    if !collect_github_deps(&manifest_path, &!queue) {
+        return false;
+    }
+    if queue.len == 0 {
+        return true;
+    }
+    locked := vec.new[LockedEntry<_>]()<heap>;
+    idx: usize = 0;
+    for idx < queue.len {
+        q := &queue[idx];
+        dep_name := clone_slice(&q.name);
+        dep_gh := clone_slice(&q.github);
+        dep_ref := clone_slice(&q.req_ref);
+        dep_sub := clone_slice(&q.subdir);
+        idx = idx + 1;
+        should_update := force_update && (target_name.len == 0 || bytes.same[u8](&dep_name, target_name));
+        rev := vec.new[u8]()<heap>;
+        locked_sha := vec.new[u8]()<heap>;
+        have_lock := !should_update && lookup_locked_entry(
+            &lock_path,
+            &dep_name,
+            &dep_gh,
+            &dep_ref,
+            &dep_sub,
+            &!rev,
+            &!locked_sha
+        );
+        if !have_lock {
+            if !resolve_github_rev(&dep_gh, &dep_ref, &!rev) {
+                return false;
+            }
+        }
+        snap_dir := vec.with_cap[u8](rootpaths.capacity()) or (_err) {
+            return false;
+        };
+        fmt.push_slice[u8](&!snap_dir, home_dir);
+        fmt.push_slice[u8](&!snap_dir, b"/deps/");
+        fmt.push_slice[u8](&!snap_dir, &dep_gh);
+        fmt.push_byte(&!snap_dir, b'/');
+        fmt.push_slice[u8](&!snap_dir, &rev);
+        if !download_and_extract(&dep_gh, &rev, &snap_dir) {
+            return false;
+        }
+        skip_path := vec.new[u8]();
+        fmt.push_slice[u8](&!skip_path, &snap_dir);
+        fmt.push_slice[u8](&!skip_path, b"/.skipped-symlinks");
+        if !treehash.subdir_has_no_skipped_symlinks(&skip_path, &dep_sub) {
+            write_err(b"tinfold-lib: skipped symlink inside library subdir for `");
+            write_err(&dep_name);
+            write_err(b"`\n");
+            return false;
+        }
+        lib_dir := vec.new[u8]();
+        fmt.push_slice[u8](&!lib_dir, &snap_dir);
+        fmt.push_slice[u8](&!lib_dir, b"/src");
+        if dep_sub.len > 0 {
+            fmt.push_byte(&!lib_dir, b'/');
+            fmt.push_slice[u8](&!lib_dir, &dep_sub);
+        }
+        if !dir.is_directory(&lib_dir) {
+            write_err(b"tinfold-lib: library directory missing in fetched snapshot for `");
+            write_err(&dep_name);
+            write_err(b"`\n");
+            return false;
+        }
+        sha := vec.new[u8]()<heap>;
+        if !treehash.hash_tree_hex(&lib_dir, &!sha) {
+            write_err(b"tinfold-lib: failed to hash fetched snapshot\n");
+            return false;
+        }
+        if have_lock && !bytes.same[u8](&sha, &locked_sha) {
+            write_err(b"error[E0937]: cached dependency `");
+            write_err(&dep_name);
+            write_err(b"` failed sha256 tree verification\n");
+            return false;
+        }
+        // Discover transitive GitHub dependencies inside the fetched library directory.
+        lib_manifest := vec.new[u8]();
+        fmt.push_slice[u8](&!lib_manifest, &lib_dir);
+        fmt.push_slice[u8](&!lib_manifest, b"/tinfold.json");
+        if !collect_github_deps(&lib_manifest, &!queue) {
+            return false;
+        }
+        vec.push[LockedEntry<_>](
+            &!locked,
+            LockedEntry {
+                name = dep_name,
+                github = dep_gh,
+                req_ref = dep_ref,
+                rev,
+                sha256 = sha,
+                subdir = dep_sub,
+            }
+        ) or (_err) {
+            return false;
+        };
+    }
+    return write_lock_file(&lock_path, &locked);
+}
