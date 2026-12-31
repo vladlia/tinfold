@@ -186,7 +186,7 @@ class Tree:
                 # Malformed flags and manifests can be intentional negative cases.
                 ok = False
             peer = join(suite, meta["same_as"][0]).removesuffix(".tin") + ".expect" if meta["same_as"] else ""
-            yield path, Case(frozenset(inputs), peer, interprets(meta, args), tuple(meta["requires"]), not ok and not meta["watch"])
+            yield path, Case(frozenset(inputs), peer, interprets(meta, args), tuple(meta["requires"]), not ok and not (meta["watch"] and meta["exit"] in (["1"], ["2"])))
 
     def bind(self, suite, src, args, meta, imports, inputs):
         def values(flag):

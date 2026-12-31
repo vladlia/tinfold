@@ -25,7 +25,7 @@ class Trees(unittest.TestCase):
         self.write("std/b.tin", 'import c "std:c"')
         self.write("std/a.tin", 'import b "std:b"')
         self.case("chain", 'import a "std:a"')
-        self.case("consumer", 'import c "std:c"')
+        self.case("consumer", 'import _ "std:c"')
         self.case("own", "fun main() {}")
         self.case("watched", "", "watch=std/c.tin\n")
         self.write(TABLE, "std/c.tin\towner\tevals/mainline/demo/own.expect\n")

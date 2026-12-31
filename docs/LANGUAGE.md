@@ -42,6 +42,7 @@ fun main() { ... }
 | `module name` | Sets the program namespace. Only the entry file can declare it. The default is `user`. |
 | `import "path"` | Loads the file at `path` and binds its last path segment. |
 | `import alias "path"` | Loads the same file and chooses a different local binding. |
+| `import _ "path"` | Loads and checks the module without binding a local name. Its canonical path stays available. Multiple imports may discard their names. Lint permits unused discarded imports. |
 | `alias parent.Name = target` | Publishes a declaration or module in the immediate parent namespace. |
 | `struct { field: T; ... }` | An [anonymous struct](#anonymous-structs) in a type position. |
 | `type Name struct { field: T; ... }` | A struct. Type parameters and their bounds follow the name, as in `type Map[K: Copy, V] struct`. |

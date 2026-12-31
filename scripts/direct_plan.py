@@ -26,9 +26,13 @@ def mappings(tree):
         if not line or line.startswith("#"):
             continue
         # Consecutive module rows can share the same literal contract list.
-        path, role, *keys = line.split("\t")
+        path, *columns = line.split("\t")
         if path == "@checks":
-            shared = [role, *keys]
+            shared = columns
+            continue
+        role, *keys = columns
+        if path == "@cases":
+            shared.extend(f"evals/{role}/{name}.expect" for name in keys)
             continue
         if role == "owner" and not keys:
             keys = shared
@@ -52,9 +56,11 @@ def inventory(tree):
 
 def modes(key, case, target):
     _, suite, theme, *_ = key.split("/")
-    if "/platform/" in key and key.split("/platform/", 1)[1].split("/")[0] == (MAC if target == LINUX else LINUX):
-        return []
-    if (MAC if target == LINUX else LINUX) in case.requires:
+    tokens = case.requires
+    if theme == "platform":
+        tokens += (key.split("/")[3],)
+    excluded = ("macos-", "metal", "arm64-") if target == LINUX else ("linux-", "x64-")
+    if any(token.startswith(excluded) for token in tokens):
         return []
     result = ["debug", "release"]
     if case.interpret:
