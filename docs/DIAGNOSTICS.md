@@ -170,7 +170,7 @@ The **Case** column names the eval that covers the row: `lex/invalid_utf8` is `e
 | E0102 | same | `fmt/lex` |
 | E0102 | same, for a non-ASCII scalar | same | none | `lex/unexpected_char_unicode` |
 | E0103 | ``unknown directive `@{name}` `` | primary: the directive | none | `lex/unknown_directive`, `lex/literal_space` |
-| E0104 | ``invalid integer literal `{text}` `` | primary: the literal | none | `lex/invalid_decimal` |
+| E0104 | ``invalid integer literal `{text}` `` | primary: the literal | none | `lex/invalid_decimal`, `types/suffix_unknown`, `types/suffix_separator` |
 | E0104 | same, for bad hex or an empty `0x` | same | none | `lex/invalid_hex`, `lex/empty_hex` |
 | E0105 | `unterminated string` | primary: opening quote, `string starts here` | none | `lex/unterminated_string` |
 | E0105 | same, at a line break | same | none | `lex/unterminated_string_newline` |
@@ -417,7 +417,7 @@ These codes cover [closures](LANGUAGE.md#closures). Rows marked planned belong t
 
 | Code | Message | Labels | Notes | Case |
 | --- | --- | --- | --- | --- |
-| E0501 | ``expected `{expected}`, found `{found}` `` | primary: the value | none | `types/mismatch_local`, `types/arena_size_not_usize`, `types/array_element_mismatch`, `types/condition_not_bool`, `types/dead_branch_still_checked`, `types/function_value_mismatch`, `types/mismatch_operand` |
+| E0501 | ``expected `{expected}`, found `{found}` `` | primary: the value | none | `types/mismatch_local`, `types/arena_size_not_usize`, `types/array_element_mismatch`, `types/condition_not_bool`, `types/dead_branch_still_checked`, `types/function_value_mismatch`, `types/mismatch_operand`, `types/suffix_mismatch`, `types/suffix_mixed` |
 | E0501 | same, for incompatible anonymous types | primary: the value | none | `types/inline_identity`, `bits/diag_inline_word`, `bits/diag_inline_order`, `bits/diag_inline_field`, `bits/diag_inline_width`, `bits/diag_inline_record` |
 | E0501 | same, for a qualified match arm from a different type | primary: the arm’s type | none | `types/namespace_match_owner` |
 | E0501 | same, for an argument | same | none | `types/mismatch_arg`, `types/trailing_lexeme_arg`, `types/infer_conflict`, `types/mem_hook_bad_sig`, `types/shared_to_mut_ref`, `types/simd_width`, `types/simd_intrinsics`, `types/float_sqrt` |
@@ -426,7 +426,7 @@ These codes cover [closures](LANGUAGE.md#closures). Rows marked planned belong t
 | E0501 | same, for an assignment | same | none | `types/mismatch_assign` |
 | E0501 | same, between two instances of a generic struct, named with their type arguments | same | none | `types/struct_instance_mismatch` |
 | E0501 | same, in an imported module | primary in `support/` | none | `types/mismatch_imported` |
-| E0501 | ``expected `{type}`, found an integer literal`` | primary: the literal | none | `types/literal_mismatch`, `types/std_format_args_not_slice` |
+| E0501 | ``expected `{type}`, found an integer literal`` | primary: the literal | none | `types/literal_mismatch`, `types/suffix_negative`, `types/std_format_args_not_slice` |
 | E0502 | `` `void` function `{name}` cannot be used as a value `` | primary: the callee | none | `types/void_value` |
 | E0502 | `` cannot return a value from a `void` function `` | primary: `return` | none | `types/return_in_void` |
 | E0502 | ``generic function `{name}` cannot be used as a value`` | primary: the name | none | `types/generic_function_value` |
@@ -482,12 +482,13 @@ These codes cover [closures](LANGUAGE.md#closures). Rows marked planned belong t
 | E0510 | ``function `{name}` must return a value of type `{type}` `` | primary: the function name | none | `types/missing_return` |
 | E0510 | `` `or` block must return `` | primary: `or` | none | `types/or_block_falls_through` |
 | E0511 | ``missing return value of type `{type}` `` | primary: `return` | none | `types/missing_return_value` |
-| E0512 | ``integer literal `{text}` is out of range for `{type}` `` | primary: the literal | `` `{type}` holds 0..={max} `` | `types/range_u8` |
+| E0512 | ``integer literal `{text}` is out of range for `{type}` `` | primary: the literal | `` `{type}` holds 0..={max} `` | `types/range_u8`, `types/suffix_overflow` |
+| E0512 | same, for signed integers | same | `` `{type}` holds -{magnitude}..={max} `` | `types/range_i8`, `types/suffix_underflow` |
 | E0512 | same, for `u16` | same | same | `types/range_u16` |
 | E0512 | same, for `usize` | same | same | `types/range_usize` |
 | E0513 | `a struct literal needs an expected struct type` | the literal | none | `types/struct_no_context` |
 | E0513 | `an inferred array length needs an array literal initializer` | `_` | none | `types/inferred_array_source`, `types/inferred_array_param` |
-| E0513 | `cannot infer the type of this integer literal` | primary: the literal | none | `types/infer_literal` |
+| E0513 | `cannot infer the type of this integer literal` | primary: the literal | none | `types/infer_literal`, `types/suffix_context` |
 | E0513 | ``cannot infer the type of `none` `` | primary: `none` | none | `types/infer_none` |
 | E0514 | `` `{keyword}` outside of a loop `` | primary: `break` or `continue` | none | `types/loop_control_outside`, `types/continue_outside_loop` |
 | E0515 | `the wildcard arm must be the last arm` | primary: `_` | none | `types/match_wildcard_not_last` |

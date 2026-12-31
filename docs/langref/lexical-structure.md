@@ -43,7 +43,7 @@ Non-identifier module path segments may be quoted with backticks, as in `` user.
 
 | Kind | Examples | Type |
 | --- | --- | --- |
-| Integer | `42`, `1_000`, `0xFF_00`, `0b1010_0101` | Contextual integer type |
+| Integer | `42`, `1_000`, `0xFF_00`, `0b1010_0101` | [Contextual or suffixed integer](primitives.md#integers) |
 | Float | `3.14`, `1.5e-3` | `f64` (or contextual `f32`/`f64`) |
 | Character | `'a'`, `'é'`, `'\n'`, `'\u{1F30D}'` | `char` |
 | String | `"hello\n"`, `r#"raw "text""#` | `&<static>str` |
@@ -51,7 +51,7 @@ Non-identifier module path segments may be quoted with backticks, as in `` user.
 | Byte string | `b"GET \xff"` | `&<static>Slice[u8]` |
 | Lexeme literal | `@[a + b]` | `&<static>Slice[meta.Lexeme]` |
 
-Single underscores may separate digits within an integer literal, never immediately after a base prefix (`0x`, `0b`) or at the end. An apostrophe followed by an identifier with no closing apostrophe is a loop label (`'outer:`).
+Single underscores may separate digits within an integer literal, never immediately after a base prefix (`0x`, `0b`), before a suffix or at the end. Decimal, binary and hexadecimal integers accept the same suffixes, as in `42i`, `0b1010u8` and `0xFF_00u16`. An apostrophe followed by an identifier with no closing apostrophe is a loop label (`'outer:`).
 
 ```tin run name=literals_demo
 import io "std:io"

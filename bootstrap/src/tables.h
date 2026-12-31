@@ -284,6 +284,7 @@ extern const char *const SEED_FEATURES[];
 extern const size_t SEED_FEATURES_LEN;
 
 bool tables_has_feature(Str name);
+Type tables_integer_suffix(Str *word);
 const PrimSpec *tables_prim_str(Str name);
 const PrimSpec *tables_prim_of(Type ty);
 BuiltinKind tables_builtin_str(Str name);

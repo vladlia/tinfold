@@ -38,6 +38,8 @@ def test_bare_values():
         p.open("main.tin")
         for setup, token, typ, names in [
             ("", "255", "integer literal", {"probe8", "probe16", "probeSize"}),
+            ("", "255u16", "u16", {"probe16"}),
+            ("", "0u", "usize", {"probeSize"}),
             ("", "256", "integer literal", {"probe16", "probeSize"}),
             ("", '"abc"', "&str", {"probeText"}),
             ("", '""', "&str", {"probeText"}),

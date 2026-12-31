@@ -389,6 +389,7 @@ bool lower_function(
 
 bool parse_integer_lit(Type ty, Text value, uint64_t *out, Diag *diag) {
     Str s = value.text;
+    tables_integer_suffix(&s);
     uint32_t radix = 10;
     if (str_starts_with(s, NAME_HEX_PREFIX)) {
         s.ptr += 2; s.len -= 2; radix = 16;

@@ -14,7 +14,38 @@ Tinfold provides fixed-width integers, IEEE-754 floating-point numbers, booleans
 | `i64` | `u64` | 8 bytes |
 | `isize` | `usize` | Pointer width (8 bytes on 64-bit targets) |
 
-Integer literals take their type from surrounding context. Binding an untyped integer literal with `:=` without a type annotation is an error (`E0513`):
+Append a suffix directly to the last digit to give a literal its own type.
+
+| Suffix | Type | Example |
+| --- | --- | --- |
+| `u` | `usize` | `index := 0u;` |
+| `i` | `isize` | `offset := -10i;` |
+| `u8`, `u16`, `u32`, `u64` | Corresponding unsigned type | `mask := 0xffu8;` |
+| `i8`, `i16`, `i32`, `i64` | Corresponding signed type | `low := -32_768i16;` |
+
+An unsuffixed integer takes its type from context. A typed operand on either side can supply that context. In `0 - 10i`, both operands are `isize`. In `0i32 - 10`, both are `i32`.
+
+```tin run name=integer_suffixes
+import io "std:io"
+
+fun main() {
+    xs := [10u16, 20, 30];
+    i := 0u;
+    for i < xs.len {
+        io.printf("{}\n", [xs[i]])!;
+        i += 2;
+    }
+}
+```
+
+```output
+10
+30
+```
+
+A suffix fixes the type even when the value fits another type. For example, `n: u16 = 1u8;` is a type mismatch. The sign is a unary operator. The minimum signed value `-128i8` is valid, while `128i8`, `-129i8` and `-1u` are errors.
+
+Without a suffix or a type supplied by context, `:=` cannot infer the integer type (`E0513`). This also applies to expressions such as `n := 0 - 10;`.
 
 ```tin compile_error=E0513 name=untyped_integer_literal
 fun main() {

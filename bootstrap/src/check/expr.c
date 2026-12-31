@@ -20,6 +20,9 @@ static bool lower_none(Lowerer *l, Type expected, Span span, Place *out_p, Type 
 
 static bool lower_integer(Lowerer *l, Text text, Type value_expected, Type expected,
                           Place *out_p, Type *out_ty) {
+    Str word = text.text;
+    Type suffix = tables_integer_suffix(&word);
+    if (suffix != TYPE_NONE) value_expected = suffix;
     if (value_expected == TYPE_NONE) {
         diag_set(l->st->diag, "UNKNOWN_TYPE", text.span, "cannot infer integer literal type here");
         return false;
