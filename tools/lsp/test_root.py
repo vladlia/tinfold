@@ -237,6 +237,8 @@ def test_namespace_paths():
             needle = alias + ".|size"
             assert p.uses("main.tin", needle, declaration=False) == [
                 ("main.tin", 2, p.place("main.tin", needle)["character"])]
+        p.open("image/png.tin")
+        assert len(p.uses("image/png.tin", "fun |size", declaration=False)) == 2
 
 
 def test_values_with_branches():
@@ -426,6 +428,8 @@ def test_libraries():
         # A file of the library finds its neighbours by the name of its own package.
         p.open("../tool/code/text.tin")
         assert p.ask("definition", "../tool/code/text.tin", "one.|one")["result"]["uri"].endswith("tool/code/one.tin")
+        callers = p.uses("../tool/code/text.tin", "fun |two", declaration=False)
+        assert [f for f, _, _ in callers] == ["src/main.tin", "src/near.tin"], callers
         p.edit("src/main.tin", main.replace('"near"', '"to"'))
         offered = [i["label"] for i in p.ask("completion", "src/main.tin", 'near "to|')["result"]]
         assert sorted(offered) == ["tool:one", "tool:text"], offered

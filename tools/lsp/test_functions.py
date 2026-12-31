@@ -456,7 +456,8 @@ def test_manifest_context():
              "src/ops.tin": 'import t "tool:types"\npub fun probe(_x: t.Value) {}\n'}
     for folder, ty in (("one", "usize"), ("two", "bool")):
         files[f"../{folder}/tinfold.json"] = json.dumps({"name": "tool", "source_root": "src"})
-        files[f"../{folder}/src/types.tin"] = f"pub type Value = {ty};\n"
+        files[f"../{folder}/src/types.tin"] = 'import inner "inner"\npub type Value = inner.Value;\n'
+        files[f"../{folder}/src/inner.tin"] = f"pub type Value = {ty};\n"
     with root.project(files) as p:
         p.open("src/main.tin")
         for folder in ("one", "two", "one"):
