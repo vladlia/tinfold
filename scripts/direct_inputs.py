@@ -180,19 +180,25 @@ class Tree:
         if entries is None:
             entries = self.sources()
         parsed = {}
+        self.feature_cases = set()
         if reports is None:
             self.populate(src for *_, src in entries)
         for path, suite, meta, inputs, src in entries:
             args = " ".join(meta["args"]).split()
             report = reports.get(path) if reports is not None else None
             if report is None:
+                if b"@has_feature" in self.data(src):
+                    self.feature_cases.add(path)
                 if src not in parsed:
                     parsed[src] = SCAN(self.data(src).decode(errors="replace"), explicit_only=True)
                 imports, _, ok = parsed[src]
             else:
                 bindings, _queries = report
                 imports = list(bindings)
-                inputs.update(p for p in bindings.values() if p)
+                # The runner overlays a private copy of std. Map its paths back
+                # to the fixture files before adding any base std destination.
+                inputs.update(p for spec, p in bindings.items() if p and not (
+                    meta.get("toolchain") and spec.startswith("std:")))
                 ok = True
             try:
                 self.bind(suite, src, args, meta, imports, inputs)
@@ -231,6 +237,11 @@ class Tree:
             if sep and name not in libs:
                 continue
             leaf = (rel if sep else spec).removesuffix(".tin") + ".tin"
+            if name == "std" and sep and meta.get("toolchain") and meta["toolchain"][0]:
+                overlay = join(suite, meta["toolchain"][0] + "/std/" + leaf)
+                if overlay in self.files:
+                    self.resolve(overlay, inputs)
+                    continue
             for root in ([libs[name]] if sep else roots):
                 candidate = self.resolve(join(root, leaf), inputs)
                 if candidate in self.files:

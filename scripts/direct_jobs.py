@@ -100,6 +100,20 @@ def dependencies(plan):
     report.write_text(json.dumps(rows, sort_keys=True))
 
 
+def standalone(jobs):
+    if "seed" in jobs:
+        run("bootstrap/build.sh", "--test")
+    if "runner" in jobs:
+        run("bash", "tools/tinfold-lib/build.sh")
+        run("python3", "benchmarks/incremental/shared_runner.py", "SharedRunner.test_group_arguments",
+            "SharedRunner.test_parser_and_gate", "SharedRunner.test_group_memory_hooks",
+            "SharedRunner.test_solo_compiler_jobs")
+    if "profiler" in jobs:
+        engine = "build/verify-profiler"
+        run(RELEASE, "build", "--release", "-o", engine, "tools/memory-profiler/engine/main.tin")
+        run("python3", "tools/memory-profiler/test.py", RELEASE, engine)
+
+
 def selected(plan, budget):
     jobs = set(plan["jobs"])
     if jobs - JOBS:
@@ -108,8 +122,6 @@ def selected(plan, budget):
     dependencies(plan)
     if plan["cases"] or jobs & {"runner", "langref"}:
         run("sh", "eval-runner/build.sh")
-    if "seed" in jobs:
-        run("bootstrap/build.sh", "--test")
     if "sources" in jobs:
         sources = plan["reasons"]["job:sources"]
         # Check formatter idempotence on scratch copies. Several tools have
@@ -127,15 +139,7 @@ def selected(plan, budget):
         run("scripts/langref.sh", "--check", "--compiler", RELEASE)
     if "lsp" in jobs:
         lsp(plan["target"])
-    if "runner" in jobs:
-        run("bash", "tools/tinfold-lib/build.sh")
-        run("python3", "benchmarks/incremental/shared_runner.py", "SharedRunner.test_group_arguments",
-            "SharedRunner.test_parser_and_gate", "SharedRunner.test_group_memory_hooks",
-            "SharedRunner.test_solo_compiler_jobs")
-    if "profiler" in jobs:
-        engine = "build/verify-profiler"
-        run(RELEASE, "build", "--release", "-o", engine, "tools/memory-profiler/engine/main.tin")
-        run("python3", "tools/memory-profiler/test.py", RELEASE, engine)
+    standalone(jobs)
     if "linux_object_cache" in jobs:
         run("python3", "scripts/object-cache.py", RELEASE)
     if "linux_inspect_elf" in jobs:
@@ -160,8 +164,9 @@ def execute(file, budget):
         run(script, "--stage3", "--all-suites", *flags)
         run("python3", "-B", "scripts/test_direct.py")
         dependencies(plan)
+        os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
+        standalone({"seed", "runner", "profiler"} if actual == MAC else {"seed", "runner"})
         if actual == MAC:
-            os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
             lsp(actual)
     elif jobs - {"planner", "coverage"} or plan["cases"] or "collect" in plan:
         if "fixed_point" in jobs:

@@ -91,6 +91,10 @@ class Trees(unittest.TestCase):
                          ["demo/consumer.tin", "demo/own.tin", "demo/watched.tin"])
         self.assertEqual(mac["jobs"], ["library", "sources"])
         self.assertNotIn("demo/chain.tin", str(mac))
+        self.assertIn("demo/consumer.tin", mac["cases"]["mainline/interpret"])
+        tree = Tree(snapshot(self.tree()), {})
+        key = "evals/mainline/demo/consumer.expect"
+        self.assertTrue(dict(tree.cases({key: ({"std:c": "std/c.tin"}, {})}))[key].interpret)
 
     def test_unchanged_revert_prose(self):
         self.write("docs/notes.md", "edited")
@@ -126,6 +130,47 @@ class Trees(unittest.TestCase):
         self.write("evals/mainline/demo/own.tin", "// edit")
         self.assertEqual(self.select(base)[0]["cases"]["mainline/debug"],
                          ["demo/alias.tin", "demo/own.tin", "demo/pair.tin"])
+
+    def test_toolchain_overlay_precedes_std(self):
+        key = "evals/mainline/demo/patched.expect"
+        path = "evals/mainline/support/overlay/std/c.tin"
+        self.case("patched", 'import _ "std:c"', "toolchain=support/overlay\n")
+        self.write(path, "patched")
+        tree = Tree(snapshot(self.tree()), {})
+        for reports in (None, {key: ({"std:c": "std/c.tin"}, {})}):
+            inputs = dict(tree.cases(reports))[key].inputs
+            self.assertIn(path, inputs)
+            self.assertNotIn("std/c.tin", inputs)
+
+    def test_feature_table_replay(self):
+        self.case("feature", 'comptime if @has_feature("future") {}')
+        self.write(index.FEATURES, "before")
+        self.write(TABLE, Path(TABLE).read_text() + index.FEATURES + "\towner\tjob:fixed_point\n")
+        base = self.tree()
+        self.write(index.FEATURES, "after")
+        for result in self.select(base):
+            self.assertEqual(result["cases"]["mainline/debug"], ["demo/feature.tin"])
+
+    def test_zero_job_deletion_reconciles(self):
+        root = Path(".git/state")
+        root.mkdir()
+        token = index.save(root, self.indexed())
+        prior = dict(tree=self.start, env="stable", policy=verify.SCHEMA, index=token)
+        verify.publish(root, {MAC: prior})
+        for path in Path("evals/mainline/demo").glob("consumer.*"):
+            path.unlink()
+        tree = self.tree()
+        with patch.object(verify, "identity", return_value=("stable", None)), \
+                patch.object(verify, "revision", return_value=tree), \
+                patch.object(verify, "tree_of", return_value=tree):
+            result = verify.verify([MAC], root=root, ref="HEAD")[0]
+        self.assertFalse(result["cases"] or result["jobs"])
+        state = verify.read_state(root)[MAC]
+        self.assertEqual(state["tree"], tree)
+        updated = index.load(root, state["index"])
+        self.assertNotIn("evals/mainline/demo/consumer.expect", updated["names"])
+        self.assertEqual(index.lookup(updated, tree, MAC, {"std/c.tin"})["cases"]["mainline/debug"],
+                         ["demo/own.tin", "demo/watched.tin"])
 
     def test_missing_shadow_and_delete(self):
         self.case("shadow", 'import a "foo"', "args=--import-root support/other\n")
@@ -294,9 +339,12 @@ class Trees(unittest.TestCase):
     def test_scratch_deleted_after_failure(self):
         root = Path("state").resolve()
         root.mkdir()
-        with patch.object(verify, "invoke", side_effect=KeyboardInterrupt()):
+        with patch.dict(os.environ, CC="custom", CFLAGS="-O3"), \
+                patch.object(verify, "invoke", side_effect=KeyboardInterrupt()) as child:
             with self.assertRaises(KeyboardInterrupt):
                 verify.execute(dict(tree=self.start, jobs=["full"], cases={}, target=MAC), None, 1, root)
+        self.assertNotIn("CC", child.call_args.kwargs["env"])
+        self.assertNotIn("CFLAGS", child.call_args.kwargs["env"])
         self.assertFalse(list(root.iterdir()))
 
 

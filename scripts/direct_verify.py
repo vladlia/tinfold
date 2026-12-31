@@ -43,7 +43,10 @@ def identity(target, tree):
     if target == LINUX:
         dockerfile = git("show", tree + ":docker/linux-x64.Dockerfile")
         tag = "tinfold-linux-x64:" + sha256(dockerfile).hexdigest()[:12]
-        image = output("docker", "image", "inspect", "--format", "{{.Id}}", tag)
+        try:
+            image = output("docker", "image", "inspect", "--format", "{{.Id}}", tag)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"check Docker and provision {tag} from docker/linux-x64.Dockerfile before verification") from error
         info = output("docker", "info", "--format", "{{.Architecture}} {{.ServerVersion}} {{.KernelVersion}}")
         return digest([image, info, platform.machine(), git("rev-parse", tree + ":docker").decode()]), image
     if target != MAC or (platform.system(), platform.machine()) != ("Darwin", "arm64"):
@@ -135,6 +138,8 @@ def prepare(tree, targets, records, force=False, base=None, root=STATE):
             if old != tree and not base and (request["jobs"] or request["cases"]):
                 request["refresh"] = "all"
                 request["feature_checks"] = index.queried(cached[records[request["target"]]["index"]])
+            elif old != tree and not base:
+                request["reconcile"] = True
             requests[request["target"]] = request
     return [requests[t] for t in targets], identities
 
@@ -227,7 +232,7 @@ def execute(request, image, jobs, parent):
         if request["target"] == LINUX:
             docker(repo, command, image)
         else:
-            env = {k: v for k, v in os.environ.items() if not k.startswith(("TINFOLD_", "GIT_"))}
+            env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "DEVELOPER_DIR", "SDKROOT") if k in os.environ}
             env.update(FLAGS, TMPDIR=str(base), HOME=str(base), CLANG_MODULE_CACHE_PATH=str(base / "modules"))
             invoke(command, cwd=repo, env=env)
         if refresh:
@@ -289,6 +294,8 @@ def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry
             rows = execute(request, image, jobs, root)
             previous = records.get(target, {})
             token = previous.get("index") if isinstance(previous, dict) else None
+            if not base and request.get("reconcile"):
+                updates[target] = index.reconcile(index.load(root, token), Tree(snapshot(tree), {}), target)
             if not base and request.get("refresh") and (request["jobs"] or request["cases"]):
                 if rows is None:
                     raise ValueError("missing index update")

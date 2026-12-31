@@ -6,9 +6,7 @@ import json
 import zlib
 
 from direct_inputs import Case, fields, git, interprets
-from direct_plan import TABLE, jobs_for, mappings, production, request
-
-FEATURES = "compiler/src/tables.tin"
+from direct_plan import FEATURES, TABLE, jobs_for, mappings, modes, production, request
 
 
 def build(rows):
@@ -56,6 +54,19 @@ def unpack(index):
         for i in index[field]:
             rows[names[i]][col] = True
     return rows
+
+
+def reconcile(index, candidate, target):
+    """Remove deleted cases and update filtered metadata without bootstrapping."""
+    previous = unpack(index)
+    rows = {}
+    for key, case in candidate.cases():
+        if key in previous and modes(key, case, target):
+            rows[key] = previous[key]
+        else:
+            rows[key] = [sorted(case.inputs - {key}), case.peer, case.interpret, case.requires,
+                         case.uncertain, {}, True]
+    return build(rows)
 
 
 def encode(index):
@@ -179,6 +190,9 @@ def lookup(index, tree, target, delta, owners=None):
         refresh.update(result["feature_checks"])
         for i in index["queries"]:
             refresh.update(names[j] for j in index["peers"].get(i, ()))
-    if refresh and (result["cases"] or result["jobs"]):
-        result["refresh"] = sorted(refresh)
+    if refresh:
+        if result["cases"] or result["jobs"]:
+            result["refresh"] = sorted(refresh)
+        else:
+            result["reconcile"] = True
     return result

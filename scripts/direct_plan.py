@@ -5,6 +5,7 @@ from direct_inputs import Tree, checked, git, snapshot
 
 MAC, LINUX = "macos-arm64", "linux-x64"
 TABLE = "evals/owners.tsv"
+FEATURES = "compiler/src/tables.tin"
 JOBS = {"fixed_point", "library", "sources", "coverage", "langref", "lsp", "runner",
         "linux_object_cache", "linux_inspect_elf", "planner", "profiler", "seed"}
 LLD = {"runtime", "platform", "concurrency", "debugger"}
@@ -119,6 +120,10 @@ def check_ids(old, new, delta):
 def select(old, new, delta):
     triggers, covered = check_ids(old, new, delta)
     old_cases, cases = dict(old.cases()), dict(new.cases())
+    if FEATURES in delta:
+        # No verified compiler answers are available for an explicit replay.
+        for key in old.feature_cases | new.feature_cases:
+            triggers[key].add(FEATURES)
     used = set(covered)
     for source in (old_cases, cases):
         for key, case in source.items():

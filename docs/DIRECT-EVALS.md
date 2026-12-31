@@ -158,7 +158,7 @@ Require identical normalized selection on both backends for portable fixtures. T
 
 ## Measurements
 
-A snapshot with 3,339 expectations produced byte-identical 39,944-byte indexes on macOS arm64 and Docker Linux x64. Ten cases recorded 15 feature answers. 157 expected failures required conservative fallback. Generating all reports with the compiler already built took 2.70 s on Mac and 2.13 s on Linux in one targeted run each.
+The initial snapshot with 3,339 expectations produced byte-identical 39,944-byte indexes on macOS arm64 and Docker Linux x64. Tracking the runner’s fixture-specific standard library overlays increased the Mac index to 40,104 bytes. Ten cases recorded 15 feature answers. 157 expected failures required conservative fallback. Generating all reports with the compiler already built took 2.70 s on Mac and 2.13 s on Linux in one targeted run each.
 
 Warm planning includes baseline and index validation, Git comparison, ownership and selection. Each cell gives median / p95 milliseconds over 31 runs in disposable repositories. Platform probes, Python startup, compilation and test execution are excluded. The Linux column measures the planner inside the x64 container. The normal controller plans both targets on Mac.
 
