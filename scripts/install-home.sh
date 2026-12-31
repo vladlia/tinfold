@@ -38,8 +38,20 @@ fi
 mkdir -p "$home_dir/bin" "$home_dir/deps"
 
 install_tool() {
-    [ -x "$1" ] || return 0
     target="$home_dir/bin/$2"
+    if [ ! -x "$1" ]; then
+        # Keep tools from a previous layout out of the new compiler's search path.
+        if [ -f "$target" ] || [ -L "$target" ] || [ -L "$target.link" ]; then
+            backup=$(mktemp -d "$home_dir/previous.XXXXXX")
+            for file in "$target" "$target.link"; do
+                if [ -f "$file" ] || [ -L "$file" ]; then
+                    mv "$file" "$backup/"
+                fi
+            done
+            printf 'Saved previous %s in %s (no current build)\n' "$2" "$backup" >&2
+        fi
+        return 0
+    fi
     # Remove any previous link before writing, so switching modes cannot
     # overwrite the compiler in a checkout.
     rm -f "$target" "$target.link"
@@ -49,10 +61,20 @@ install_tool() {
         ln -s "$1" "$target.link"
         cat > "$target" <<'WRAPPER'
 #!/bin/sh
+# tinfold linked launcher
 set -eu
-bin=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+script=$0
+while [ -L "$script" ]; do
+    dir=$(CDPATH= cd -P "$(dirname "$script")" && pwd)
+    link=$(readlink "$script")
+    case "$link" in
+        /*) script=$link ;;
+        *) script=$dir/$link ;;
+    esac
+done
+bin=$(CDPATH= cd -P "$(dirname "$script")" && pwd)
 export TINFOLD_HOME="${TINFOLD_HOME:-${bin%/bin}}"
-exec "$bin/$(basename "$0").link" "$@"
+exec "$bin/$(basename "$script").link" "$@"
 WRAPPER
         chmod +x "$target"
     else
