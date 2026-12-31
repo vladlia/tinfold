@@ -1327,30 +1327,20 @@ static bool lower_short_circuit(Lowerer *l, ExprBinOp op, const Expr *left, cons
     return l_wrap_if_needed(l, res, TY_BOOL, expected, span, out_p, out_ty);
 }
 
-/* Only scan literal arithmetic, stopping at the first type or nonliteral. */
-static Type literal_hint(const Expr *expr, bool *only_literals) {
+/* Lowering visits the left operand next. Only look ahead into the right
+   subtree, which will then be lowered with the resolved operand type. */
+static Type suffix_hint(const Expr *expr) {
     if (expr->kind == EX_INT) return l_integer_hint(expr, TYPE_NONE);
-    if (expr->kind != EX_BINARY || expr->u.binary.op >= EB_EQ) {
-        *only_literals = false;
-        return TYPE_NONE;
-    }
-    Type ty = literal_hint(expr->u.binary.left, only_literals);
-    if (ty != TYPE_NONE || !*only_literals) return ty;
-    return literal_hint(expr->u.binary.right, only_literals);
-}
-
-static Type operand_hint(const Expr *left, const Expr *right) {
-    bool literals = true;
-    Type ty = literal_hint(left, &literals);
-    if (ty != TYPE_NONE || !literals) return ty;
-    return literal_hint(right, &literals);
+    if (expr->kind != EX_BINARY || expr->u.binary.op >= EB_EQ) return TYPE_NONE;
+    Type ty = suffix_hint(expr->u.binary.left);
+    return ty != TYPE_NONE ? ty : suffix_hint(expr->u.binary.right);
 }
 
 static bool lower_comparison(Lowerer *l, ExprBinOp op, const Expr *left, const Expr *right,
                              Type expected, Span span, Place *out_p, Type *out_ty) {
     Place lp;
     Type ty;
-    Type hint = operand_hint(left, right);
+    Type hint = suffix_hint(right);
     if (!l_lower_expr(l, left, hint, &lp, &ty)) return false;
     bool comparable = type_is_integer(ty) || ty == TY_BOOL || type_kind(&l->st->types, ty) == TK_ENUM;
     if (type_kind(&l->st->types, ty) == TK_STRUCT && (op == EB_EQ || op == EB_NE))
@@ -1405,7 +1395,7 @@ bool l_lower_int_binary(Lowerer *l, BinOp op, const Expr *left, const Expr *righ
     }
     Place lp;
     Type ty;
-    if (operand_ty == TYPE_NONE) operand_ty = operand_hint(left, right);
+    if (operand_ty == TYPE_NONE) operand_ty = suffix_hint(right);
     if (!l_lower_expr(l, left, operand_ty, &lp, &ty)) return false;
     if (!type_is_integer(ty)) {
         Buf tb;
