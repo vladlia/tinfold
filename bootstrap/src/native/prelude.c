@@ -371,10 +371,18 @@ bool sys_write(const u8 *fd, const u8 *data) {
 }
 
 int sys_open(const u8 *path, const u8 *mode) {
+    if (*mode > 3) return -1;
     char *name = text_of(path);
-    int how = *mode == 0 ? O_RDONLY : O_WRONLY | O_CREAT | (*mode == 2 ? O_APPEND : O_TRUNC);
+    int how = *mode == 0 ? O_RDONLY
+            : *mode == 3 ? (O_RDONLY | O_NONBLOCK | O_NOCTTY)
+            : O_WRONLY | O_CREAT | (*mode == 2 ? O_APPEND : O_TRUNC);
     int fd = open(name, how | O_CLOEXEC, 0644);
     free(name);
+    struct stat st;
+    if (*mode == 3 && fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 

@@ -7,29 +7,52 @@
 import _drop "std/drop"
 import base64 "std/base64"
 import bytes "std/bytes"
+import endpoint "firebase/endpoint"
 import client "std/http/client"
+import intfmt "std/fmt/int"
 import fmt "std/fmt"
 import json "std/json"
 import mem "std/mem"
 import num "std/num"
 import time "std/time"
+import wire "firebase/firestore_wire"
 import url "std/url"
 import vec "std/vec"
 
 pub const DEFAULT_BASE: &Slice[u8] = b"https://firestore.googleapis.com/v1/projects/";
 
-pub type FirestoreErr error {
-    NotFound;
-    AlreadyExists;
-    PermissionDenied;
-    Unauthenticated;
-    Aborted;
-    PreconditionFailed;
-    InvalidArgument;
-    RateLimited;
-    ServerError;
-    Malformed;
-    OutOfMemory;
+pub type FirestoreErr = wire.FirestoreErr;
+
+// Borrows configuration. Request builders validate it and own the resulting bytes.
+pub type Endpoint struct {
+    base: &Slice[u8];
+    project_id: &Slice[u8];
+    access_token: &Slice[u8];
+}
+
+pub fun default_endpoint(project_id: &Slice[u8], access_token: &Slice[u8]) -> Endpoint {
+    return Endpoint {
+        base = DEFAULT_BASE,
+        project_id,
+        access_token,
+    };
+}
+
+// Supply the full projects prefix, including any emulator-specific path.
+pub fun emulator_endpoint(base_url: &Slice[u8], project_id: &Slice[u8], access_token: &Slice[u8]) -> Endpoint {
+    return Endpoint {
+        base = base_url,
+        project_id,
+        access_token,
+    };
+}
+
+// Build the bearer value last so failed URL and body construction never copy the token.
+pub fun endpoint_auth(ep: &Endpoint) -> VecBuffer[u8]<out> ! FirestoreErr {
+    if !endpoint.valid(ep.base, DEFAULT_BASE, ep.access_token) {
+        return FirestoreErr.InvalidArgument;
+    }
+    return endpoint.bearer(ep.access_token)<out> or (_e) { return FirestoreErr.OutOfMemory; };
 }
 
 // Prepared Firestore HTTP request. Caller MUST call `defer firestore.wipe(&!p)`.
@@ -54,16 +77,8 @@ pub fun request(
         2
     ]
 ) -> client.Request {
-    headers[0] = client.Header {
-        name = b"Authorization",
-        value = &p.auth_value,
-    };
-    headers[1] = client.Header {
-        name = b"Content-Type",
-        value = b"application/json",
-    };
     req := client.request(p.method, &p.url);
-    req.headers = headers[..];
+    req.headers = endpoint.headers(&p.auth_value, headers);
     req.body = &p.body;
     return req;
 }
@@ -71,47 +86,37 @@ pub fun request(
 // --- Document CRUD, Queries, and Atomic Commits ---
 
 // `GET .../documents/{doc_path}`
-pub fun get_doc(
-    project_id: &Slice[u8],
-    access_token: &Slice[u8],
-    doc_path: &Slice[u8]
-) -> Prepared<out> ! FirestoreErr {
-    u := base_documents_url(project_id)<out>?;
+pub fun get_doc(ep: &Endpoint, doc_path: &Slice[u8]) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
     append_doc_path(&!u, doc_path)?;
-    auth_value := make_auth(access_token)<out>?;
+    auth_value := endpoint_auth(ep)<out>?;
     return Prepared { method = client.Method.Get, url = u, auth_value, body = vec.new[u8]()<out> };
 }
 
 // `POST .../documents/{collection_path}?documentId={doc_id}`
 pub fun create_doc(
-    project_id: &Slice[u8],
-    access_token: &Slice[u8],
+    ep: &Endpoint,
     collection_path: &Slice[u8],
     doc_id: &Slice[u8],
     fields_json: &Slice[u8]
 ) -> Prepared<out> ! FirestoreErr {
-    u := base_documents_url(project_id)<out>?;
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
     append_doc_path(&!u, collection_path)?;
     if doc_id.len > 0 {
         push_raw(&!u, b"?documentId=")?;
         url.encode(&!u, doc_id) or (_e) { return FirestoreErr.OutOfMemory; };
     }
-    auth_value := make_auth(access_token)<out>?;
     body := wrap_fields(fields_json)<out>?;
+    auth_value := endpoint_auth(ep)<out>?;
     return Prepared { method = client.Method.Post, url = u, auth_value, body };
 }
 
 // `PATCH .../documents/{doc_path}` (full document overwrite)
-pub fun set_doc(
-    project_id: &Slice[u8],
-    access_token: &Slice[u8],
-    doc_path: &Slice[u8],
-    fields_json: &Slice[u8]
-) -> Prepared<out> ! FirestoreErr {
-    u := base_documents_url(project_id)<out>?;
+pub fun set_doc(ep: &Endpoint, doc_path: &Slice[u8], fields_json: &Slice[u8]) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
     append_doc_path(&!u, doc_path)?;
-    auth_value := make_auth(access_token)<out>?;
     body := wrap_fields(fields_json)<out>?;
+    auth_value := endpoint_auth(ep)<out>?;
     return Prepared { method = client.Method.Patch, url = u, auth_value, body };
 }
 
@@ -119,8 +124,7 @@ pub fun set_doc(
 // Including a field path in `field_paths` while omitting it from `fields_json` deletes that field.
 // Rejects empty `field_paths` with `InvalidArgument` to prevent accidental full-document overwrites.
 pub fun patch_doc(
-    project_id: &Slice[u8],
-    access_token: &Slice[u8],
+    ep: &Endpoint,
     doc_path: &Slice[u8],
     fields_json: &Slice[u8],
     field_paths: &Slice[&Slice[u8]]
@@ -128,63 +132,111 @@ pub fun patch_doc(
     if field_paths.len == 0 {
         return FirestoreErr.InvalidArgument;
     }
-    u := base_documents_url(project_id)<out>?;
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
     append_doc_path(&!u, doc_path)?;
     for i in 0..field_paths.len {
         push_raw(&!u, if i == 0 { b"?updateMask.fieldPaths=" } else { b"&updateMask.fieldPaths=" })?;
         url.encode(&!u, field_paths[i]) or (_e) { return FirestoreErr.OutOfMemory; };
     }
-    auth_value := make_auth(access_token)<out>?;
     body := wrap_fields(fields_json)<out>?;
+    auth_value := endpoint_auth(ep)<out>?;
     return Prepared { method = client.Method.Patch, url = u, auth_value, body };
 }
 
 // `DELETE .../documents/{doc_path}`
-pub fun delete_doc(
-    project_id: &Slice[u8],
-    access_token: &Slice[u8],
-    doc_path: &Slice[u8]
-) -> Prepared<out> ! FirestoreErr {
-    u := base_documents_url(project_id)<out>?;
+pub fun delete_doc(ep: &Endpoint, doc_path: &Slice[u8]) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
     append_doc_path(&!u, doc_path)?;
-    auth_value := make_auth(access_token)<out>?;
+    auth_value := endpoint_auth(ep)<out>?;
     return Prepared { method = client.Method.Delete, url = u, auth_value, body = vec.new[u8]()<out> };
 }
 
 // `POST .../documents/{parent_path}:runQuery` (pass empty `parent_path` for root collections)
 pub fun run_query(
-    project_id: &Slice[u8],
-    access_token: &Slice[u8],
+    ep: &Endpoint,
     parent_path: &Slice[u8],
     structured_query_json: &Slice[u8]
 ) -> Prepared<out> ! FirestoreErr {
-    u := base_documents_url(project_id)<out>?;
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
     if parent_path.len > 0 {
         append_doc_path(&!u, parent_path)?;
     }
     push_raw(&!u, b":runQuery")?;
-    auth_value := make_auth(access_token)<out>?;
     body := vec.new[u8]()<out>;
     push_raw(&!body, b"{\"structuredQuery\":")?;
     push_raw(&!body, structured_query_json)?;
     push_raw(&!body, b"}")?;
+    auth_value := endpoint_auth(ep)<out>?;
     return Prepared { method = client.Method.Post, url = u, auth_value, body };
 }
 
 // `POST .../documents:commit` with caller-assembled JSON `writes` array (`[{...}, ...]`).
-pub fun commit(
-    project_id: &Slice[u8],
-    access_token: &Slice[u8],
-    writes_array_json: &Slice[u8]
-) -> Prepared<out> ! FirestoreErr {
-    u := base_documents_url(project_id)<out>?;
+pub fun commit(ep: &Endpoint, writes_array_json: &Slice[u8]) -> Prepared<out> ! FirestoreErr {
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
     push_raw(&!u, b":commit")?;
-    auth_value := make_auth(access_token)<out>?;
     body := vec.new[u8]()<out>;
     push_raw(&!body, b"{\"writes\":")?;
     push_raw(&!body, writes_array_json)?;
     push_raw(&!body, b"}")?;
+    auth_value := endpoint_auth(ep)<out>?;
     return Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// Lists a collection. An empty token requests the first page.
+pub fun list_docs(
+    ep: &Endpoint,
+    collection_path: &Slice[u8],
+    page_size: usize,
+    page_token: &Slice[u8]
+) -> Prepared<out> ! FirestoreErr {
+    if !wire.valid_path(collection_path, true, false) { return FirestoreErr.InvalidArgument; }
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
+    append_doc_path(&!u, collection_path)?;
+    push_raw(&!u, b"?pageSize=")?;
+    intfmt.push_usize(&!u, page_size) or (_e) {
+        return FirestoreErr.OutOfMemory;
+    };
+    if page_token.len > 0 {
+        push_raw(&!u, b"&pageToken=")?;
+        url.encode(&!u, page_token) or (_e) {
+            return FirestoreErr.OutOfMemory;
+        };
+    }
+    auth_value := endpoint_auth(ep)<out>?;
+    return Prepared { method = client.Method.Get, url = u, auth_value, body = vec.new[u8]()<out> };
+}
+
+// Lists child collections, or root collections for an empty document path.
+pub fun list_collection_ids(
+    ep: &Endpoint,
+    doc_path: &Slice[u8],
+    page_size: usize,
+    page_token: &Slice[u8]
+) -> Prepared<out> ! FirestoreErr {
+    if doc_path.len > 0 && !wire.valid_path(doc_path, false, false) { return FirestoreErr.InvalidArgument; }
+    u := base_documents_url_at(ep.base, ep.project_id)<out>?;
+    if doc_path.len > 0 {
+        append_doc_path(&!u, doc_path)?;
+    }
+    push_raw(&!u, b":listCollectionIds")?;
+    body := vec.new[u8]()<out>;
+    push_raw(&!body, b"{\"pageSize\":")?;
+    intfmt.push_usize(&!body, page_size) or (_e) {
+        return FirestoreErr.OutOfMemory;
+    };
+    if page_token.len > 0 {
+        push_raw(&!body, b",\"pageToken\":")?;
+        push_json_str(&!body, page_token)?;
+    }
+    push_raw(&!body, b"}")?;
+    auth_value := endpoint_auth(ep)<out>?;
+    return Prepared { method = client.Method.Post, url = u, auth_value, body };
+}
+
+// Accept only a document name in this project's default database. Names are raw, not URL encoded.
+pub fun delete_resource(ep: &Endpoint, full_resource_name: &Slice[u8]) -> Prepared<out> ! FirestoreErr {
+    path := wire.resource_path(ep.project_id, full_resource_name)?;
+    return delete_doc(ep, path)<out>;
 }
 
 // Classifies a Firestore HTTP response status/body into `FirestoreErr`.
@@ -351,47 +403,12 @@ pub fun base_documents_url(project_id: &Slice[u8]) -> VecBuffer[u8]<out> ! Fires
     return base_documents_url_at(DEFAULT_BASE, project_id)<out>;
 }
 
-// Builds `{base}{url_encoded_project_id}/databases/(default)/documents` (supports local emulators).
 pub fun base_documents_url_at(base: &Slice[u8], project_id: &Slice[u8]) -> VecBuffer[u8]<out> ! FirestoreErr {
-    if base.len == 0 || project_id.len == 0 {
-        return FirestoreErr.InvalidArgument;
-    }
-    u := vec.new[u8]()<out>;
-    push_raw(&!u, base)?;
-    if base[base.len - 1] != b'/' {
-        push_raw(&!u, b"/")?;
-    }
-    url.encode(&!u, project_id) or (_e) {
-        return FirestoreErr.OutOfMemory;
-    };
-    push_raw(&!u, b"/databases/(default)/documents")?;
-    return u;
+    return wire.base_documents_url_at(base, project_id)<out>;
 }
 
-// Appends `/<segment>` for each `/`-separated path segment, percent-encoding each segment.
 pub fun append_doc_path(out: &!VecBuffer[u8], path: &Slice[u8]) -> void ! FirestoreErr {
-    if path.len == 0 {
-        return FirestoreErr.InvalidArgument;
-    }
-    pos: usize = 0;
-    if path[0] == b'/' {
-        pos = 1;
-    }
-    for pos < path.len {
-        end := pos;
-        for end < path.len && path[end] != b'/' {
-            end = end + 1;
-        }
-        seg := path[pos..end];
-        if seg.len == 0 {
-            return FirestoreErr.InvalidArgument;
-        }
-        push_raw(out, b"/")?;
-        url.encode(out, seg) or (_e) {
-            return FirestoreErr.OutOfMemory;
-        };
-        pos = end + 1;
-    }
+    return wire.append_doc_path(out, path);
 }
 
 fun wrap_fields(fields_json: &Slice[u8]) -> VecBuffer[u8]<out> ! FirestoreErr {
@@ -406,10 +423,7 @@ pub fun make_auth(access_token: &Slice[u8]) -> VecBuffer[u8]<out> ! FirestoreErr
     if access_token.len == 0 {
         return FirestoreErr.InvalidArgument;
     }
-    auth_value := vec.new[u8]()<out>;
-    push_raw(&!auth_value, b"Bearer ")?;
-    push_raw(&!auth_value, access_token)?;
-    return auth_value;
+    return endpoint.bearer(access_token)<out> or (_e) { return FirestoreErr.OutOfMemory; };
 }
 
 pub fun write_field_key(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8]) -> void ! FirestoreErr {
@@ -422,33 +436,7 @@ pub fun write_field_key(w: &!FieldsWriter, out: &!VecBuffer[u8], key: &Slice[u8]
 }
 
 pub fun push_rfc3339(out: &!VecBuffer[u8], d: &time.Date) -> void ! FirestoreErr {
-    push_pad4(out, @cast(usize, d.year))?;
-    push_raw(out, b"-")?;
-    push_pad2(out, @cast(usize, d.month))?;
-    push_raw(out, b"-")?;
-    push_pad2(out, @cast(usize, d.day))?;
-    push_raw(out, b"T")?;
-    push_pad2(out, @cast(usize, d.hour))?;
-    push_raw(out, b":")?;
-    push_pad2(out, @cast(usize, d.minute))?;
-    push_raw(out, b":")?;
-    push_pad2(out, @cast(usize, d.second))?;
-    push_raw(out, b"Z")?;
-}
-
-fun push_pad2(out: &!VecBuffer[u8], v: usize) -> void ! FirestoreErr {
-    buf := [u8; 2] { b'0' + @cast(u8, (v / 10) % 10), b'0' + @cast(u8, v % 10) };
-    push_raw(out, buf[..])?;
-}
-
-fun push_pad4(out: &!VecBuffer[u8], v: usize) -> void ! FirestoreErr {
-    buf := [u8; 4] {
-        b'0' + @cast(u8, (v / 1000) % 10),
-        b'0' + @cast(u8, (v / 100) % 10),
-        b'0' + @cast(u8, (v / 10) % 10),
-        b'0' + @cast(u8, v % 10),
-    };
-    push_raw(out, buf[..])?;
+    return wire.push_rfc3339(out, d);
 }
 
 fun has_error_status(body: &Slice[u8], want: &Slice[u8]) -> bool {
@@ -471,24 +459,9 @@ fun has_error_status(body: &Slice[u8], want: &Slice[u8]) -> bool {
 }
 
 pub fun push_raw(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! FirestoreErr {
-    vec.extend[u8](out, s) or (_e) {
-        return FirestoreErr.OutOfMemory;
-    };
+    return wire.push_raw(out, s);
 }
 
 pub fun push_json_str(out: &!VecBuffer[u8], s: &Slice[u8]) -> void ! FirestoreErr {
-    hex := b"0123456789abcdef";
-    vec.push[u8](out, b'"') or (_e) { return FirestoreErr.OutOfMemory; };
-    for b in s {
-        if b == b'"' || b == b'\\' {
-            vec.push[u8](out, b'\\') or (_e) { return FirestoreErr.OutOfMemory; };
-            vec.push[u8](out, b) or (_e) { return FirestoreErr.OutOfMemory; };
-        } else if b < 0x20 {
-            esc := [u8; 6] { b'\\', b'u', b'0', b'0', hex[@cast(usize, b >> 4)], hex[@cast(usize, b & 15)] };
-            push_raw(out, esc[..])?;
-        } else {
-            vec.push[u8](out, b) or (_e) { return FirestoreErr.OutOfMemory; };
-        }
-    }
-    vec.push[u8](out, b'"') or (_e) { return FirestoreErr.OutOfMemory; };
+    return wire.push_json_str(out, s);
 }

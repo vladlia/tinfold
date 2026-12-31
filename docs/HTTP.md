@@ -339,6 +339,8 @@ pub fun use_after(
     r: &!Router,
     hook: &fun(&Request, &!Response) -> void ! HttpErr,
 ) -> void ! HttpErr
+
+pub fun use_finish(r: &!Router, hook: &fun(&FinishInfo) -> void) -> void ! HttpErr
 ```
 
 `Router` is linear and implements automatic cleanup via synthesized `Drop` (freeing its heap route table, owned pattern segments, middleware hook lists, and stored `fun<heap>` closures).
@@ -355,6 +357,26 @@ pub fun use_after(
    - Returning `false` short-circuits remaining `before` hooks and route dispatch (e.g. after writing `401 Unauthorized` to `res`); `after` hooks still run before `res` is flushed so logging and metrics observe short-circuited responses.
 2. **`use_after` (`AfterHook`):** Runs in registration order after route dispatch (or after a `before` short-circuit), before `res` is serialized and flushed to the socket.
 3. **Errors & panic isolation:** Both `before` and `after` hooks execute inside the per-request lexical arena (`with arena req`) and inside the `std/worker.run` panic-isolation boundary, performing **no per-request heap or arena allocations**. If any hook or route handler returns an `HttpErr` or panics, remaining hooks are skipped, the partial `Response` is discarded, and the server emits a clean error (`500 Internal Server Error` + `Connection: close` on panic).
+
+#### Observing immediate replies
+
+Register `http.use_finish(&!r, observe)?` with a function taking `&http.FinishInfo`. Each observer runs once after the router builds an immediate reply, before socket writes. It receives the method, the path without the query (borrowed only during the call), the numeric status, and monotonic `duration_us` from the final dispatch attempt through reply construction. This excludes time waiting for a body or a place, observer work and socket writes. For a failed chunked body the timer starts when the decoder reports the failure.
+
+| `FinishKind` | When it occurs |
+| --- | --- |
+| `Completed` | Normal dispatch, including explicit error statuses, default 404/405 and a before hook returning false |
+| `HandlerErr` | A hook or handler returned the `HttpErr` in `err` |
+| `Panicked` | Panic recovery replaced the response with a 500 |
+| `ReplyBuildErr` | The server could not assemble the reply and substituted a 500 |
+| `Screened` | A screening hook refused the request, the owner limit was reached, a light request violated its limits, or a screened chunked body was malformed or oversized |
+
+Each observer has its own panic boundary. Observers run in registration order, including after an earlier observer panics. Direct replies keep their fast path. Without observers the router reads no additional clocks. Requests rejected before routing and deferred answers from `res_later` have no finish event.
+
+#### Serving files from a directory
+
+Use `std/http/static.serve_file_under(res, root, rel_path, cache_control, max_bytes)` only with a **trusted, immutable, symlink-free asset tree**. The regular-file check follows links, so a symlink can escape the root. Pass a decoded relative path. `is_safe_http_rel` rejects empty or absolute paths, NUL, backslash and dot or dot-dot segments. The caller decides how to handle raw percent signs and path length.
+
+An unsafe path, missing file or directory returns `false` with the response untouched, so the handler can try another name. A hit sets status 200, uses `mime_for`, adds nonempty cache control and reads the body in bounded chunks. Oversized files return `HttpErr.PayloadTooLarge`.
 
 #### Routing rules
 
