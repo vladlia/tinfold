@@ -1,0 +1,134 @@
+"""Execute exact selected jobs in a disposable checkout, on either target."""
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from direct_plan import JOBS, MAC, LINUX
+
+RELEASE = "build/release2/tinfold"
+DEBUG = "build/stage2/tinfold"
+RUNNER = "build/eval-runner/tinfold-evals"
+
+
+def run(*args, **options):
+    subprocess.run(args, check=True, **options)
+
+
+def lsp(target):
+    run("tools/lsp/build.sh")
+    binary = "build/lsp/tinfold-lsp"
+    if target == MAC:
+        run("python3", "tools/lsp/test_functions.py", binary, RELEASE)
+        run("python3", "tools/lsp/test_completion_audit.py", binary)
+    else:
+        run("python3", "tools/lsp/test_lsp.py", binary)
+        run("python3", "tools/lsp/test_root.py", binary, RELEASE)
+
+
+def linked_env():
+    """Use the same Clang driver options as qualify-linux-x64.sh."""
+    folder = Path("build/lld").resolve()
+    folder.mkdir(exist_ok=True)
+    driver = folder / "clang"
+    driver.write_text(f'#!/bin/sh\nexec {shutil.which("clang")} -fuse-ld=lld -Wno-unused-command-line-argument "$@"\n')
+    driver.chmod(0o755)
+    return dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"])
+
+
+def account(path, expected):
+    left = set(expected)
+    for line in path.read_bytes().splitlines():
+        observation = json.loads(line)
+        case = observation["case"]
+        if case not in left:
+            raise ValueError(f"duplicate or unexpected result {case}")
+        left.remove(case)
+        if observation["outcome"] == "skipped":
+            print("skip", case, observation["reason"])
+    if left:
+        raise ValueError(f"missing results for {sorted(left)}")
+
+
+def evaluate(group, ids, budget):
+    suite, mode = group.split("/")
+    if not ids or len(ids) != len(set(ids)) or any("," in i or not i.endswith(".tin") for i in ids):
+        raise ValueError(f"invalid case list for {group}")
+    compiler = DEBUG if mode == "debug" else RELEASE
+    flags = {"debug": [], "release": ["--release", "--no-panic-snippets"], "interpret": ["--engine", "interpret"]}
+    args = flags[mode.removeprefix("lld-")]
+    env = linked_env() if mode.startswith("lld-") else os.environ.copy()
+    env["TINFOLD_HOME"] = str(Path.cwd())
+    with tempfile.TemporaryDirectory(dir="build") as temp:
+        only, observations = Path(temp, "cases"), Path(temp, "results")
+        only.write_text(",".join(ids))
+        print(f"== {group} ({len(ids)})", flush=True)
+        run(RUNNER, "--compiler", compiler, "--suite", "evals/" + suite, "--only-file", only,
+            "--observations", observations, "--jobs", budget, "--timeout-ms", "300000",
+            "--cache-mode=off", *args, env=env)
+        # The runner judges expected signals and known interpreter gaps.
+        account(observations, ids)
+
+
+def selected(plan, budget):
+    jobs = set(plan["jobs"])
+    if jobs - JOBS:
+        raise ValueError(f"unknown jobs {jobs - JOBS}")
+    os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
+    if plan["cases"] or jobs & {"runner", "langref"}:
+        run("sh", "eval-runner/build.sh")
+    if "sources" in jobs:
+        sources = plan["reasons"]["job:sources"]
+        run(RELEASE, "fmt", "--check", "--", *sources)
+        run("python3", "scripts/lint-sources.py", RELEASE, "--", *sources)
+    if "library" in jobs:
+        run("scripts/check-library.sh", RELEASE)
+    if "langref" in jobs:
+        run("scripts/langref.sh", "--check", "--compiler", RELEASE)
+    if "lsp" in jobs:
+        lsp(plan["target"])
+    if "runner" in jobs:
+        run("bash", "tools/tinfold-lib/build.sh")
+        run("python3", "benchmarks/incremental/shared_runner.py", "SharedRunner.test_group_arguments",
+            "SharedRunner.test_parser_and_gate")
+    if "linux_object_cache" in jobs:
+        run("python3", "scripts/object-cache.py", RELEASE)
+    if "linux_inspect_elf" in jobs:
+        run("python3", "scripts/inspect-elf.py", RELEASE)
+    for group, ids in sorted(plan["cases"].items()):
+        evaluate(group, ids, budget)
+
+
+def execute(file, budget):
+    plan = json.loads(file.read_text())
+    actual = {("Darwin", "arm64"): MAC, ("Linux", "x86_64"): LINUX}[platform.system(), platform.machine()]
+    if plan["version"] != 1 or actual != plan["target"]:
+        raise ValueError("wrong execution platform or plan version")
+    jobs = set(plan["jobs"])
+    if "planner" in jobs or "full" in jobs:
+        run("python3", "-B", "scripts/test_direct.py")
+    if "coverage" in jobs:
+        run("scripts/diagnostics-coverage.sh")
+    flags = ["--gate-lock", "none", "--shared-cache", "none", "--fresh", "--jobs", budget]
+    if jobs == {"full"}:
+        script = "scripts/selfhost.sh" if actual == MAC else "scripts/qualify-linux-x64.sh"
+        run(script, "--stage3", "--all-suites", *flags)
+        if actual == MAC:
+            os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
+            lsp(actual)
+    elif jobs - {"planner", "coverage"} or plan["cases"]:
+        if "fixed_point" in jobs:
+            flags.append("--stage3")
+        run("scripts/selfhost.sh", "--direct-plan", file.resolve(), *flags)
+    print(f"verified {actual} {plan['tree']}", flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--start":
+        execute(Path(sys.argv[2]), sys.argv[3])
+    else:
+        selected(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2])
