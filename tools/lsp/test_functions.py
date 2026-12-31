@@ -243,7 +243,7 @@ def test_idle_edits():
 def test_disk_batch():
     with root.project({"main.tin": MAIN, "ops.tin": PAIR}) as p:
         p.open("main.tin")
-        assert query(p, query="pair")["items"]
+        assert query(p, query="pair", scope="workspace")["items"]
 
         def event(kind):
             p.client.notify("workspace/didChangeWatchedFiles", {"changes": [
@@ -287,7 +287,7 @@ def test_reverse_edges():
         p.open("ops.tin")
         for text in (cycle, PAIR, cycle, "", PAIR):
             p.edit("ops.tin", text)
-            assert bool(query(p, query="pair")["items"]) == (text == PAIR), text
+            assert bool(query(p, query="pair", scope="workspace")["items"]) == (text == PAIR), text
 
 
 def test_shared_module():
@@ -391,7 +391,7 @@ def test_file_aliases():
     for module in ("my-ops", "123ops"):
         with root.project({"main.tin": MAIN, module + ".tin": PAIR}) as p:
             p.open("main.tin")
-            item = query(p, query="pair")["items"][0]
+            item = query(p, query="pair", scope="workspace")["items"][0]
             call = item["qualifier"] + ".pair(n, n)"
             p.write("main.tin", item["importEdit"]["newText"] + MAIN.replace("_x := n", "_x := " + call))
             p.check()
@@ -400,17 +400,17 @@ def test_file_aliases():
 def test_directory_events():
     with root.project({"main.tin": MAIN, "sub/ops.tin": PAIR}) as p:
         p.open("main.tin")
-        assert query(p, query="pair")["items"]
+        assert query(p, query="pair", scope="workspace")["items"]
         (p.root / "sub/ops.tin").unlink()
         (p.root / "sub").rmdir()
         p.changed("sub")
-        assert not query(p, query="pair")["items"]
+        assert not query(p, query="pair", scope="workspace")["items"]
         p.write("sub/ops.tin", PAIR)
         p.changed("sub")
-        assert query(p, query="pair")["items"]
+        assert query(p, query="pair", scope="workspace")["items"]
         (p.root / "sub/ops.tin").unlink()
         p.changed(".")
-        assert not query(p, query="pair")["items"]
+        assert not query(p, query="pair", scope="workspace")["items"]
 
 
 def test_context():
