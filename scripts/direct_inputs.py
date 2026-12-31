@@ -107,7 +107,7 @@ class Case:
 
 
 class Tree:
-    def __init__(self, files, blobs):
+    def __init__(self, files, blobs, *, metadata_only=False):
         self.files = files
         self.blobs = blobs
         self.populate(p for p in files if p.endswith((".expect", ".json"))
@@ -118,7 +118,8 @@ class Tree:
                 self.suites.add(checked(line.split(":")[0]))
         self.entries = [p for p in files if p.startswith("evals/") and p.endswith(".expect")
                         and p.split("/")[1] in self.suites and "/support/" not in p]
-        self.populate(p for p in files if p.startswith("evals/") and p.endswith(".tin"))
+        if not metadata_only:
+            self.populate(p for p in files if p.startswith("evals/") and p.endswith(".tin"))
         self.libs = {}
 
     def oid(self, path):
@@ -157,9 +158,8 @@ class Tree:
                                    for k, v in deps.items() if isinstance(v, dict) and "path" in v}
         return self.libs[manifest]
 
-    def cases(self):
+    def sources(self):
         self.links = {p for p, m in self.files.items() if m.startswith(b"120000")}
-        parsed = {}
         entries = []
         for path in self.entries:
             try:
@@ -174,12 +174,25 @@ class Tree:
                 entries.append((path, suite, meta, inputs, self.resolve(source, inputs)))
             except ValueError as e:
                 raise ValueError(f"{path}: {e}") from e
-        self.populate(src for *_, src in entries)
+        return entries
+
+    def cases(self, reports=None):
+        entries = self.sources()
+        parsed = {}
+        if reports is None:
+            self.populate(src for *_, src in entries)
         for path, suite, meta, inputs, src in entries:
             args = " ".join(meta["args"]).split()
-            if src not in parsed:
-                parsed[src] = SCAN(self.data(src).decode(errors="replace"), explicit_only=True)
-            imports, _, ok = parsed[src]
+            report = reports.get(path) if reports is not None else None
+            if report is None:
+                if src not in parsed:
+                    parsed[src] = SCAN(self.data(src).decode(errors="replace"), explicit_only=True)
+                imports, _, ok = parsed[src]
+            else:
+                bindings, _queries = report
+                imports = list(bindings)
+                inputs.update(p for p in bindings.values() if p)
+                ok = True
             try:
                 self.bind(suite, src, args, meta, imports, inputs)
             except (ValueError, AttributeError, KeyError, TypeError):

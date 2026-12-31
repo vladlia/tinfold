@@ -17,11 +17,11 @@ def production(p):
             or p.startswith(("bootstrap/src/", "runtime/")) and p.endswith((".c", ".h", ".S", ".metal")))
 
 
-def mappings(tree):
+def mappings(tree, only=None):
     table = defaultdict(set)
     owned = set()
     shared = []
-    entries = set(tree.entries)
+    entries = set(tree.entries) if only is None else None
     for n, line in enumerate(tree.data(TABLE).decode().splitlines(), 1):
         if not line or line.startswith("#"):
             continue
@@ -34,12 +34,14 @@ def mappings(tree):
         if path == "@cases":
             shared.extend(f"evals/{role}/{name}.expect" for name in keys)
             continue
+        if only is not None and path not in only:
+            continue
         if role == "owner" and not keys:
             keys = shared
-        if checked(path) not in tree.files or role not in ("owner", "input") or not keys:
+        if (only is None and checked(path) not in tree.files) or role not in ("owner", "input") or not keys:
             raise ValueError(f"{TABLE}:{n}: missing input or invalid role for {path}")
         for key in keys:
-            if key not in entries and not (key.startswith("job:") and key[4:] in JOBS):
+            if entries is not None and key not in entries and not (key.startswith("job:") and key[4:] in JOBS):
                 raise ValueError(f"{TABLE}:{n}: unknown check {key}")
             if key in table[path] or (role == "input" and not key.startswith("job:")):
                 raise ValueError(f"{TABLE}:{n}: duplicate or invalid binding {key}")

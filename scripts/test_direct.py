@@ -145,12 +145,26 @@ class Trees(unittest.TestCase):
         with self.assertRaises(ValueError):
             account(results, ["gap.tin"])
 
+    def test_sweep_only_own_scratch(self):
+        root = Path("state")
+        for path in ("work-unrelated", "work-orphan"):
+            (root / path).mkdir(parents=True)
+        (root / "work-orphan/.direct-scratch").touch()
+        with verify.exclusive(root):
+            self.assertTrue((root / "work-unrelated").exists())
+            self.assertFalse((root / "work-orphan").exists())
+
+    def test_full_checks_ownership(self):
+        with self.assertRaisesRegex(ValueError, "missing owners"):
+            verify.validate_full(self.start)
+
     def test_publish_only_after_all_targets(self):
         root = Path("state")
         with patch.object(verify, "identity", return_value=("digest", None)), \
+                patch.object(verify, "validate_full"), \
                 patch.object(verify, "revision", return_value=self.start), \
                 patch.object(verify, "tree_of", return_value=self.start), \
-                patch.object(verify, "execute", side_effect=[None, KeyboardInterrupt()]):
+                patch.object(verify, "execute", side_effect=[{}, KeyboardInterrupt()]):
             with self.assertRaises(KeyboardInterrupt):
                 verify.verify([MAC, LINUX], root=root, ref="HEAD")
         self.assertFalse(verify.read_state(root))

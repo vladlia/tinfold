@@ -1,0 +1,164 @@
+"""Target-local reverse edges. All IDs are ordinals in the sorted expectation list."""
+from bisect import bisect_left
+from collections import defaultdict
+from hashlib import sha256
+import json
+import zlib
+
+from direct_inputs import Case, git
+from direct_plan import TABLE, jobs_for, mappings, production, request
+
+FEATURES = "compiler/src/tables.tin"
+
+
+def build(rows):
+    names = sorted(rows)
+    ids = {k: i for i, k in enumerate(names)}
+    edges, peers = defaultdict(list), defaultdict(list)
+    modes, queries, gaps, fallback, uncertain = [], {}, {}, [], []
+    for i, key in enumerate(names):
+        inputs, peer, interpret, requires, unknown, features, failed = rows[key]
+        default = key[:-7] + ".tin"
+        # The ordinary entry is implicit. Shared sources need an explicit edge.
+        for path in inputs:
+            if path != default:
+                edges[path].append(i)
+        modes.append(str(int(interpret) + 2 * int(default in inputs)))
+        if peer:
+            peers[str(ids[peer])].append(i)
+        if requires:
+            gaps[str(i)] = requires
+        if features:
+            queries[str(i)] = features
+        if failed:
+            fallback.append(i)
+        if unknown:
+            uncertain.append(i)
+    return dict(names=names, modes="".join(modes), edges=dict(edges), peers=dict(peers),
+                requires=gaps, queries=queries, fallback=fallback, uncertain=uncertain)
+
+
+def unpack(index):
+    names = index["names"]
+    rows = {}
+    for i, name in enumerate(names):
+        mode = int(index["modes"][i])
+        inputs = [name[:-7] + ".tin"] if mode & 2 else []
+        rows[name] = [inputs, "", bool(mode & 1), index["requires"].get(str(i), []),
+                      False, index["queries"].get(str(i), {}), False]
+    for path, readers in index["edges"].items():
+        for i in readers:
+            rows[names[i]][0].append(path)
+    for peer, readers in index["peers"].items():
+        for i in readers:
+            rows[names[i]][1] = names[int(peer)]
+    for field, col in (("fallback", 6), ("uncertain", 4)):
+        for i in index[field]:
+            rows[names[i]][col] = True
+    return rows
+
+
+def encode(index):
+    return zlib.compress(json.dumps(index, separators=(",", ":"), sort_keys=True).encode(), 6)
+
+
+def save(root, index):
+    data = encode(index)
+    token = sha256(data).hexdigest()
+    tmp = root / "index.pending"
+    tmp.write_bytes(data)
+    tmp.replace(root / ("index-" + token))
+    return token
+
+
+def load(root, token):
+    if not isinstance(token, str) or len(token) != 64 or not token.isalnum():
+        return None
+    try:
+        data = (root / ("index-" + token)).read_bytes()
+        if sha256(data).hexdigest() == token:
+            return json.loads(zlib.decompress(data))
+    except (OSError, ValueError, zlib.error):
+        pass
+    return None
+
+
+def prune(root, records):
+    keep = {"index-" + r["index"] for r in records.values() if isinstance(r, dict) and "index" in r}
+    for file in root.glob("index-" + "[0-9a-f]" * 64):
+        if file.name not in keep and file.is_file():
+            file.unlink()
+
+
+def modified(base, tree):
+    data = git("diff-tree", "--no-renames", "--name-status", "-rz", base, tree)
+    pairs = iter(data.rstrip(b"\0").split(b"\0"))
+    paths = set()
+    for change, path in zip(pairs, pairs):
+        p = path.decode()
+        if change != b"M" or p == TABLE or p.endswith((".json", ".expect", "/interpreter-gaps.txt")):
+            return None  # Structural change. Revalidate ownership, aliases and old/new bindings.
+        paths.add(p)
+    return paths
+
+
+class Owners:
+    def __init__(self, tree):
+        self.content = git("show", tree + ":" + TABLE)
+
+    def data(self, _path):
+        return self.content
+
+
+def lookup(index, tree, target, delta, owners=None):
+    names = index["names"]
+    triggers = defaultdict(set)
+    refresh = set()
+    known = set()
+    if owners is None:
+        owners = mappings(Owners(tree), only=delta)[0]
+    for path in delta:
+        if production(path) and path not in owners:
+            raise ValueError(f"missing owner for {path}")
+        for check in owners.get(path, ()):
+            triggers[check].add(path)
+            known.add(path)
+        for i in index["edges"].get(path, ()):
+            triggers[names[i]].add(path)
+            known.add(path)
+        if path.endswith(".tin"):
+            key = path[:-4] + ".expect"
+            i = bisect_left(names, key)
+            if i < len(names) and names[i] == key and int(index["modes"][i]) & 2:
+                triggers[key].add(path)
+                known.add(path)
+                refresh.add(key)
+            if production(path):
+                triggers["job:sources"].add(path)
+            elif path in known:
+                refresh.update(names[j] for j in index["edges"].get(path, ()))
+            for j in index["uncertain"]:
+                triggers[names[j]].add("unresolved input")
+        for job in jobs_for(path, known):
+            triggers["job:" + job].add(path)
+    for key in list(triggers):
+        i = bisect_left(names, key)
+        if i < len(names) and names[i] == key:
+            for j in index["peers"].get(str(i), ()):
+                triggers[names[j]].add(key)
+    cases = {}
+    for key in triggers:
+        if key.startswith("job:"):
+            continue
+        i = bisect_left(names, key)
+        if i == len(names) or names[i] != key:
+            raise ValueError(f"unknown case {key}")
+        cases[key] = Case(frozenset(), "", bool(int(index["modes"][i]) & 1),
+                          tuple(index["requires"].get(str(i), ())), False)
+    result = request(tree, target, cases, triggers)
+    if FEATURES in delta:
+        result["feature_checks"] = {names[int(i)]: q for i, q in index["queries"].items()}
+        refresh.update(result["feature_checks"])
+    if refresh:
+        result["refresh"] = sorted(refresh)
+    return result

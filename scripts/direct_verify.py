@@ -13,9 +13,11 @@ import tempfile
 import time
 
 from direct_inputs import git, snapshot, read_blobs, join
-from direct_plan import MAC, LINUX, plan, full
+from direct_plan import MAC, LINUX, plan, full, Tree, inventory
 
-SCHEMA = 1
+import direct_index as index
+
+SCHEMA = 2
 STATE = Path.home() / ".cache/tinfold/direct/local"
 FLAGS = {"TINFOLD_CACHE_MODE": "off", "TINFOLD_SHARED_CACHE": "none",
          "TINFOLD_EVAL_TIMEOUT_MS": "300000", "PYTHONDONTWRITEBYTECODE": "1"}
@@ -91,9 +93,11 @@ def prior(record, env):
     return tree
 
 
-def prepare(tree, targets, records, force=False, base=None):
+def prepare(tree, targets, records, force=False, base=None, root=STATE):
     identities = {}
     groups = {}
+    changes = {}
+    cached = {}
     requests = {}
     for target in targets:
         env = image = None
@@ -103,12 +107,42 @@ def prepare(tree, targets, records, force=False, base=None):
         old = base or prior(records.get(target), env)
         if force or not old:
             requests[target] = full(tree, target, ["forced" if force else "missing baseline or environment change"])
-        else:
+        elif base:
             groups.setdefault(old, []).append(target)
+        else:
+            token = records[target].get("index")
+            if token not in cached:
+                cached[token] = index.load(root, token)
+            if cached[token] is None:
+                requests[target] = full(tree, target, ["missing or corrupt dependency index"])
+                continue
+            if old == tree:
+                groups.setdefault(old, []).append(target)
+                continue
+            if old not in changes:
+                delta = index.modified(old, tree)
+                changes[old] = delta, index.mappings(index.Owners(tree), only=delta)[0] if delta else None
+            delta, owners = changes[old]
+            if delta is None:
+                groups.setdefault(old, []).append(target)
+            else:
+                requests[target] = index.lookup(cached[token], tree, target, delta, owners)
     for old, group in groups.items():
         for request in plan(old, tree, group):
+            if old != tree and not base and (request["jobs"] or request["cases"]):
+                request["refresh"] = "all"
             requests[request["target"]] = request
     return [requests[t] for t in targets], identities
+
+
+def validate_full(tree):
+    candidate = Tree(snapshot(tree), {})
+    missing = inventory(candidate)
+    if missing:
+        raise ValueError("missing owners for " + ", ".join(missing))
+    for key, case in candidate.cases():
+        if case.peer and case.peer not in candidate.files:
+            raise ValueError(f"{key}: missing same_as {case.peer}")
 
 
 def check_paths(tree):
@@ -119,6 +153,7 @@ def check_paths(tree):
         join(os.path.dirname(path), values[oid].decode())
     if len({k.casefold() for k in files}) != len(files):
         raise ValueError("case collision in verification tree")
+    return files
 
 
 def invoke(argv, **kwargs):
@@ -136,6 +171,17 @@ def invoke(argv, **kwargs):
                 child.wait()
 
 
+def cleanup_container(base):
+    cid = base / "cid"
+    if not cid.is_file():
+        return
+    identifier = cid.read_text().strip()
+    if len(identifier) == 64 and identifier.isalnum():
+        if output("docker", "ps", "-aq", "--filter", "id=" + identifier,
+                  "--filter", "label=tinfold.direct=" + base.name):
+            subprocess.run(["docker", "rm", "-f", identifier], check=True)
+
+
 def docker(root, command, image):
     # Anonymous writable container layer. Neither legacy Docker volume is mounted.
     archive = root.parent / "source.tar"
@@ -145,29 +191,33 @@ def docker(root, command, image):
     startup = 'mkdir /work/tinfold; cd /work/tinfold; tar -xf -; cmp docker/linux-x64-clang.sh /usr/local/bin/clang; exec "$@"'
     try:
         with archive.open("rb") as stream:
-            invoke(["docker", "run", "--rm", "--pull=never", "--cidfile", cid, "-i", "--platform", "linux/amd64",
-                    *opts, image, "sh", "-ec", startup, "verify", *command], stdin=stream)
+            invoke(["docker", "run", "--rm", "--pull=never", "--label", "tinfold.direct=" + root.parent.name, "--cidfile", cid, "-i", "--platform", "linux/amd64",
+                    "--mount", f"type=bind,src={root.parent / 'reports'},dst=/reports", *opts, image, "sh", "-ec", startup, "verify", *command], stdin=stream)
     finally:
-        if cid.exists():
-            identifier = cid.read_text().strip()
-            if len(identifier) == 64 and identifier.isalnum():
-                if output("docker", "ps", "-aq", "--filter", "id=" + identifier):
-                    subprocess.run(["docker", "rm", "-f", identifier], check=True)
+        cleanup_container(root.parent)
 
 
 def execute(request, image, jobs, parent):
     if not (request["jobs"] or request["cases"]):
         return
     tree = request["tree"]
-    check_paths(tree)
+    files = check_paths(tree)
     with tempfile.TemporaryDirectory(dir=parent, prefix="work-") as temp:
         base = Path(temp)
+        (base / ".direct-scratch").touch()
         repo = base / "tinfold"
         repo.mkdir()
         with tempfile.TemporaryFile(dir=base) as stream:
             subprocess.run(["git", "archive", "--format=tar", tree], stdout=stream, check=True)
             stream.seek(0)
             subprocess.run(["tar", "-xf", "-", "-C", repo], stdin=stream, check=True)
+        reports = base / "reports"
+        reports.mkdir()
+        reports.chmod(0o777)  # Private parent, writable by the container's unprivileged UID.
+        refresh = request.get("refresh")
+        if refresh:
+            keys = Tree(files, {}, metadata_only=True).entries if refresh == "all" else refresh
+            request = dict(request, collect=[keys, {p: m.startswith(b"120000") for p, m in files.items()}])
         (repo / "direct.json").write_text(json.dumps(request))
         command = ["python3", "-B", "scripts/direct_jobs.py", "--start", "direct.json", str(jobs)]
         if request["target"] == LINUX:
@@ -176,6 +226,14 @@ def execute(request, image, jobs, parent):
             env = {k: v for k, v in os.environ.items() if not k.startswith(("TINFOLD_", "GIT_"))}
             env.update(FLAGS, TMPDIR=str(base), HOME=str(base), CLANG_MODULE_CACHE_PATH=str(base / "modules"))
             invoke(command, cwd=repo, env=env)
+        if refresh:
+            report = reports / "rows"
+            if report.is_symlink() or not report.is_file():
+                raise ValueError("missing compiler dependency reports")
+            rows = json.loads(report.read_bytes())
+            if set(rows) != set(keys):
+                raise ValueError("incomplete compiler dependency reports")
+            return rows
 
 
 @contextmanager
@@ -184,12 +242,13 @@ def exclusive(root):
     with (root / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for orphan in root.glob("work-*"):
-            if orphan.is_dir() and not orphan.is_symlink():
+            if not orphan.is_symlink() and (orphan / ".direct-scratch").is_file():
+                cleanup_container(orphan)
                 shutil.rmtree(orphan)
         yield
 
 
-def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry=False):
+def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry=False, shadow=False):
     """Explicit bases are for replay. They never seed a trusted baseline."""
     if jobs < 1 or not targets or any(t not in (MAC, LINUX) for t in targets):
         raise ValueError("invalid jobs or targets")
@@ -198,22 +257,55 @@ def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry
     commit = revision(ref or "HEAD")
     tree = tree_of(commit)
     old = tree_of(revision(base)) if base else None
+    if shadow and (base or force):
+        raise ValueError("shadow requires a trusted incremental plan")
     if dry:
-        return prepare(tree, targets, read_state(root), force, old)[0]
+        return prepare(tree, targets, read_state(root), force, old, root)[0]
     with exclusive(root):
         records = read_state(root)
-        requests, identities = prepare(tree, targets, records, force, old)
+        index.prune(root, records)
+        requests, identities = prepare(tree, targets, records, force, old, root)
+        if shadow:
+            print("Shadow selection", json.dumps(requests, sort_keys=True), flush=True)
+            requests = [full(tree, t, ["shadow"]) for t in targets]
+        if any("full" in r["jobs"] for r in requests):
+            validate_full(tree)
         for request in requests:
             target = request["target"]
+            if not request["jobs"] and not request["cases"]:
+                print(f"{target} {tree[:12]} no applicable changes", flush=True)
+                if base:
+                    continue
             env, image = identity(target, tree) if base else identities[target]
             started = time.monotonic()
-            execute(request, image, jobs, root)
-            if identity(target, tree)[0] != env or (not ref and revision("HEAD") != commit):
-                raise ValueError("inputs changed during verification")
+            if not base and "full" in request["jobs"]:
+                request["refresh"] = "all"
+            rows = execute(request, image, jobs, root)
             previous = records.get(target, {})
-            records[target] = dict(tree=tree, commit=commit, policy=SCHEMA, env=env,
+            token = previous.get("index") if isinstance(previous, dict) else None
+            if not base and request.get("refresh") and (request["jobs"] or request["cases"]):
+                if rows is None:
+                    raise ValueError("missing index update")
+                if request["refresh"] != "all":
+                    prior_rows = index.unpack(index.load(root, token))
+                    prior_rows.update(rows)
+                    rows = prior_rows
+                token = index.save(root, index.build(rows))
+            if not base and isinstance(previous, dict):
+                last = previous.get("commit")
+                if last and last != commit and not subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", commit, last],
+                        stderr=subprocess.DEVNULL).returncode:
+                    raise ValueError("older revision cannot replace a newer baseline")
+            records[target] = dict(tree=tree, commit=commit, policy=SCHEMA, env=env, index=token,
                                    full=tree if "full" in request["jobs"] else previous.get("full"))
             print(f"{target} {tree[:12]} {time.monotonic()-started:.2f}s", flush=True)
         if not base:
-            publish(root, records)
+            if not ref and revision("HEAD") != commit:
+                raise ValueError("HEAD changed during verification")
+            if any(identity(t, tree)[0] != identities[t][0] for t in targets):
+                raise ValueError("environment changed during verification")
+            if read_state(root) != records:
+                publish(root, records)
+                index.prune(root, records)
         return requests

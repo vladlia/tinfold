@@ -23,6 +23,7 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--base", help="replay a comparison without publishing success")
     group.add_argument("--full", action="store_true")
+    group.add_argument("--shadow", action="store_true", help="show the proposed selection and run full verification")
     args = parser.parse_args()
     os.chdir(Path(__file__).resolve().parents[1])
     if args.action == "inventory":
@@ -31,7 +32,7 @@ def main():
         return
     targets = [MAC, LINUX] if args.target == "both" else [args.target]
     requests = verify(targets, ref=args.ref, force=args.full, jobs=args.jobs,
-                      base=args.base, dry=args.action == "plan")
+                      base=args.base, shadow=args.shadow, dry=args.action == "plan")
     if args.action == "plan":
         print(json.dumps(requests, indent=2, sort_keys=True))
 

@@ -8,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 
-from direct_plan import JOBS, MAC, LINUX
+from direct_plan import JOBS, MAC, LINUX, request
+from direct_collect import collect
+from direct_inputs import Case
 
 RELEASE = "build/release2/tinfold"
 DEBUG = "build/stage2/tinfold"
@@ -74,11 +76,30 @@ def evaluate(group, ids, budget):
         account(observations, ids)
 
 
+def dependencies(plan):
+    if "collect" not in plan:
+        return
+    keys, files = plan["collect"]
+    rows = collect(RELEASE, keys, {p: b"120000" if link else b"" for p, link in files.items()})
+    # A feature-table edit rebuilds the compiler anyway. Ask the new compiler
+    # which answers changed before scheduling the affected programs.
+    changed = {k for k, previous in plan.get("feature_checks", {}).items() if rows[k][5] != previous}
+    if changed:
+        cases = {k: Case(frozenset(v[0]), v[1], v[2], tuple(v[3]), v[4]) for k, v in rows.items()}
+        extra = request(plan["tree"], plan["target"], cases, {k: {"feature changed"} for k in changed})
+        for group, ids in extra["cases"].items():
+            plan["cases"][group] = sorted(set(plan["cases"].get(group, [])) | set(ids))
+        print("Changed feature answers:", sorted(changed), flush=True)
+    report = Path("/reports" if plan["target"] == LINUX else "../reports") / "rows"
+    report.write_text(json.dumps(rows, sort_keys=True))
+
+
 def selected(plan, budget):
     jobs = set(plan["jobs"])
     if jobs - JOBS:
         raise ValueError(f"unknown jobs {jobs - JOBS}")
     os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
+    dependencies(plan)
     if plan["cases"] or jobs & {"runner", "langref"}:
         run("sh", "eval-runner/build.sh")
     if "seed" in jobs:
@@ -103,7 +124,8 @@ def selected(plan, budget):
     if "runner" in jobs:
         run("bash", "tools/tinfold-lib/build.sh")
         run("python3", "benchmarks/incremental/shared_runner.py", "SharedRunner.test_group_arguments",
-            "SharedRunner.test_parser_and_gate")
+            "SharedRunner.test_parser_and_gate", "SharedRunner.test_group_memory_hooks",
+            "SharedRunner.test_solo_compiler_jobs")
     if "profiler" in jobs:
         engine = "build/verify-profiler"
         run(RELEASE, "build", "--release", "-o", engine, "tools/memory-profiler/engine/main.tin")
@@ -130,10 +152,11 @@ def execute(file, budget):
     if jobs == {"full"}:
         script = "scripts/selfhost.sh" if actual == MAC else "scripts/qualify-linux-x64.sh"
         run(script, "--stage3", "--all-suites", *flags)
+        dependencies(plan)
         if actual == MAC:
             os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
             lsp(actual)
-    elif jobs - {"planner", "coverage"} or plan["cases"]:
+    elif jobs - {"planner", "coverage"} or plan["cases"] or "collect" in plan:
         if "fixed_point" in jobs:
             flags.append("--stage3")
         run("scripts/selfhost.sh", "--direct-plan", file.resolve(), *flags)

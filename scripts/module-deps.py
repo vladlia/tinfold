@@ -58,11 +58,11 @@ def parse_text(raw, *, explicit_only=False):
         # Reject `pub import` conservatively (fail closed).
         before = masked[max(0, m.start() - 16) : m.start()]
         if re.search(r"\bpub\s+$", before):
-            return [], [], False
+            return found if explicit_only else [], [], False
         pattern = LEGACY_IMPORT if before.endswith("@") else IMPORT_AFTER
         after = pattern.match(text, m.end())
         if not after:
-            return [], [], False
+            return found if explicit_only else [], [], False
         found.append(after.group(1))
     if explicit_only:
         return found, [], True
