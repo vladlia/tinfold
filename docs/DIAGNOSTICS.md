@@ -690,7 +690,7 @@ A panic runs the trap: it reports, then unwinds through every frame's defers. [P
 
 | Code | Message | Case |
 | --- | --- | --- |
-| E0901 | `usage: tinfold <run\|check\|build\|lint> [--color=always\|never] [--release\|--release-small\|--debugger] [--interpret] [--sandbox] [--allow=<name>,<name>] [--max-steps=<n>] [--max-memory=<bytes>] [--max-output=<bytes>] [--record=<module>] [--from=<n>] [--count=<n>] [--until=<line>,<line>] [--expect=<state>] [--inspect=<variable>] [--no-overflow-checks] [--prove-checks=off\|remove\|audit] [--verbose] [--warn-copy=<bytes>] [--check-library] [--mem-hooks] [--mem-profile=summary\|verbose\|arena-chunks\|copies\|trace] [--cpu-profile=summary\|folded] [--target=<name>] [--cc=<exe>] [--cache-dir=<dir>] [--temp-dir=<dir>] [--jobs=<n>] [--source-root <dir>] [--import-root <dir>] [--module <name>=<file>] [--imports <module>=<names>] [-o <out>] <file.tin> [-- args] or tinfold fmt [--check] [--color=always\|never] [--target=<name>] [--] <file>...` | `driver/usage_unknown_command` |
+| E0901 | `usage: tinfold <run\|check\|build\|lint> [--color=always\|never] [--release\|--release-small\|--debugger] [--interpret] [--sandbox] [--allow=<name>,<name>] [--max-steps=<n>] [--max-memory=<bytes>] [--max-output=<bytes>] [--record=<module>] [--from=<n>] [--count=<n>] [--until=<line>,<line>] [--expect=<state>] [--inspect=<variable>] [--no-overflow-checks] [--prove-checks=off\|remove\|audit] [--verbose] [--warn-copy=<bytes>] [--check-library] [--mem-hooks] [--mem-profile=summary\|verbose\|arena-chunks\|copies\|trace] [--cpu-profile=summary\|folded] [--target=<name>] [--cc=<exe>] [--cache-dir=<dir>] [--cache-mode=read-write\|read-only\|refresh\|off] [--fresh] [--cache-max-mb=<n>] [--temp-dir=<dir>] [--jobs=<n>] [--source-root <dir>] [--import-root <dir>] [--module <name>=<file>] [--imports <module>=<names>] [-o <out>] <file.tin> [-- args] or tinfold fmt [--check] [--color=always\|never] [--target=<name>] [--] <file>...` | `driver/usage_unknown_command` |
 | E0901 | same | `driver/usage_bad_color` |
 | E0901 | same | `driver/usage_bad_mem_profile` |
 | E0901 | same | `driver/usage_bad_cpu_profile` |
@@ -703,6 +703,7 @@ A panic runs the trap: it reports, then unwinds through every frame's defers. [P
 | E0901 | same | `driver/usage_cc_repeated` |
 | E0901 | same | `driver/usage_target_repeated` |
 | E0901 | same | `driver/usage_cache_dir_empty` |
+| E0901 | same | `driver/usage_cache_mode`, `driver/usage_cache_size`, `driver/usage_fresh_duplicate` |
 | E0901 | same | `driver/usage_temp_dir_empty` |
 | E0901 | same | `driver/usage_fmt_cc` |
 | E0901 | same | `fmt/usage` |
@@ -791,7 +792,7 @@ The default limit is 256 bytes. On an Apple silicon Mac, a copy of up to 128 byt
 ## 9. Evals
 
 - Diagnostic cases live in themed folders under `evals/mainline/` and use `diag_<phase>_<name>.tin`. The phase in the filename identifies the diagnostic family. Place imported fixtures under `evals/mainline/support/`. The runner uses the suite root for imports and fixture paths.
-- Each case has `NAME.expect` and either `NAME.tin` or a `file=` override. The expectation gives `exit=` and the complete stderr as a `stderr <<EOF` text block ([runner implementation](../eval-runner/src/main.rs)). Output containing invalid UTF-8 or color escapes uses `stderr_hex`.
+- Each case has `NAME.expect` and either `NAME.tin` or a `file=` override. The expectation gives `exit=` and the complete stderr as a `stderr <<EOF` text block ([runner implementation](../tools/runner/expect.tin)). Output containing invalid UTF-8 or color escapes uses `stderr_hex`.
 - `.expect` may also give `command=` (replaces `run`), `args=` (space-separated flags before the file), `file=` (replaces the case file name), `env=KEY=VALUE` (repeatable), and `toolchain=` (runs the compiler with an isolated library fixture).
 - Write the case source and a matching `.expect` file. `scripts/bless-diagnostics.py PREFIX...` fills in expected stderr from the compiler output. Review the diff against the intended diagnostic.
 - `scripts/compiler-evals.sh` runs exact diagnostic cases with the rest of the mainline suite.

@@ -112,7 +112,7 @@ Files, arguments and environment variables don't need that intrinsic: `interp/fi
 
 ### How it is checked
 
-`--engine interpret` makes the [eval runner](../eval-runner/src/main.tin) run the existing cases in the interpreter, with shared expectations for program output, exit status and errors. The runner gives these comparisons a 1 GiB guest memory ceiling for programs such as multi-worker HTTP servers. Explicit `--interpret` invocations keep their own limits, including the 64 MiB default.
+`--engine interpret` makes the [eval runner](../tools/runner/engine.tin) run the existing cases in the interpreter, with shared expectations for program output, exit status and errors. The runner gives these comparisons a 1 GiB guest memory ceiling for programs such as multi-worker HTTP servers. Explicit `--interpret` invocations keep their own limits, including the 64 MiB default.
 
 - **Engine-specific diagnostics** use `compile_stderr_contains=` and `interpret_stderr_contains=` for differences such as LLVM phase logs and stack traces after debug information is removed. The runner checks shared `stderr_contains=` lines and the selected engine’s lines in file order. Both engines still execute the same source.
 - **`interpreter-gaps.txt`** in each suite lists the cases that don't pass yet, each with a reason. The gate fails if a listed case passes or an unlisted one fails, so the list only shrinks.

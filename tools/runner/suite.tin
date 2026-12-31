@@ -1,0 +1,741 @@
+// Suite discovery, scheduling and ordered reporting for both frontends.
+import _drop "std:drop"
+import cacheopts "driver/cache_options"
+import cache "tables/cache"
+import bytes "std:bytes"
+import dir "std:dir"
+import fs "std:fs"
+import io "std:io"
+import sort "std:sort"
+import strbuf "std:strbuf"
+import vec "std:vec"
+import eng "runner/engine"
+import expect "runner/expect"
+import plat "runner/platform"
+import proc "runner/proc"
+import reuse "runner/reuse"
+import runner "runner/runner"
+import ty "runner/types"
+
+fun discover_cases(
+    library: bool, suite: &Slice[u8], rel_dir: &Slice[u8], pool: &!VecBuffer[u8], out: &!VecBuffer[ty.Span]
+) -> bool {
+    full_dir := strbuf.new()<heap>;
+    defer Drop.drop(full_dir);
+    if rel_dir.len == 0 {
+        strbuf.push(&!full_dir, suite);
+    } else {
+        j := fs.join(suite, rel_dir)<heap>;
+        strbuf.push(&!full_dir, strbuf.as_slice(&j));
+        Drop.drop(j);
+    }
+    entries := dir.read_dir(strbuf.as_slice(&full_dir))<heap> or (_e) {
+        return false;
+    };
+    defer Drop.drop(entries);
+    n := dir.len(&entries);
+    for i in 0..n {
+        name := dir.entry_name(&entries, i);
+        kind := dir.entry_kind(&entries, i);
+        with arena scratch {
+            rel := strbuf.new()<scratch>;
+            if rel_dir.len > 0 {
+                strbuf.push(&!rel, rel_dir);
+                strbuf.push_byte(&!rel, b'/');
+            }
+            strbuf.push(&!rel, name);
+            rel_s := strbuf.as_slice(&rel);
+            if kind == DirEntryKind.Dir {
+                if library || !bytes.same[u8](name, b"support") {
+                    if !discover_cases(library, suite, rel_s, pool, out) {
+                        return false;
+                    }
+                }
+            } else {
+                full_entry := fs.join(suite, rel_s)<scratch>;
+                if proc.is_regular_file(strbuf.as_slice(&full_entry)) && (
+                    (!library && ty.has_extension(rel_s, b"tin")) || ty.has_extension(rel_s, b"expect")
+                ) {
+                    tin := strbuf.new()<scratch>;
+                    strbuf.push(&!tin, ty.strip_extension(rel_s));
+                    strbuf.push(&!tin, b".tin");
+                    sp := ty.pool_push(pool, strbuf.as_slice(&tin));
+                    vec.push[ty.Span](out, sp)!;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fun path_starts_with_theme(path: &Slice[u8], theme: &Slice[u8]) -> bool {
+    if !ty.starts_with(path, theme) {
+        return false;
+    }
+    return path.len == theme.len || path[theme.len] == b'/';
+}
+
+fun is_selected(opts: &ty.Options, path: &Slice[u8]) -> bool {
+    if ty.list_len(opts.only) == 0 {
+        return true;
+    }
+    for i in opts.only.start..opts.only.end {
+        theme := ty.span_slice(&opts.pool, opts.spans[i]);
+        if path_starts_with_theme(path, theme) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun is_skipped(opts: &ty.Options, path: &Slice[u8]) -> bool {
+    if ty.starts_with(ty.basename(path), b"diag_") {
+        return false;
+    }
+    for i in opts.skip.start..opts.skip.end {
+        theme := ty.span_slice(&opts.pool, opts.spans[i]);
+        if path_starts_with_theme(path, theme) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun utf8_valid_len(s: &Slice[u8], i: usize) -> usize {
+    b0 := s[i];
+    if b0 < 0x80 {
+        return 1;
+    }
+    if b0 >= 0xc2 && b0 <= 0xdf && i + 1 < s.len {
+        if (s[i + 1] & 0xc0) == 0x80 {
+            return 2;
+        }
+    } else if b0 >= 0xe0 && b0 <= 0xef && i + 2 < s.len {
+        b1 := s[i + 1];
+        b2 := s[i + 2];
+        ok := (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80;
+        if b0 == 0xe0 && b1 < 0xa0 {
+            ok = false;
+        }
+        if b0 == 0xed && b1 >= 0xa0 {
+            ok = false;
+        }
+        if ok {
+            return 3;
+        }
+    } else if b0 >= 0xf0 && b0 <= 0xf4 && i + 3 < s.len {
+        b1 := s[i + 1];
+        b2 := s[i + 2];
+        b3 := s[i + 3];
+        ok := (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80;
+        if b0 == 0xf0 && b1 < 0x90 {
+            ok = false;
+        }
+        if b0 == 0xf4 && b1 >= 0x90 {
+            ok = false;
+        }
+        if ok {
+            return 4;
+        }
+    }
+    return 0;
+}
+
+fun push_json_escaped(out: &!strbuf.StrBuf, s: &Slice[u8]) {
+    strbuf.push_byte(out, b'"');
+    i: usize = 0;
+    for i < s.len {
+        b := s[i];
+        if b == b'"' {
+            strbuf.push(out, b"\\\"");
+            i = i + 1;
+        } else if b == b'\\' {
+            strbuf.push(out, b"\\\\");
+            i = i + 1;
+        } else if b == b'\n' {
+            strbuf.push(out, b"\\n");
+            i = i + 1;
+        } else if b == b'\r' {
+            strbuf.push(out, b"\\r");
+            i = i + 1;
+        } else if b == b'\t' {
+            strbuf.push(out, b"\\t");
+            i = i + 1;
+        } else if b < 0x20 {
+            strbuf.push(out, b"\\u00");
+            strbuf.push_u8_hex(out, b);
+            i = i + 1;
+        } else if b < 0x80 {
+            strbuf.push_byte(out, b);
+            i = i + 1;
+        } else {
+            n := utf8_valid_len(s, i);
+            if n > 0 {
+                strbuf.push(out, s[i..i + n]);
+                i = i + n;
+            } else {
+                strbuf.push(out, b"\\ufffd");
+                i = i + 1;
+            }
+        }
+    }
+    strbuf.push_byte(out, b'"');
+}
+
+type SkippedCase struct {
+    path: ty.Span;
+    token: ty.Span;
+}
+
+fun validate_themes(
+    opts: &ty.Options,
+    list: ty.SpanList,
+    pool: &Slice[u8],
+    cases: &VecBuffer[ty.Span],
+    err_out: &!strbuf.StrBuf
+) -> bool {
+    suite := ty.span_slice(&opts.pool, opts.suite);
+    for i in list.start..list.end {
+        theme := ty.span_slice(&opts.pool, opts.spans[i]);
+        if eng.path_in_list(pool, cases, theme) {
+            continue;
+        }
+        ok := false;
+        if theme.len > 0 {
+            with arena scratch {
+                tdir := fs.join(suite, theme)<scratch>;
+                ok = dir.is_directory(strbuf.as_slice(&tdir));
+            }
+        }
+        if !ok {
+            strbuf.push(err_out, suite);
+            strbuf.push(err_out, b": no theme \"");
+            strbuf.push(err_out, theme);
+            strbuf.push_byte(err_out, b'"');
+            return false;
+        }
+    }
+    return true;
+}
+
+fun case_label(line: &!strbuf.StrBuf, path: &Slice[u8], library: bool) {
+    if library {
+        strbuf.push(line, ty.strip_extension(path));
+        strbuf.push(line, b".expect");
+    } else {
+        strbuf.push(line, path);
+    }
+}
+
+pub fun run_suite(opts: &ty.Options, err_out: &!strbuf.StrBuf) -> i32 {
+    suite := ty.span_slice(&opts.pool, opts.suite);
+    disc_pool := vec.new[u8]()<heap>;
+    defer Drop.drop(disc_pool);
+    disc_raw := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(disc_raw);
+    if !discover_cases(opts.library, suite, b"", &!disc_pool, &!disc_raw) {
+        strbuf.push(err_out, suite);
+        strbuf.push(err_out, b": failed to discover cases");
+        return 2;
+    }
+    // Sort and dedup discovered paths.
+    disc_order := vec.new[usize]()<heap>;
+    defer Drop.drop(disc_order);
+    for i in 0..disc_raw.len {
+        vec.push[usize](&!disc_order, i)!;
+    }
+    dp := &disc_pool;
+    dr := &disc_raw;
+    sort.sort_by[usize](&!disc_order) |a, b| {
+        return reuse.bytes_less(ty.span_slice(dp, dr[a]), ty.span_slice(dp, dr[b]));
+    };
+    all_cases := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(all_cases);
+    for k in 0..disc_order.len {
+        sp := disc_raw[disc_order[k]];
+        if all_cases.len > 0 {
+            prev := ty.span_slice(&disc_pool, all_cases[all_cases.len - 1]);
+            cur := ty.span_slice(&disc_pool, sp);
+            if bytes.same[u8](prev, cur) {
+                continue;
+            }
+        }
+        vec.push[ty.Span](&!all_cases, sp)!;
+    }
+    if !validate_themes(opts, opts.only, &disc_pool, &all_cases, err_out) || !validate_themes(
+        opts,
+        opts.skip,
+        &disc_pool,
+        &all_cases,
+        err_out
+    ) {
+        return 2;
+    }
+    gaps := eng.empty_gaps()<heap>;
+    defer Drop.drop(gaps);
+    if opts.interpret {
+        loaded := eng.load_gaps(suite, &disc_pool, &all_cases, err_out)<heap> or (_e) {
+            return 2;
+        };
+        Drop.drop(gaps);
+        gaps = loaded;
+    }
+    // Select cases by --only, --skip, --case.
+    selected := vec.new[ty.Span]()<heap>;
+    defer Drop.drop(selected);
+    for i in 0..all_cases.len {
+        p := ty.span_slice(&disc_pool, all_cases[i]);
+        if !is_selected(opts, p) || is_skipped(opts, p) {
+            continue;
+        }
+        if opts.has_case {
+            cf := ty.span_slice(&opts.pool, opts.case_filter);
+            if !bytes.same[u8](p, cf) && !bytes.same[u8](ty.basename(p), cf) {
+                continue;
+            }
+        }
+        vec.push[ty.Span](&!selected, all_cases[i])!;
+    }
+    if opts.has_case {
+        if selected.len == 0 {
+            strbuf.push(err_out, suite);
+            strbuf.push(err_out, b": no case ");
+            strbuf.push(err_out, ty.span_slice(&opts.pool, opts.case_filter));
+            return 2;
+        }
+        if selected.len > 1 {
+            strbuf.push(err_out, b"case ");
+            strbuf.push(err_out, ty.span_slice(&opts.pool, opts.case_filter));
+            strbuf.push(err_out, b" is ambiguous; use its suite-relative path");
+            return 2;
+        }
+    }
+    if selected.len == 0 && opts.library {
+        _w := io.write_stdout(b"0/0 evals passed\n");
+        return 0;
+    }
+    if selected.len == 0 {
+        strbuf.push(err_out, suite);
+        strbuf.push(err_out, b" contains no .expect cases");
+        return 2;
+    }
+    caps := plat.detect();
+    parsed := ty.new_case_store()<heap>;
+    defer Drop.drop(parsed);
+    for i in 0..selected.len {
+        p := ty.span_slice(&disc_pool, selected[i]);
+        with arena scratch {
+            exp_p := strbuf.new()<scratch>;
+            full_stem := fs.join(suite, ty.strip_extension(p))<scratch>;
+            strbuf.push(&!exp_p, strbuf.as_slice(&full_stem));
+            strbuf.push(&!exp_p, b".expect");
+            exp := expect.read_expectation(&caps, opts.interpret, strbuf.as_slice(&exp_p), &!parsed, err_out) or {
+                return 2;
+            };
+            if !exp.invocation.has_file {
+                src_full := fs.join(suite, p)<scratch>;
+                if !proc.is_regular_file(strbuf.as_slice(&src_full)) {
+                    strbuf.push(err_out, p);
+                    strbuf.push(err_out, b" has no source; set file= or add a .tin");
+                    return 2;
+                }
+            }
+            psp := ty.pool_push(&!parsed.pool, p);
+            vec.push[ty.CaseEntry](
+                &!parsed.cases,
+                ty.CaseEntry {
+                    path = psp,
+                    expected = exp,
+                }
+            )!;
+        }
+    }
+    // Filter for interpreter mode and platform capabilities.
+    store := ty.new_case_store()<heap>;
+    defer Drop.drop(store);
+    skip_pool := vec.new[u8]()<heap>;
+    defer Drop.drop(skip_pool);
+    skipped := vec.new[SkippedCase]()<heap>;
+    defer Drop.drop(skipped);
+    for i in 0..vec.len(&parsed.cases) {
+        c := &parsed.cases[i];
+        cpath := ty.span_slice(&parsed.pool, c.path);
+        if opts.interpret && !opts.library && !eng.applies(&parsed, c) {
+            if eng.reason(&gaps, cpath) is Some {
+                strbuf.push(err_out, b"interpreter-gaps.txt: the interpreter doesn't run ");
+                strbuf.push(err_out, cpath);
+                return 2;
+            }
+            continue;
+        }
+        bad_dir := false;
+        miss_buf := strbuf.new()<heap>;
+        defer Drop.drop(miss_buf);
+        if plat.missing(&!caps, &parsed, cpath, c.expected.invocation.requires, &!miss_buf, &!bad_dir) {
+            psp := ty.pool_push(&!skip_pool, cpath);
+            tsp := ty.pool_push(&!skip_pool, strbuf.as_slice(&miss_buf));
+            vec.push[SkippedCase](
+                &!skipped,
+                SkippedCase {
+                    path = psp,
+                    token = tsp,
+                }
+            )!;
+            continue;
+        }
+        if bad_dir {
+            strbuf.push(err_out, cpath);
+            strbuf.push(err_out, b": unknown platform directory");
+            return 2;
+        }
+        copy_case_into(&parsed, c, &!store);
+    }
+    if opts.interpret && vec.len(&store.cases) == 0 && skipped.len == 0 {
+        strbuf.push(err_out, b"the interpreter runs none of the selected cases");
+        return 2;
+    }
+    for i in 0..skipped.len {
+        with arena scratch {
+            line := strbuf.new()<scratch>;
+            strbuf.push(&!line, b"SKIP ");
+            strbuf.push(&!line, ty.span_slice(&skip_pool, skipped[i].path));
+            strbuf.push(&!line, b" (requires ");
+            strbuf.push(&!line, ty.span_slice(&skip_pool, skipped[i].token));
+            strbuf.push(&!line, b")\n");
+            _w := io.write_stdout(strbuf.as_slice(&line));
+        }
+    }
+    benv := proc.load_base_env(ty.span_slice(&opts.pool, opts.temp_root))<heap>;
+    defer Drop.drop(benv);
+    for i in 0..opts.cache.values.len {
+        if v := cacheopts.value(&opts.cache, &opts.pool, i) {
+            if i == cacheopts.DIR_INDEX && v.len > 0 && v[0] != b'/' {
+                // Children run in the suite, staging tree or a scratch directory.
+                with arena scratch {
+                    cwd := vec.with_cap[u8](4096)<scratch>!;
+                    if !fs.canonical_path(b".", &!cwd) { return 2; }
+                    absolute := fs.join(&cwd, v)<scratch>;
+                    proc.set_base_env(&!benv, cacheopts.variable(i), strbuf.as_slice(&absolute));
+                }
+            } else {
+                proc.set_base_env(&!benv, cacheopts.variable(i), v);
+            }
+        }
+    }
+    if opts.library {
+        proc.set_base_env(&!benv, b"TINFOLD_HOME", ty.span_slice(&opts.pool, opts.home));
+    }
+    dcc := proc.resolve_direct_cc(&caps, &benv, ty.span_slice(&opts.pool, opts.temp_root))<heap>;
+    defer Drop.drop(dcc);
+    results := reuse.empty_results()<heap>;
+    defer Drop.drop(results);
+    progs := reuse.empty_programs()<heap>;
+    defer Drop.drop(progs);
+    if opts.has_reuse && opts.cache.mode != cache.CacheMode.Off {
+        rdir := ty.span_slice(&opts.pool, opts.reuse);
+        loaded_res := reuse.load_results(&caps, rdir, opts, &benv, &dcc, &gaps, &store)<heap>;
+        Drop.drop(results);
+        results = loaded_res;
+    }
+    reused := vec.new[usize]()<heap>;
+    defer Drop.drop(reused);
+    left := vec.new[usize]()<heap>;
+    defer Drop.drop(left);
+    for i in 0..vec.len(&store.cases) {
+        cpath := ty.span_slice(&store.pool, store.cases[i].path);
+        if reuse.has_passed(&results, cpath) {
+            vec.push[usize](&!reused, i)!;
+        } else {
+            vec.push[usize](&!left, i)!;
+        }
+    }
+    // A lone case always runs directly. No group will consult the program cache.
+    if left.len > 1 && results.active && !opts.interpret {
+        loaded_progs := reuse.open_programs(
+            ty.span_slice(&results.pool, results.programs_dir),
+            ty.span_slice(&results.pool, results.shared),
+            ty.span_slice(&results.pool, results.std_dir),
+            ty.span_slice(&results.pool, results.libs_dir),
+            cache.writes(opts.cache.mode)
+        )<heap>;
+        Drop.drop(progs);
+        progs = loaded_progs;
+    }
+    pr := if vec.len(&left) > 0 {
+        runner.run_parallel(&caps, opts, &benv, &dcc, &progs, &store, &left, err_out)
+    } else {
+        runner.ParallelResult {
+            ok = true,
+            outcomes = vec.new[ty.CaseOutcome]()<heap>,
+        }
+    };
+    defer Drop.drop(pr);
+    if !pr.ok {
+        return 2;
+    }
+    for i in 0..vec.len(&reused) {
+        vec.push[ty.CaseOutcome](&!pr.outcomes, ty.empty_outcome(reused[i])<heap>)!;
+    }
+    // Order outcomes by case index.
+    out_order := vec.new[usize]()<heap>;
+    defer Drop.drop(out_order);
+    out_idxs := vec.new[usize]()<heap>;
+    defer Drop.drop(out_idxs);
+    for i in 0..vec.len(&pr.outcomes) {
+        o_ref := &pr.outcomes[i];
+        vec.push[usize](&!out_order, i)!;
+        vec.push[usize](&!out_idxs, o_ref.index)!;
+    }
+    oi := &out_idxs;
+    sort.sort_by[usize](&!out_order) |a, b| {
+        return oi[a] < oi[b];
+    };
+    if left.len > 0 && results.active && cache.writes(opts.cache.mode) {
+        passed_flags := vec.new[bool]()<heap>;
+        defer Drop.drop(passed_flags);
+        for _i in 0..vec.len(&store.cases) {
+            vec.push[bool](&!passed_flags, false)!;
+        }
+        for k in 0..vec.len(&out_order) {
+            o := &pr.outcomes[out_order[k]];
+            passed_flags[o.index] = vec.len(&o.failures) == 0;
+        }
+        reuse.store_results(&caps, &results, opts, &benv, &dcc, &store, &passed_flags);
+    }
+    if opts.has_observations {
+        if !write_observations_ordered(
+            ty.span_slice(&opts.pool, opts.observations),
+            &store,
+            &pr.outcomes,
+            &out_order,
+            &skip_pool,
+            &skipped
+        ) {
+            strbuf.push(err_out, b"--observations: failed to write file");
+            return 2;
+        }
+    }
+    passed: usize = 0;
+    known: usize = 0;
+    for k in 0..vec.len(&out_order) {
+        o := &pr.outcomes[out_order[k]];
+        cpath := ty.span_slice(&store.pool, store.cases[o.index].path);
+        gap_reason := eng.reason(&gaps, cpath);
+        has_gap := gap_reason is Some;
+        verdict := eng.judge_kind(has_gap, o);
+        with arena scratch {
+            line := strbuf.new()<scratch>;
+            if verdict == eng.VerdictKind.Passed {
+                strbuf.push(&!line, b"PASS ");
+                case_label(&!line, cpath, opts.library);
+                strbuf.push_byte(&!line, b'\n');
+                passed = passed + 1;
+            } else if verdict == eng.VerdictKind.Gap {
+                strbuf.push(&!line, b"GAP ");
+                case_label(&!line, cpath, opts.library);
+                strbuf.push(&!line, b" (");
+                if r := gap_reason {
+                    strbuf.push(&!line, r);
+                }
+                strbuf.push(&!line, b")\n");
+                known = known + 1;
+            } else {
+                strbuf.push(&!line, b"FAIL ");
+                case_label(&!line, cpath, opts.library);
+                strbuf.push_byte(&!line, b'\n');
+                if has_gap && vec.len(&o.failures) == 0 {
+                    strbuf.push(&!line, b"  passes now, so remove it from interpreter-gaps.txt\n");
+                } else {
+                    for fi in 0..vec.len(&o.failures) {
+                        strbuf.push(&!line, b"  ");
+                        strbuf.push(&!line, ty.span_slice(&o.pool, o.failures[fi].msg));
+                        strbuf.push_byte(&!line, b'\n');
+                    }
+                }
+                if opts.has_reuse {
+                    strbuf.push(&!line, b"  stdout_hex=");
+                    expect.encode_hex(&o.obs_stdout, &!line);
+                    strbuf.push(&!line, b"\n  stderr_hex=");
+                    expect.encode_hex(&o.obs_stderr, &!line);
+                    strbuf.push_byte(&!line, b'\n');
+                }
+            }
+            _w := io.write_stdout(strbuf.as_slice(&line));
+        }
+    }
+    with arena scratch {
+        summary := strbuf.new()<scratch>;
+        strbuf.push_dec[usize](&!summary, passed);
+        strbuf.push_byte(&!summary, b'/');
+        strbuf.push_dec[usize](&!summary, vec.len(&store.cases));
+        if opts.library { strbuf.push(&!summary, b" evals"); }
+        strbuf.push(&!summary, b" passed");
+        if vec.len(&reused) > 0 {
+            strbuf.push(&!summary, b", ");
+            strbuf.push_dec[usize](&!summary, vec.len(&reused));
+            strbuf.push(&!summary, b" of them unchanged since they last passed");
+        }
+        if known > 0 {
+            strbuf.push(&!summary, b", ");
+            strbuf.push_dec[usize](&!summary, known);
+            strbuf.push(&!summary, b" known gaps");
+        }
+        if vec.len(&skipped) > 0 {
+            strbuf.push(&!summary, b", ");
+            strbuf.push_dec[usize](&!summary, vec.len(&skipped));
+            strbuf.push(&!summary, b" skipped on this platform");
+        }
+        strbuf.push_byte(&!summary, b'\n');
+        _w := io.write_stdout(strbuf.as_slice(&summary));
+    }
+    if passed + known == vec.len(&store.cases) {
+        return 0;
+    }
+    return 1;
+}
+
+fun copy_span_list(src: &ty.CaseStore, list: ty.SpanList, dst: &!ty.CaseStore) -> ty.SpanList {
+    start := vec.len(&dst.spans);
+    for i in list.start..list.end {
+        sp := ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, src.spans[i]));
+        vec.push[ty.Span](&!dst.spans, sp)!;
+    }
+    return ty.SpanList {
+        start,
+        end = vec.len(&dst.spans),
+    };
+}
+
+fun copy_case_into(src: &ty.CaseStore, c: &ty.CaseEntry, dst: &!ty.CaseStore) {
+    exp := &c.expected;
+    inv := &exp.invocation;
+    env_start := vec.len(&dst.envs);
+    for i in inv.env.start..inv.env.end {
+        ns := ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, src.envs[i].name));
+        vs := ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, src.envs[i].value));
+        vec.push[ty.EnvPair](
+            &!dst.envs,
+            ty.EnvPair {
+                name = ns,
+                value = vs,
+            }
+        )!;
+    }
+    env_list := ty.EnvList {
+        start = env_start,
+        end = vec.len(&dst.envs),
+    };
+    new_case := ty.CaseEntry {
+        path = ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, c.path)),
+        expected = ty.Expectation {
+            termination = exp.termination,
+            stdout_kind = exp.stdout_kind,
+            stdout_data = ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, exp.stdout_data)),
+            stderr_kind = exp.stderr_kind,
+            stderr_data = ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, exp.stderr_data)),
+            stderr_fragments = copy_span_list(src, exp.stderr_fragments, dst),
+            invocation = ty.Invocation {
+                has_command = inv.has_command,
+                command = ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, inv.command)),
+                args = copy_span_list(src, inv.args, dst),
+                has_file = inv.has_file,
+                file = ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, inv.file)),
+                has_toolchain = inv.has_toolchain,
+                toolchain = ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, inv.toolchain)),
+                entry_root = inv.entry_root,
+                isolate = inv.isolate,
+                scratch = inv.scratch,
+                env = env_list,
+                requires = copy_span_list(src, inv.requires, dst),
+            },
+            has_same_as = exp.has_same_as,
+            same_as = ty.pool_push(&!dst.pool, ty.span_slice(&src.pool, exp.same_as)),
+        },
+    };
+    vec.push[ty.CaseEntry](&!dst.cases, new_case)!;
+}
+
+fun write_observations_ordered(
+    obs_path: &Slice[u8],
+    store: &ty.CaseStore,
+    outcomes: &VecBuffer[ty.CaseOutcome],
+    order: &VecBuffer[usize],
+    skip_pool: &Slice[u8],
+    skipped: &VecBuffer[SkippedCase]
+) -> bool {
+    pdir := ty.parent_dir(obs_path);
+    if pdir.len > 0 {
+        _mk := proc.mkdir_p(pdir);
+    }
+    out := strbuf.new()<heap>;
+    defer Drop.drop(out);
+    for k in 0..order.len {
+        o := &outcomes[order[k]];
+        cname := ty.span_slice(&store.pool, store.cases[o.index].path);
+        strbuf.push(&!out, b"{\"case\":");
+        push_json_escaped(&!out, cname);
+        strbuf.push(&!out, b",\"outcome\":");
+        if o.has_observed {
+            if o.obs_kind == ty.ChildStatusKind.Signal {
+                strbuf.push(&!out, b"\"signal\",\"exit_code\":null,\"signal\":");
+                strbuf.push_dec[i32](&!out, o.obs_code);
+            } else if o.obs_kind == ty.ChildStatusKind.Exit {
+                if vec.len(&o.failures) == 0 {
+                    strbuf.push(&!out, b"\"pass\"");
+                } else {
+                    strbuf.push(&!out, b"\"fail\"");
+                }
+                strbuf.push(&!out, b",\"exit_code\":");
+                strbuf.push_dec[i32](&!out, o.obs_code);
+                strbuf.push(&!out, b",\"signal\":null");
+            } else {
+                strbuf.push(&!out, b"\"infra_error\",\"exit_code\":null,\"signal\":null");
+            }
+        } else {
+            if vec.len(&o.failures) == 0 {
+                strbuf.push(&!out, b"\"pass\"");
+            } else if o.timed_out {
+                strbuf.push(&!out, b"\"timeout\"");
+            } else {
+                strbuf.push(&!out, b"\"infra_error\"");
+            }
+            strbuf.push(&!out, b",\"exit_code\":null,\"signal\":null");
+        }
+        strbuf.push(&!out, b",\"reason\":");
+        if vec.len(&o.failures) == 0 {
+            strbuf.push(&!out, b"null");
+        } else {
+            joined := strbuf.new()<heap>;
+            defer Drop.drop(joined);
+            for fi in 0..vec.len(&o.failures) {
+                if fi > 0 {
+                    strbuf.push(&!joined, b"; ");
+                }
+                strbuf.push(&!joined, ty.span_slice(&o.pool, o.failures[fi].msg));
+            }
+            push_json_escaped(&!out, strbuf.as_slice(&joined));
+        }
+        strbuf.push(&!out, b",\"stdout_hex\":\"");
+        if o.has_observed {
+            expect.encode_hex(&o.obs_stdout, &!out);
+        }
+        strbuf.push(&!out, b"\",\"stderr_hex\":\"");
+        if o.has_observed {
+            expect.encode_hex(&o.obs_stderr, &!out);
+        }
+        strbuf.push(&!out, b"\"}\n");
+    }
+    for i in 0..skipped.len {
+        cname := ty.span_slice(skip_pool, skipped[i].path);
+        tok := ty.span_slice(skip_pool, skipped[i].token);
+        strbuf.push(&!out, b"{\"case\":");
+        push_json_escaped(&!out, cname);
+        strbuf.push(&!out, b",\"outcome\":\"skipped\",\"exit_code\":null,\"signal\":null,\"reason\":");
+        push_json_escaped(&!out, tok);
+        strbuf.push(&!out, b",\"stdout_hex\":\"\",\"stderr_hex\":\"\"}\n");
+    }
+    fs.write_file(obs_path, strbuf.as_slice(&out)) or (_e) {
+        return false;
+    };
+    return true;
+}

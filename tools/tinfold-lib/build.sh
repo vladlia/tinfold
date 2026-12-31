@@ -28,10 +28,10 @@ mkdir -p "$REPO_ROOT/build"
 
 echo "Building tinfold-lib with $TINFOLD..."
 if [[ -n "$MODE" ]]; then
-    "$TINFOLD" build "$MODE" --import-root "$REPO_ROOT/compiler/src" \
+    "$TINFOLD" build "$MODE" --import-root "$REPO_ROOT/compiler/src" --import-root "$REPO_ROOT/tools" \
         -o "$OUT_BIN" "$REPO_ROOT/tools/tinfold-lib/main.tin"
 else
-    "$TINFOLD" build --import-root "$REPO_ROOT/compiler/src" \
+    "$TINFOLD" build --import-root "$REPO_ROOT/compiler/src" --import-root "$REPO_ROOT/tools" \
         -o "$OUT_BIN" "$REPO_ROOT/tools/tinfold-lib/main.tin"
 fi
 echo "Built $OUT_BIN"

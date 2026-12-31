@@ -1,0 +1,646 @@
+// Native debugger fixture transport over `std/net/loop` socketpair.
+import _drop "std:drop"
+import bytes "std:bytes"
+import file "std:file"
+import fs "std:fs"
+import loop "std:net/loop"
+import map "std:map"
+import num "std:num"
+import process "std:process"
+import strbuf "std:strbuf"
+import vec "std:vec"
+import expect "runner/expect"
+import proc "runner/proc"
+import ty "runner/types"
+
+type SiteInfo struct {
+    line: usize;
+    op: u8; // 1 = store, 2 = binary, 3 = compare
+}
+
+fun op_name(op: u8) -> &Slice[u8] {
+    if op == 1 {
+        return b"store";
+    }
+    if op == 2 {
+        return b"binary";
+    }
+    return b"compare";
+}
+
+fun parse_sites(ir: &Slice[u8], source: &Slice[u8], max_stop: &!MaxStop) -> map.Map[u64, SiteInfo]<out> {
+    sites := Map[u64, SiteInfo] {}<out>;
+    pos: usize = 0;
+    for pos < ir.len {
+        lend := pos;
+        for lend < ir.len && ir[lend] != b'\n' {
+            lend = lend + 1;
+        }
+        line := ir[pos..lend];
+        pos = if lend < ir.len {
+            lend + 1
+        } else {
+            ir.len
+        };
+        if !ty.starts_with(line, b"; tf.site ") {
+            continue;
+        }
+        rest := ty.trim_ascii(line[10..line.len]);
+        // Parse 4 whitespace-separated tokens: id offset end op
+        p: usize = 0;
+        id_tok := next_word(rest, &!p);
+        off_tok := next_word(rest, &!p);
+        end_tok := next_word(rest, &!p);
+        op_tok := next_word(rest, &!p);
+        id_v := expect.parse_usize(id_tok) or {
+            continue;
+        };
+        off_v := expect.parse_usize(off_tok) or {
+            continue;
+        };
+        end_v := expect.parse_usize(end_tok) or {
+            continue;
+        };
+        op: u8 = 0;
+        if bytes.same[u8](op_tok, b"2") {
+            op = 1;
+        } else if bytes.same[u8](op_tok, b"3") {
+            op = 2;
+        } else if bytes.same[u8](op_tok, b"12") {
+            op = 3;
+        } else {
+            continue;
+        }
+        if end_v > source.len || off_v >= end_v {
+            continue;
+        }
+        lnum: usize = 1;
+        for i in 0..off_v {
+            if source[i] == b'\n' {
+                lnum = lnum + 1;
+            }
+        }
+        site_id := @cast(u64, id_v);
+        if op == 1 {
+            if !max_stop.found || lnum > max_stop.line || (lnum == max_stop.line && site_id > max_stop.site) {
+                *max_stop = MaxStop {
+                    found = true,
+                    line = lnum,
+                    site = site_id,
+                };
+            }
+        }
+        _old := map.insert[u64, SiteInfo](
+            &!sites,
+            site_id,
+            SiteInfo {
+                line = lnum,
+                op,
+            }
+        )!;
+    }
+    return sites;
+}
+
+fun next_word<owner>(s: &<owner>Slice[u8], pos: &!usize) -> &<owner>Slice[u8] {
+    i := *pos;
+    for i < s.len && ty.is_ascii_ws(s[i]) {
+        i = i + 1;
+    }
+    start := i;
+    for i < s.len && !ty.is_ascii_ws(s[i]) {
+        i = i + 1;
+    }
+    *pos = i;
+    return s[start..i];
+}
+
+fun fnv1a_64(data: &Slice[u8]) -> u64 {
+    h: u64 = 0xcbf29ce484222325;
+    for i in 0..data.len {
+        h = num.wrapping_mul[u64](h ^ @cast(u64, data[i]), 0x100000001b3);
+    }
+    return h;
+}
+
+type ConnReader struct {
+    buf: VecBuffer[u8];
+    pos: usize;
+    closed: bool;
+    err_closed: bool;
+    stderr_out: &!VecBuffer[u8];
+    has_err: bool;
+    err_conn: loop.Conn;
+}
+
+fun reader_avail(r: &ConnReader) -> usize {
+    return vec.len(&r.buf) - r.pos;
+}
+
+fun reader_compact(r: &!ConnReader) {
+    if r.pos == 0 {
+        return;
+    }
+    rem := vec.len(&r.buf) - r.pos;
+    if rem == 0 {
+        vec.clear[u8](&!r.buf);
+        r.pos = 0;
+        return;
+    }
+    for i in 0..rem {
+        r.buf[i] = r.buf[r.pos + i];
+    }
+    vec.truncate[u8](&!r.buf, rem);
+    r.pos = 0;
+}
+
+fun conn_eq(a: loop.Conn, b: loop.Conn) -> bool {
+    return a.slot == b.slot && a.gen == b.gen;
+}
+
+// Pumps the event loop until `need` bytes are available, EOF, or `deadline_ms` expires.
+// Returns: 1 = have >= need bytes, 0 = EOF before need bytes, -1 = timeout.
+fun pump_until(l: &!loop.Loop, sock: loop.Conn, r: &!ConnReader, need: usize, deadline_ms: usize) -> i32 {
+    for reader_avail(r) < need {
+        if r.closed {
+            return 0;
+        }
+        now := process.clock_ms();
+        if now >= deadline_ms {
+            return -1;
+        }
+        loop.set_deadline(l, sock, deadline_ms);
+        loop.wait(l) or (_e) {
+            return -1;
+        };
+        expired := false;
+        for true {
+            ev := loop.next(l) or {
+                break;
+            };
+            match ev {
+                loop.Event.Received(rec) -> {
+                    chunk := loop.received(l, rec);
+                    if conn_eq(rec.conn, sock) {
+                        vec.extend[u8](&!r.buf, chunk)!;
+                    } else if r.has_err && conn_eq(rec.conn, r.err_conn) {
+                        vec.extend[u8](r.stderr_out, chunk)!;
+                    }
+                }
+                loop.Event.Ended(c) -> {
+                    if conn_eq(c, sock) {
+                        r.closed = true;
+                    } else {
+                        loop.abort(l, c);
+                    }
+                }
+                loop.Event.Closed(cl) -> {
+                    if conn_eq(cl.conn, sock) {
+                        r.closed = true;
+                    } else if r.has_err && conn_eq(cl.conn, r.err_conn) {
+                        r.err_closed = true;
+                    }
+                }
+                loop.Event.Expired(e) -> {
+                    if e.is_conn && conn_eq(e.conn, sock) {
+                        expired = true;
+                    }
+                }
+                _ -> {}
+            }
+        }
+        loop.clear_deadline(l, sock);
+        if expired && reader_avail(r) < need {
+            return -1;
+        }
+    }
+    return 1;
+}
+
+// Ensures the debuggee stays paused (sends no bytes) for 40 ms.
+fun require_pause(l: &!loop.Loop, sock: loop.Conn, r: &!ConnReader) -> bool {
+    if reader_avail(r) > 0 {
+        return false;
+    }
+    rc := pump_until(l, sock, r, 1, process.clock_ms() + 40);
+    return rc == -1;
+}
+
+fun read_word(pkt: &Slice[u8], off: usize) -> u64 {
+    return @cast(u64, bytes.read_word_le(pkt, off));
+}
+
+fun push_out(out: &!VecBuffer[u8], text: &Slice[u8]) {
+    vec.extend[u8](out, text)!;
+}
+
+fun push_out_u64(out: &!VecBuffer[u8], val: u64) {
+    with arena scratch {
+        sb := strbuf.new()<scratch>;
+        strbuf.push_dec[u64](&!sb, val);
+        push_out(out, strbuf.as_slice(&sb));
+    }
+}
+
+fun run_batch(
+    l: &!loop.Loop,
+    sock: loop.Conn,
+    r: &!ConnReader,
+    stdout_out: &!VecBuffer[u8],
+    stop: u64,
+    stop_line: usize,
+    deadline_ms: usize,
+    err_msg: &!strbuf.StrBuf
+) -> bool {
+    cmd := [u8; _] { 0; 17 };
+    cmd[0] = b'c';
+    bytes.write_word_le(&!cmd[..], 1, 1);
+    bytes.write_word_le(&!cmd[..], 9, @cast(usize, stop));
+    loop.send(l, sock, cmd[..]) or (_e) {
+        strbuf.push(err_msg, b"failed to send batch continue");
+        return false;
+    };
+    replayed: usize = 0;
+    summary: u64 = 0;
+    paused := false;
+    gap := false;
+    for _step in 0..512 {
+        rc := pump_until(l, sock, r, 32, deadline_ms);
+        if rc != 1 {
+            strbuf.push(err_msg, b"batch read failed or timed out");
+            return false;
+        }
+        pkt := [u8; _] { 0; 32 };
+        for k in 0..32 {
+            pkt[k] = r.buf[r.pos + k];
+        }
+        r.pos = r.pos + 32;
+        reader_compact(r);
+        w0 := read_word(pkt[..], 0);
+        w8 := read_word(pkt[..], 8);
+        w16 := read_word(pkt[..], 16);
+        w24 := read_word(pkt[..], 24);
+        if w0 == 6 && !gap && w8 > 0 {
+            gap = true;
+            summary = w16;
+            push_out(stdout_out, b"gap\n");
+        } else if w0 == 7 && gap && !paused {
+            replayed = replayed + 1;
+        } else if w0 == 3 && !paused && summary > 0 {
+            summary = summary - 1;
+        } else if w0 == 3 && !paused {
+            replayed = replayed + 1;
+        } else if w0 == 2 && w8 == stop {
+            if !require_pause(l, sock, r) {
+                strbuf.push(err_msg, b"debuggee advanced before resume");
+                return false;
+            }
+            push_out(stdout_out, b"replayed ");
+            push_out_u64(stdout_out, @cast(u64, replayed));
+            push_out(stdout_out, b" events\npaused at line ");
+            push_out_u64(stdout_out, @cast(u64, stop_line));
+            push_out(stdout_out, b"\n");
+            paused = true;
+            loop.send(l, sock, b"s") or (_e) {
+                strbuf.push(err_msg, b"failed to send step");
+                return false;
+            };
+        } else if w0 == 3 && paused && w8 == stop {
+            push_out(stdout_out, b"final ");
+            push_out_u64(stdout_out, w24);
+            push_out(stdout_out, b"\n");
+        } else if w0 == 2 && paused {
+            loop.send(l, sock, b"s") or (_e) {
+                strbuf.push(err_msg, b"failed to send step");
+                return false;
+            };
+        } else if w0 == 4 && paused {
+            return true;
+        } else {
+            strbuf.push(err_msg, b"unexpected batch event");
+            return false;
+        }
+    }
+    strbuf.push(err_msg, b"unbounded batch");
+    return false;
+}
+
+fun run_stream(
+    mode: &Slice[u8],
+    source_id: u64,
+    l: &!loop.Loop,
+    sock: loop.Conn,
+    r: &!ConnReader,
+    stdout_out: &!VecBuffer[u8],
+    sites: &map.Map[u64, SiteInfo],
+    max_stop: MaxStop,
+    deadline_ms: usize,
+    err_msg: &!strbuf.StrBuf
+) -> bool {
+    pending := vec.new[?u64]()<heap>;
+    defer Drop.drop(pending);
+    hello := false;
+    is_plain := bytes.same[u8](mode, b"debugger");
+    is_batch := bytes.same[u8](mode, b"debugger-batch");
+    is_trap := bytes.same[u8](mode, b"debugger-trap");
+    is_invalid := bytes.same[u8](mode, b"debugger-invalid");
+    for true {
+        rc1 := pump_until(l, sock, r, 1, deadline_ms);
+        if rc1 == 0 {
+            break;
+        }
+        if rc1 < 0 {
+            strbuf.push(err_msg, b"debugger session timed out");
+            return false;
+        }
+        rc32 := pump_until(l, sock, r, 32, deadline_ms);
+        if rc32 != 1 {
+            strbuf.push(err_msg, b"truncated debugger packet");
+            return false;
+        }
+        pkt := [u8; _] { 0; 32 };
+        for k in 0..32 {
+            pkt[k] = r.buf[r.pos + k];
+        }
+        r.pos = r.pos + 32;
+        reader_compact(r);
+        w0 := read_word(pkt[..], 0);
+        id := read_word(pkt[..], 8);
+        w16 := read_word(pkt[..], 16);
+        w24 := read_word(pkt[..], 24);
+        if w0 == 5 && !hello && id == 1 && w16 == 0 && w24 == source_id {
+            hello = true;
+            if !is_plain {
+                push_out(stdout_out, b"hello v");
+                push_out_u64(stdout_out, id);
+                push_out(stdout_out, b"\n");
+            }
+        } else if w0 == 0 && hello {
+            vec.push[?u64](&!pending, none)!;
+        } else if w0 == 1 && pending.len > 0 {
+            // frame enter / marker
+        } else if w0 == 2 && pending.len > 0 {
+            pending[pending.len - 1] = id;
+            if is_batch {
+                if !max_stop.found {
+                    strbuf.push(err_msg, b"missing batch stop");
+                    return false;
+                }
+                return run_batch(l, sock, r, stdout_out, max_stop.site, max_stop.line, deadline_ms, err_msg);
+            }
+            if !is_plain && !is_trap {
+                if !require_pause(l, sock, r) {
+                    strbuf.push(err_msg, b"debuggee advanced before resume");
+                    return false;
+                }
+                push_out(stdout_out, b"paused before first operation\n");
+                if is_invalid {
+                    loop.send(l, sock, b"?") or (_e) {
+                        strbuf.push(err_msg, b"failed to send invalid command");
+                        return false;
+                    };
+                    // Wait for debuggee to close without sending more bytes.
+                    rc_end := pump_until(l, sock, r, 1, deadline_ms);
+                    if rc_end != 0 {
+                        strbuf.push(err_msg, b"unexpected resume");
+                        return false;
+                    }
+                    return true;
+                }
+                // debugger-disconnect: close our end so debuggee sees EOF and exits 125.
+                loop.abort(l, sock);
+                return true;
+            }
+            if is_trap {
+                if info := map.get[u64, SiteInfo](sites, id) {
+                    if info.op == 2 {
+                        push_out(stdout_out, b"before binary\n");
+                    }
+                }
+            }
+            loop.send(l, sock, b"s") or (_e) {
+                strbuf.push(err_msg, b"failed to send step");
+                return false;
+            };
+        } else if w0 == 3 && pending.len > 0 {
+            ok_match := false;
+            if cur := pending[pending.len - 1] {
+                if cur == id {
+                    ok_match = true;
+                }
+            }
+            if !ok_match {
+                strbuf.push(err_msg, b"unexpected debugger packet");
+                return false;
+            }
+            if info := map.get[u64, SiteInfo](sites, id) {
+                push_out_u64(stdout_out, @cast(u64, info.line));
+                push_out(stdout_out, b" ");
+                push_out(stdout_out, op_name(info.op));
+                push_out(stdout_out, b" ");
+                push_out_u64(stdout_out, w24);
+                push_out(stdout_out, b"\n");
+            }
+            pending[pending.len - 1] = none;
+        } else if w0 == 4 && pending.len > 0 {
+            ok_match := false;
+            if cur := pending[pending.len - 1] {
+                if cur == id {
+                    ok_match = true;
+                }
+            }
+            if !ok_match {
+                strbuf.push(err_msg, b"unexpected debugger packet");
+                return false;
+            }
+            _p := vec.pop[?u64](&!pending);
+        } else {
+            strbuf.push(err_msg, b"unexpected debugger packet");
+            return false;
+        }
+    }
+    if is_trap && pending.len > 0 {
+        if last_id := pending[pending.len - 1] {
+            if info := map.get[u64, SiteInfo](sites, last_id) {
+                if info.op == 2 {
+                    push_out(stdout_out, b"trapped without completion\n");
+                    return true;
+                }
+            }
+        }
+    }
+    if !hello || pending.len > 0 {
+        strbuf.push(err_msg, b"incomplete debugger session");
+        return false;
+    }
+    return true;
+}
+
+type MaxStop struct {
+    found: bool;
+    line: usize;
+    site: u64;
+}
+
+// Runs the built debuggee under the debugger fixture protocol.
+pub fun run(
+    mode: &Slice[u8],
+    binary: &Slice[u8],
+    source: &Slice[u8],
+    base_env: &ty.BaseEnv,
+    timeout_ms: usize,
+    obs: &!ty.Observation<_>,
+    err_msg: &!strbuf.StrBuf<_>
+) -> bool {
+    ir_path := strbuf.new()<heap>;
+    defer Drop.drop(ir_path);
+    strbuf.push(&!ir_path, binary);
+    strbuf.push(&!ir_path, b".ll");
+    ir_bytes := fs.read_file(strbuf.as_slice(&ir_path))<heap> or (_e) {
+        strbuf.push(err_msg, b"failed to read debuggee IR");
+        return false;
+    };
+    defer Drop.drop(ir_bytes);
+    src_bytes := fs.read_file(source)<heap> or (_e) {
+        strbuf.push(err_msg, b"failed to read debuggee source");
+        return false;
+    };
+    defer Drop.drop(src_bytes);
+    max_stop := MaxStop {
+        found = false,
+        line = 0,
+        site = 0,
+    };
+    sites := parse_sites(&ir_bytes, &src_bytes, &!max_stop)<heap>;
+    defer Drop.drop(sites);
+    source_id := fnv1a_64(&src_bytes);
+    pair := loop.socketpair() or (_e) {
+        strbuf.push(err_msg, b"failed to create socketpair");
+        return false;
+    };
+    cfg := loop.Config {
+        connections = 4,
+        receive = 65536,
+        send = 4096,
+    };
+    l := loop.open(cfg) or (_e) {
+        _ca := file.close(file.adopt(pair.a_fd));
+        _cb := file.close(file.adopt(pair.b_fd));
+        strbuf.push(err_msg, b"failed to open debugger loop");
+        return false;
+    };
+    defer loop.close(l);
+    sock := loop.adopt(&!l, pair.a_fd, loop.AdoptMode.ReadWrite) or (_e) {
+        _ca := file.close(file.adopt(pair.a_fd));
+        _cb := file.close(file.adopt(pair.b_fd));
+        strbuf.push(err_msg, b"failed to adopt debugger socket");
+        return false;
+    };
+    // Build child env from base_env + NO_COLOR=1.
+    env_vars := vec.new[process.EnvVar]()<heap>;
+    defer Drop.drop(env_vars);
+    proc.fill_base_env(&!env_vars, base_env);
+    proc.env_set(&!env_vars, b"NO_COLOR", b"1");
+    cmd := process.Command {
+        program = binary,
+        args = [],
+        cwd = ty.parent_dir(binary),
+        env = &env_vars,
+        stdin = process.Stdio.Fd(pair.b_fd),
+        stdout = process.Stdio.Null,
+        stderr = process.Stdio.Pipe,
+    };
+    watched: ?loop.Watch = none;
+    child := loop.start(&!l, &cmd, &!watched) or (_e) {
+        _cb := file.close(file.adopt(pair.b_fd));
+        strbuf.push(err_msg, b"failed to start debuggee");
+        return false;
+    };
+    _cb := file.close(file.adopt(pair.b_fd));
+    has_err := false;
+    err_conn := loop.Conn {
+        slot = 0,
+        gen = 0,
+    };
+    if f_err := process.take_stderr(&!child) {
+        fd := file.release(f_err);
+        match loop.adopt(&!l, fd, loop.AdoptMode.Read) {
+            Ok(c) -> {
+                has_err = true;
+                err_conn = c;
+            }
+            Err(_e) -> {
+                _cl := file.close(file.adopt(fd));
+            }
+        }
+    }
+    reader := ConnReader {
+        buf = vec.new[u8]()<heap>,
+        pos = 0,
+        closed = false,
+        err_closed = !has_err,
+        stderr_out = &!obs.stderr,
+        has_err,
+        err_conn,
+    };
+    defer Drop.drop(reader.buf);
+    deadline := process.clock_ms() + timeout_ms;
+    ok := run_stream(mode, source_id, &!l, sock, &!reader, &!obs.stdout, &sites, max_stop, deadline, err_msg);
+    if !ok {
+        process.stop(&child);
+    } else if has_err && !reader.err_closed {
+        // Drain remaining stderr until child exits.
+        for !reader.err_closed {
+            now := process.clock_ms();
+            if now >= deadline {
+                process.stop(&child);
+                break;
+            }
+            loop.set_deadline(&!l, err_conn, deadline);
+            loop.wait(&!l) or (_e) {
+                break;
+            };
+            timed_out := false;
+            for true {
+                ev := loop.next(&!l) or {
+                    break;
+                };
+                match ev {
+                    loop.Event.Received(rec) -> {
+                        if conn_eq(rec.conn, err_conn) {
+                            vec.extend[u8](&!obs.stderr, loop.received(&l, rec))!;
+                        }
+                    }
+                    loop.Event.Ended(c) -> {
+                        loop.abort(&!l, c);
+                    }
+                    loop.Event.Closed(cl) -> {
+                        if conn_eq(cl.conn, err_conn) {
+                            reader.err_closed = true;
+                        }
+                    }
+                    loop.Event.Expired(_e) -> {
+                        timed_out = true;
+                    }
+                    _ -> {}
+                }
+            }
+            if timed_out {
+                process.stop(&child);
+                break;
+            }
+        }
+    }
+    ex := process.reap(child);
+    match ex {
+        process.Exit.Status(code) -> {
+            obs.status_kind = ty.ChildStatusKind.Exit;
+            obs.status_code = @cast(i32, code);
+        }
+        process.Exit.Signal(sig) -> {
+            obs.status_kind = ty.ChildStatusKind.Signal;
+            obs.status_code = @cast(i32, sig);
+        }
+    }
+    return ok;
+}

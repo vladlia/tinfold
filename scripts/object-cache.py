@@ -96,7 +96,8 @@ class Tree:
     def entries(self, kind="", directory=None):
         """Entries with their modification times, so a rewritten one counts as changed."""
         found = sorted((directory or self.cache).glob(f"*/{kind}*"))
-        return {path.name: path.stat().st_mtime_ns for path in found}
+        return {path.name: path.stat().st_mtime_ns for path in found
+                if not kind or path.suffix != ".sha256"}
 
 
 def check(condition, message):
@@ -121,7 +122,10 @@ def check_reuse(tree):
     modules = len(tree.entries("cgu-"))
     check(modules > 1, "the large program is one module")
     check(len(tree.entries("rt-")) == 1, "concurrent builds stored several runtimes")
-    check(all(name.endswith(".o") for name in first), f"unfinished entries remain: {list(first)}")
+    check(all(name.endswith((".o", ".o.sha256")) or name == ".last-prune" for name in first), f"unfinished entries remain: {list(first)}")
+    for name in first:
+        if name.endswith(".o"):
+            check(name + ".sha256" in first, f"missing digest for {name}")
     outputs = [output.with_suffix(".ll").read_bytes() for output, _ in pair]
     again = tree.build("repeated build", LARGE)
     check(first == tree.entries(), "a repeated build compiled something again")
@@ -283,11 +287,13 @@ def check_programs(tree):
     def run(what, text):
         source.write_text(f'import io "std:io"\n\nfun main() {{\n    io.printlnf("{text}", [])!;\n}}\n')
         command = [tree.root / "build/tinfold", "run", f"--cache-dir={cache}", f"--temp-dir={tree.temp}", source]
-        output = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+        settings = {k: v for k, v in os.environ.items() if not k.startswith("TINFOLD_")}
+        output = subprocess.run(command, env=settings, capture_output=True, text=True, check=True).stdout
         check(output == f"{text}\n", f"{what} printed {output!r}")
         tree.check_empty(what)
         # A use changes the time, so only a new file counts as linked again.
-        return {path.name: path.stat().st_ino for path in cache.glob("*/run-*")}
+        return {path.name: path.stat().st_ino for path in cache.glob("*/run-*")
+                if not path.suffix}
 
     first = run("a first run", "one")
     check(len(first) == 1, f"a run kept {len(first)} programs")
@@ -299,6 +305,7 @@ def check_programs(tree):
     old = time.time() - 3 * 24 * 60 * 60
     for path in cache.glob("*/*"):
         os.utime(path, (old, old))
+    (next(cache.iterdir()) / ".last-prune").write_text(str(int(old)))
     check(len(run("a run after three days", "three")) == 1, "old programs stayed")
     check(run("a run with an old object", "two"), "the program of an old object was not kept")
 

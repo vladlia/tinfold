@@ -95,6 +95,12 @@ identical bytes.
 | `diagnostics/codes.tin`, `diagnostics/diagnostic.tin`, `diagnostics/messages.tin`, `diagnostics/flow_messages.tin`, `diagnostics/meta_messages.tin`, `diagnostics/text_messages.tin`, `diagnostics/template.tin`, `diagnostics/format.tin`, `diagnostics/render.tin` | Diagnostic codes, message text and rendering, with source excerpts and color |
 | `runtime/tinfold-rt.c` and the files it includes: `tinfold-os.h`, `tinfold-stack.h`, `tinfold-simd.h`, `tinfold-dwarf.c`, `tinfold-dwarf.h` | C runtime (system C library only): heap with headers, memory hooks, the trap (report, frame-pointer walk, Mach-O or ELF DWARF 4 trace, reporter), stack guard, SIMD tiers, file and argument access, spawn and exec |
 
+### Eval runner source layout
+
+[tools/runner](../tools/runner/) contains the shared expectation parser, discovery, diagnostic batching, native group builds, interpreter support, debugger transport, scheduling and reuse. The gate starts at [eval-runner/src/main.tin](../eval-runner/src/main.tin). [tinfold-lib](../tools/tinfold-lib/main.tin) handles library commands and the [library eval interface](LIBRARIES.md#64-per-library-evals-directories-tinfold-eval). Both builds use the `tools` and `compiler/src` import roots. Keep remote fetching and archive handling in `tinfold-lib` so the bootstrap gate stays independent.
+
+The gate uses the same target-specific compiler cache as its eval workers. A trusted persistent runner can set `TINFOLD_SHARED_CACHE` to reuse the `objects` subdirectory. An explicit `TINFOLD_CACHE_DIR` takes precedence. Give untrusted jobs a read-only mount of trusted artifacts and set `TINFOLD_CACHE_MODE=read-only`. The mode alone does not restrict code executed by a fixture.
+
 ## Language support and checks
 
 The [language reference](LANGUAGE.md) describes the accepted syntax and semantics. The compiler checks moves and cleanup obligations, derives function summaries for borrow invalidation and escapes, checks match coverage and type layouts, and lowers valid programs to MIR. [Ownership](MEMORY.md#ownership-and-drop) · [Borrow checking](MEMORY.md#borrow-checking) · [Diagnostics](DIAGNOSTICS.md)
@@ -125,22 +131,64 @@ Block lowering runs cleanup only when the block registered a defer. Destructor r
 - **Policy and runtime limits:** compiler AST, type, MIR, source, site, and IR buffers grow dynamically via `std:vec`; only diagnostic rendering, subprocess argv, and runtime stack-trace caps remain fixed in `tables.tin`.
 - **Cost of unwinding:** a three-instruction check follows every call and panicking instruction, and each `defer` adds a cleanup block. The compiler binary grew about 30% from it. A deferred call may only name what is declared before the `defer`.
 
+## Cache controls
+
+Set these flags before the source path. Explicit settings override nonempty environment variables. Programs use `toolchain.set`, then `toolchain.add_environment` and `toolchain.resolve` with the same values. Invalid modes, duplicate flags and invalid sizes are usage errors.
+
+| Flag | Environment | ToolSetting | Default |
+| --- | --- | --- | --- |
+| `--cache-mode=` | `TINFOLD_CACHE_MODE` | `CacheMode` | `read-write` |
+| `--cache-max-mb=` | `TINFOLD_CACHE_MAX_MB` | `CacheMaxMb` | 512 MiB per target |
+| `--cache-dir=` | `TINFOLD_CACHE_DIR` | `CacheDir` | `build/cache` under the toolchain home |
+| `--jobs=` | `TINFOLD_JOBS` | `Jobs` | CPU count |
+
+- `read-write` uses hits and publishes completed artifacts.
+- `read-only` uses hits without touching the cache. Misses build privately.
+- `refresh` rebuilds and publishes without reusing prior results.
+- `off` or `--fresh` bypasses cache reads and writes. The separate shell gate's `--fresh` uses a new private cache for that run.
+
+These controls cover successful checks, runtime and tensor objects, compiled modules, seen markers and linked programs. The test and eval tools forward them. The eval runner also applies the mode to its optional `--reuse` results and group programs. Parallel eval workers limit each compiler to one job. Under read-only or off, a fixture overriding the cache mode receives a private cache.
+
+Compiled objects and linked programs have a 32-byte SHA-256 sidecar. Missing or mismatched digests force a miss. For size eviction, the first sweep removes the object digest and renews the object timestamp. This gives a linker that already selected the object time to finish before a later sweep deletes the file.
+
+After publication, a timestamp in `.last-prune` limits maintenance to about once per ten minutes. A new target directory starts the timer without a scan. A sweep removes up to 256 recognized files. Programs expire after one day, unfinished files after one hour, and check markers and test harness sources after seven days. A read-write program or check hit renews its timestamp. The soft size limit evicts older files first and spares files younger than one minute. Zero disables size eviction. The eval runner's separate reuse directory keeps its own retention policy.
+
+## Successful checks
+
+For ordinary projects, `check` and `batch-check` load the manifest, authorize imports, parse every source and check cycles on each request. A matching 16-byte marker in `<cache-dir>/<target>/check/ok-<sha256>` lets the driver skip type checking, borrow checking and MIR work. Use `--verbose` to see `check cache hit`. The worker reports time from the start of each request.
+
+The key includes the compiler executable digest, target, check settings, import rules, logical and physical module paths, privileges, resolved import edges and digests of the source bytes consumed by the parser. A worker hashes the executable once at startup. Any source change, including a comment, requires a full check. Only silent successes publish markers. Dependency verification, overlays and hidden programs bypass the cache. The seed-built compiler runs full checks because the seed lacks the types used by SHA-256.
+
+For compiler sources with direct imports under fixed roots, the driver also saves a sealed dependency list. If the entry, settings, canonical dependency paths and source digests still match a successful check, it can skip parsing too. Aliases, extra roots and named packages disable this shortcut.
+
+Use a trusted cache directory. The marker validates the format and version. A writer with access to the directory could forge a success.
+
+### Generated test entries
+
+`--test-entry <original>` registers a generated entry with the original file's module identity in a named package. `--display-path=<original>` independently sets its diagnostic and panic path. Both work with `run`, `build`, `check` and `batch-check`. Programs can set `ImportOptions.test_entry` and `ImportOptions.entry_name` directly.
+
+The batch worker sends `OK` when ready. Each request begins with the little-endian 32-bit byte length of its body. The body is either a single path or three fields separated by two NUL bytes, in order of source path, test entry and display path. Empty optional fields inherit worker defaults. Overrides last for one request. Responses remain a one-byte status, little-endian 32-bit diagnostic length and the diagnostic bytes.
+
 ## Kept programs
 
-`run` keeps the program it links in the object cache, as `run-<key>`, and the next run of the same program starts that file. The key covers the link command, whose objects are named by their contents, and the C compiler's identity. macOS checks a new executable for about 100 ms on its first start, so a repeated run takes about 40 ms and not 170 ms.
+After resolving and parsing a native `run`, the driver extends the [check key](#successful-checks) with the display path, native options, target libraries, C driver and linker identity, SDK or dynamic loader, and preprocessed C runtime. The preprocessor runs alongside toolchain discovery when the job budget allows. A miss can use that same preprocessed text for compilation. An unknown toolchain, debugger, interpreter, dependency verification, overlay or hidden program bypasses early reuse. General `build` still generates its normal outputs.
 
-- Nothing is kept when an object could only be written to the temporary directory, as with a read-only cache, or when the cache is on a file system that does not run programs.
-- Storing a program removes the ones that no run used for a day. A use restarts that time.
-- The compiler never removes an object, because another build may be about to link it. `scripts/selfhost.sh` removes objects older than a week before it builds anything. The cache directory can be deleted whenever no build runs. A build looks for its objects first and compiles a missing one again, so a kept program always finds the objects that hold its debug information.
-- The first run of a program starts Clang before the C compiler is identified. A marker, `seen-<key>.o`, tells later runs that the object may already be there.
+Only a silent successful compilation with persistent program objects can publish a binary. The driver publishes `run-<sha256>` first and its 32-byte `.sha256` sidecar last, using temporary names and atomic renames. A hit requires execute permission and a matching digest. It skips checking, MIR, LLVM generation and linking. `run` executes with the current guest arguments. Digests detect damage. Anyone able to replace both a binary and its digest controls code execution, so use a trusted cache.
+
+Two optional files improve reuse on specific paths.
+
+- A one-byte `.mask` hint records the tensor families selected by MIR. The driver expands the corresponding host and Metal sources again and incorporates their digests and options before looking up the program.
+- A `.link` index maps a link command over cached objects to a program key. A source edit that leaves the objects identical still goes through checking and lowering. The driver verifies the index checksum and the selected executable before reusing it. A missing or damaged index falls back to linking.
 
 ## Temporary files
 
-Every `build` and `run` creates `<temp-dir>/tinfold-<pid>-<time>/`, readable only by the user, and writes its temporary files there. Nothing may stay behind:
+Each ordinary `build` and `run` creates `<temp-dir>/tinfold-<pid>-<time>/`, readable only by the user, and writes its temporary files there. Nothing may stay behind:
 
 - `std.fs.temp_dir` creates the directory and starts a detached process that waits for the owner to end, by any cause, and then removes the directory. `run` replaces the compiler with the program under the same process number, so the directory lasts as long as the program.
 - A directory that can't be created gives E0903.
 - `scripts/selfhost.sh` gives its builds and evals an empty temporary directory and fails if anything is left in it.
+
+The test runner uses internal `run --prepare-test <path>` with a private output path. Its sibling `<path>.work` retains debug-map objects until the parent finishes executing tests. The parent owns both paths and removes them with its temporary directory. A cache hit pins the binary with a hard link or copies it across filesystems and in read-only mode.
 
 A program's directory of its own also keeps `run` fast: macOS scans a new executable for longer when its directory holds many entries.
 

@@ -1,0 +1,951 @@
+// Case invocation, `same_as` comparison, and parallel worker pool.
+import _drop "std:drop"
+import atomic "std:atomic"
+import cacheopts "driver/cache_options"
+import cache "tables/cache"
+import bytes "std:bytes"
+import chan "std:chan"
+import fs "std:fs"
+import mutex "std:mutex"
+import process "std:process"
+import sort "std:sort"
+import strbuf "std:strbuf"
+import thread "std:thread"
+import vec "std:vec"
+import batch "runner/batch"
+import dbg "runner/debugger"
+import eng "runner/engine"
+import expect "runner/expect"
+import grp "runner/group"
+import plat "runner/platform"
+import proc "runner/proc"
+import reuse "runner/reuse"
+import ty "runner/types"
+
+const AUDIT_PROOFS_FLAG: &Slice[u8] = b"--prove-checks=audit";
+
+// A fixture can deliberately override the runner's mode. Give that compiler
+// a private cache when the caller has forbidden writes to the shared one.
+fun private_cache(opts: &ty.Options, store: &ty.CaseStore, inv: &ty.Invocation) -> bool {
+    if cache.writes(opts.cache.mode) { return false; }
+    mode := cacheopts.MODE_INDEX;
+    prefix := cacheopts.flag(mode);
+    for i in inv.args.start..inv.args.end {
+        arg := ty.span_slice(&store.pool, store.spans[i]);
+        if ty.starts_with(arg, prefix) {
+            return cache.writes(cache.mode(arg[prefix.len..arg.len]) or cache.CacheMode.Off);
+        }
+    }
+    for i in inv.env.start..inv.env.end {
+        item := store.envs[i];
+        if bytes.same[u8](ty.span_slice(&store.pool, item.name), cacheopts.variable(mode)) {
+            value := ty.span_slice(&store.pool, item.value);
+            if value.len == 0 || cache.writes(cache.mode(value) or cache.CacheMode.Off) { return true; }
+        }
+    }
+    return false;
+}
+
+fun audits(store: &ty.CaseStore, cmd_name: &Slice[u8], inv: &ty.Invocation) -> bool {
+    ok_cmd := bytes.same[u8](cmd_name, b"run") || bytes.same[u8](cmd_name, b"build") || bytes.same[u8](
+        cmd_name,
+        b"check"
+    );
+    if !ok_cmd || ty.invocation_interprets(store, inv) {
+        return false;
+    }
+    for i in inv.args.start..inv.args.end {
+        if ty.starts_with(ty.span_slice(&store.pool, store.spans[i]), b"--prove-checks") {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun has_arg(store: &ty.CaseStore, inv: &ty.Invocation, target: &Slice[u8]) -> bool {
+    for i in inv.args.start..inv.args.end {
+        if bytes.same[u8](ty.span_slice(&store.pool, store.spans[i]), target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun isolate_toolchain(
+    compiler: &Slice[u8],
+    explicit_home: &Slice[u8],
+    has_overlay: bool,
+    overlay: &Slice[u8],
+    capture_dir: &Slice[u8],
+    out_exe: &!strbuf.StrBuf
+) -> bool {
+    with arena scratch {
+        exe := fs.join(capture_dir, b"tinfold")<scratch>;
+        // The isolated invocation receives its own TINFOLD_HOME below.
+        linked := strbuf.new()<scratch>;
+        binary := if proc.linked_compiler(compiler, &!linked) {
+            strbuf.as_slice(&linked)
+        } else {
+            compiler
+        };
+        if !proc.copy_executable(binary, strbuf.as_slice(&exe)) {
+            return false;
+        }
+        if has_overlay {
+            std_root := strbuf.new()<scratch>;
+            runtime_root := strbuf.new()<scratch>;
+            if !fs.exists(overlay) || !proc.find_toolchain(compiler, explicit_home, &!std_root, &!runtime_root) {
+                return false;
+            }
+            empty_store := ty.new_case_store()<scratch>;
+            roots := [strbuf.as_slice(&std_root), strbuf.as_slice(&runtime_root)];
+            for i in 0..roots.len {
+                target := fs.join(capture_dir, ty.basename(roots[i]))<scratch>;
+                if !proc.copy_tree(roots[i], strbuf.as_slice(&target), b"", proc.CopyMode.All, &empty_store) {
+                    return false;
+                }
+                patch := fs.join(overlay, ty.basename(roots[i]))<scratch>;
+                if fs.exists(strbuf.as_slice(&patch)) && !proc.copy_tree(
+                    strbuf.as_slice(&patch),
+                    strbuf.as_slice(&target),
+                    b"",
+                    proc.CopyMode.All,
+                    &empty_store
+                ) {
+                    return false;
+                }
+            }
+        }
+        strbuf.push(out_exe, strbuf.as_slice(&exe));
+        return true;
+    }
+}
+
+// Give a lone default run the available compiler slots without changing
+// the environment seen by the program or overriding fixture arguments.
+fun solo_run(opts: &ty.Options, inv: &ty.Invocation) -> bool {
+    return opts.jobs > 1 && !opts.interpret && !inv.has_command && !inv.has_toolchain &&
+        inv.args.start == inv.args.end && inv.env.start == inv.env.end;
+}
+
+fun invoke(
+    solo: bool,
+    opts: &ty.Options,
+    benv: &ty.BaseEnv,
+    dcc: &ty.DirectCc,
+    store: &ty.CaseStore,
+    case_path: &Slice[u8],
+    inv: &ty.Invocation,
+    next_id: &Atomic[usize]
+) -> proc.SpawnResult<out> {
+    with arena scratch {
+        cid := atomic.add(next_id, 1);
+        cap_name := strbuf.new()<scratch>;
+        strbuf.push(&!cap_name, b"cap-");
+        strbuf.push_dec[usize](&!cap_name, cid);
+        cap_dir := fs.join(ty.span_slice(&opts.pool, opts.temp_root), strbuf.as_slice(&cap_name))<scratch>;
+        need_cap := inv.has_toolchain || inv.scratch != ty.Scratch.None || (
+            inv.has_command && eng.is_debugger_command(ty.span_slice(&store.pool, inv.command))
+        );
+        if need_cap {
+            if !proc.mkdir_p(strbuf.as_slice(&cap_dir)) {
+                return make_spawn_err(b"failed to create capture dir")<out>;
+            }
+        }
+        compiler_path := strbuf.new()<scratch>;
+        if inv.has_toolchain {
+            ov := ty.span_slice(&store.pool, inv.toolchain);
+            ov_full := fs.join(ty.span_slice(&opts.pool, opts.suite), ov)<scratch>;
+            if !isolate_toolchain(
+                ty.span_slice(&opts.pool, opts.compiler),
+                proc.base_env_get(benv, b"TINFOLD_HOME") or b"",
+                ov.len > 0,
+                strbuf.as_slice(&ov_full),
+                strbuf.as_slice(&cap_dir),
+                &!compiler_path
+            ) {
+                return make_spawn_err(b"failed to isolate toolchain")<out>;
+            }
+        } else {
+            strbuf.push(&!compiler_path, ty.span_slice(&opts.pool, opts.compiler));
+        }
+        cmd_name := if inv.has_command {
+            ty.span_slice(&store.pool, inv.command)
+        } else {
+            b"run"
+        };
+        is_debug := eng.is_debugger_command(cmd_name);
+        is_fmt := bytes.same[u8](cmd_name, b"fmt");
+        req_file := if inv.has_file {
+            ty.span_slice(&store.pool, inv.file)
+        } else {
+            case_path
+        };
+        suite := ty.span_slice(&opts.pool, opts.suite);
+        cwd_buf := strbuf.new()<scratch>;
+        file_buf := strbuf.new()<scratch>;
+        scratch_dir := fs.join(strbuf.as_slice(&cap_dir), b"scratch")<scratch>;
+        is_readonly := false;
+        if inv.scratch == ty.Scratch.Empty {
+            if !proc.mkdir_p(strbuf.as_slice(&scratch_dir)) {
+                return make_spawn_err(b"failed to create scratch dir")<out>;
+            }
+            strbuf.push(&!cwd_buf, strbuf.as_slice(&scratch_dir));
+            joined := fs.join(suite, req_file)<scratch>;
+            strbuf.push(&!file_buf, strbuf.as_slice(&joined));
+        } else if inv.scratch == ty.Scratch.ReadOnly {
+            if !proc.mkdir_p(strbuf.as_slice(&scratch_dir)) {
+                return make_spawn_err(b"failed to create readonly scratch dir")<out>;
+            }
+            src_full := fs.join(suite, req_file)<scratch>;
+            bname := ty.basename(req_file);
+            dst_file := fs.join(strbuf.as_slice(&scratch_dir), bname)<scratch>;
+            if !proc.copy_file(strbuf.as_slice(&src_full), strbuf.as_slice(&dst_file)) {
+                return make_spawn_err(b"failed to copy into readonly scratch")<out>;
+            }
+            if !proc.chmod_mode(b"555", strbuf.as_slice(&scratch_dir)) {
+                return make_spawn_err(b"failed to chmod readonly scratch")<out>;
+            }
+            is_readonly = true;
+            strbuf.push(&!cwd_buf, strbuf.as_slice(&scratch_dir));
+            strbuf.push(&!file_buf, bname);
+        } else {
+            strbuf.push(&!cwd_buf, suite);
+            strbuf.push(&!file_buf, req_file);
+        }
+        defer {
+            if is_readonly {
+                _ch := proc.chmod_mode(b"700", strbuf.as_slice(&scratch_dir));
+            }
+        }
+        debuggee := fs.join(strbuf.as_slice(&cap_dir), b"debuggee")<scratch>;
+        arg_pool := vec.new[u8]()<scratch>;
+        arg_spans := vec.new[ty.Span]()<scratch>;
+        vec.push[ty.Span](
+            &!arg_spans,
+            ty.pool_push(
+                &!arg_pool,
+                if is_debug {
+                    b"build"
+                } else {
+                    cmd_name
+                }
+            )
+        )!;
+        if solo && solo_run(opts, inv) {
+            flag := strbuf.new()<scratch>;
+            strbuf.push(&!flag, b"--jobs=");
+            strbuf.push_dec[usize](&!flag, opts.jobs);
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, strbuf.as_slice(&flag)))!;
+        }
+        if is_debug {
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, b"--debugger"))!;
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, b"-o"))!;
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, strbuf.as_slice(&debuggee)))!;
+        } else if opts.release && !is_fmt {
+            if !ty.invocation_interprets(store, inv) && (
+                !bytes.same[u8](cmd_name, b"build") || !has_arg(store, inv, b"--debugger")
+            ) {
+                vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, b"--release"))!;
+            }
+        }
+        if opts.audit_proofs && audits(store, cmd_name, inv) {
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, AUDIT_PROOFS_FLAG))!;
+        }
+        if opts.interpret && bytes.same[u8](cmd_name, b"run") && !ty.invocation_interprets(store, inv) {
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, eng.FLAG))!;
+            // Native programs include servers whose configured buffers exceed 64 MiB.
+            // Leave explicit interpreter invocations and their limits untouched.
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, b"--max-memory=1073741824"))!;
+        }
+        if opts.library && !is_fmt && !has_arg(store, inv, b"--manifest") && !has_arg(store, inv, b"--no-manifest") {
+            ty.library_manifest(opts, &!arg_pool, &!arg_spans);
+        }
+        themed := opts.library || ty.parent_dir(case_path).len > 0;
+        if !is_fmt && themed && !inv.entry_root && !has_arg(store, inv, b"--source-root") {
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, b"--source-root"))!;
+            sroot := if inv.scratch != ty.Scratch.None {
+                suite
+            } else {
+                b"."
+            };
+            vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, sroot))!;
+        }
+        local_cache := private_cache(opts, store, inv);
+        for i in inv.args.start..inv.args.end {
+            arg := ty.span_slice(&store.pool, store.spans[i]);
+            prefix := cacheopts.flag(cacheopts.DIR_INDEX);
+            if local_cache && arg.len > prefix.len && ty.starts_with(arg, prefix) {
+                replacement := strbuf.new()<scratch>;
+                strbuf.push(&!replacement, prefix);
+                strbuf.push(&!replacement, strbuf.as_slice(&cap_dir));
+                vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, strbuf.as_slice(&replacement)))!;
+            } else {
+                vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, arg))!;
+            }
+        }
+        vec.push[ty.Span](&!arg_spans, ty.pool_push(&!arg_pool, strbuf.as_slice(&file_buf)))!;
+        with arena view_arena {
+            args_view := vec.new[&Slice[u8]]()<view_arena>;
+            for i in 0..vec.len(&arg_spans) {
+                vec.push[&Slice[u8]](&!args_view, ty.span_slice(&arg_pool, arg_spans[i]))!;
+            }
+            env_vars := vec.new[process.EnvVar]()<view_arena>;
+            proc.fill_base_env(&!env_vars, benv);
+            proc.env_set(&!env_vars, b"NO_COLOR", b"1");
+            proc.env_set(&!env_vars, b"MTL_SHADER_CACHE_SIZE", b"0");
+            proc.env_set(&!env_vars, b"TINFOLD_JOBS", b"1");
+            if dcc.active {
+                proc.env_set(&!env_vars, b"PATH", ty.span_slice(&dcc.pool, dcc.path_env));
+                proc.env_set(&!env_vars, b"SDKROOT", ty.span_slice(&dcc.pool, dcc.sdkroot));
+            }
+            if inv.has_toolchain {
+                proc.env_set(&!env_vars, b"TINFOLD_HOME", strbuf.as_slice(&cap_dir));
+                proc.env_remove(&!env_vars, b"HOME");
+            }
+            if ty.invocation_selects_toolchain(store, inv) {
+                proc.env_remove(&!env_vars, b"TINFOLD_TARGET");
+                proc.env_remove(&!env_vars, b"TINFOLD_CC");
+            }
+            for i in inv.env.start..inv.env.end {
+                proc.env_set(
+                    &!env_vars,
+                    ty.span_slice(&store.pool, store.envs[i].name),
+                    ty.span_slice(&store.pool, store.envs[i].value)
+                );
+            }
+            if local_cache {
+                proc.env_set(&!env_vars, cacheopts.variable(cacheopts.DIR_INDEX), strbuf.as_slice(&cap_dir));
+            }
+            cmd := process.Command {
+                program = strbuf.as_slice(&compiler_path),
+                args = &args_view,
+                cwd = strbuf.as_slice(&cwd_buf),
+                env = &env_vars,
+                stdin = process.Stdio.Null,
+                stdout = process.Stdio.Pipe,
+                stderr = process.Stdio.Pipe,
+            };
+            res := proc.spawn_and_wait(opts.timeout_ms, &cmd)<out>;
+            if is_debug && res.ok && res.obs.status_kind == ty.ChildStatusKind.Exit && res.obs.status_code == 0 {
+                src_full := fs.join(strbuf.as_slice(&cwd_buf), strbuf.as_slice(&file_buf))<heap>;
+                defer Drop.drop(src_full);
+                dbg_err := strbuf.new()<heap>;
+                defer Drop.drop(dbg_err);
+                dbg_bin := strbuf.new()<heap>;
+                defer Drop.drop(dbg_bin);
+                strbuf.push(&!dbg_bin, strbuf.as_slice(&debuggee));
+                ok_dbg := dbg.run(
+                    cmd_name,
+                    strbuf.as_slice(&dbg_bin),
+                    strbuf.as_slice(&src_full),
+                    benv,
+                    opts.timeout_ms,
+                    &!res.obs,
+                    &!dbg_err
+                );
+                if !ok_dbg {
+                    res.ok = false;
+                    strbuf.push(&!res.err_msg, strbuf.as_slice(&dbg_err));
+                }
+            }
+            return res;
+        }
+    }
+}
+
+fun make_spawn_err(msg: &Slice[u8]) -> proc.SpawnResult<out> {
+    em := strbuf.new()<out>;
+    strbuf.push(&!em, msg);
+    return proc.SpawnResult {
+        ok = false,
+        timed_out = false,
+        obs = ty.Observation {
+            status_kind = ty.ChildStatusKind.Unknown,
+            status_code = 0,
+            stdout = vec.new[u8]()<out>,
+            stderr = vec.new[u8]()<out>,
+        },
+        err_msg = em,
+    };
+}
+
+fun check_same_as(
+    caps: &plat.HostCaps,
+    opts: &ty.Options,
+    benv: &ty.BaseEnv,
+    dcc: &ty.DirectCc,
+    other: &Slice[u8],
+    actual: &ty.Observation,
+    next_id: &Atomic[usize],
+    outcome: &!ty.CaseOutcome
+) {
+    with arena scratch {
+        exp_path := strbuf.new()<scratch>;
+        full := fs.join(ty.span_slice(&opts.pool, opts.suite), ty.strip_extension(other))<scratch>;
+        strbuf.push(&!exp_path, strbuf.as_slice(&full));
+        strbuf.push(&!exp_path, b".expect");
+        tmp_store := ty.new_case_store()<heap>;
+        defer Drop.drop(tmp_store);
+        err_buf := strbuf.new()<heap>;
+        defer Drop.drop(err_buf);
+        other_exp := expect.read_expectation(caps, opts.interpret, strbuf.as_slice(&exp_path), &!tmp_store, &!err_buf) or {
+            ty.push_failure(outcome, ty.FailureKind.NotRun, strbuf.as_slice(&err_buf));
+            return;
+        };
+        theirs := invoke(false, opts, benv, dcc, &tmp_store, other, &other_exp.invocation, next_id)<scratch>;
+        if !theirs.ok {
+            msg := strbuf.new()<scratch>;
+            strbuf.push(&!msg, b"same_as ");
+            strbuf.push(&!msg, other);
+            strbuf.push(&!msg, b": ");
+            strbuf.push(&!msg, strbuf.as_slice(&theirs.err_msg));
+            ty.push_failure(outcome, ty.FailureKind.NotRun, strbuf.as_slice(&msg));
+            return;
+        }
+        if theirs.obs.status_kind != actual.status_kind || theirs.obs.status_code != actual.status_code {
+            msg := strbuf.new()<scratch>;
+            strbuf.push(&!msg, b"same_as ");
+            strbuf.push(&!msg, other);
+            strbuf.push(&!msg, b": exit differs");
+            ty.push_failure(outcome, ty.FailureKind.Differs, strbuf.as_slice(&msg));
+        }
+        if !bytes.same[u8](&theirs.obs.stdout, &actual.stdout) {
+            msg := strbuf.new()<scratch>;
+            strbuf.push(&!msg, b"same_as ");
+            strbuf.push(&!msg, other);
+            strbuf.push(&!msg, b": stdout differs");
+            ty.push_failure(outcome, ty.FailureKind.Differs, strbuf.as_slice(&msg));
+        }
+        mine := vec.new[u8]()<scratch>;
+        others := vec.new[u8]()<scratch>;
+        expect.diagnostic_lines(&actual.stderr, &!mine);
+        expect.diagnostic_lines(&theirs.obs.stderr, &!others);
+        if !bytes.same[u8](&mine, &others) {
+            msg := strbuf.new()<scratch>;
+            strbuf.push(&!msg, b"same_as ");
+            strbuf.push(&!msg, other);
+            strbuf.push(&!msg, b": diagnostics differ");
+            ty.push_failure(outcome, ty.FailureKind.Differs, strbuf.as_slice(&msg));
+        }
+    }
+}
+
+// Reused cases have no observations. Keep both streams for a failed live
+// child so the gate can report compiler errors even without a stderr check.
+fun keep_streams(outcome: &!ty.CaseOutcome, seen: &proc.SpawnResult) {
+    vec.extend[u8](&!outcome.obs_stdout, &seen.obs.stdout)!;
+    vec.extend[u8](&!outcome.obs_stderr, &seen.obs.stderr)!;
+}
+
+fun check_case_into(
+    caps: &plat.HostCaps,
+    opts: &ty.Options,
+    benv: &ty.BaseEnv,
+    dcc: &ty.DirectCc,
+    store: &ty.CaseStore,
+    index: usize,
+    seen: proc.SpawnResult,
+    next_id: &Atomic[usize],
+    outcome: &!ty.CaseOutcome
+) {
+    if !seen.ok {
+        outcome.timed_out = seen.timed_out;
+        ty.push_failure(outcome, ty.FailureKind.NotRun, strbuf.as_slice(&seen.err_msg));
+        if opts.has_reuse { keep_streams(outcome, &seen); }
+        Drop.drop(seen);
+        return;
+    }
+    exp := store.cases[index].expected;
+    cmd_name := if exp.invocation.has_command {
+        ty.span_slice(&store.pool, exp.invocation.command)
+    } else {
+        b""
+    };
+    strip := opts.no_panic_snippets && !eng.is_debugger_command(cmd_name) && !ty.invocation_interprets(
+        store,
+        &exp.invocation
+    );
+    expect.compare(store, &exp, &seen.obs, strip, outcome);
+    if exp.has_same_as {
+        check_same_as(caps, opts, benv, dcc, ty.span_slice(&store.pool, exp.same_as), &seen.obs, next_id, outcome);
+    }
+    if opts.has_observations {
+        outcome.has_observed = true;
+        outcome.obs_kind = seen.obs.status_kind;
+        outcome.obs_code = seen.obs.status_code;
+    }
+    if opts.has_observations || (opts.has_reuse && outcome.failures.len > 0) {
+        keep_streams(outcome, &seen);
+    }
+    Drop.drop(seen);
+}
+
+type TaskKind enum[u8] {
+    Build = 0;
+    Member = 1;
+    Alone = 2;
+}
+
+type Task struct {
+    kind: TaskKind;
+    a: usize; // group_id (Build/Member) or case_index (Alone)
+    b: usize; // case_index (Member)
+    c: usize; // source_index (Member)
+}
+
+type SharedQueue struct {
+    tasks: VecBuffer[Task];
+    builds_left: usize;
+    prog_pool: VecBuffer[u8];
+    prog_spans: VecBuffer[ty.Span];
+    outcomes: VecBuffer[ty.CaseOutcome];
+}
+
+impl Drop for SharedQueue {
+    fun drop(self: Self) {
+        let SharedQueue{tasks, builds_left: _, prog_pool, prog_spans, outcomes} = self;
+        Drop.drop(outcomes);
+        Drop.drop(prog_spans);
+        Drop.drop(prog_pool);
+        Drop.drop(tasks);
+    }
+}
+
+type WorkerCtx struct {
+    solo: bool;
+    caps: &plat.HostCaps;
+    opts: &ty.Options;
+    benv: &ty.BaseEnv;
+    dcc: &ty.DirectCc;
+    store: &ty.CaseStore;
+    groups: &VecBuffer[grp.Group];
+    staging_root: &Slice[u8];
+    progs: &reuse.Programs;
+    next_id: &Atomic[usize];
+    queue: &Mutex[SharedQueue];
+    wake_ch: &Channel[u8];
+}
+
+fun push_outcome(q: &Mutex[SharedQueue], o: ty.CaseOutcome) {
+    g := mutex.lock(q)!;
+    defer mutex.unlock(g);
+    state := mutex.value(&!g);
+    vec.push[ty.CaseOutcome](&!state.outcomes, o)!;
+}
+
+fun worker_main(ctx: &WorkerCtx) -> usize {
+    rx := chan.receiver[u8](ctx.wake_ch);
+    defer chan.release_receiver[u8](rx);
+    tx := chan.sender[u8](ctx.wake_ch);
+    defer chan.release_sender[u8](tx);
+    cw := batch.empty_worker();
+    defer Drop.drop(cw);
+    for true {
+        // Pull next task from shared LIFO queue.
+        got_task := false;
+        task := Task {
+            kind = TaskKind.Alone,
+            a = 0,
+            b = 0,
+            c = 0,
+        };
+        prog_path := strbuf.new()<heap>;
+        defer Drop.drop(prog_path);
+        done := false;
+        {
+            g := mutex.lock(ctx.queue)!;
+            defer mutex.unlock(g);
+            state := mutex.value(&!g);
+            if vec.len(&state.tasks) > 0 {
+                if popped := vec.pop[Task](&!state.tasks) {
+                    task = popped;
+                    got_task = true;
+                    if task.kind == TaskKind.Member {
+                        sp := state.prog_spans[task.a];
+                        strbuf.push(&!prog_path, ty.span_slice(&state.prog_pool, sp));
+                    }
+                }
+            } else if state.builds_left == 0 {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+        if !got_task {
+            // Wait for a build to finish and push tasks or close the channel.
+            _tok := chan.recv[u8](&rx) or {
+                break;
+            };
+            continue;
+        }
+        if task.kind == TaskKind.Alone {
+            idx := task.a;
+            cpath := ty.span_slice(&ctx.store.pool, ctx.store.cases[idx].path);
+            inv := ctx.store.cases[idx].expected.invocation;
+            o := ty.empty_outcome(idx)<heap>;
+            use_batch := false;
+            if batch.is_batch_checkable(ctx.opts, ctx.store, &ctx.store.cases[idx]) {
+                if cw.live.len > 0 {
+                    use_batch = true;
+                } else if !cw.unsupported {
+                    if lw := batch.start_worker(ctx.opts, ctx.benv) {
+                        vec.push[batch.LiveWorker](&!cw.live, lw)!;
+                        use_batch = true;
+                    } else {
+                        cw.unsupported = true;
+                    }
+                }
+            }
+            with arena task_arena {
+                if use_batch {
+                    req_file := if inv.has_file {
+                        ty.span_slice(&ctx.store.pool, inv.file)
+                    } else {
+                        cpath
+                    };
+                    seen := batch.check_one(&!cw, ctx.opts, req_file)<task_arena>;
+                    // If a `run` case compiled cleanly under `batch-check`, fall through to `invoke`
+                    // so runtime exit-1 programs behave identically to `--isolate`.
+                    if !inv.has_command && seen.ok && seen.obs.status_code == 0 {
+                        batch.discard_live(&!cw);
+                        run_seen := invoke(ctx.solo, ctx.opts, ctx.benv, ctx.dcc, ctx.store, cpath, &inv, ctx.next_id)<
+                            task_arena
+                        >;
+                        check_case_into(
+                            ctx.caps,
+                            ctx.opts,
+                            ctx.benv,
+                            ctx.dcc,
+                            ctx.store,
+                            idx,
+                            run_seen,
+                            ctx.next_id,
+                            &!o
+                        );
+                    } else {
+                        check_case_into(ctx.caps, ctx.opts, ctx.benv, ctx.dcc, ctx.store, idx, seen, ctx.next_id, &!o);
+                    }
+                } else {
+                    batch.discard_live(&!cw);
+                    seen := invoke(ctx.solo, ctx.opts, ctx.benv, ctx.dcc, ctx.store, cpath, &inv, ctx.next_id)<task_arena>;
+                    check_case_into(ctx.caps, ctx.opts, ctx.benv, ctx.dcc, ctx.store, idx, seen, ctx.next_id, &!o);
+                }
+            }
+            push_outcome(ctx.queue, o);
+        } else if task.kind == TaskKind.Member {
+            o := ty.empty_outcome(task.b)<heap>;
+            with arena task_arena {
+                seen := grp.run_member(ctx.opts, ctx.benv, strbuf.as_slice(&prog_path), task.c)<task_arena>;
+                check_case_into(ctx.caps, ctx.opts, ctx.benv, ctx.dcc, ctx.store, task.b, seen, ctx.next_id, &!o);
+            }
+            push_outcome(ctx.queue, o);
+        } else {
+            // TaskKind.Build
+            gid := task.a;
+            group := &ctx.groups[gid];
+            built_prog := strbuf.new()<heap>;
+            defer Drop.drop(built_prog);
+            build_err := strbuf.new()<heap>;
+            defer Drop.drop(build_err);
+            ok := grp.build_group(
+                group,
+                gid,
+                ctx.opts,
+                ctx.benv,
+                ctx.dcc,
+                ctx.staging_root,
+                ctx.progs,
+                &!built_prog,
+                &!build_err
+            );
+            if ok {
+                close_wake := false;
+                wakes: usize = 0;
+                {
+                    g := mutex.lock(ctx.queue)!;
+                    defer mutex.unlock(g);
+                    state := mutex.value(&!g);
+                    sp := ty.pool_push(&!state.prog_pool, strbuf.as_slice(&built_prog));
+                    state.prog_spans[gid] = sp;
+                    state.builds_left = state.builds_left - 1;
+                    // Push members so they pop immediately next.
+                    for mi in 0..vec.len(&group.members) {
+                        m := group.members[mi];
+                        vec.push[Task](
+                            &!state.tasks,
+                            Task {
+                                kind = TaskKind.Member,
+                                a = gid,
+                                b = m.case_index,
+                                c = m.source_index,
+                            }
+                        )!;
+                    }
+                    wakes = vec.len(&group.members);
+                    if state.builds_left == 0 {
+                        close_wake = true;
+                    }
+                }
+                if close_wake {
+                    chan.close[u8](ctx.wake_ch);
+                } else {
+                    for _w in 0..wakes {
+                        _r := chan.send[u8](&tx, 1);
+                    }
+                }
+            } else {
+                // Group failed to build: run each member alone to pinpoint the culprit.
+                all_pass := true;
+                first_case: usize = 0;
+                has_first := false;
+                for mi in 0..vec.len(&group.members) {
+                    idx := group.members[mi].case_index;
+                    if !has_first {
+                        first_case = idx;
+                        has_first = true;
+                    }
+                    cpath := ty.span_slice(&ctx.store.pool, ctx.store.cases[idx].path);
+                    inv := ctx.store.cases[idx].expected.invocation;
+                    o := ty.empty_outcome(idx)<heap>;
+                    with arena task_arena {
+                        seen := invoke(ctx.solo, ctx.opts, ctx.benv, ctx.dcc, ctx.store, cpath, &inv, ctx.next_id)<task_arena>;
+                        check_case_into(ctx.caps, ctx.opts, ctx.benv, ctx.dcc, ctx.store, idx, seen, ctx.next_id, &!o);
+                    }
+                    if vec.len(&o.failures) > 0 {
+                        all_pass = false;
+                    }
+                    push_outcome(ctx.queue, o);
+                }
+                close_wake := false;
+                {
+                    g := mutex.lock(ctx.queue)!;
+                    defer mutex.unlock(g);
+                    state := mutex.value(&!g);
+                    if all_pass && has_first {
+                        with arena scratch {
+                            msg := strbuf.new()<scratch>;
+                            strbuf.push(&!msg, b"passes alone, but its group of ");
+                            strbuf.push_dec[usize](&!msg, vec.len(&group.members));
+                            strbuf.push(&!msg, b" does not build (isolate=true separates a case):\n  ");
+                            strbuf.push(&!msg, strbuf.as_slice(&build_err));
+                            for oi in 0..vec.len(&state.outcomes) {
+                                o_mut := &!state.outcomes[oi];
+                                if o_mut.index == first_case {
+                                    ty.push_failure(o_mut, ty.FailureKind.NotRun, strbuf.as_slice(&msg));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    state.builds_left = state.builds_left - 1;
+                    if state.builds_left == 0 {
+                        close_wake = true;
+                    }
+                }
+                if close_wake {
+                    chan.close[u8](ctx.wake_ch);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+fun run_workers_rec(remaining: usize, sc: &!Scope, ctx: &WorkerCtx) {
+    if remaining == 0 {
+        return;
+    }
+    h := thread.spawn_in[&WorkerCtx, usize](sc, ctx, worker_main)!;
+    run_workers_rec(remaining - 1, sc, ctx);
+    _r := thread.join_scoped[usize](h)!;
+}
+
+fun schedule_alone(opts: &ty.Options, suite: &Slice[u8], store: &ty.CaseStore, alone: &!Slice[usize]) {
+    n := alone.len;
+    if n <= 1 {
+        return;
+    }
+    buckets := vec.new[u8]()<heap>;
+    defer Drop.drop(buckets);
+    sizes := vec.new[usize]()<heap>;
+    defer Drop.drop(sizes);
+    for i in 0..vec.len(&store.cases) {
+        exp := &store.cases[i].expected;
+        is_run := !exp.invocation.has_command;
+        // This stack pops expensive native work first. Keep batch requests
+        // together at the end so idle compilers do not occupy job slots.
+        bkt: u8 = if batch.is_batch_checkable(opts, store, &store.cases[i]) {
+            2
+        } else if is_run {
+            0
+        } else {
+            1
+        };
+        vec.push[u8](&!buckets, bkt)!;
+        with arena scratch {
+            full := fs.join(suite, ty.case_source(store, &store.cases[i]))<scratch>;
+            vec.push[usize](&!sizes, proc.file_size(strbuf.as_slice(&full)))!;
+        }
+    }
+    bk := &buckets;
+    sz := &sizes;
+    sort.sort_by[usize](alone) |a, b| {
+        if bk[a] != bk[b] {
+            return bk[a] > bk[b];
+        }
+        if sz[a] != sz[b] {
+            return sz[a] < sz[b];
+        }
+        return a > b;
+    };
+}
+
+pub type ParallelResult struct {
+    ok: bool;
+    outcomes: VecBuffer[ty.CaseOutcome];
+}
+
+impl Drop for ParallelResult {
+    fun drop(self: Self) {
+        let ParallelResult{ok: _, outcomes} = self;
+        Drop.drop(outcomes);
+    }
+}
+
+pub fun run_parallel(
+    caps: &plat.HostCaps,
+    opts: &ty.Options,
+    benv: &ty.BaseEnv,
+    dcc: &ty.DirectCc,
+    progs: &reuse.Programs,
+    store: &ty.CaseStore,
+    left: &Slice[usize],
+    err_out: &!strbuf.StrBuf
+) -> ParallelResult {
+    plan := grp.plan(opts, store, left, progs);
+    defer Drop.drop(plan);
+    suite := ty.span_slice(&opts.pool, opts.suite);
+    schedule_alone(opts, suite, store, &!plan.alone);
+    // Count active (multi-member) groups, total member tasks, and whether any group needs building.
+    active_groups: usize = 0;
+    total_members: usize = 0;
+    need_staging := false;
+    for gi in 0..vec.len(&plan.groups) {
+        gr := &plan.groups[gi];
+        m_len := vec.len(&gr.members);
+        if m_len > 0 {
+            active_groups = active_groups + 1;
+            total_members = total_members + m_len;
+            if !gr.has_kept || !reuse.program_has(ty.span_slice(&gr.pool, gr.kept_dir), opts.cache.mode) {
+                need_staging = true;
+            }
+        }
+    }
+    staging_root := fs.join(ty.span_slice(&opts.pool, opts.temp_root), b"staging")<heap>;
+    defer Drop.drop(staging_root);
+    if need_staging {
+        if !grp.prepare_staging(opts, store, &plan.groups, strbuf.as_slice(&staging_root)) {
+            strbuf.push(err_out, b"failed to prepare group staging directory");
+            return ParallelResult {
+                ok = false,
+                outcomes = vec.new[ty.CaseOutcome]()<heap>,
+            };
+        }
+    }
+    // Build initial LIFO task stack: `Alone` at bottom, `Build` at top (slowest last -> popped first).
+    init_tasks := vec.new[Task]()<heap>;
+    for i in 0..vec.len(&plan.alone) {
+        vec.push[Task](&!init_tasks, Task { kind = TaskKind.Alone, a = plan.alone[i], b = 0, c = 0 })!;
+    }
+    group_order := vec.new[usize]()<heap>;
+    defer Drop.drop(group_order);
+    group_heavy := vec.new[bool]()<heap>;
+    defer Drop.drop(group_heavy);
+    group_bytes := vec.new[usize]()<heap>;
+    defer Drop.drop(group_bytes);
+    for gi in 0..vec.len(&plan.groups) {
+        gr := &plan.groups[gi];
+        if vec.len(&gr.members) > 0 {
+            vec.push[usize](&!group_order, gi)!;
+        }
+        vec.push[bool](&!group_heavy, gr.has_import_root || gr.affinity > 0)!;
+        vec.push[usize](&!group_bytes, gr.total_bytes)!;
+    }
+    gheavy := &group_heavy;
+    gbytes := &group_bytes;
+    sort.sort_by[usize](&!group_order) |a, b| {
+        if gheavy[a] != gheavy[b] {
+            return !gheavy[a] && gheavy[b];
+        }
+        return gbytes[a] < gbytes[b];
+    };
+    for k in 0..vec.len(&group_order) {
+        vec.push[Task](
+            &!init_tasks,
+            Task {
+                kind = TaskKind.Build,
+                a = group_order[k],
+                b = 0,
+                c = 0,
+            }
+        )!;
+    }
+    init_prog_spans := vec.new[ty.Span]()<heap>;
+    for _i in 0..vec.len(&plan.groups) {
+        vec.push[ty.Span](&!init_prog_spans, ty.empty_span())!;
+    }
+    q := mutex.new[SharedQueue](
+        SharedQueue {
+            tasks = init_tasks,
+            builds_left = active_groups,
+            prog_pool = vec.new[u8]()<heap>,
+            prog_spans = init_prog_spans,
+            outcomes = vec.new[ty.CaseOutcome]()<heap>,
+        }
+    );
+    num_workers := opts.jobs;
+    if left.len < num_workers {
+        num_workers = left.len;
+    }
+    if num_workers < 1 {
+        num_workers = 1;
+    }
+    wake_cap := total_members + num_workers + 16;
+    wake_ch := chan.open[u8](wake_cap)!;
+    defer chan.free[u8](wake_ch);
+    if active_groups == 0 {
+        chan.close[u8](&wake_ch);
+    }
+    next_id := atomic.new[usize](0);
+    sroot_slice := strbuf.as_slice(&staging_root);
+    {
+        sc := thread.scope();
+        defer thread.join_all(sc);
+        ctx := WorkerCtx {
+            solo = left.len == 1,
+            caps,
+            opts,
+            benv,
+            dcc,
+            store,
+            groups = &plan.groups,
+            staging_root = sroot_slice,
+            progs,
+            next_id = &next_id,
+            queue = &q,
+            wake_ch = &wake_ch,
+        };
+        run_workers_rec(num_workers, &!sc, &ctx);
+    }
+    inner := mutex.into_inner[SharedQueue](q);
+    let SharedQueue{tasks, builds_left: _, prog_pool, prog_spans, outcomes} = inner;
+    Drop.drop(tasks);
+    Drop.drop(prog_pool);
+    Drop.drop(prog_spans);
+    return ParallelResult {
+        ok = true,
+        outcomes,
+    };
+}

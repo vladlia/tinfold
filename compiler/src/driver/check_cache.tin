@@ -1,0 +1,280 @@
+// A receipt certifies only a silent, successful check of this resolved graph.
+import bytes "std:bytes"
+import file "std:file"
+import fmt "std:fmt"
+import fs "std:fs"
+import sha "std:sha256"
+import vec "std:vec"
+import args "driver/args"
+import cache "driver/cgu_cache"
+import prune "driver/cache_prune"
+import programs "driver/program_cache"
+import nativekey "driver/native_key"
+import deps "driver/check_deps"
+import paths "driver/paths"
+import words "tables/cache"
+import _modules "driver/modules"
+import _named "driver/named_modules"
+import _tool "driver/toolchain"
+import _report "driver/report"
+import _decl "syntax/astdecl"
+import _rows "tables/rows"
+
+pub fun eligible(inv: &Invocation, imports: ImportOptions, tool: &Toolchain) -> bool {
+    if !(inv.cmd is Check | Run) || inv.interpret || inv.debugger || inv.verify_deps {
+        return false;
+    }
+    if imports.hides_program || imports.overlay is Some {
+        return false;
+    }
+    return tool.compiler_digest is Some && !(tool.cache_mode is Off);
+}
+
+fun word(h: &!sha.Hasher, value: usize) {
+    data := [u8; _] { 0; 8 };
+    bytes.write_word_le(&!data[..], 0, value);
+    sha.update(h, data[..]);
+}
+
+fun flag(h: &!sha.Hasher, value: bool) {
+    if value {
+        sha.update(h, b"1");
+    } else {
+        sha.update(h, b"0");
+    }
+}
+
+fun field(h: &!sha.Hasher, data: &Slice[u8]) {
+    word(h, data.len);
+    sha.update(h, data);
+}
+
+fun settings(h: &!sha.Hasher, inv: &Invocation, limits: &Limits, rules: ImportRules) {
+    flag(h, inv.check_library);
+    flag(h, inv.no_overflow_checks);
+    flag(h, inv.sandbox);
+    flag(h, limits.copy_sites);
+    word(h, @cast(usize, args.proof_use(inv)));
+    word(h, limits.large_copy);
+    word(h, limits.lexeme_depth);
+    word(h, limits.template_bytes);
+    word(h, limits.call_depth);
+    word(h, limits.stack_bytes);
+    word(h, limits.comptime_fuel);
+    word(h, limits.comptime_depth);
+    word(h, limits.comptime_mem);
+    word(h, limits.comptime_pub_item_max);
+    word(h, limits.comptime_pub_total_max);
+    word(h, limits.comptime_unroll_max);
+    word(h, limits.comptime_unroll_depth);
+    word(h, limits.comptime_inst_depth);
+    word(h, rules.items.len);
+    for i in 0..rules.items.len {
+        rule := rules.items[i];
+        field(h, rules.text[rule.module.start..rule.module.end]);
+        field(h, rules.text[rule.allowed.start..rule.allowed.end]);
+    }
+}
+
+fun modules(
+    h: &!sha.Hasher, graph: ModuleGraph, r: &Report, edges: &Slice[ImportDecl], digests: &!VecBuffer[u8]
+) {
+    direct := graph.direct;
+    names := graph.paths;
+    loaded := graph.loaded;
+    stds := graph.is_std;
+    internals := graph.internals;
+    files := r.files;
+    all := r.all;
+    word(h, loaded.len);
+    for i in 0..loaded.len {
+        item := loaded[i];
+        src := files[i];
+        word(h, @cast(usize, item.origin));
+        word(h, item.lib_id);
+        field(h, names[item.path.start..item.path.end]);
+        field(h, names[item.physical.start..item.physical.end]);
+        flag(h, item.is_compiler);
+        flag(h, stds[i]);
+        word(h, internals[i].start);
+        word(h, internals[i].end);
+        digest := sha.hash(all[src.base..src.base + src.len]);
+        sha.update(h, digest[..]);
+        if *direct { fmt.push_slice[u8](digests, digest[..]); }
+    }
+    word(h, edges.len);
+    for i in 0..edges.len {
+        word(h, edges[i].module_id);
+        word(h, edges[i].target_mod);
+        flag(h, edges[i].added);
+    }
+}
+
+fun valid(path: &Slice[u8]) -> bool {
+    handle := file.open_regular(path) or (_err) {
+        return false;
+    };
+    size := file.size(&handle) or {
+        return false;
+    };
+    if size != words.check_header().len {
+        return false;
+    }
+    data := vec.with_cap[u8](size) or (_err) {
+        return false;
+    };
+    return file.read_fill(&handle, &!data) && bytes.same[u8](&data, words.check_header());
+}
+
+// Only a single compiler root and the standard library have a unique
+// candidate for each import. The loader rejects aliases for this shortcut.
+pub fun early(
+    index: &!VecBuffer[u8],
+    candidate: bool,
+    inv: &Invocation,
+    tool: &Toolchain,
+    roots: SourceRoots,
+    entry: &Slice[u8],
+    source: &Slice[u8],
+    t: Tables
+) -> bool {
+    if !candidate || inv.cmd != Command.Check {
+        return false;
+    }
+    if roots.extra.len != 0 || roots.named.len != 0 || roots.rules.items.len != 0 {
+        return false;
+    }
+    comptime if @has_feature("floats") {
+        identity := tool.compiler_digest or {
+            return false;
+        };
+        h := sha.new();
+        sha.update(&!h, b"compiler-deps-v1");
+        sha.update(&!h, identity[..]);
+        field(&!h, tool.target.name);
+        field(&!h, entry);
+        field(&!h, roots.program);
+        field(&!h, roots.std_root);
+        settings(&!h, inv, t.limits, roots.rules);
+        digest := sha.finish(h);
+        hex := sha.to_hex(&digest);
+        cache.cache_path(tool, roots.runtime_root, index);
+        fmt.push_slice[u8](index, b"/check/deps-");
+        fmt.push_slice[u8](index, hex[..]);
+        if !words.reads(tool.cache_mode) {
+            return false;
+        }
+        marker := vec.new[u8]();
+        if !deps.matches(&index, source, roots, &!marker) || !valid(&marker) {
+            return false;
+        }
+        touch(&marker, &index, tool);
+        args.log_phase(inv, b"check cache hit (pre-parse)", 0, b"");
+        return true;
+    }
+    return false;
+}
+
+fun touch(path: &Slice[u8], index: &Slice[u8], tool: &Toolchain) {
+    if !words.writes(tool.cache_mode) {
+        return;
+    }
+    argv := vec.new[u8]();
+    fmt.push_slice[u8](&!argv, words.check_touch());
+    cache.push_arg(&!argv, path);
+    if index.len > 0 {
+        cache.push_arg(&!argv, index);
+    }
+    _used := cache.run(&argv);
+}
+
+pub fun lookup(
+    path: &!VecBuffer[u8],
+    digests: &!VecBuffer[u8],
+    inv: &Invocation,
+    tool: &Toolchain,
+    roots: SourceRoots,
+    entry: &Slice[u8],
+    graph: ModuleGraph,
+    r: &Report,
+    edges: &Slice[ImportDecl],
+    t: Tables,
+    shown: &Slice[u8],
+    out: &Slice[u8],
+    arg_base: usize
+) -> bool {
+    if !graph.record_paths {
+        return false;
+    }
+    comptime if @has_feature("floats") {
+        identity := tool.compiler_digest or {
+            return false;
+        };
+        h := sha.new();
+        sha.update(&!h, words.check_domain());
+        sha.update(&!h, identity[..]);
+        field(&!h, tool.target.name);
+        field(&!h, entry);
+        field(&!h, roots.program);
+        settings(&!h, inv, t.limits, roots.rules);
+        modules(&!h, graph, r, edges, digests);
+        digest := sha.finish(h);
+        if inv.cmd == Command.Run {
+            if !nativekey.path(path, digest[..], shown, inv, tool, roots.runtime_root, t) {
+                return false;
+            }
+            specialized := vec.new[u8]();
+            if programs.tensor_hit(&!specialized, &path, roots.runtime_root, inv.tensor_test, tool, t, out) {
+                args.log_phase(inv, b"executable cache hit", 0, b"");
+                return out.len > 0 || programs.launch(&specialized, out, arg_base);
+            }
+            if programs.hit(&path, tool.cache_mode, out) {
+                args.log_phase(inv, b"executable cache hit", 0, b"");
+                return out.len > 0 || programs.launch(&path, out, arg_base);
+            }
+            return false;
+        }
+        hex := sha.to_hex(&digest);
+        cache.cache_path(tool, roots.runtime_root, path);
+        fmt.push_slice[u8](path, words.check_leaf());
+        fmt.push_slice[u8](path, hex[..]);
+        if !words.reads(tool.cache_mode) || !valid(&path) {
+            return false;
+        }
+        touch(&path, b"", tool);
+        args.log_phase(inv, b"check cache hit", 0, b"");
+        return true;
+    } else {
+        return false;
+    }
+}
+
+pub fun publish(
+    path: &Slice[u8], index: &Slice[u8], graph: ModuleGraph, digests: &Slice[u8], tool: &Toolchain, t: Tables
+) {
+    if path.len == 0 || !words.writes(tool.cache_mode) {
+        return;
+    }
+    dir := path[0..paths.parent_end(path)];
+    if !fs.exists(dir) && !prune.make_directory(dir, dir[0..paths.parent_end(dir)]) {
+        return;
+    }
+    temp := vec.new[u8]();
+    cache.partial_path(&!temp, path);
+    if cache.write_file_ok(&temp, words.check_header()) && cache.move_file(&temp, path, t) {
+        comptime if @has_feature("floats") {
+            direct := graph.direct;
+            if *direct {
+                deps.save(index, path, graph, digests, t);
+            }
+        }
+        prune.published(dir, tool.cache_max_mb);
+    }
+}
+
+pub fun silent(entry: &Slice[u8], r: &Report, warnings: &Slice[Diagnostic]) -> &Slice[u8] {
+    if warnings.len > 0 || r.diags.len > 0 || r.truncated {
+        return b"";
+    }
+    return entry;
+}

@@ -1,0 +1,424 @@
+// Command line configuration for the gate and library evals.
+import _drop "std:drop"
+import cacheopts "driver/cache_options"
+import bytes "std:bytes"
+import env "std:env"
+import fs "std:fs"
+import io "std:io"
+import process "std:process"
+import strbuf "std:strbuf"
+import vec "std:vec"
+import expect "runner/expect"
+import proc "runner/proc"
+import ty "runner/types"
+import suites "runner/suite"
+
+const USAGE: &Slice[u8] = b"Usage: tinfold-evals --compiler <path> --suite <directory> [--case <name.tin|theme/name.tin>] [--only <theme|theme/name.tin,...>] [--skip <theme,...>] [--jobs <n>] [--cache-mode=<mode>|--fresh] [--cache-dir=<dir>] [--cache-max-mb=<n>] [--timeout-ms <ms>] [--no-panic-snippets] [--release] [--audit-proofs] [--isolate] [--engine compile|interpret] [--reuse <directory>] [--observations <path>]";
+
+const DEFAULT_TIMEOUT_MS: usize = 30000;
+
+fun write_err_and_usage(msg: &Slice[u8]) {
+    _a := io.write_stderr(msg);
+    _b := io.write_stderr(b"\n");
+    _c := io.write_stderr(USAGE);
+    _d := io.write_stderr(b"\n");
+}
+
+fun split_csv(val: &Slice[u8], pool: &!VecBuffer[u8], spans: &!VecBuffer[ty.Span]) -> ty.SpanList {
+    start := spans.len;
+    pos: usize = 0;
+    for true {
+        end := bytes.find_byte(val[pos..val.len], b',') or (val.len - pos);
+        sp := ty.pool_push(pool, val[pos..pos + end]);
+        vec.push[ty.Span](spans, sp)!;
+        if pos + end >= val.len {
+            break;
+        }
+        pos = pos + end + 1;
+    }
+    return ty.SpanList {
+        start,
+        end = spans.len,
+    };
+}
+
+fun create_temp_root(out: &!strbuf.StrBuf) -> bool {
+    with arena scratch {
+        base := env.get(b"TINFOLD_TEMP_DIR") or none;
+        base_dir := b"/tmp";
+        tmp_buf := vec.new[u8]()<scratch>;
+        if b := base {
+            if b.len > 0 {
+                vec.extend[u8](&!tmp_buf, &b)!;
+                base_dir = &tmp_buf;
+            }
+            Drop.drop(b);
+        } else {
+            if b2 := env.get(b"TMPDIR") or none {
+                if b2.len > 0 {
+                    vec.extend[u8](&!tmp_buf, &b2)!;
+                    base_dir = &tmp_buf;
+                }
+                Drop.drop(b2);
+            }
+        }
+        pid := process.pid();
+        ts := process.clock_us();
+        for attempt in 0..64 {
+            name := strbuf.new()<scratch>;
+            strbuf.push(&!name, b"tinfold-evals-");
+            strbuf.push_dec[usize](&!name, pid);
+            strbuf.push_byte(&!name, b'-');
+            strbuf.push_dec[usize](&!name, ts + attempt);
+            full := fs.join(base_dir, strbuf.as_slice(&name))<scratch>;
+            if fs.temp_dir(strbuf.as_slice(&full)) {
+                canon := vec.with_cap[u8](4096)<scratch>!;
+                if fs.canonical_path(strbuf.as_slice(&full), &!canon) {
+                    strbuf.push(out, &canon);
+                } else {
+                    strbuf.push(out, strbuf.as_slice(&full));
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+type ParseOptsResult struct {
+    kind: u8; // 0 = ok, 1 = help, 2 = error
+    opts: ty.Options;
+    err: strbuf.StrBuf;
+}
+
+impl Drop for ParseOptsResult {
+    fun drop(self: Self) {
+        let ParseOptsResult{kind: _, opts, err} = self;
+        Drop.drop(err);
+        Drop.drop(opts);
+    }
+}
+
+fun opts_err(msg: &Slice[u8]) -> ParseOptsResult {
+    err := strbuf.new()<heap>;
+    strbuf.push(&!err, msg);
+    return ParseOptsResult {
+        kind = 2,
+        opts = empty_opts()<heap>,
+        err,
+    };
+}
+
+fun empty_opts() -> ty.Options<out> {
+    return ty.Options {
+        pool = vec.new[u8]()<out>,
+        spans = vec.new[ty.Span]()<out>,
+        compiler = ty.empty_span(),
+        suite = ty.empty_span(),
+        library = false,
+        home = ty.empty_span(),
+        manifest = ty.empty_span(),
+        has_case = false,
+        case_filter = ty.empty_span(),
+        only = ty.empty_list(),
+        skip = ty.empty_list(),
+        jobs = 1,
+        timeout_ms = DEFAULT_TIMEOUT_MS,
+        no_panic_snippets = false,
+        release = false,
+        audit_proofs = false,
+        isolate = false,
+        interpret = false,
+        cache = cacheopts.defaults(),
+        has_reuse = false,
+        reuse = ty.empty_span(),
+        has_observations = false,
+        observations = ty.empty_span(),
+        temp_root = ty.empty_span(),
+        self_exe = ty.empty_span(),
+    };
+}
+
+fun parse_options() -> ParseOptsResult {
+    argc := env.arg_count();
+    if argc > 0 {
+        first := env.arg(0)<heap> or (_e) {
+            return opts_err(b"failed to read argv");
+        };
+        is_help := bytes.same[u8](&first, b"--help") || bytes.same[u8](&first, b"-h");
+        Drop.drop(first);
+        if is_help {
+            return ParseOptsResult {
+                kind = 1,
+                opts = empty_opts()<heap>,
+                err = strbuf.new()<heap>,
+            };
+        }
+    }
+    opts := empty_opts()<heap>;
+    has_compiler := false;
+    has_suite := false;
+    has_only := false;
+    has_skip := false;
+    has_jobs := false;
+    has_timeout := false;
+    has_engine := false;
+    raw_compiler := strbuf.new()<heap>;
+    defer Drop.drop(raw_compiler);
+    raw_suite := strbuf.new()<heap>;
+    defer Drop.drop(raw_suite);
+    i: usize = 0;
+    for i < argc {
+        flag := env.arg(i)<heap> or (_e) {
+            Drop.drop(opts);
+            return opts_err(b"failed to read flag");
+        };
+        i = i + 1;
+        if ok := cacheopts.apply(&!opts.cache, &!opts.pool, &flag) {
+            Drop.drop(flag);
+            if !ok {
+                Drop.drop(opts);
+                return opts_err(b"invalid cache or job setting");
+            }
+            continue;
+        }
+        if bytes.same[u8](&flag, b"--isolate") && !opts.isolate {
+            opts.isolate = true;
+            Drop.drop(flag);
+            continue;
+        }
+        if bytes.same[u8](&flag, b"--audit-proofs") && !opts.audit_proofs {
+            opts.audit_proofs = true;
+            Drop.drop(flag);
+            continue;
+        }
+        if bytes.same[u8](&flag, b"--release") && !opts.release {
+            opts.release = true;
+            Drop.drop(flag);
+            continue;
+        }
+        if bytes.same[u8](&flag, b"--no-panic-snippets") && !opts.no_panic_snippets {
+            opts.no_panic_snippets = true;
+            Drop.drop(flag);
+            continue;
+        }
+        if i >= argc {
+            msg := strbuf.new()<heap>;
+            strbuf.push(&!msg, b"missing value for ");
+            strbuf.push(&!msg, &flag);
+            Drop.drop(flag);
+            Drop.drop(opts);
+            return ParseOptsResult {
+                kind = 2,
+                opts = empty_opts()<heap>,
+                err = msg,
+            };
+        }
+        val := env.arg(i)<heap> or (_e) {
+            Drop.drop(flag);
+            Drop.drop(opts);
+            return opts_err(b"failed to read option value");
+        };
+        i = i + 1;
+        if bytes.same[u8](&flag, b"--compiler") && !has_compiler {
+            has_compiler = true;
+            strbuf.push(&!raw_compiler, &val);
+        } else if bytes.same[u8](&flag, b"--suite") && !has_suite {
+            has_suite = true;
+            strbuf.push(&!raw_suite, &val);
+        } else if bytes.same[u8](&flag, b"--reuse") && !opts.has_reuse {
+            opts.has_reuse = true;
+            opts.reuse = ty.pool_push(&!opts.pool, &val);
+        } else if bytes.same[u8](&flag, b"--observations") && !opts.has_observations {
+            opts.has_observations = true;
+            opts.observations = ty.pool_push(&!opts.pool, &val);
+        } else if bytes.same[u8](&flag, b"--engine") && !has_engine {
+            has_engine = true;
+            if bytes.same[u8](&val, b"compile") {
+                opts.interpret = false;
+            } else if bytes.same[u8](&val, b"interpret") {
+                opts.interpret = true;
+            } else {
+                Drop.drop(flag);
+                Drop.drop(val);
+                Drop.drop(opts);
+                return opts_err(b"--engine must be compile or interpret");
+            }
+        } else if bytes.same[u8](&flag, b"--case") && !opts.has_case {
+            opts.has_case = true;
+            opts.case_filter = ty.pool_push(&!opts.pool, &val);
+        } else if bytes.same[u8](&flag, b"--only") && !has_only {
+            has_only = true;
+            opts.only = split_csv(&val, &!opts.pool, &!opts.spans);
+        } else if bytes.same[u8](&flag, b"--skip") && !has_skip {
+            has_skip = true;
+            opts.skip = split_csv(&val, &!opts.pool, &!opts.spans);
+        } else if bytes.same[u8](&flag, b"--jobs") && !has_jobs {
+            has_jobs = true;
+            if !cacheopts.set_jobs(&!opts.cache, &!opts.pool, &val) {
+                Drop.drop(flag);
+                Drop.drop(val);
+                Drop.drop(opts);
+                return opts_err(b"--jobs must be a positive integer");
+            }
+        } else if bytes.same[u8](&flag, b"--timeout-ms") && !has_timeout {
+            has_timeout = true;
+            ms := expect.parse_usize(&val) or 0;
+            if ms == 0 {
+                Drop.drop(flag);
+                Drop.drop(val);
+                Drop.drop(opts);
+                return opts_err(b"--timeout-ms must be a positive integer");
+            }
+            opts.timeout_ms = ms;
+        } else {
+            msg := strbuf.new()<heap>;
+            strbuf.push(&!msg, b"unknown or repeated option ");
+            strbuf.push(&!msg, &flag);
+            Drop.drop(flag);
+            Drop.drop(val);
+            Drop.drop(opts);
+            return ParseOptsResult {
+                kind = 2,
+                opts = empty_opts()<heap>,
+                err = msg,
+            };
+        }
+        Drop.drop(flag);
+        Drop.drop(val);
+    }
+    if opts.interpret && (opts.release || opts.audit_proofs || opts.no_panic_snippets) {
+        Drop.drop(opts);
+        return opts_err(b"--engine interpret has no --release, --audit-proofs or --no-panic-snippets");
+    }
+    if opts.has_reuse && opts.has_observations {
+        Drop.drop(opts);
+        return opts_err(b"--reuse cannot be combined with --observations");
+    }
+    if !has_compiler {
+        Drop.drop(opts);
+        return opts_err(b"--compiler is required");
+    }
+    if !has_suite {
+        Drop.drop(opts);
+        return opts_err(b"--suite is required");
+    }
+    with arena scratch {
+        c_canon := vec.with_cap[u8](4096)<scratch>!;
+        if !fs.canonical_path(strbuf.as_slice(&raw_compiler), &!c_canon) {
+            msg := strbuf.new()<heap>;
+            strbuf.push(&!msg, b"--compiler ");
+            strbuf.push(&!msg, strbuf.as_slice(&raw_compiler));
+            strbuf.push(&!msg, b": not found");
+            Drop.drop(opts);
+            return ParseOptsResult {
+                kind = 2,
+                opts = empty_opts()<heap>,
+                err = msg,
+            };
+        }
+        opts.compiler = ty.pool_push(&!opts.pool, &c_canon);
+        s_canon := vec.with_cap[u8](4096)<scratch>!;
+        if !fs.canonical_path(strbuf.as_slice(&raw_suite), &!s_canon) {
+            msg := strbuf.new()<heap>;
+            strbuf.push(&!msg, b"--suite ");
+            strbuf.push(&!msg, strbuf.as_slice(&raw_suite));
+            strbuf.push(&!msg, b": not found");
+            Drop.drop(opts);
+            return ParseOptsResult {
+                kind = 2,
+                opts = empty_opts()<heap>,
+                err = msg,
+            };
+        }
+        opts.suite = ty.pool_push(&!opts.pool, &s_canon);
+    }
+    if !prepare(&!opts) {
+        Drop.drop(opts);
+        return opts_err(b"failed to create temporary directory");
+    }
+    if !cacheopts.environment(&!opts.cache, &!opts.pool) {
+        Drop.drop(opts);
+        return opts_err(b"invalid cache or job environment");
+    }
+    opts.jobs = opts.cache.jobs;
+    if opts.interpret {
+        opts.isolate = true;
+    }
+    return ParseOptsResult {
+        kind = 0,
+        opts,
+        err = strbuf.new()<heap>,
+    };
+}
+
+pub fun gate() {
+    parsed := parse_options();
+    defer Drop.drop(parsed);
+    if parsed.kind == 1 {
+        _w1 := io.write_stdout(USAGE);
+        _w2 := io.write_stdout(b"\n");
+        return;
+    }
+    if parsed.kind == 2 {
+        write_err_and_usage(strbuf.as_slice(&parsed.err));
+        env.exit(2);
+    }
+    err_buf := strbuf.new()<heap>;
+    defer Drop.drop(err_buf);
+    code := suites.run_suite(&parsed.opts, &!err_buf);
+    if code == 2 {
+        write_err_and_usage(strbuf.as_slice(&err_buf));
+        env.exit(2);
+    }
+    if code != 0 {
+        env.exit(1);
+    }
+}
+
+fun prepare(opts: &!ty.Options) -> bool {
+    with arena scratch {
+        troot := strbuf.new()<scratch>;
+        if !create_temp_root(&!troot) { return false; }
+        opts.temp_root = ty.pool_push(&!opts.pool, strbuf.as_slice(&troot));
+        self_p := vec.with_cap[u8](4096)<scratch>!;
+        if fs.canonical_path(b"", &!self_p) {
+            opts.self_exe = ty.pool_push(&!opts.pool, &self_p);
+        }
+    }
+    return true;
+}
+
+// The library tool selects the suite and resolves the installed compiler.
+pub fun library(
+    home: &Slice[u8], compiler: &Slice[u8], suite: &Slice[u8], interpret: bool, isolate: bool, no_manifest: bool
+) -> u8 {
+    opts := empty_opts()<heap>;
+    defer Drop.drop(opts);
+    opts.library = true;
+    // Match the self-host gate budget for native tensor and integration cases.
+    opts.timeout_ms = 90000;
+    opts.home = ty.pool_push(&!opts.pool, home);
+    opts.compiler = ty.pool_push(&!opts.pool, compiler);
+    opts.suite = ty.pool_push(&!opts.pool, suite);
+    opts.interpret = interpret;
+    opts.isolate = isolate || interpret;
+    if !cacheopts.read_arguments(&!opts.cache, &!opts.pool) || !prepare(&!opts) { return 2; }
+    opts.jobs = opts.cache.jobs;
+    err := strbuf.new()<heap>;
+    defer Drop.drop(err);
+    if !no_manifest {
+        with arena scratch {
+            path := strbuf.new()<scratch>;
+            if proc.find_manifest_upward(suite, &!path) {
+                opts.manifest = ty.pool_push(&!opts.pool, strbuf.as_slice(&path));
+            }
+        }
+    }
+    status := suites.run_suite(&opts, &!err);
+    if status == 2 {
+        _msg := io.write_stderr(strbuf.as_slice(&err));
+        _nl := io.write_stderr(b"\n");
+    }
+    return @cast(u8, status);
+}
