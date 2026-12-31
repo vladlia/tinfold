@@ -559,6 +559,11 @@ def test_nonadjacent_borrows():
 
 
 def test_multi_arg():
+    with root.project({"main.tin": "fun main() { 255u16, 0u, 2 }"}) as p:
+        p.open("main.tin")
+        result = query(p, "255u16, 0u, 2|")
+        assert result["type"] == "u16, usize, integer literal", result
+
     # A broken import must not hide the complete arguments to the left of the caret.
     expr = '"x = {}", [x]'
     body = 'fun main() {\n    x: usize = 13;\n    ' + expr + '\n}\n'

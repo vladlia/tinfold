@@ -18,6 +18,13 @@ static bool lower_none(Lowerer *l, Type expected, Span span, Place *out_p, Type 
     return l_wrap_if_needed(l, place, target, expected, span, out_p, out_ty);
 }
 
+Type l_integer_hint(const Expr *expr) {
+    if (expr->kind != EX_INT) return TYPE_NONE;
+    Str word = expr->u.text.text;
+    Type suffix = tables_integer_suffix(&word);
+    return suffix == TYPE_NONE ? TY_USIZE : suffix;
+}
+
 static bool lower_integer(Lowerer *l, Text text, Type value_expected, Type expected,
                           Place *out_p, Type *out_ty) {
     Str word = text.text;
@@ -1425,7 +1432,7 @@ static bool lower_array_lit(Lowerer *l, Expr *const *elems, uint32_t count,
     }
     Place *vals = count > 0 ? ARENA_ARR(&l->st->scratch, Place, count) : NULL;
     for (uint32_t i = 0; i < count; i++) {
-        if (elem_ty == TYPE_NONE && elems[i]->kind == EX_INT) elem_ty = TY_USIZE;
+        if (elem_ty == TYPE_NONE) elem_ty = l_integer_hint(elems[i]);
         Type got;
         if (!l_lower_take(l, elems[i], elem_ty, &vals[i], &got)) return false;
         if (elem_ty == TYPE_NONE) elem_ty = got;
@@ -1486,7 +1493,7 @@ static bool lower_array_repeat(Lowerer *l, const Expr *expr,
         if (k == TK_SLICE || k == TK_MUT_SLICE) elem_ty = type_inner(&l->st->types, value_expected);
         else if (k == TK_ARRAY) elem_ty = l->st->types.arrays.data[type_payload(&l->st->types, value_expected)].elem;
     }
-    if (elem_ty == TYPE_NONE && value->kind == EX_INT) elem_ty = TY_USIZE;
+    if (elem_ty == TYPE_NONE) elem_ty = l_integer_hint(value);
     Place vp;
     if (!l_lower_take(l, value, elem_ty, &vp, &elem_ty)) return false;
     uint32_t width = types_width(&l->st->types, elem_ty);
@@ -1531,7 +1538,7 @@ static bool lower_array_repeat(Lowerer *l, const Expr *expr,
 
 bool l_lower_expr(Lowerer *l, const Expr *expr, Type expected, Place *out_p, Type *out_ty) {
     if (expected == TY_ANY) {
-        Type hint = (expr->kind == EX_INT) ? TY_USIZE : TYPE_NONE;
+        Type hint = l_integer_hint(expr);
         Place p;
         Type ty;
         if (!l_lower_expr(l, expr, hint, &p, &ty)) return false;
