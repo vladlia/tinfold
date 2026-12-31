@@ -18,6 +18,11 @@ bool l_lower_for_range(Lowerer *l, Text var, const Expr *start, const Expr *end,
         if (!l_lower_expr(l, start, TYPE_NONE, &sp, &ty)) return false;
         if (!l_lower_expr(l, end, ty, &ep, &dummy)) return false;
     }
+    Place limit = l_alloc_place(l, ty);
+    MirInst bound = {.op = MIR_COPY};
+    bound.u.pair.dst = limit;
+    bound.u.pair.src = ep;
+    l_emit(l, bound);
     Place iter_p = l_alloc_place(l, ty);
     MirInst ci = {.op = MIR_COPY};
     ci.u.pair.dst = iter_p;
@@ -35,7 +40,7 @@ bool l_lower_for_range(Lowerer *l, Text var, const Expr *start, const Expr *end,
     MirInst cmp = {.op = MIR_CMP, .sub0 = CMP_LT};
     cmp.u.bin.dst = cond_p;
     cmp.u.bin.left = iter_p;
-    cmp.u.bin.right = ep;
+    cmp.u.bin.right = limit;
     l_emit(l, cmp);
     l_terminate(l, (Terminator){TERM_BRANCH, false, cond_p, body_bb, exit_bb});
 
