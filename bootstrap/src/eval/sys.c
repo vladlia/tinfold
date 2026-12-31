@@ -66,18 +66,24 @@ static bool ev_write_fd(Eval *ev, uint64_t fd, const uint8_t *data, size_t len) 
 }
 
 static bool ev_open_file(Eval *ev, const uint8_t *path, size_t len, uint8_t mode, uint64_t *out_fd) {
-    if (len == 0) return false;
+    if (mode > 3 || len == 0) return false;
     if (!os_valid_utf8(path, len, NULL, NULL)) return false;
     if (memchr(path, 0, len) != NULL) return false;
     char *cpath = xmalloc(len + 1);
     memcpy(cpath, path, len);
     cpath[len] = '\0';
     int flags = (mode == 0) ? O_RDONLY
+              : (mode == 3) ? (O_RDONLY | O_NONBLOCK | O_NOCTTY)
               : (mode == 2) ? (O_WRONLY | O_CREAT | O_APPEND)
                             : (O_WRONLY | O_CREAT | O_TRUNC);
     int raw = open(cpath, flags | O_CLOEXEC, 0644);
     free(cpath);
     if (raw < 0) return false;
+    struct stat st;
+    if (mode == 3 && (fstat(raw, &st) != 0 || !S_ISREG(st.st_mode))) {
+        close(raw);
+        return false;
+    }
     if (ev->file_count >= ev->file_cap) {
         ev->file_cap = ev->file_cap ? ev->file_cap * 2u : 16u;
         ev->files = xrealloc(ev->files, (size_t)ev->file_cap * sizeof(int));

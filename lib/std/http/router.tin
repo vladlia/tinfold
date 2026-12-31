@@ -2,7 +2,7 @@
 // parsed request into a `Reply` (docs/HTTP.md).
 import bytes "std/bytes"
 import closure "std/closure"
-import process "std/process"
+import finish "std/http/finish"
 import mem "std/mem"
 import _panic "std/panic"
 import vec "std/vec"
@@ -28,23 +28,9 @@ type Route struct {
     handler: fun<heap>(&Request, &!Response) -> void ! HttpErr;
 }
 
-pub type FinishKind enum {
-    Completed;
-    HandlerErr;
-    Panicked;
-    ReplyBuildErr;
-    Screened;
-}
-
-// The path borrows the request input only for the duration of the callback.
-pub type FinishInfo struct {
-    method: wire.Method;
-    path: &Slice[u8];
-    status: u16;
-    duration_us: u64;
-    kind: FinishKind;
-    err: ?HttpErr;
-}
+pub type FinishKind = finish.FinishKind;
+pub type FinishInfo = finish.FinishInfo;
+pub type Outcome = finish.Outcome;
 
 // Maps methods and paths to handlers.
 pub type Router struct {
@@ -157,14 +143,7 @@ pub fun use_first_reply(r: &!Router, h: &fun(&Request, &!Response) -> bool ! Htt
     };
 }
 
-// Where a panic in a hook is reported: nowhere in particular.
-pub fun empty_site() -> PanicSite {
-    return PanicSite {
-        file = b"",
-        line = 0,
-        column = 0,
-    };
-}
+pub fun empty_site() -> PanicSite { return finish.empty_site(); }
 
 // Sets who owns a request once its head has passed `use_first`. 0 means nobody; later calls replace it.
 pub fun use_owner(r: &!Router, h: &fun(&Request) -> u64) -> void ! HttpErr {
@@ -216,49 +195,12 @@ pub fun use_finish(r: &!Router, h: &fun(&FinishInfo) -> void) -> void ! HttpErr 
     };
 }
 
-pub fun start_time(r: &Router) -> usize {
-    if (&r.finish).len == 0 {
-        return 0;
-    }
-    return process.clock_us();
-}
+pub fun has_finish(r: &Router) -> bool { return (&r.finish).len > 0; }
 
-type FinishArg struct {
-    hook: &fun(&FinishInfo) -> void;
-    info: &FinishInfo;
-}
-
-fun invoke_finish(arg: FinishArg) -> bool {
-    hook := arg.hook;
-    hook(arg.info);
-    return true;
-}
+pub fun start_time(r: &Router) -> usize { return finish.start_time(&r.finish); }
 
 pub fun observe(r: &Router, head: &wire.RequestHead, start: usize, status: u16, kind: FinishKind, err: ?HttpErr) {
-    hooks: &Slice[fun<heap>(&FinishInfo) -> void] = &r.finish;
-    if hooks.len == 0 {
-        return;
-    }
-    info := FinishInfo {
-        method = head.method,
-        path = head.path,
-        status,
-        duration_us = @cast(u64, process.clock_us() - start),
-        kind,
-        err,
-    };
-    for i in 0..hooks.len {
-        site := empty_site();
-        with arena observer {
-            arg := FinishArg {
-                hook = &hooks[i],
-                info = &info,
-            };
-            _ok := worker.run(arg, &!site, invoke_finish) or (_p) {
-                continue;
-            };
-        }
-    }
+    finish.observe(&r.finish, head, start, status, kind, err);
 }
 
 fun route_matches(rt: &Route, path: &Slice[u8]) -> bool {
@@ -377,36 +319,6 @@ fun invoke_handler(arg: DispatchArg) -> ?HttpErr {
     return none;
 }
 
-fun http_err_status(err: HttpErr) -> wire.Status {
-    if err == HttpErr.BadRequest {
-        return wire.Status.BadRequest;
-    }
-    if err == HttpErr.HeadersTooLarge {
-        return wire.Status.HeaderFieldsTooLarge;
-    }
-    if err == HttpErr.PayloadTooLarge {
-        return wire.Status.PayloadTooLarge;
-    }
-    if err == HttpErr.MethodNotAllowed {
-        return wire.Status.MethodNotAllowed;
-    }
-    if err == HttpErr.NotFound {
-        return wire.Status.NotFound;
-    }
-    if err == HttpErr.NotImplemented {
-        return wire.Status.NotImplemented;
-    }
-    return wire.Status.InternalServerError;
-}
-
-// What a request led to.
-pub type Outcome enum {
-    // The reply is ready. The connection stays open if `true`.
-    Ready: bool;
-    // The program answers later. The number is the handler's.
-    Later: usize;
-}
-
 type Target struct {
     kind: ht.DispatchKind;
     route_idx: usize;
@@ -455,56 +367,6 @@ fun answer_directly(router: &Router, t: Target, shape: reply.Shape, out: &!ht.Re
     return none;
 }
 
-// Keep the cause alongside the reply until the light-request check is complete.
-type Answer struct {
-    outcome: Outcome;
-    status: u16;
-    kind: FinishKind;
-    err: ?HttpErr;
-}
-
-fun ready(keep: bool, status: u16, kind: FinishKind, err: ?HttpErr) -> Answer {
-    return Answer {
-        outcome = Outcome.Ready(keep),
-        status,
-        kind,
-        err,
-    };
-}
-
-fun fail(out: &!ht.Reply, shape: reply.Shape, kind: FinishKind) -> Answer {
-    shape.keep = false;
-    reply.build_status(out, shape, wire.Status.InternalServerError);
-    return ready(false, 500, kind, none);
-}
-
-fun finish_answer(res: &!Response, failure: ?HttpErr, shape: reply.Shape) -> Answer {
-    out := res.out;
-    if err := failure {
-        if err == HttpErr.UnsupportedVersion {
-            reply.build_bad_version(out, shape.head_only);
-            return ready(false, 505, FinishKind.HandlerErr, err);
-        }
-        status := http_err_status(err);
-        reply.build_status(out, shape, status);
-        return ready(shape.keep, wire.status_code(status), FinishKind.HandlerErr, err);
-    }
-    if tag := res.later {
-        return Answer {
-            outcome = Outcome.Later(tag),
-            status = 0,
-            kind = FinishKind.Completed,
-            err = none,
-        };
-    }
-    connection := !res.has_connection || (!shape.keep && !res.close_requested);
-    shape.keep = shape.keep && !res.close_requested;
-    if !reply.finish(out, shape, res.status, connection) {
-        return fail(out, shape, FinishKind.ReplyBuildErr);
-    }
-    return ready(shape.keep, wire.status_code(res.status), FinishKind.Completed, none);
-}
-
 fun make_arg(router: &Router, target: Target, req: &Request, res: &!Response) -> DispatchArg {
     return DispatchArg {
         router,
@@ -516,14 +378,14 @@ fun make_arg(router: &Router, target: Target, req: &Request, res: &!Response) ->
     };
 }
 
-fun run_request(router: &Router, target: Target, req: &Request, shape: reply.Shape, out: &!ht.Reply) -> Answer {
+fun run_request(router: &Router, target: Target, req: &Request, shape: reply.Shape, out: &!ht.Reply) -> finish.Answer {
     res := ht.make_response(wire.Status.Ok, out);
     with arena request {
         site := empty_site();
         failure := worker.run(make_arg(router, target, req, &!res), &!site, invoke_handler) or (_p) {
-            return fail(out, shape, FinishKind.Panicked);
+            return finish.fail(out, shape, FinishKind.Panicked);
         };
-        return finish_answer(&!res, failure, shape);
+        return finish.from_response(&!res, failure, shape);
     }
 }
 
@@ -535,7 +397,7 @@ fun dispatch_param_route(
     body: &Slice[u8],
     shape: reply.Shape,
     out: &!ht.Reply
-) -> Answer {
+) -> finish.Answer {
     params := pat.empty_params();
     routes: &Slice[Route] = &router.routes;
     rt := &routes[target.route_idx];
@@ -545,9 +407,9 @@ fun dispatch_param_route(
     with arena request {
         site := empty_site();
         failure := worker.run(make_arg(router, target, &req, &!res), &!site, invoke_handler) or (_p) {
-            return fail(out, shape, FinishKind.Panicked);
+            return finish.fail(out, shape, FinishKind.Panicked);
         };
-        return finish_answer(&!res, failure, shape);
+        return finish.from_response(&!res, failure, shape);
     }
 }
 
@@ -560,7 +422,7 @@ fun build_answer(
     body: &Slice[u8],
     keep: bool,
     out: &!ht.Reply,
-) -> Answer {
+) -> finish.Answer {
     reply.clear(out);
     shape := reply.Shape {
         version = head.version,
@@ -569,7 +431,7 @@ fun build_answer(
     };
     target := find_target(router, head);
     if status := answer_directly(router, target, shape, out) {
-        return ready(keep, wire.status_code(status), FinishKind.Completed, none);
+        return finish.ready(keep, wire.status_code(status), FinishKind.Completed, none);
     }
     if target.kind == ht.DispatchKind.Route {
         routes: &Slice[Route] = &router.routes;
@@ -606,16 +468,5 @@ pub fun dispatch_started(
     light: bool
 ) -> Outcome {
     answer := build_answer(router, head, headers, body, keep, out);
-    if light && (answer.outcome is Later || out.rest_at != vec.len[u8](&out.body)) {
-        shape := reply.Shape {
-            version = head.version,
-            keep = false,
-            head_only = head.method == wire.Method.Head,
-        };
-        answer = fail(out, shape, FinishKind.Screened);
-    }
-    if answer.outcome is Ready {
-        observe(router, head, start, answer.status, answer.kind, answer.err);
-    }
-    return answer.outcome;
+    return finish.complete(&router.finish, head, out, start, light, answer);
 }

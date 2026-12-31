@@ -360,7 +360,7 @@ pub fun use_finish(r: &!Router, hook: &fun(&FinishInfo) -> void) -> void ! HttpE
 
 #### Observing immediate replies
 
-Register `http.use_finish(&!r, observe)?` with a function taking `&http.FinishInfo`. Each observer runs once after the router builds an immediate reply, before socket writes. It receives the method, the path without the query (borrowed only during the call), the numeric status, and monotonic `duration_us` from the final dispatch attempt through reply construction. This excludes time waiting for a body or a place, observer work and socket writes.
+Register `http.use_finish(&!r, observe)?` with a function taking `&http.FinishInfo`. Each observer runs once after the router builds an immediate reply, before socket writes. It receives the method, the path without the query (borrowed only during the call), the numeric status, and monotonic `duration_us` from the final dispatch attempt through reply construction. This excludes time waiting for a body or a place, observer work and socket writes. For a failed chunked body the timer starts when the decoder reports the failure.
 
 | `FinishKind` | When it occurs |
 | --- | --- |
@@ -368,7 +368,7 @@ Register `http.use_finish(&!r, observe)?` with a function taking `&http.FinishIn
 | `HandlerErr` | A hook or handler returned the `HttpErr` in `err` |
 | `Panicked` | Panic recovery replaced the response with a 500 |
 | `ReplyBuildErr` | The server could not assemble the reply and substituted a 500 |
-| `Screened` | A screening hook refused the request, the owner limit was reached, or a light request violated its limits |
+| `Screened` | A screening hook refused the request, the owner limit was reached, a light request violated its limits, or a screened chunked body was malformed or oversized |
 
 Each observer has its own panic boundary. Observers run in registration order, including after an earlier observer panics. Direct replies keep their fast path. Without observers the router reads no additional clocks. Requests rejected before routing and deferred answers from `res_later` have no finish event.
 

@@ -24,9 +24,9 @@ defer firestore.wipe(&!page);
 req := firestore.request(&page, &!headers);
 ```
 
-Builders validate configuration when preparing requests. Production requires a token. For emulators use the corresponding module's `emulator_endpoint(base_url, project_id, access_token)` with a trusted HTTP or HTTPS projects prefix. An empty token omits Authorization. Firestore typically uses `http://localhost:8080/v1/projects/`. Auth Admin uses its own `AdminEndpoint`, for example with `http://localhost:9099/identitytoolkit.googleapis.com/v1/projects/`. Keep the prepared request and two header slots alive while sending. Always defer the module's `wipe`, including in emulator code.
+Builders validate configuration when preparing requests. Production requires a token. For emulators use the corresponding module's `emulator_endpoint(base_url, project_id, access_token)` with a trusted HTTP or HTTPS projects prefix. An empty token omits Authorization on emulator hosts. The production host still requires a token when supplied as a custom base. Firestore typically uses `http://localhost:8080/v1/projects/`. Auth Admin uses its own `AdminEndpoint`, for example with `http://localhost:9099/identitytoolkit.googleapis.com/v1/projects/`. Keep the prepared request and two header slots alive while sending. Always defer the module's `wipe`, including in emulator code.
 
-`list_docs` and `list_collection_ids` omit an empty first-page token. An empty document path lists root collections. `delete_resource` takes a raw document name from the same project and default database, checks alternating collection and document segments, and URL-encodes each segment once. The application is responsible for authorization and traversing subcollections.
+`list_docs` and `list_collection_ids` omit an empty first-page token. Collection paths have an odd number of nonempty segments. Document paths have an even number. An empty document path lists root collections. `delete_resource` takes a raw document name from the same project and default database, checks alternating collection and document segments, and URL-encodes each segment once. The application is responsible for authorization and traversing subcollections.
 
 ## Who uses it
 

@@ -1,0 +1,197 @@
+// Immediate reply construction and isolated observers share one final outcome.
+import _panic "std/panic"
+import process "std/process"
+import worker "std/worker"
+import reply "std/http/reply"
+import wire "std/http/proto"
+import ht "std/http/types"
+
+type HttpErr = ht.HttpErr;
+
+pub type FinishKind enum {
+    Completed;
+    HandlerErr;
+    Panicked;
+    ReplyBuildErr;
+    Screened;
+}
+
+// The path borrows the request input only for the duration of the callback.
+pub type FinishInfo struct {
+    method: wire.Method;
+    path: &Slice[u8];
+    status: u16;
+    duration_us: u64;
+    kind: FinishKind;
+    err: ?HttpErr;
+}
+
+// Where a panic in a hook is reported: nowhere in particular.
+pub fun empty_site() -> PanicSite {
+    return PanicSite {
+        file = b"",
+        line = 0,
+        column = 0,
+    };
+}
+
+pub fun start_time(hooks: &Slice[fun<heap>(&FinishInfo) -> void]) -> usize {
+    if hooks.len == 0 {
+        return 0;
+    }
+    return process.clock_us();
+}
+
+type FinishArg struct {
+    hook: &fun(&FinishInfo) -> void;
+    info: &FinishInfo;
+}
+
+fun invoke_finish(arg: FinishArg) -> bool {
+    hook := arg.hook;
+    hook(arg.info);
+    return true;
+}
+
+pub fun observe(
+    hooks: &Slice[fun<heap>(&FinishInfo) -> void],
+    head: &wire.RequestHead,
+    start: usize,
+    status: u16,
+    kind: FinishKind,
+    err: ?HttpErr
+) {
+    if hooks.len == 0 {
+        return;
+    }
+    info := FinishInfo {
+        method = head.method,
+        path = head.path,
+        status,
+        duration_us = @cast(u64, process.clock_us() - start),
+        kind,
+        err,
+    };
+    for i in 0..hooks.len {
+        site := empty_site();
+        with arena observer {
+            arg := FinishArg {
+                hook = &hooks[i],
+                info = &info,
+            };
+            _ok := worker.run(arg, &!site, invoke_finish) or (_p) {
+                continue;
+            };
+        }
+    }
+}
+
+fun http_err_status(err: HttpErr) -> wire.Status {
+    if err == HttpErr.BadRequest {
+        return wire.Status.BadRequest;
+    }
+    if err == HttpErr.HeadersTooLarge {
+        return wire.Status.HeaderFieldsTooLarge;
+    }
+    if err == HttpErr.PayloadTooLarge {
+        return wire.Status.PayloadTooLarge;
+    }
+    if err == HttpErr.MethodNotAllowed {
+        return wire.Status.MethodNotAllowed;
+    }
+    if err == HttpErr.NotFound {
+        return wire.Status.NotFound;
+    }
+    if err == HttpErr.NotImplemented {
+        return wire.Status.NotImplemented;
+    }
+    return wire.Status.InternalServerError;
+}
+
+// What a request led to.
+pub type Outcome enum {
+    // The reply is ready. The connection stays open if `true`.
+    Ready: bool;
+    // The program answers later. The number is the handler's.
+    Later: usize;
+}
+
+// A deferred answer has no status or finish event yet.
+pub type Answer enum {
+    Ready: FinalReply;
+    Later: usize;
+}
+
+pub type FinalReply struct {
+    keep: bool;
+    status: u16;
+    kind: FinishKind;
+    err: ?HttpErr;
+}
+
+pub fun ready(keep: bool, status: u16, kind: FinishKind, err: ?HttpErr) -> Answer {
+    return Answer.Ready(
+        FinalReply {
+            keep,
+            status,
+            kind,
+            err,
+        }
+    );
+}
+
+pub fun fail(out: &!ht.Reply, shape: reply.Shape, kind: FinishKind) -> Answer {
+    shape.keep = false;
+    reply.build_status(out, shape, wire.Status.InternalServerError);
+    return ready(false, 500, kind, none);
+}
+
+pub fun from_response(res: &!ht.Response, failure: ?HttpErr, shape: reply.Shape) -> Answer {
+    out := res.out;
+    if err := failure {
+        if err == HttpErr.UnsupportedVersion {
+            reply.build_bad_version(out, shape.head_only);
+            return ready(false, 505, FinishKind.HandlerErr, err);
+        }
+        status := http_err_status(err);
+        reply.build_status(out, shape, status);
+        return ready(shape.keep, wire.status_code(status), FinishKind.HandlerErr, err);
+    }
+    if tag := res.later {
+        return Answer.Later(tag);
+    }
+    connection := !res.has_connection || (!shape.keep && !res.close_requested);
+    shape.keep = shape.keep && !res.close_requested;
+    if !reply.finish(out, shape, res.status, connection) {
+        return fail(out, shape, FinishKind.ReplyBuildErr);
+    }
+    return ready(shape.keep, wire.status_code(res.status), FinishKind.Completed, none);
+}
+
+// A light request cannot wait for a later response or a second write.
+pub fun complete(
+    hooks: &Slice[fun<heap>(&FinishInfo) -> void],
+    head: &wire.RequestHead,
+    out: &!ht.Reply,
+    start: usize,
+    light: bool,
+    answer: Answer
+) -> Outcome {
+    if light && (answer is Later || out.rest_at != out.body.len) {
+        shape := reply.Shape {
+            version = head.version,
+            keep = false,
+            head_only = head.method == wire.Method.Head,
+        };
+        answer = fail(out, shape, FinishKind.Screened);
+    }
+    match answer {
+        Ready(result) -> {
+            observe(hooks, head, start, result.status, result.kind, result.err);
+            return Outcome.Ready(result.keep);
+        }
+        Later(tag) -> {
+            return Outcome.Later(tag);
+        }
+    }
+}
