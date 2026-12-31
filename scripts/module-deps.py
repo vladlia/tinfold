@@ -46,7 +46,7 @@ def parse_imports(path: Path):
     return parse_text(raw)
 
 
-def parse_text(raw):
+def parse_text(raw, *, explicit_only=False):
     text = strip_comments_and_strings(raw)
     # Build a masked copy where string literal interiors are spaces so `import` inside strings is ignored.
     masked = TOKEN_RE.sub(
@@ -58,12 +58,14 @@ def parse_text(raw):
         # Reject `pub import` conservatively (fail closed).
         before = masked[max(0, m.start() - 16) : m.start()]
         if re.search(r"\bpub\s+$", before):
-            return [], [], False
+            return found if explicit_only else [], [], False
         pattern = LEGACY_IMPORT if before.endswith("@") else IMPORT_AFTER
         after = pattern.match(text, m.end())
         if not after:
-            return [], [], False
+            return found if explicit_only else [], [], False
         found.append(after.group(1))
+    if explicit_only:
+        return found, [], True
     # Scan implicit edges once, so repeated walks can cache just the names.
     if "@[" in text:
         found.append("std:meta")

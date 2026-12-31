@@ -57,6 +57,7 @@ parse_bool_env() {
 
 gate_mode=${TINFOLD_GATE_MODE:-full}
 selected=
+direct_plan=
 tool_plan=
 gate_only=${TINFOLD_GATE_ONLY:-}
 serial=$(parse_bool_env TINFOLD_GATE_SERIAL "${TINFOLD_GATE_SERIAL:-0}")
@@ -73,6 +74,7 @@ while [ $# -gt 0 ]; do
         --full) gate_mode=full; shift ;;
         --fast) gate_mode=fast; shift ;;
         --with-tools) [ $# -ge 2 ] || usage; tool_plan=$2; shift 2 ;;
+        --direct-plan) [ $# -ge 2 ] || usage; direct_plan=$2; selected=direct; shift 2 ;;
         --selected) [ $# -ge 2 ] && [ -n "$2" ] || usage; selected=$2; shift 2 ;;
         --only)
             [ $# -ge 2 ] || usage
@@ -129,7 +131,10 @@ if [ "$fresh" = 1 ] && [ "$gate_mode" = fast ]; then
     exit 2
 fi
 # ready.py supplies a plan. Preserve it across both locks and the serial retry.
-if [ -n "$selected" ]; then
+if [ -n "$direct_plan" ]; then
+    [ "$selected" = direct ] && [ "$gate_mode" = full ] && [ -z "$tool_plan" ] || usage
+    set -- --direct-plan "$direct_plan"
+elif [ -n "$selected" ]; then
     [ "$gate_mode" = full ] && [ "$fresh" = 0 ] || usage
     [ -z "$tool_plan" ] || usage
     set -- --selected "$selected"
@@ -861,7 +866,9 @@ if [ "$chain" = ahead ] && ! fixed_point; then
     status=1
 fi
 [ "$status" = 0 ] || exit "$status"
-if [ -n "$selected$tool_plan" ]; then
+if [ -n "$direct_plan" ]; then
+    python3 -B scripts/direct_jobs.py "$direct_plan" "$eval_jobs"
+elif [ -n "$selected$tool_plan" ]; then
     TINFOLD_SHARED_CACHE_PUBLISH=0 python3 scripts/run-selected.py "$selected$tool_plan" "$eval_jobs"
 fi
 if [ -n "$selected" ]; then

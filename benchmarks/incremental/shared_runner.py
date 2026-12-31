@@ -59,6 +59,18 @@ class SharedRunner(unittest.TestCase):
         gate, _ = self.invoke(EVAL, "--compiler", CC, "--suite", self.suite, "--jobs", "1")
         self.assertIn(b"2/2 passed", gate)
 
+    def test_group_memory_hooks(self):
+        # Both entries must start with the same allocation IDs as a solo run.
+        suite = ROOT / "evals/mainline"
+        stem = suite / "ownership/vector_drop_join"
+        for name in ("first", "second"):
+            self.case(name, stem.with_suffix(".tin").read_text(), stem.with_suffix(".expect").read_text())
+        (self.suite / "support").mkdir()
+        log = "support/memlog.tin"
+        (self.suite / log).write_bytes((suite / log).read_bytes())
+        gate, _ = self.invoke(EVAL, "--compiler", CC, "--suite", self.suite, "--jobs", "1")
+        self.assertIn(b"2/2 passed", gate)
+
     def test_parser_and_gate(self):
         self.case("support/src", 'import io "std:io"\nfun main() { io.write_stdout(b"ok")!; }\n')
         (self.suite / "support/src.expect").unlink()
@@ -107,6 +119,9 @@ class SharedRunner(unittest.TestCase):
         args = [EVAL, "--compiler", wrapper, "--suite", self.suite, "--jobs", "4"]
         self.invoke(*args)
         self.assertIn("1 run --jobs=4 ", log.read_text())
+        log.write_text("")
+        self.invoke(*args, "--isolate")
+        self.assertNotIn("--jobs=4", log.read_text())
         log.write_text("")
         self.case("theme/solo", "fun main() {}\n", "args=--jobs=2\nexit=0\n")
         self.invoke(*args)
