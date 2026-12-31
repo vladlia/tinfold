@@ -65,6 +65,32 @@ Tinfold has one loop keyword, `for`, in four forms:
 3. Condition loop: `for cond { ... }` (including `for x is Pat { ... }`)
 4. Iterable / iterator / array loop: `for item in expr { ... }` (via `Iterable` / `Iter`; see [Generics and Traits](generics-and-traits.md#container-iteration))
 
+Both range forms evaluate their bounds once. You can change the counter inside the loop. Falling through the body or using `continue` advances the **current** value by one. An inclusive range stops before incrementing if that value is at or above the upper bound. A `break` exits without advancing.
+
+For example, skip the byte after each backslash by advancing once in the body and once on `continue`:
+
+```tin run name=range_counter
+import io "std:io"
+
+fun main() {
+    xs := b"a\\bc";
+    for i in 0..xs.len {
+        if xs[i] == b'\\' {
+            i += 1;
+            continue;
+        }
+        io.printf("{}\n", [i])!;
+    }
+}
+```
+
+```output
+0
+3
+```
+
+If the backslash is last, `i += 1;` sets `i` to `xs.len`. Reading `xs[i]` there would panic. Check `i < xs.len` again before reading at the changed index, or let the loop test the next index as above.
+
 Attach a label `'outer:` to break or continue an enclosing loop (`break 'outer;`, `continue 'outer;`).
 
 ```tin run name=labeled_loops

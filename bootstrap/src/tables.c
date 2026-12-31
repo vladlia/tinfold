@@ -124,6 +124,23 @@ bool tables_has_feature(Str name) {
     return false;
 }
 
+/* Strip a suffix supported by the seed's unsigned integer subset. */
+Type tables_integer_suffix(Str *word) {
+    uint32_t end = word->len;
+    while (end > 1 && word->len - end < 2 && word->ptr[end - 1] >= '0' && word->ptr[end - 1] <= '9')
+        end--;
+    if (end <= 1 || word->ptr[end - 1] != 'u') return TYPE_NONE;
+    Str suffix = str_slice(word->ptr, end - 1, word->len);
+    Type ty = TY_USIZE;
+    if (suffix.len > 1) {
+        const PrimSpec *spec = tables_prim_str(suffix);
+        if (!spec) return TYPE_NONE;
+        ty = spec->ty;
+    }
+    word->len = end - 1;
+    return ty;
+}
+
 const PrimSpec *tables_prim_str(Str name) {
     for (size_t i = 0; i < SEED_PRIMS_LEN; i++) {
         if (str_eq_cstr(name, SEED_PRIMS[i].name)) return &SEED_PRIMS[i];

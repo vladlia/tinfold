@@ -1110,7 +1110,7 @@ static bool lower_trait_qualified_call(Lowerer *l, Str trait_path, Text member,
                  (int)trait_path.len, trait_path.ptr, (int)member.text.len, member.text.ptr);
         return false;
     }
-    Type hint = (args[0]->kind == EX_INT) ? TY_USIZE : TYPE_NONE;
+    Type hint = l_integer_hint(args[0], TY_USIZE);
     Place first_p;
     Type first_ty;
     if (!l_lower_take(l, args[0], hint, &first_p, &first_ty)) return false;

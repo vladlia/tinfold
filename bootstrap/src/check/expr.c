@@ -18,8 +18,18 @@ static bool lower_none(Lowerer *l, Type expected, Span span, Place *out_p, Type 
     return l_wrap_if_needed(l, place, target, expected, span, out_p, out_ty);
 }
 
+Type l_integer_hint(const Expr *expr, Type fallback) {
+    if (expr->kind != EX_INT) return TYPE_NONE;
+    Str word = expr->u.text.text;
+    Type suffix = tables_integer_suffix(&word);
+    return suffix == TYPE_NONE ? fallback : suffix;
+}
+
 static bool lower_integer(Lowerer *l, Text text, Type value_expected, Type expected,
                           Place *out_p, Type *out_ty) {
+    Str word = text.text;
+    Type suffix = tables_integer_suffix(&word);
+    if (suffix != TYPE_NONE) value_expected = suffix;
     if (value_expected == TYPE_NONE) {
         diag_set(l->st->diag, "UNKNOWN_TYPE", text.span, "cannot infer integer literal type here");
         return false;
@@ -1317,11 +1327,21 @@ static bool lower_short_circuit(Lowerer *l, ExprBinOp op, const Expr *left, cons
     return l_wrap_if_needed(l, res, TY_BOOL, expected, span, out_p, out_ty);
 }
 
+/* Lowering visits the left operand next. Only look ahead into the right
+   subtree, which will then be lowered with the resolved operand type. */
+static Type suffix_hint(const Expr *expr) {
+    if (expr->kind == EX_INT) return l_integer_hint(expr, TYPE_NONE);
+    if (expr->kind != EX_BINARY || expr->u.binary.op >= EB_EQ) return TYPE_NONE;
+    Type ty = suffix_hint(expr->u.binary.left);
+    return ty != TYPE_NONE ? ty : suffix_hint(expr->u.binary.right);
+}
+
 static bool lower_comparison(Lowerer *l, ExprBinOp op, const Expr *left, const Expr *right,
                              Type expected, Span span, Place *out_p, Type *out_ty) {
     Place lp;
     Type ty;
-    if (!l_lower_expr(l, left, TYPE_NONE, &lp, &ty)) return false;
+    Type hint = suffix_hint(right);
+    if (!l_lower_expr(l, left, hint, &lp, &ty)) return false;
     bool comparable = type_is_integer(ty) || ty == TY_BOOL || type_kind(&l->st->types, ty) == TK_ENUM;
     if (type_kind(&l->st->types, ty) == TK_STRUCT && (op == EB_EQ || op == EB_NE))
         comparable = l->st->types.structs.data[type_payload(&l->st->types, ty)].bit_word != TYPE_NONE;
@@ -1375,6 +1395,7 @@ bool l_lower_int_binary(Lowerer *l, BinOp op, const Expr *left, const Expr *righ
     }
     Place lp;
     Type ty;
+    if (operand_ty == TYPE_NONE) operand_ty = suffix_hint(right);
     if (!l_lower_expr(l, left, operand_ty, &lp, &ty)) return false;
     if (!type_is_integer(ty)) {
         Buf tb;
@@ -1422,7 +1443,7 @@ static bool lower_array_lit(Lowerer *l, Expr *const *elems, uint32_t count,
     }
     Place *vals = count > 0 ? ARENA_ARR(&l->st->scratch, Place, count) : NULL;
     for (uint32_t i = 0; i < count; i++) {
-        if (elem_ty == TYPE_NONE && elems[i]->kind == EX_INT) elem_ty = TY_USIZE;
+        if (elem_ty == TYPE_NONE) elem_ty = l_integer_hint(elems[i], TY_USIZE);
         Type got;
         if (!l_lower_take(l, elems[i], elem_ty, &vals[i], &got)) return false;
         if (elem_ty == TYPE_NONE) elem_ty = got;
@@ -1483,7 +1504,7 @@ static bool lower_array_repeat(Lowerer *l, const Expr *expr,
         if (k == TK_SLICE || k == TK_MUT_SLICE) elem_ty = type_inner(&l->st->types, value_expected);
         else if (k == TK_ARRAY) elem_ty = l->st->types.arrays.data[type_payload(&l->st->types, value_expected)].elem;
     }
-    if (elem_ty == TYPE_NONE && value->kind == EX_INT) elem_ty = TY_USIZE;
+    if (elem_ty == TYPE_NONE) elem_ty = l_integer_hint(value, TY_USIZE);
     Place vp;
     if (!l_lower_take(l, value, elem_ty, &vp, &elem_ty)) return false;
     uint32_t width = types_width(&l->st->types, elem_ty);
@@ -1528,7 +1549,7 @@ static bool lower_array_repeat(Lowerer *l, const Expr *expr,
 
 bool l_lower_expr(Lowerer *l, const Expr *expr, Type expected, Place *out_p, Type *out_ty) {
     if (expected == TY_ANY) {
-        Type hint = (expr->kind == EX_INT) ? TY_USIZE : TYPE_NONE;
+        Type hint = l_integer_hint(expr, TY_USIZE);
         Place p;
         Type ty;
         if (!l_lower_expr(l, expr, hint, &p, &ty)) return false;
