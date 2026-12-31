@@ -76,6 +76,18 @@ def evaluate(group, ids, budget):
         account(observations, ids)
 
 
+def feature_changes(plan, rows):
+    changed = {k for k, old in plan.get("feature_checks", {}).items() if k in rows and rows[k][5] != old}
+    if not changed:
+        return
+    affected = changed | {k for k, row in rows.items() if row[1] in changed}
+    cases = {k: Case(frozenset(v[0]), v[1], v[2], tuple(v[3]), v[4]) for k, v in rows.items()}
+    extra = request(plan["tree"], plan["target"], cases, {k: {"feature changed"} for k in affected})
+    for group, ids in extra["cases"].items():
+        plan["cases"][group] = sorted(set(plan["cases"].get(group, [])) | set(ids))
+    print("Changed feature answers:", sorted(changed), flush=True)
+
+
 def dependencies(plan):
     if "collect" not in plan:
         return
@@ -83,13 +95,7 @@ def dependencies(plan):
     rows = collect(RELEASE, keys, {p: b"120000" if link else b"" for p, link in files.items()})
     # A feature-table edit rebuilds the compiler anyway. Ask the new compiler
     # which answers changed before scheduling the affected programs.
-    changed = {k for k, previous in plan.get("feature_checks", {}).items() if rows[k][5] != previous}
-    if changed:
-        cases = {k: Case(frozenset(v[0]), v[1], v[2], tuple(v[3]), v[4]) for k, v in rows.items()}
-        extra = request(plan["tree"], plan["target"], cases, {k: {"feature changed"} for k in changed})
-        for group, ids in extra["cases"].items():
-            plan["cases"][group] = sorted(set(plan["cases"].get(group, [])) | set(ids))
-        print("Changed feature answers:", sorted(changed), flush=True)
+    feature_changes(plan, rows)
     report = Path("/reports" if plan["target"] == LINUX else "../reports") / "rows"
     report.write_text(json.dumps(rows, sort_keys=True))
 
@@ -144,7 +150,7 @@ def execute(file, budget):
     if plan["version"] != 1 or actual != plan["target"]:
         raise ValueError("wrong execution platform or plan version")
     jobs = set(plan["jobs"])
-    if "planner" in jobs or "full" in jobs:
+    if "planner" in jobs:
         run("python3", "-B", "scripts/test_direct.py")
     if "coverage" in jobs:
         run("scripts/diagnostics-coverage.sh")
@@ -152,6 +158,7 @@ def execute(file, budget):
     if jobs == {"full"}:
         script = "scripts/selfhost.sh" if actual == MAC else "scripts/qualify-linux-x64.sh"
         run(script, "--stage3", "--all-suites", *flags)
+        run("python3", "-B", "scripts/test_direct.py")
         dependencies(plan)
         if actual == MAC:
             os.environ["TINFOLD"] = str(Path(RELEASE).resolve())

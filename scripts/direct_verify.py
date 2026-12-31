@@ -111,6 +111,9 @@ def prepare(tree, targets, records, force=False, base=None, root=STATE):
             groups.setdefault(old, []).append(target)
         else:
             token = records[target].get("index")
+            if not isinstance(token, str):
+                requests[target] = full(tree, target, ["missing dependency index"])
+                continue
             if token not in cached:
                 cached[token] = index.load(root, token)
             if cached[token] is None:
@@ -131,6 +134,7 @@ def prepare(tree, targets, records, force=False, base=None, root=STATE):
         for request in plan(old, tree, group):
             if old != tree and not base and (request["jobs"] or request["cases"]):
                 request["refresh"] = "all"
+                request["feature_checks"] = index.queried(cached[records[request["target"]]["index"]])
             requests[request["target"]] = request
     return [requests[t] for t in targets], identities
 
@@ -270,6 +274,7 @@ def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry
             requests = [full(tree, t, ["shadow"]) for t in targets]
         if any("full" in r["jobs"] for r in requests):
             validate_full(tree)
+        updates = {}
         for request in requests:
             target = request["target"]
             if not request["jobs"] and not request["cases"]:
@@ -280,6 +285,7 @@ def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry
             started = time.monotonic()
             if not base and "full" in request["jobs"]:
                 request["refresh"] = "all"
+                request.pop("feature_checks", None)
             rows = execute(request, image, jobs, root)
             previous = records.get(target, {})
             token = previous.get("index") if isinstance(previous, dict) else None
@@ -290,7 +296,7 @@ def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry
                     prior_rows = index.unpack(index.load(root, token))
                     prior_rows.update(rows)
                     rows = prior_rows
-                token = index.save(root, index.build(rows))
+                updates[target] = index.build(rows)
             if not base and isinstance(previous, dict):
                 last = previous.get("commit")
                 if last and last != commit and not subprocess.run(
@@ -305,6 +311,8 @@ def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry
                 raise ValueError("HEAD changed during verification")
             if any(identity(t, tree)[0] != identities[t][0] for t in targets):
                 raise ValueError("environment changed during verification")
+            for target, update in updates.items():
+                records[target]["index"] = index.save(root, update)
             if read_state(root) != records:
                 publish(root, records)
                 index.prune(root, records)

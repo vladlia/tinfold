@@ -3,14 +3,50 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from direct_inputs import fields, git
-from direct_jobs import account
+from direct_collect import decode
+from direct_inputs import Tree, fields, git, snapshot
+from direct_jobs import account, feature_changes
 from direct_plan import LINUX, MAC, TABLE, plan
 import direct_verify as verify
+import direct_index as index
+
+
+@unittest.skipUnless(Path("build/release2/tinfold").is_file(), "requires freshly built compiler")
+class CompilerReports(unittest.TestCase):
+    def test_batch_reports_do_not_change_ordinary_checks(self):
+        source = b"modules/comptime_import_folders.tin"
+        missing = b"modules/diag_decl_discard_import.tin"
+        prefix = b"\0deps\0"
+        requests = [prefix + source, missing, prefix + missing, source]
+        wire = b"".join(struct.pack("<I", len(item)) + item for item in requests)
+        root = Path.cwd()
+        output = subprocess.check_output(
+            [root / "build/release2/tinfold", "batch-check", "--cache-mode=off", "--source-root", "."],
+            input=wire, cwd=root / "evals/mainline", env=dict(os.environ, TINFOLD_HOME=str(root)))
+        self.assertEqual(output[:2], b"OK")
+        frames = []
+        pos = 2
+        for expected in (0, 1, 0, 0):
+            status, size = struct.unpack_from("<BI", output, pos)
+            self.assertEqual(status, expected)
+            pos += 5
+            frames.append(output[pos:pos+size])
+            pos += size
+        self.assertEqual(len(output), pos)
+        bindings, features = decode(frames[0])
+        self.assertTrue(features["threads"])
+        self.assertFalse(features["no_such_feature"])
+        self.assertEqual(set(bindings.values()), {
+            "std/io.tin", "std/fmt.tin", "evals/mainline/support/main_folder/backend.tin",
+            "evals/mainline/support/boot_folder/backend.tin"})
+        self.assertIn(b"E0307", frames[1])
+        self.assertEqual(decode(frames[2]), ({"std:bogus": ""}, {}))
+        self.assertEqual(frames[3], b"")
 
 
 class Trees(unittest.TestCase):
@@ -168,6 +204,81 @@ class Trees(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 verify.verify([MAC, LINUX], root=root, ref="HEAD")
         self.assertFalse(verify.read_state(root))
+
+    def indexed(self):
+        entries = Tree(snapshot(self.start), {})
+        rows = {k: [sorted(v.inputs - {k}), v.peer, v.interpret, list(v.requires), False, {}, False]
+                for k, v in entries.cases()}
+        return index.build(rows)
+
+    def test_warm_plan_no_scans(self):
+        idx = self.indexed()
+        self.assertEqual(index.build(index.unpack(idx)), idx)
+        root = Path(".git/state")
+        root.mkdir()
+        token = index.save(root, idx)
+        prior = dict(tree=self.start, env="same", policy=verify.SCHEMA, index=token)
+        self.write("std/c.tin", "pub fun c() { return; }")
+        tree = self.tree()
+        self.assertEqual(index.modified(self.start, tree), {"std/c.tin"})
+        expected = self.select()
+        with patch.object(verify, "identity", return_value=("same", None)), \
+                patch.object(Tree, "cases", side_effect=AssertionError("unexpected scan")):
+            plans, _ = verify.prepare(tree, [MAC, LINUX], {MAC: prior, LINUX: prior}, root=root)
+            self.assertEqual(plans, expected)
+            (root / ("index-" + token)).write_bytes(b"bad")
+            self.assertEqual(verify.prepare(tree, [MAC], {MAC: prior}, root=root)[0][0]["jobs"], ["full"])
+
+    def test_refresh_changed_entry(self):
+        idx = self.indexed()
+        path = "evals/mainline/demo/consumer"
+        self.write(path + ".tin", 'import _ "std:a"')
+        result = index.lookup(idx, self.tree(), MAC, {path + ".tin"})
+        self.assertEqual(result["refresh"], [path + ".expect"])
+        self.write(path + ".expect", "exit=0\ncommand=check\n")
+        result = index.lookup(idx, self.tree(), MAC, {path + ".expect"})
+        self.assertNotIn("mainline/interpret", result["cases"])
+        self.assertEqual(result["refresh"], [path + ".expect"])
+
+    def test_inactive_import_and_feature_queries(self):
+        key = "evals/mainline/demo/consumer.expect"
+        tree = Tree(snapshot(self.start), {})
+        report = ({"std:c": "std/c.tin"}, {"available": True, "future": False})
+        cases = dict(tree.cases({key: report}))
+        rows = {key: [sorted(cases[key].inputs - {key}), "", True, [], False, report[1], False]}
+        idx = index.build(rows)
+        inactive = "evals/mainline/support/inactive.tin"
+        self.assertFalse(index.lookup(idx, self.start, MAC, {inactive})["cases"])
+        result = index.lookup(idx, self.start, MAC, {index.FEATURES}, {index.FEATURES: {"job:fixed_point"}})
+        self.assertEqual(result["feature_checks"], {key: report[1]})
+        self.assertEqual(result["refresh"], [key])
+
+    def test_feature_answer_changes_only(self):
+        key = "evals/mainline/demo/consumer.expect"
+        other = "evals/mainline/demo/own.expect"
+        proposal = dict(target=MAC, tree=self.start, cases={},
+                        feature_checks={key: {"future": False}, other: {"known": True}})
+        rows = {k: [[], "", True, [], False, f, False] for k, f in proposal["feature_checks"].items()}
+        feature_changes(proposal, rows)
+        self.assertEqual(proposal["cases"], {})
+        rows[key][5] = {"future": True}
+        feature_changes(proposal, rows)
+        for mode in ("debug", "release", "interpret"):
+            self.assertEqual(proposal["cases"]["mainline/" + mode], ["demo/consumer.tin"])
+
+    def test_publish_and_reuse_index(self):
+        root = Path(".git/state")
+        rows = index.unpack(self.indexed())
+        with patch.object(verify, "identity", return_value=("same", None)), \
+                patch.object(verify, "validate_full"), patch.object(verify, "revision", return_value=self.start), \
+                patch.object(verify, "tree_of", return_value=self.start), \
+                patch.object(verify, "execute", return_value=rows):
+            verify.verify([MAC, LINUX], root=root, ref="HEAD")
+            prior = verify.read_state(root)
+            self.assertEqual(prior[MAC]["index"], prior[LINUX]["index"])
+            self.assertEqual(len(list(root.glob("index-*"))), 1)
+            requests = verify.prepare(self.start, [MAC, LINUX], prior, root=root)[0]
+            self.assertTrue(all(not r["jobs"] and not r["cases"] for r in requests))
 
     def test_corrupt_and_environment(self):
         root = Path("state")

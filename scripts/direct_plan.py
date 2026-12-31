@@ -8,7 +8,7 @@ TABLE = "evals/owners.tsv"
 JOBS = {"fixed_point", "library", "sources", "coverage", "langref", "lsp", "runner",
         "linux_object_cache", "linux_inspect_elf", "planner", "profiler", "seed"}
 LLD = {"runtime", "platform", "concurrency", "debugger"}
-POLICY = ("scripts/direct_", "scripts/verify-direct.py", "scripts/module-deps.py",
+POLICY = ("compiler/src/driver/direct_deps.tin", "scripts/direct_", "scripts/verify-direct.py", "scripts/module-deps.py",
           "scripts/selfhost.sh", "scripts/qualify-linux-x64.sh", "evals/suites.txt")
 
 
@@ -96,6 +96,8 @@ def jobs_for(path, used):
         return set()
     if path == "tinfold.json":
         return {"library"}
+    if path.startswith("evals/") and "/support/" in path and path.endswith(".tin"):
+        return set()
     if path == TABLE or path in used:
         return set()
     return {"full"}

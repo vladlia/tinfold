@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 import zlib
 
-from direct_inputs import Case, git
+from direct_inputs import Case, fields, git, interprets
 from direct_plan import TABLE, jobs_for, mappings, production, request
 
 FEATURES = "compiler/src/tables.tin"
@@ -91,12 +91,14 @@ def prune(root, records):
 
 
 def modified(base, tree):
-    data = git("diff-tree", "--no-renames", "--name-status", "-rz", base, tree)
+    data = git("diff-tree", "--no-renames", "-r", "-z", base, tree)
     pairs = iter(data.rstrip(b"\0").split(b"\0"))
     paths = set()
     for change, path in zip(pairs, pairs):
         p = path.decode()
-        if change != b"M" or p == TABLE or p.endswith((".json", ".expect", "/interpreter-gaps.txt")):
+        old_mode, new_mode, _, _, status = change.split()
+        if (status != b"M" or old_mode[1:] != new_mode or new_mode == b"120000"
+                or p == TABLE or p.endswith((".json", "/interpreter-gaps.txt"))):
             return None  # Structural change. Revalidate ownership, aliases and old/new bindings.
         paths.add(p)
     return paths
@@ -110,6 +112,10 @@ class Owners:
         return self.content
 
 
+def queried(index):
+    return {index["names"][int(i)]: q for i, q in index["queries"].items()}
+
+
 def lookup(index, tree, target, delta, owners=None):
     names = index["names"]
     triggers = defaultdict(set)
@@ -118,6 +124,12 @@ def lookup(index, tree, target, delta, owners=None):
     if owners is None:
         owners = mappings(Owners(tree), only=delta)[0]
     for path in delta:
+        if path.endswith(".expect"):
+            i = bisect_left(names, path)
+            if i < len(names) and names[i] == path:
+                triggers[path].add(path)
+                known.add(path)
+                refresh.add(path)
         if production(path) and path not in owners:
             raise ValueError(f"missing owner for {path}")
         for check in owners.get(path, ()):
@@ -153,12 +165,20 @@ def lookup(index, tree, target, delta, owners=None):
         i = bisect_left(names, key)
         if i == len(names) or names[i] != key:
             raise ValueError(f"unknown case {key}")
-        cases[key] = Case(frozenset(), "", bool(int(index["modes"][i]) & 1),
-                          tuple(index["requires"].get(str(i), ())), False)
+        if key in delta:
+            meta = fields(git("show", tree + ":" + key))
+            interpret = interprets(meta, " ".join(meta["args"]).split())
+            requires = tuple(meta["requires"])
+        else:
+            interpret = bool(int(index["modes"][i]) & 1)
+            requires = tuple(index["requires"].get(str(i), ()))
+        cases[key] = Case(frozenset(), "", interpret, requires, False)
     result = request(tree, target, cases, triggers)
     if FEATURES in delta:
-        result["feature_checks"] = {names[int(i)]: q for i, q in index["queries"].items()}
+        result["feature_checks"] = queried(index)
         refresh.update(result["feature_checks"])
-    if refresh:
+        for i in index["queries"]:
+            refresh.update(names[j] for j in index["peers"].get(i, ()))
+    if refresh and (result["cases"] or result["jobs"]):
         result["refresh"] = sorted(refresh)
     return result

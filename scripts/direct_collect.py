@@ -1,13 +1,12 @@
 """Build entry-only reports with the freshly verified compiler, in disposable scratch."""
 from collections import defaultdict
-import json
 import os
 from pathlib import Path
 import struct
 import subprocess
 import time
 
-from direct_inputs import Tree, checked
+from direct_inputs import Tree, checked, fields
 
 # Only options affecting the module namespace belong in a batch.
 VALUES = {"--source-root", "--import-root", "--manifest", "--lib", "--module", "--imports", "--home"}
@@ -96,7 +95,8 @@ def collect(compiler, keys, files):
     start = time.monotonic()
     source = Checkout(keys, files)
     groups = defaultdict(lambda: defaultdict(list))
-    for key, suite, meta, _, src in source.sources():
+    inputs = source.sources()
+    for key, suite, meta, _, src in inputs:
         groups[suite, *options(meta)][src].append(key)
     reports = {}
     for (suite, home, flags), entries in groups.items():
@@ -104,8 +104,10 @@ def collect(compiler, keys, files):
             for key in entries[src]:
                 reports[key] = report
     rows = {}
-    for key, case in source.cases(reports):
+    for key, case in source.cases(reports, inputs):
         # Negative syntax/manifest fixtures may fail before the compiler can report.
+        if reports[key] is None and fields(source.data(key))["exit"] == ["0"]:
+            raise ValueError(f"missing compiler report for positive fixture {key}")
         features = reports[key][1] if reports[key] is not None else {}
         rows[key] = [sorted(case.inputs - {key}), case.peer, case.interpret, case.requires,
                      case.uncertain, features, reports[key] is None]

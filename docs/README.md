@@ -45,6 +45,8 @@ A snapshot of the Tinfold language, compiler, runtime, standard library, and too
 
 ## Tooling & Style
 
+- [Direct evals](DIRECT-EVALS.md) — compiler-reported dependencies, feature queries and incremental verifier state.
+
 - [Language server (`tinfold-lsp`)](LSP.md) — IDE integration and Zed extension.
 - [Coding guidelines](CODING-GUIDELINES.md) — idioms, arenas, hot loops, and code structure.
 - [TinCode](TINCODE.md) — native macOS code editor for Tinfold projects.

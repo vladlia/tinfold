@@ -176,8 +176,9 @@ class Tree:
                 raise ValueError(f"{path}: {e}") from e
         return entries
 
-    def cases(self, reports=None):
-        entries = self.sources()
+    def cases(self, reports=None, entries=None):
+        if entries is None:
+            entries = self.sources()
         parsed = {}
         if reports is None:
             self.populate(src for *_, src in entries)
