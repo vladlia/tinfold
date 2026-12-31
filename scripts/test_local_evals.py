@@ -65,6 +65,25 @@ class LocalEvals(unittest.TestCase):
         self.case.with_suffix(".expect").write_text("exit=0\nargs=--import-root ../../compiler/src\n")
         self.assertTrue(self.selected()[2])
 
+    def test_plan_needs_no_scratch(self):
+        self.case.write_text("fun main() {}\n")
+        with patch("tempfile.TemporaryDirectory", side_effect=AssertionError):
+            local["local"](self.base, local["MAC"], SimpleNamespace(plan=True, jobs=2))
+
+    def test_fast_build_respects_cc(self):
+        work = Path.cwd()
+        cc = work / "custom cc"
+        cc.write_text('#!/bin/sh\nprintf "%s " "$@" > flags\n')
+        cc.chmod(0o700)
+        work = work / "scratch"
+        work.mkdir()
+        (work / "seed").write_text('#!/bin/sh\nexec "${CC}" -O1\n')
+        (work / "seed").chmod(0o700)
+        (work / "tinfold").write_text('#!/bin/sh\nexit 0\n')
+        (work / "tinfold").chmod(0o700)
+        local["build"](work, dict(os.environ, CC=str(cc)), False)
+        self.assertEqual(Path("flags").read_text().strip(), "-O1 -O0")
+
     def test_case_only_rename(self):
         for path in (self.case, self.case.with_suffix(".expect")):
             git("mv", "-f", str(path), str(path.with_name("One" + path.suffix)))

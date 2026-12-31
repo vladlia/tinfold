@@ -77,9 +77,9 @@ def build(work, env, optimize):
     seed_env = env
     if not optimize:
         cc = work / "cc"
-        cc.write_text('#!/bin/sh\nexec clang "$@" -O0\n')
+        cc.write_text('#!/bin/sh\nexec "$LOCAL_SEED_CC" "$@" -O0\n')
         cc.chmod(0o700)
-        seed_env = dict(env, CC=str(cc))
+        seed_env = dict(env, CC=str(cc), LOCAL_SEED_CC=env.get("CC") or "cc")
     subprocess.run([work / "seed", "build", "-o", compiler, "compiler/src/main.tin"],
                    env=seed_env, check=True)
     subprocess.run([compiler, "build", "--import-root", "compiler/src", "--import-root", "tools",
@@ -110,6 +110,21 @@ def local(base, target, args):
         print("No local changes.")
         return
     print("Local native evals only (stage 0). No interpreter, LLD or fixed-point checks.", flush=True)
+    def plan():
+        suites, deferred, optimize = selection(base, target, delta)
+        if deferred:
+            print("Deferred jobs:", ", ".join(deferred), flush=True)
+        if not suites:
+            print("No directly selected native evals.")
+        return suites, optimize
+
+    if args.plan:
+        suites, _ = plan()
+        for suite, ids in sorted(suites.items()):
+            for name in ids:
+                print(f"{suite}/{name}")
+        return
+
     with tempfile.TemporaryDirectory(prefix="tinfold-local-") as temp, ThreadPoolExecutor(1) as pool:
         work = Path(temp).resolve()
         env = dict(os.environ, TINFOLD_HOME=str(Path.cwd()), TINFOLD_CACHE_MODE="off",
@@ -122,23 +137,16 @@ def local(base, target, args):
             subprocess.run(["bootstrap/build.sh", "-o", work / "seed"], env=dict(env, CFLAGS="-O0"), check=True)
 
         # Overlap the C build with planning for likely source edits.
-        early = not args.plan and args.jobs > 1 and any(p.endswith((".tin", ".expect")) for p in delta)
+        early = args.jobs > 1 and any(p.endswith((".tin", ".expect")) for p in delta)
         pending = pool.submit(seed) if early else None
-        suites, deferred, optimize = selection(base, target, delta)
-        if deferred:
-            print("Deferred jobs:", ", ".join(deferred), flush=True)
+        suites, optimize = plan()
         if not suites:
-            print("No directly selected native evals.")
-        elif args.plan:
-            for suite, ids in sorted(suites.items()):
-                for name in ids:
-                    print(f"{suite}/{name}")
+            return
+        if pending:
+            pending.result()
         else:
-            if pending:
-                pending.result()
-            else:
-                seed()
-            evaluate(suites, args.jobs, work, env, optimize)
+            seed()
+        evaluate(suites, args.jobs, work, env, optimize)
 
 
 def main():
