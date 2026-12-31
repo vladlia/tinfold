@@ -19,7 +19,7 @@ Use `import "std:io"` for the standard library and `import t "ml:tensor"` for a 
 Prebuilt toolchains for macOS (Apple Silicon) and Linux (`x86_64`) are published on [GitHub Releases](https://github.com/vladlia/tinfold/releases). Each archive unpacks directly into `$TINFOLD_HOME` (default `~/.tinfold`):
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.0.1
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m)
 [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ] && ARCH=arm64 || ARCH=x86_64
@@ -42,7 +42,7 @@ A toolchain built from mainline expects `std/drop.tin` and `runtime/tinfold-rt.c
   ```json
   {
     "deps": {
-      "ml": { "github": "vladlia/tinfold", "ref": "v0.1.0", "subdir": "libs/ml" }
+      "ml": { "github": "vladlia/tinfold", "ref": "v0.0.1", "subdir": "libs/ml" }
     }
   }
   ```
@@ -50,7 +50,7 @@ A toolchain built from mainline expects `std/drop.tin` and `runtime/tinfold-rt.c
   ```bash
   tinfold lib override ml ../tinfold/libs/ml
   ```
-- **Toolchain (`.tinfold-version` / CI / Docker)**: pin `v0.1.0` for reproducible builds, or pass `main` / a commit SHA (or point `TINFOLD_HOME` at a local checkout) to test against mainline.
+- **Toolchain (`.tinfold-version` / CI / Docker)**: pin `v0.0.1` for reproducible builds, or pass `main` / a commit SHA (or point `TINFOLD_HOME` at a local checkout) to test against mainline.
 
 ## Building from Source (Mainline)
 

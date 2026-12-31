@@ -127,7 +127,7 @@ Parsed with `std:json` inside a temporary driver arena:
   "deps": {
     "ml": {
       "github": "owner/tinfold",
-      "ref": "v0.1.0",
+      "ref": "v0.0.1",
       "subdir": "libs/ml"
     },
     "data": {
@@ -160,7 +160,7 @@ A library directory (local or GitHub) may contain its own `tinfold.json` declari
   "deps": {
     "ml": {
       "github": "owner/tinfold",
-      "ref": "v0.1.0",
+      "ref": "v0.0.1",
       "subdir": "libs/ml",
       "rev": "c94acb57...",
       "sha256": "a3f1..."
@@ -169,7 +169,7 @@ A library directory (local or GitHub) may contain its own `tinfold.json` declari
 }
 ```
 
-- Recording the normalized requested `ref` alongside the resolved 40-char `rev` allows **offline stale-lock detection**: editing `"ref": "v0.1.0"` to `"v0.2.0"` in `tinfold.json` is immediately caught offline because the lock's `ref` no longer matches.
+- Recording the normalized requested `ref` alongside the resolved 40-char `rev` allows **offline stale-lock detection**: editing `"ref": "v0.0.1"` to `"v0.0.2"` in `tinfold.json` is immediately caught offline because the lock's `ref` no longer matches.
 - `tinfold lib fetch` preserves existing locked `rev`s whenever `(github, ref, subdir)` still match; if a newly added library from the same `(github, ref)` joins an already-locked inheritance group at `rev` `X`, `fetch` reuses `X` for the new library (never silently upgrading locked entries) and fails directing an explicit `tinfold lib update` if the new library's `subdir` cannot be satisfied at `X`. `tinfold lib update [name]` re-resolves mutable refs from GitHub and updates `rev` and `sha256` atomically across any connected inheritance group.
 
 ### Content hash (`sha256`) and cache trust model

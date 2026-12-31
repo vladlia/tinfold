@@ -2,7 +2,7 @@
 # Packages a self-contained TINFOLD_HOME release tarball for the current platform:
 #   scripts/release-tarball.sh <version> [out-dir]
 # Example:
-#   scripts/release-tarball.sh v0.1.0 build/release
+#   scripts/release-tarball.sh v0.0.1 build/release
 set -euo pipefail
 
 VERSION="${1:?usage: scripts/release-tarball.sh <version> [out-dir]}"
