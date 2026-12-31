@@ -17,15 +17,16 @@ FIELDS = ("rss", "peak", "decoded", "staging", "resident")
 def build(root, before):
     base = Path("build") / ("memory-before" if before else "memory-after")
     base.mkdir(exist_ok=True)
-    shutil.copytree(root / "lib", base / "lib", dirs_exist_ok=True)
+    for tree in ("std", "runtime"):
+        shutil.copytree(root / tree, base / tree, dirs_exist_ok=True)
     shutil.copy2(root / ("tinfold" if before else "build/release2/tinfold"), base / "tinfold")
-    rt = base / "lib/runtime/tinfold-rt.c"
+    rt = base / "runtime/tinfold-rt.c"
     clock = "clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000"
     source = rt.read_text()
     assert source.count(clock) == 1
     rt.write_text(source.replace(clock, "clock_gettime_nsec_np(CLOCK_MONOTONIC);\n"
                                 "    extern void measure_pools(void); measure_pools()"))
-    with (base / "lib/runtime/tensor.mm").open("a") as f:
+    with (base / "runtime/tensor.mm").open("a") as f:
         f.write("\n" + (HERE / "memory_probe.mm.inc").read_text())
     src = (HERE / "native.tin").read_text().rstrip()[:-1]
     if not before:

@@ -32,13 +32,13 @@ Follows [DECISIONS.md](DECISIONS.md) §3 (no host functions), §5 (system libc o
 ## Module layout
 
 ```text
-lib/std/crc32.tin           Independent incremental + one-shot IEEE CRC-32 (8-stream arm64 NEON PMULL+eor3+crc32x, slice-by-16 portable)
-lib/std/deflate/huffman.tin Canonical Huffman validation, flat two-level tables, comptime tables
-lib/std/deflate/state.tin   Decoder<s>, bit reader, window flush, and match helpers
-lib/std/deflate/blocks.tin  Block header, stored block, and dynamic Huffman header parsers
-lib/std/deflate/fast.tin    Register-hoisted fast inflate loop and wide LZ77 match copy
-lib/std/deflate.tin         Public DEFLATE streaming & one-shot APIs and resumable tail decoder
-lib/std/gzip.tin            RFC 1952 framing, header/trailer state machine, multi-member reset
+std/crc32.tin           Independent incremental + one-shot IEEE CRC-32 (8-stream arm64 NEON PMULL+eor3+crc32x, slice-by-16 portable)
+std/deflate/huffman.tin Canonical Huffman validation, flat two-level tables, comptime tables
+std/deflate/state.tin   Decoder<s>, bit reader, window flush, and match helpers
+std/deflate/blocks.tin  Block header, stored block, and dynamic Huffman header parsers
+std/deflate/fast.tin    Register-hoisted fast inflate loop and wide LZ77 match copy
+std/deflate.tin         Public DEFLATE streaming & one-shot APIs and resumable tail decoder
+std/gzip.tin            RFC 1952 framing, header/trailer state machine, multi-member reset
 ```
 
 Unused modules and functions are not linked, so binaries that do not import `std:gzip` pay zero bytes.

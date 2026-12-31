@@ -70,7 +70,7 @@ class Project:
         self.capabilities = self.client.request("initialize", {
             "rootUri": to_uri(self.root),
             "capabilities": {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True}}},
-            "initializationOptions": {"libraryRoot": str(REPOSITORY / "lib"), **options}})[0]["capabilities"]
+            "initializationOptions": {"home": str(REPOSITORY), **options}})[0]["capabilities"]
         self.client.notify("initialized", {})
 
     def write(self, name: str, text: str):
@@ -454,14 +454,18 @@ def test_home():
     """`TINFOLD_HOME` holds the toolchain and the libraries that every project can use."""
     with tempfile.TemporaryDirectory(prefix="tinfold-lsp-home-") as folder:
         home = Path(folder).resolve()
-        (home / "lib").symlink_to(REPOSITORY / "lib")
+        (home / "std").symlink_to(REPOSITORY / "std")
+        (home / "runtime").symlink_to(REPOSITORY / "runtime")
         (home / "tool").mkdir()
         (home / "tool/text.tin").write_text("pub fun two() -> usize {\n    return 2;\n}\n")
         (home / "config.json").write_text(json.dumps({"deps": {"tool": {"path": str(home / "tool")}}}))
-        main = 'import text "tool:text"\n\nfun main() {\n    _n := text.two();\n}\n'
-        with project({"main.tin": main}, home=str(home), libraryRoot="") as p:
+        main = ('import text "tool:text"\nimport vec "std:vec"\n\n'
+                'fun main() {\n    _n := text.two();\n    _v := vec.new[u8]();\n}\n')
+        with project({"main.tin": main}, home=str(home)) as p:
             p.open("main.tin")
             assert p.problems("main.tin") == [], p.problems("main.tin")
+            assert p.ask("definition", "main.tin", "vec.|new")["result"]["uri"] == to_uri(REPOSITORY / "std/vec.tin")
+            assert p.ask("definition", "main.tin", "text.|two")["result"]["uri"] == to_uri(home / "tool/text.tin")
 
 
 if __name__ == "__main__":

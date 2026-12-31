@@ -1,4 +1,4 @@
-"""Build and measure the Flow examples. Each compiler must have its own lib/."""
+"""Build and measure the Flow examples. Each compiler must have its own std/ and runtime/."""
 import argparse
 import os
 from pathlib import Path

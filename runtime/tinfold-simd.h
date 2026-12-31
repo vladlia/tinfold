@@ -3,7 +3,7 @@
 // The vector instruction tier, and the slice kernels of std/tensor compiled for
 // each tier. Every tier returns the same bits, so a tier only changes speed.
 
-// Matches `Tier` in lib/std/simd.tin. A processor's tiers are ordered.
+// Matches `Tier` in std/simd.tin. A processor's tiers are ordered.
 enum {
     TF_TIER_AUTO, TF_TIER_SSE2, TF_TIER_AVX2, TF_TIER_AVX512,
     TF_TIER_NEON, TF_TIER_SME2, TF_TIER_COUNT

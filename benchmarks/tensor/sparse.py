@@ -87,18 +87,19 @@ def build(label):
     for probe in (True, False):
         base = directory(label,probe)
         base.mkdir(exist_ok=True)
-        lib = Path("build/sparse-base/lib" if label == "before" else "lib")
-        shutil.copytree(lib, base/"lib", dirs_exist_ok=True)
+        root = Path("build/sparse-base/lib" if label == "before" else ".")
+        for tree in ("std", "runtime"):
+            shutil.copytree(root / tree, base / tree, dirs_exist_ok=True)
         shutil.copy2("build/tinfold",base/"tinfold")
         if label == "control":
             # Isolate the grouped selector from direct output and routing changes.
-            header = base/"lib/runtime/tensor-panels.h"
+            header = base/"runtime/tensor-panels.h"
             code = header.read_text()
             assert code.count("if (grouped &&") == 1
             header.write_text(code.replace("if (grouped &&","if (false && grouped &&"))
         if probe:
-            deferred_trace(base/"lib/runtime/tensor-policy.h")
-            runtime = base/"lib/runtime/tinfold-rt.c"
+            deferred_trace(base/"runtime/tensor-policy.h")
+            runtime = base/"runtime/tinfold-rt.c"
             instrument(runtime)
             # CLOCK_MONOTONIC rounds short lookups to whole microseconds here.
             runtime.write_text(runtime.read_text().replace(

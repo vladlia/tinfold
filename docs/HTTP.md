@@ -11,7 +11,7 @@
 
 ## 2. Module layout
 
-| File in `lib/std/` | Role |
+| File in `std/` | Role |
 | --- | --- |
 | `http.tin` | The public API |
 | `http/proto.tin`, `http/status.tin` | Parsing and writing messages. No sockets, threads or closures |

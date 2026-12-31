@@ -30,7 +30,7 @@ enabled
 <a id="reflection-and-meta"></a>
 ## Reflection and `std:meta`
 
-[`lib/std/meta.tin`](../../lib/std/meta.tin) provides compile-time type queries (`meta.size_of[T]()`, `meta.align_of[T]()`, `meta.type_id[T]()`), explicit static publication (`meta.publish_slice`, `meta.publish_value`), and span-accurate comptime diagnostics (`meta.error_at`, `meta.error`). Structural reflection uses `comptime for` with `@fields`, `@variants`, `@field`, `@field_mut`, and `@variant` (enforcing `priv` field visibility `E0469`).
+[`std/meta.tin`](../../std/meta.tin) provides compile-time type queries (`meta.size_of[T]()`, `meta.align_of[T]()`, `meta.type_id[T]()`), explicit static publication (`meta.publish_slice`, `meta.publish_value`), and span-accurate comptime diagnostics (`meta.error_at`, `meta.error`). Structural reflection uses `comptime for` with `@fields`, `@variants`, `@field`, `@field_mut`, and `@variant` (enforcing `priv` field visibility `E0469`).
 
 <a id="lexeme-literals"></a>
 ## Lexeme Literals (`@[...]`)

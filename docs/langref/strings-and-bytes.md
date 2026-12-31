@@ -10,7 +10,7 @@ Tinfold keeps valid UTF-8 text (`&str`, `&!str`, `String<s>`) strictly separate 
 
 - String literals (`"hello"`) and raw string literals (`r#"say "hi""#`) have type `&<static>str`.
 - Byte string literals (`b"GET \xff"`) have type `&<static>Slice[u8]`.
-- Convert explicitly with [`std.str.from_utf8`](../../lib/std/str.tin#sym:from_utf8) and [`std.str.as_bytes`](../../lib/std/str.tin#sym:as_bytes).
+- Convert explicitly with [`std.str.from_utf8`](../../std/str.tin#sym:from_utf8) and [`std.str.as_bytes`](../../std/str.tin#sym:as_bytes).
 
 ```tin run name=strings_basic
 import io "std:io"
@@ -32,8 +32,8 @@ hello, Tinfold (14 bytes) | quoted "text"
 ## Slicing and Indexing
 
 - `s[lo..hi]` returns a `&str` and panics if `lo`/`hi` are out of bounds or fall inside a multi-byte UTF-8 sequence (`E0613`).
-- Use [`std.str.slice`](../../lib/std/str.tin#sym:slice) for a non-panicking `?(&str)` check.
-- Indexing a single byte of a `&str` with `s[i]` is rejected at compile time (`E0593`); convert with `str.as_bytes(s)` or iterate characters with [`std.str.chars`](../../lib/std/str.tin#sym:chars).
+- Use [`std.str.slice`](../../std/str.tin#sym:slice) for a non-panicking `?(&str)` check.
+- Indexing a single byte of a `&str` with `s[i]` is rejected at compile time (`E0593`); convert with `str.as_bytes(s)` or iterate characters with [`std.str.chars`](../../std/str.tin#sym:chars).
 
 ```tin run name=str_slice_demo
 import io "std:io"
@@ -58,4 +58,4 @@ beta
 
 - `&!str` is a move-only mutable UTF-8 view (`str.from_utf8_mut(&!buf)`). Passing it to a function lends it, and `text[..]` reads it as `&str`.
 - A live `&str` rejects any write to its underlying bytes ([Text borrows](borrows-and-proofs.md#text-borrows)).
-- `str.String<s>` is an owned growable UTF-8 string backed by allocator `s`. See [Strings and characters](../STRINGS.md) and [`lib/std/str.tin`](../../lib/std/str.tin).
+- `str.String<s>` is an owned growable UTF-8 string backed by allocator `s`. See [Strings and characters](../STRINGS.md) and [`std/str.tin`](../../std/str.tin).

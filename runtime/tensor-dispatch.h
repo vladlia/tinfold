@@ -22,7 +22,7 @@ namespace tf_avx512 {
 }
 #pragma clang attribute pop
 
-// Matches `Tier` in lib/std/simd.tin.
+// Matches `Tier` in std/simd.tin.
 enum { TF_TIER_AVX2 = 2, TF_TIER_AVX512 = 3 };
 extern "C" uint64_t tf_simd_tier(void);
 

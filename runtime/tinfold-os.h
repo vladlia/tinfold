@@ -146,7 +146,7 @@ uint64_t tf_cpu_count(void) {
     return n > 0 ? (uint64_t)n : 1;
 }
 
-// Matches the feature bits in lib/std/simd.tin (bits 0..4); higher bits are
+// Matches the feature bits in std/simd.tin (bits 0..4); higher bits are
 // ISA extensions queried by std crypto backends.
 enum {
     TF_CPU_SSE2 = 1, TF_CPU_AVX2 = 2, TF_CPU_AVX512 = 4,

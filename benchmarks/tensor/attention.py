@@ -168,14 +168,15 @@ def build(label):
     for probe in (True,False):
         base = directory(label,probe)
         base.mkdir(exist_ok=True)
-        lib = Path("lib" if label == "after" else "build/attention-base/lib")
-        shutil.copytree(lib,base/"lib",dirs_exist_ok=True)
+        root = Path("." if label == "after" else "build/attention-base/lib")
+        for tree in ("std", "runtime"):
+            shutil.copytree(root / tree, base / tree, dirs_exist_ok=True)
         shutil.copy2("build/tinfold",base/"tinfold")
         src = base/"attention.tin"
         src.write_text(program(label == "after"))
         if probe:
-            deferred_trace(base/"lib/runtime/tensor-policy.h")
-            instrument(base/"lib/runtime/tinfold-rt.c")
+            deferred_trace(base/"runtime/tensor-policy.h")
+            instrument(base/"runtime/tinfold-rt.c")
         flags = ["--tensor-test"] if probe else []
         subprocess.run([base/"tinfold","build","--release",*flags,"-o",base/"run",src],check=True)
 

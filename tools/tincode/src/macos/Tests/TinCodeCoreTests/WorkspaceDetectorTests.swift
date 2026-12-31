@@ -8,7 +8,8 @@ import Testing
         let project = try Project([
             "tinfold.json": "{\"deps\": {\"ml\": {\"path\": \"libs/ml\"}}}",
             "compiler/src/main.tin": "fun main() {}",
-            "lib/std/io.tin": "",
+            "std/drop.tin": "",
+            "runtime/tinfold-rt.c": "",
             "libs/ml/tensor.tin": "",
             "tools/tinstudy/server/tinfold.json": "{\"source_root\": \"src\"}",
             "tools/tinstudy/server/src/main.tin": "fun main() {}",
@@ -18,13 +19,13 @@ import Testing
         ])
         chmod(project.path("build/lsp/tinfold-lsp"), 0o755)
 
-        // Nested Tinfold project uses its own manifest root while finding the repo's toolchain and lib/.
+        // Nested Tinfold project uses its own manifest root while finding the repo's toolchain home.
         let nested = try #require(WorkspaceDetector.resolveProject(
             for: project.path("tools/tinstudy/server/src/main.tin"),
             in: project.folder, language: "tinfold"))
         #expect(nested.projectRoot == project.path("tools/tinstudy/server"))
         #expect(nested.toolchainExecutable == project.path("build/lsp/tinfold-lsp"))
-        #expect(nested.inferredOptions?.contains(project.path("lib")) == true)
+        #expect(nested.inferredOptions?.contains(project.folder) == true)
 
         // Nested Swift package gets its own Package.swift root.
         let swiftPkg = try #require(WorkspaceDetector.resolveProject(
@@ -33,11 +34,11 @@ import Testing
         #expect(swiftPkg.projectRoot == project.path("tools/tincode/src/macos"))
         #expect(swiftPkg.ecosystem == .swift)
 
-        // Component discovery finds compiler, lib, deps (ml), nested Tinfold server, and Swift package.
+        // Component discovery finds compiler, std, deps (ml), nested Tinfold server, and Swift package.
         let components = WorkspaceDetector.discoverComponents(in: [project.folder])
         let rels = Set(components.map(\.relativePath))
         #expect(rels.contains("compiler"))
-        #expect(rels.contains("lib"))
+        #expect(rels.contains("std"))
         #expect(rels.contains("libs/ml"))
         #expect(rels.contains("tools/tinstudy/server"))
         #expect(rels.contains("tools/tincode/src/macos"))
@@ -49,7 +50,7 @@ import Testing
             projectRoot: "/repo/sub",
             ecosystem: .tinfold,
             toolchainExecutable: "/repo/build/lsp/tinfold-lsp",
-            inferredOptions: "{\"libraryRoot\":\"/repo/lib\"}")
+            inferredOptions: "{\"home\":\"/repo\"}")
         let table = LanguageTable()
         let candidates = table.servers(for: "tinfold", detected: detected)
         let first = try #require(candidates.first)

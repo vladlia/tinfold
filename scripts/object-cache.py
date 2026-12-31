@@ -58,12 +58,13 @@ class Tree:
         self.root = root
         self.cache = root / "build/cache"
         self.temp = root / "temp"
-        self.header = root / "lib/runtime/tinfold-stack.h"
+        self.header = root / "runtime/tinfold-stack.h"
         self.outputs = 0
         (root / "build").mkdir()
         self.temp.mkdir()
         shutil.copy(compiler, root / "build/tinfold")
-        shutil.copytree(ROOT / "lib", root / "lib")
+        for tree in ("std", "runtime"):
+            shutil.copytree(ROOT / tree, root / tree)
 
     def start(self, source, *flags, env=None, output=None):
         self.outputs += 1
@@ -313,12 +314,12 @@ def check_tensor(tree):
     # The test policy changes only the host object.
     tree.build("tensor test policy", TENSOR, "--tensor-test")
     check(len(tree.entries("tensor-")) == expected + 1, "the test policy reused the tensor runtime")
-    with (tree.root / "lib/runtime/tensor-memory.h").open("a") as header:
+    with (tree.root / "runtime/tensor-memory.h").open("a") as header:
         header.write("#define TF_CACHE_PROBE 1\n")
     tree.build("tensor header change", TENSOR)
     check(len(tree.entries("tensor-")) == expected + 2, "a changed header reused the tensor runtime")
     if MACOS:
-        with (tree.root / "lib/runtime/product.metal").open("a") as shader:
+        with (tree.root / "runtime/product.metal").open("a") as shader:
             shader.write("#define TF_CACHE_PROBE 1\n")
         tree.build("shader change", TENSOR)
         check(len(tree.entries("tensor-")) == expected + 3, "a changed shader was reused")

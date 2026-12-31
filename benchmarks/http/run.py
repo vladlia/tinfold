@@ -193,10 +193,10 @@ def build_binaries(compiler, need_mem_builds=True):
         [cc, "-O2", "-Wall", "-Wextra", "-pthread", str(BENCH_DIR / "reference.c"), "-o", str(bins["reference"])]
     )
 
-    print(f"Building health.tin with {compiler} (stdlib from {ROOT / 'lib'})...", flush=True)
-    lib_args = ["--import-root", str(ROOT / "lib")]
+    print(f"Building health.tin with {compiler} (stdlib from {ROOT / 'std'})...", flush=True)
+    home_args = [f"--home={ROOT}"]
     subprocess.check_call(
-        [str(compiler), "build", "--release", *lib_args, "-o", str(bins["health"]), str(BENCH_DIR / "health.tin")]
+        [str(compiler), "build", "--release", *home_args, "-o", str(bins["health"]), str(BENCH_DIR / "health.tin")]
     )
     if need_mem_builds:
         subprocess.check_call(
@@ -205,7 +205,7 @@ def build_binaries(compiler, need_mem_builds=True):
                 "build",
                 "--release",
                 "--mem-hooks",
-                *lib_args,
+                *home_args,
                 "-o",
                 str(bins["health_hooks"]),
                 str(BENCH_DIR / "health.tin"),
@@ -217,7 +217,7 @@ def build_binaries(compiler, need_mem_builds=True):
                 "build",
                 "--release",
                 "--mem-profile=summary",
-                *lib_args,
+                *home_args,
                 "-o",
                 str(bins["health_prof"]),
                 str(BENCH_DIR / "health.tin"),

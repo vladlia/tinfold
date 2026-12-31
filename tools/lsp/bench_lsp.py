@@ -578,7 +578,7 @@ def main():
     args = parser.parse_args()
     if args.functions:
         repo = Path(__file__).resolve().parents[2]
-        for root in (repo / "lib/std", repo / "compiler/src", repo):
+        for root in (repo / "std", repo / "compiler/src", repo):
             bench_functions(args.binary, root, args.req_iters)
         return
 

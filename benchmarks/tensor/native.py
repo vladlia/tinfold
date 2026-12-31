@@ -15,11 +15,12 @@ CASES = ("small", "square", "large", "row", "fusion", "epilogue", "pair")
 def build(root, label):
     base = Path("build") / ("timed-" + label)
     base.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(root / "lib", base / "lib", dirs_exist_ok=True)
+    for tree in ("std", "runtime"):
+        shutil.copytree(root / tree, base / tree, dirs_exist_ok=True)
     compiler = root / ("tinfold" if label == "before" else "build/release2/tinfold")
     shutil.copy2(compiler, base / "tinfold")
     # Only these private copies read nanoseconds through the usual clock entry.
-    rt = base / "lib/runtime/tinfold-rt.c"
+    rt = base / "runtime/tinfold-rt.c"
     source = rt.read_text()
     clock = "clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000"
     assert source.count(clock) == 1

@@ -216,12 +216,12 @@ Free functions in `libs/ml/tensor.tin`:
 - `subview2_mut[T](v: MutView2[T], r0: usize, r1: usize, c0: usize, c1: usize) -> MutView2[T] ! TensorErr`
 - `mat_view[T](m: &Mat[T]) -> View2[T]` and `mat_mut_view[T](m: &!Mat[T]) -> MutView2[T]` (infallible; `Mat[T]` maintains `data.len == rows * cols` and `stride == cols` as a private invariant)
 - `mat_as_slice[T](m: &Mat[T]) -> &Slice[T]` and `mat_as_mut_slice[T](m: &!Mat[T]) -> &!Slice[T]` (never expose `&!VecBuffer[T]`, which would allow callers to resize backing storage and break `rows * cols == data.len`)
-- Shape getters via a `Shape2` trait (or concrete `view2_rows` / `mut_view2_rows` / `mat_rows` wrappers) exporting `tensor.rows(&v)`, `tensor.cols(&v)`, and `tensor.stride(&v)`, matching `lib/std/col.tin`'s `Len` pattern.
+- Shape getters via a `Shape2` trait (or concrete `view2_rows` / `mut_view2_rows` / `mat_rows` wrappers) exporting `tensor.rows(&v)`, `tensor.cols(&v)`, and `tensor.stride(&v)`, matching `std/col.tin`'s `Len` pattern.
 
 ### 3.3 Ownership, `Drop`, and `<scope>` Arenas
 
 - **`View2[T]` and `MutView2[T]`** derive `Copy` automatically and carry the borrow regions of their inner slice. Neither owns storage or implements `Drop`.
-- **`Mat[T]`** is linear and receives **synthesized fieldwise destruction** (no custom `Drop` needed; mirrors `Queue[T]` in `lib/std/queue.tin`):
+- **`Mat[T]`** is linear and receives **synthesized fieldwise destruction** (no custom `Drop` needed; mirrors `Queue[T]` in `std/queue.tin`):
   - Moving `Mat[T]` transfers ownership of its inner `VecBuffer[T]`.
   - Dropping a heap-backed `Mat[T]` frees its backing block.
   - Dropping an arena-backed `Mat[T]` accounts for ownership (and `mir/buffers.tin` elides the runtime drop call when arena backing is proven), with storage reclaimed in bulk at arena exit.

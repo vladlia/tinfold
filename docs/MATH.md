@@ -1,19 +1,19 @@
 # `std:math`: Generic Numeric Math Library
 
-**Status:** Increment 1 implemented (`lib/std/math.tin`, `lib/std/math/ops.tin`); Increments 2–3 planned
+**Status:** Increment 1 implemented (`std/math.tin`, `std/math/ops.tin`); Increments 2–3 planned
 
 ## 1. Motivation
 
-Tinfold's standard library currently exposes low-level numeric primitives in [`lib/std/num.tin`](../lib/std/num.tin): checked/wrapping arithmetic, bit-cast helpers (`f32_bits`/`f64_bits`), width-suffixed `f32_sqrt`/`f64_sqrt`, and an unconstrained `max[T]`. It has no `abs`, `min`, `clamp`, float classification, rounding, or transcendental functions, and callers must spell concrete widths (`f32_sqrt` vs `f64_sqrt`) even when the argument type is already known.
+Tinfold's standard library currently exposes low-level numeric primitives in [`std/num.tin`](../std/num.tin): checked/wrapping arithmetic, bit-cast helpers (`f32_bits`/`f64_bits`), width-suffixed `f32_sqrt`/`f64_sqrt`, and an unconstrained `max[T]`. It has no `abs`, `min`, `clamp`, float classification, rounding, or transcendental functions, and callers must spell concrete widths (`f32_sqrt` vs `f64_sqrt`) even when the argument type is already known.
 
-This specification defines `lib/std/math.tin`:
+This specification defines `std/math.tin`:
 - Generic numeric wrappers whose type parameter is inferred from typed arguments (`math.abs(x)`, `math.min(a, b)`, `math.clamp(x, lo, hi)`, `math.sqrt(x)`).
 - Nominal trait constraints on type parameters so invalid combinations fail at compile time with `E0529` — in particular, `math.abs` rejects unsigned integers (`u8`, `u16`, `u32`, `u64`, `usize`) and `math.sqrt` rejects integers.
 - Zero runtime overhead through static monomorphization and `@inline` forwarding.
 
 ## 2. Module Placement: `std:math` vs `std:num`
 
-The new API lives in a dedicated **`lib/std/math.tin`** module rather than expanding `lib/std/num.tin`:
+The new API lives in a dedicated **`std/math.tin`** module rather than expanding `std/num.tin`:
 
 1. **Seed boundary ([Decisions §1](DECISIONS.md#1-seed-expressive-and-trusting-the-tinfold-compiler-complete-and-checking)):** `compiler/src` imports `std:num` across ~25 modules (`symbols.tin`, `check/lower.tin`, `comptime/*`, `interp/*`, `driver/*`, `syntax/*`). Everything in `std/num.tin` must remain accepted by the C11 seed in `bootstrap/`. Putting trait-constrained float/math APIs in `std:math` keeps the seed untouched.
 2. **Separation of concerns:** `std:num` stays focused on low-level machine/radix primitives (`checked_*`, `wrapping_*`, `mul_high`, `ctz`/`clz`, `f32_bits`/`f64_bits`, `f32_sqrt`/`f64_sqrt`, `align_up`, `parse_uint`). `std:math` builds the typed mathematical API on top of `std:num`.
@@ -21,7 +21,7 @@ The new API lives in a dedicated **`lib/std/math.tin`** module rather than expan
 
 ## 3. Trait Hierarchy & Surface Area
 
-Tinfold supports nominal traits with associated types, static monomorphized dispatch, and an orphan rule ([Language](LANGUAGE.md#coherence-and-orphan-rule)): external modules cannot implement a `std:math` trait for primitive types, though user modules *may* implement a `std:math` trait for their own nominal structs or declare their own traits for primitives. All primitive implementations live in `lib/std/math.tin` alongside the trait declarations (not relying on the compiler-internal cross-`std` exception in `check/lower.tin:2170`).
+Tinfold supports nominal traits with associated types, static monomorphized dispatch, and an orphan rule ([Language](LANGUAGE.md#coherence-and-orphan-rule)): external modules cannot implement a `std:math` trait for primitive types, though user modules *may* implement a `std:math` trait for their own nominal structs or declare their own traits for primitives. All primitive implementations live in `std/math.tin` alongside the trait declarations (not relying on the compiler-internal cross-`std` exception in `check/lower.tin:2170`).
 
 Tinfold traits do **not** have supertraits (`T: Float` does not imply `T: Signed + Number`; generic algorithms needing multiple bounds list them explicitly with `+`). To keep implementation repetition small ([Decisions §13](DECISIONS.md#13-what-every-solution-optimizes-for)), each trait holds only the minimal width- or representation-dependent primitives, while derived operations are shared generic functions:
 
@@ -206,7 +206,7 @@ Both `E0524` (inference failure) and `E0529` (bound failure) must have dedicated
 
 Per [Decisions §2 & §13](DECISIONS.md#13-what-every-solution-optimizes-for), evals live under **`evals/mainline/stdlib/`** (matching existing `std_num_wrapping_bits.tin`) and reuse the float bit-pattern conventions from `evals/mainline/types/float_bits.tin`.
 
-1. **Positive evals** (`evals/mainline/stdlib/std_math_*.tin`):
+1. **Positive evals** (`evals/mainline/stdstd_math_*.tin`):
    - `abs` on all 5 signed int types + `f32`/`f64` (including `0`, `-0.0`, `+0.0`, `±inf`, quiet NaN, `-NaN`, subnormals, `MAX`, `MIN + 1`, tested via bit patterns for signed zeros).
    - Overflow behavior for `abs[i8](-128)` and `abs[i32](-2147483648)` under default (`E0604`), `--no-overflow-checks` (wraps), and `comptime` (`E0711`).
    - `checked_abs` and `unsigned_abs` on `MIN` for all 5 signed int types (both default and `--no-overflow-checks`).

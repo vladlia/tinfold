@@ -2,7 +2,7 @@
 """Conservative transitive Tinfold module dependency discovery (fail-closed).
 
 Usage:
-    python3 scripts/module-deps.py --lib <lib_dir> [--lib-overlay <dir> ...] [--root <dir> ...] [--extra <path> ...] <entry_or_dir ...>
+    python3 scripts/module-deps.py --home <home> [--lib-overlay <dir> ...] [--root <dir> ...] [--extra <path> ...] <entry_or_dir ...>
 
 Always includes implicit core modules (`std:drop`, `std:iter`, `std:nullable`,
 plus `std:meta` on lexeme literals and `libs/data`/`libs/ml` when referenced)
@@ -75,13 +75,13 @@ def parse_text(raw):
     return found, optional, True
 
 
-def discover(lib_dir: Path, roots: list[Path], entries: list[Path], extras: list[Path], lib_overlays: list[Path] | None = None):
-    std_dir = lib_dir / "std"
-    libs_dir = lib_dir.parent / "libs"
+def discover(home: Path, roots: list[Path], entries: list[Path], extras: list[Path], lib_overlays: list[Path] | None = None):
+    std_dir = home / "std"
+    libs_dir = home / "libs"
     overlays = lib_overlays or []
     std_roots = tuple([ov / "std" for ov in overlays] + [std_dir])
     result = set()
-    for extra in [*extras, *overlays, lib_dir / "runtime"]:
+    for extra in [*extras, *overlays, home / "runtime"]:
         result.update(iter_files(extra))
 
     # Each queued module carries its unit's complete bare-import search path.
@@ -153,15 +153,15 @@ def walk(std_roots, libs_dir, queue, add_file):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--lib", required=True, help="Path to lib/ directory")
-    p.add_argument("--lib-overlay", action="append", default=[], help="Overlay directory checked before lib/ for std: imports")
+    p.add_argument("--home", required=True, help="Toolchain root containing std/ and runtime/")
+    p.add_argument("--lib-overlay", action="append", default=[], help="Toolchain overlay checked before the home for std: imports")
     p.add_argument("--root", action="append", default=[], help="Additional import root")
     p.add_argument("--extra", action="append", default=[], help="Extra files/dirs to include")
     p.add_argument("entries", nargs="+", help="Entry files or source directories")
     args = p.parse_args()
 
     files, _fallback = discover(
-        Path(args.lib),
+        Path(args.home),
         [Path(r) for r in args.root],
         [Path(e) for e in args.entries],
         [Path(x) for x in args.extra],

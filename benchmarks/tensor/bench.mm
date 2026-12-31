@@ -1,6 +1,6 @@
 #define TF_BENCH
 #define TF_TENSOR_TEST
-#include "../../lib/runtime/tensor.mm"
+#include "../../runtime/tensor.mm"
 #include <algorithm>
 #include <time.h>
 #include <vector>

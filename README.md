@@ -34,6 +34,8 @@ tinfold run examples/hello.tin
 
 Verify downloads against the release's `SHA256SUMS` file if desired.
 
+A toolchain built from mainline expects `std/drop.tin` and `runtime/tinfold-rt.c` directly under [`TINFOLD_HOME`](docs/LIBRARIES.md#2-tinfold_home-layout-and-discovery). To upgrade an older layout, run `scripts/install-home.sh` after building the compiler. Add `--link` for a development installation that tracks the checkout.
+
 ### Using Releases vs. Mainline in Downstream Projects
 
 - **Libraries (`tinfold.json`)**: pin a release tag for stability, or `"main"` to track mainline:

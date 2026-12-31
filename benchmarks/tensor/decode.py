@@ -1,4 +1,4 @@
-"""Run from the repo root with a baseline lib and compiler in build/decode-before."""
+"""Run from the repo root with baseline std/, runtime/ and compiler in build/decode-before."""
 import csv
 import os
 from pathlib import Path
@@ -111,10 +111,11 @@ def build(label):
     for probe in (True, False):
         base = directory(label, probe)
         base.mkdir(exist_ok=True)
-        shutil.copytree(root/"lib", base/"lib", dirs_exist_ok=True)
+        for tree in ("std", "runtime"):
+            shutil.copytree(root / tree, base / tree, dirs_exist_ok=True)
         shutil.copy2(root/"tinfold" if label.startswith("before") else "build/tinfold",base/"tinfold")
         if probe:
-            instrument(base/"lib/runtime/tinfold-rt.c")
+            instrument(base/"runtime/tinfold-rt.c")
         src = base/"projection.tin"
         src.write_text(source(label.startswith("after"), bf16))
         flags = ["--tensor-test"] if probe else []

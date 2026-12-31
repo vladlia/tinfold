@@ -32,7 +32,7 @@ mkdir -p "$OUT_DIR"
 
 TINFOLD_BIN="$(python3 -c 'import os, shutil, sys; p = shutil.which(sys.argv[1]) or sys.argv[1]; print(os.path.realpath(p))' "$TINFOLD")"
 DEPS="$(python3 "$REPO_ROOT/scripts/module-deps.py" \
-    --lib "$REPO_ROOT/lib" \
+    --home "$REPO_ROOT" \
     --root "$REPO_ROOT/compiler/src" \
     --root "$REPO_ROOT/tools/lsp" \
     --extra "$TINFOLD_BIN" \

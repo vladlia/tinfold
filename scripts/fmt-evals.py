@@ -185,7 +185,7 @@ def check_corpus(compiler, scratch, cache_path=None):
     all_sources = []
     to_check = []
     new_digests = {}
-    for root in ("compiler/src", "lib/std", "libs", "examples"):
+    for root in ("compiler/src", "std", "libs", "examples"):
         for source in sorted((REPO / root).rglob("*.tin")):
             rel = os.fspath(source.relative_to(REPO))
             raw = source.read_bytes()

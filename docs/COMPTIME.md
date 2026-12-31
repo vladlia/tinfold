@@ -9,7 +9,7 @@ This document specifies compile-time evaluation (`comptime`), explicit static da
 1. **One keyword (`comptime`), no `const fn` color, no `#` sigils.** Ordinary functions can be called at compile time through direct calls provided every executed operation—including implicit `Drop.drop` and `defer` cleanup—belongs to the comptime-allowed MIR subset (§4).
 2. **Checked, pre-optimization MIR.** Comptime runs a deterministic MIR evaluator after type, ownership, and borrow checking, with explicit budgets on instruction count, call depth, scratch memory, and expansion/instantiation count (§5). Overflow, division by zero, cast range checks, bounds checks, masked shifts, and `@panic(...)` match runtime semantics and report compile-time diagnostics with a comptime call trace (§6).
 3. **Explicit static data publication—never blanket `<out>` → `<static>` retagging.** Because an `<out>` value can embed borrows with independent storage identities, Stage 1A restricts comptime results to pointer-free scalars and aggregates. Stage 1B adds explicit publication (`meta.publish_slice`, `meta.publish_value`) for immutable static data and typed static-reference relocations, rejecting escaping `&!`, `Drop`/linear owners, non-static borrows, and callable objects.
-4. **Public `std:meta` wrappers over `@internal` intrinsics.** Value queries (`meta.size_of`, `meta.align_of`, `meta.type_name`, `meta.type_info`, `meta.implements`, `meta.publish_slice`, `meta.publish_value`) live in `lib/std/meta.tin` (`enable @internals`) over `@meta_*` intrinsics, respecting `E0442`. Compiler-level structural forms (`comptime if`, `comptime for`, `@fields`, `@variants`, `@field`, `@field_mut`, `@variant`) are language forms specified below.
+4. **Public `std:meta` wrappers over `@internal` intrinsics.** Value queries (`meta.size_of`, `meta.align_of`, `meta.type_name`, `meta.type_info`, `meta.implements`, `meta.publish_slice`, `meta.publish_value`) live in `std/meta.tin` (`enable @internals`) over `@meta_*` intrinsics, respecting `E0442`. Compiler-level structural forms (`comptime if`, `comptime for`, `@fields`, `@variants`, `@field`, `@field_mut`, `@variant`) are language forms specified below.
 5. **Nominal, `priv`-safe, zero-`undefined` reflection.** `@fields[T]()` binds an opaque compiler-known field descriptor rather than a homogeneous runtime slice. `@field` and `@field_mut` lower to the exact same place as `value.field` and enforce `E0469` at the **lexical expansion site**. `FieldInfo` always exposes `is_priv` and never silently omits private fields.
 
 ### Deferred items
@@ -233,7 +233,7 @@ fun test(@ast pred: &fun(usize) -> bool, x: usize) -> bool {
 }
 ```
 
-The binding on the left of `->` identifies a closure parameter. The target must be an in-scope local of the matching type. Handles live only in their expansion. The [library](../lib/std/meta/ast.tin) provides views, source spans, type queries, and constructors. [The indexed filter eval](../evals/mainline/ast/flow_where.tin) demonstrates inspecting the leading conjunct, normalizing an integer comparison, and preserving a full scan for an effectful prefix.
+The binding on the left of `->` identifies a closure parameter. The target must be an in-scope local of the matching type. Handles live only in their expansion. The [library](../std/meta/ast.tin) provides views, source spans, type queries, and constructors. [The indexed filter eval](../evals/mainline/ast/flow_where.tin) demonstrates inspecting the leading conjunct, normalizing an integer comparison, and preserving a full scan for an effectful prefix.
 
 ## 4. Comptime MIR operation allowlist
 
@@ -285,7 +285,7 @@ IDE analysis (`compiler/src/ide/`) may apply tighter interactive budgets on inco
 
 ## 7. `std:meta` API and `TypeInfo` schema
 
-`lib/std/meta.tin` declares `enable @internals` and exposes safe public wrappers over `@meta_*` compiler intrinsics. Calling `@meta_*` directly outside `std:meta` is rejected with `E0442`.
+`std/meta.tin` declares `enable @internals` and exposes safe public wrappers over `@meta_*` compiler intrinsics. Calling `@meta_*` directly outside `std:meta` is rejected with `E0442`.
 
 ### Public functions and `@internal` intrinsics
 

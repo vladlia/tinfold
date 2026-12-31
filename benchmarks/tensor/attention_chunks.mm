@@ -3,7 +3,7 @@
 // excluded from reported kernel scratch.
 #define TF_BENCH
 #define TF_TENSOR_TEST
-#include "../../lib/runtime/tensor.mm"
+#include "../../runtime/tensor.mm"
 #include <time.h>
 
 using Buffer = std::vector<float>;

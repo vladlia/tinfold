@@ -46,16 +46,17 @@ def program(family, instrument):
 def prepare(root, label, compiler, instrument):
     base = Path("build") / ("special-"+label+("-probe" if instrument else "-release"))
     base.mkdir(exist_ok=True)
-    shutil.copytree(root / "lib", base / "lib", dirs_exist_ok=True)
+    for tree in ("std", "runtime"):
+        shutil.copytree(root / tree, base / tree, dirs_exist_ok=True)
     shutil.copy2(compiler, base / "tinfold")
     if instrument:
-        rt = base / "lib/runtime/tinfold-rt.c"
+        rt = base / "runtime/tinfold-rt.c"
         clock = "clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000"
         source = rt.read_text()
         assert source.count(clock) == 1
         rt.write_text(source.replace(clock, "clock_gettime_nsec_np(CLOCK_MONOTONIC);\n"
                                     "    extern void measure_pools(void); measure_pools()"))
-        with (base / "lib/runtime/tensor.mm").open("a") as f:
+        with (base / "runtime/tensor.mm").open("a") as f:
             f.write("\n" + (HERE / "memory_probe.mm.inc").read_text())
     for family in FAMILIES:
         src = base / (family + ".tin")

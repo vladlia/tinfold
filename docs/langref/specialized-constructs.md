@@ -4,7 +4,7 @@
 <a id="simd"></a>
 ## SIMD Vectors (`std:simd`)
 
-Tinfold exposes portable SIMD vector operations in [`lib/std/simd.tin`](../../lib/std/simd.tin) over `@simd_*` intrinsics, lowering to NEON on `macos-arm64` and AVX2/SSE on `linux-x64`. See [SIMD and tensor kernels](../SIMD.md).
+Tinfold exposes portable SIMD vector operations in [`std/simd.tin`](../../std/simd.tin) over `@simd_*` intrinsics, lowering to NEON on `macos-arm64` and AVX2/SSE on `linux-x64`. See [SIMD and tensor kernels](../SIMD.md).
 
 <a id="tensor-comprehensions"></a>
 ## Tensor Comprehensions

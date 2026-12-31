@@ -121,10 +121,11 @@ def build(label, compiler):
     for probe in (False, True):
         base = directory(label, probe)
         base.mkdir(exist_ok=True)
-        shutil.copytree(root / "lib", base / "lib", dirs_exist_ok=True)
+        for tree in ("std", "runtime"):
+            shutil.copytree(root / tree, base / tree, dirs_exist_ok=True)
         shutil.copy2(root / "tinfold" if label == "before" else compiler, base / "tinfold")
         if probe:
-            instrument(base / "lib/runtime/tinfold-rt.c")
+            instrument(base / "runtime/tinfold-rt.c")
         for case in CASES:
             src = base / (case+".tin")
             src.write_text(program(case))

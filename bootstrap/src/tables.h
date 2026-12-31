@@ -14,7 +14,6 @@ extern const char NAME_BITS_WORD[];
 #define NAME_CC_FLAG "--cc"
 #define NAME_CC_PREFIX "--cc="
 #define NAME_SOURCE_ROOT_FLAG "--source-root"
-#define NAME_STD_DIRECTORY "lib/" NAME_STD_ROOT
 #define NAME_STD_CORE "drop.tin"
 #define NAME_SOURCE_SUFFIX ".tin"
 #define NAME_USER_ROOT "user"

@@ -174,7 +174,7 @@ if [ "$gate_mode" = fast ]; then
 fi
 
 if [ "$fresh" = 1 ]; then
-    # Keep fresh object cache under $repo/build so `tinfold run` finds $repo/lib/.
+    # Keep fresh object cache under $repo/build so `tinfold run` finds $repo/std/ and $repo/runtime/.
     mkdir -p "$repo/build"
     fresh_cache=$(mktemp -d "$repo/build/fresh-linux-cache.XXXXXX")
     mkdir -p "$work/fresh-langref"
@@ -185,7 +185,7 @@ fi
 export TINFOLD_SHARED_CACHE_PUBLISH=0
 
 object_cache_check() {
-    oc_key=$(deps_key --lib lib --root evals/mainline --root evals/ml \
+    oc_key=$(deps_key --home . --root evals/mainline --root evals/ml \
         --extra build/release2/tinfold \
         --extra scripts/object-cache.py \
         --extra evals/mainline/support \
@@ -197,7 +197,7 @@ object_cache_check() {
 
 language_server() {
     TINFOLD=build/release2/tinfold TINFOLD_SHARED_CACHE_PUBLISH=0 tools/lsp/build.sh
-    # Keep the tested snapshot under $repo/build so tinfold-lsp's current_exe() walk finds $repo/lib/.
+    # Keep the tested snapshot under $repo/build so tinfold-lsp's current_exe() walk finds $repo/std/ and $repo/runtime/.
     mkdir -p "$repo/build"
     lsp_tested=$(mktemp -d "$repo/build/lsp-tested.XXXXXX")
     printf '%s\n' "$lsp_tested" > "$work/lsp-tested.path"
@@ -209,14 +209,14 @@ language_server() {
     lsp_deps_key=$(python3 scripts/input-key.py --base "$repo" \
         build/release2/tinfold \
         tools/lsp/test_lsp.py tools/lsp/test_root.py \
-        evals/mainline/ast/ast_capture.tin lib libs/data)
+        evals/mainline/ast/ast_capture.tin std runtime libs/data)
     lsp_key=$(printf '%s|%s\n' "$lsp_bin_sha" "$lsp_deps_key" | sha256sum | awk '{print $1}')
     step_cached linux_lsp_tests "$lsp_key" sh -eu -c \
         'python3 tools/lsp/test_lsp.py "$1" && python3 tools/lsp/test_root.py "$1" build/release2/tinfold' _ "$lsp_tested/tinfold-lsp"
 }
 
 inspect_elf_check() {
-    ie_key=$(deps_key --lib lib --root evals/mainline --root evals/ml \
+    ie_key=$(deps_key --home . --root evals/mainline --root evals/ml \
         --extra build/release2/tinfold \
         --extra scripts/inspect-elf.py \
         --extra tinfold.json \
@@ -315,10 +315,10 @@ for d in entries:
                 plain_cases.add(case_file.resolve())
 overlay_cases = {cf for cf, _ov in overlay_pairs} - plain_cases
 default_entries = [p for p in default_entries if p.resolve() not in overlay_cases]
-all_deps, _fb = md.discover(repo / "lib", [suite], default_entries, extras)
+all_deps, _fb = md.discover(repo, [suite], default_entries, extras)
 dep_set = set(all_deps)
 for case_file, ov in overlay_pairs:
-    ov_deps, _ov_fb = md.discover(repo / "lib", [suite], [case_file], [], [ov])
+    ov_deps, _ov_fb = md.discover(repo, [suite], [case_file], [], [ov])
     dep_set.update(ov_deps)
 res = subprocess.run(
     ["python3", "scripts/input-key.py", "--base", str(repo), "--stdin"],
@@ -368,7 +368,7 @@ if [ "$fresh" = 0 ]; then
     lsp_tested_dir=$(cat "$work/lsp-tested.path" 2>/dev/null || true)
     if [ "$shared_cache" != none ] && [ -f "$work/lsp-inputs.key" ] && [ -n "$lsp_tested_dir" ] && [ -x "$lsp_tested_dir/tinfold-lsp" ]; then
         lsp_built_key=$(cat "$work/lsp-inputs.key")
-        lsp_now_deps=$(python3 scripts/module-deps.py --lib "$repo/lib" --root "$repo/compiler/src" --root "$repo/tools/lsp" \
+        lsp_now_deps=$(python3 scripts/module-deps.py --home "$repo" --root "$repo/compiler/src" --root "$repo/tools/lsp" \
             --extra "$repo/build/release2/tinfold" --extra "$repo/tools/lsp/build.sh" "$repo/tools/lsp/main.tin")
         lsp_now_key="$(printf '%s\n' "$lsp_now_deps" | python3 scripts/input-key.py --base "$repo" --stdin)-release"
         if [ "$lsp_built_key" = "$lsp_now_key" ]; then

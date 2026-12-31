@@ -832,7 +832,7 @@ static void find_std_root(char *out, size_t cap) {
     snprintf(cur, sizeof(cur), "%s", canon);
     for (;;) {
         char probe[PATH_MAX], stddir[PATH_MAX];
-        int nl = snprintf(stddir, sizeof(stddir), "%s/%s", cur, NAME_STD_DIRECTORY);
+        int nl = snprintf(stddir, sizeof(stddir), "%s/%s", cur, NAME_STD_ROOT);
         if (nl > 0 && (size_t)nl < sizeof(stddir)) {
             int np = snprintf(probe, sizeof(probe), "%s/%s", stddir, NAME_STD_CORE);
             if (np > 0 && (size_t)np < sizeof(probe) && os_file_exists(probe) && !os_is_dir(probe)) {

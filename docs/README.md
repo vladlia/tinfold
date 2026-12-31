@@ -29,6 +29,7 @@ A snapshot of the Tinfold language, compiler, runtime, standard library, and too
 - [Sandboxed modules](SANDBOX.md) — module whitelists, capabilities, and execution limits.
 - [Linux x86_64 target](LINUX-X64.md) — native `linux-x64` support, target selection, and Docker verification.
 - [Source libraries & `TINFOLD_HOME`](LIBRARIES.md) — `tinfold.json`, `tinfold.lock`, `tinfold lib`, and testing.
+- [Repository layout and namespace-prefixed imports](REPO-LAYOUT-AND-IMPORTS.md) — syntax and toolchain migration design.
 - [Design decisions](DECISIONS.md) — standing contracts and core engineering goals.
 
 ## Standard & First-Party Libraries

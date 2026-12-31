@@ -89,7 +89,7 @@ In `kit/web/index.js`:
 ### 4.2 Ultra-Minimalist Chrome & Keycaps
 Following [workspace.png](design/workspace.png):
 - **Slim (~38pt) top toolbar** below the macOS titlebar:
-  - **Left**: Fox icon (20pt) + `TinCode`, Back (`⌘[`) & Forward (`⌘]`), clickable **Component switcher menu** (shows the active detected component, e.g., `compiler`, `lib`, `libs/ml`, `tools/tincode`, `TinCode`, with a dropdown to switch components — revealing its folder in `FilesPane` and setting the active component context), and clickable file breadcrumb pill (`⌘P` Quick Open).
+  - **Left**: Fox icon (20pt) + `TinCode`, Back (`⌘[`) & Forward (`⌘]`), clickable **Component switcher menu** (shows the active detected component, e.g., `compiler`, `std`, `libs/ml`, `tools/tincode`, `TinCode`, with a dropdown to switch components — revealing its folder in `FilesPane` and setting the active component context), and clickable file breadcrumb pill (`⌘P` Quick Open).
   - **Right**: Run/Stop button (`⌘R`), `VIM` capsule pill (`⌥⌘V`), Keystrokes toggle (`⌃⌥⌘K`), and one **Shortcuts** button (`⇧⌘/`).
 - **Clean left sidebar (`FilesPane`)**: No `Components` pill section — just `Files ⌘1` header with Quick Open (`⌘P`) and New File (`⌘N`) buttons, and the file tree.
 - **Minimal `StatusBar`**:
@@ -106,12 +106,12 @@ Following [workspace.png](design/workspace.png):
 | --- | --- |
 | **Workspace root** | Non-overlapping folder added to a window; owns FSEvents watching, persistence, `.tincode-workspace` config, and trust boundary |
 | **Project root** | Nearest manifest directory for an open file; used as LSP `rootUri`/working directory and run working directory |
-| **Toolchain location** | Executable binary and associated standard library (e.g., `build/lsp/tinfold-lsp`, `build/stage2/tinfold`, `lib/`), searched upward from `projectRoot` to `workspaceRoot` |
+| **Toolchain location** | Executable binary and associated standard library (e.g., `build/lsp/tinfold-lsp`, `build/stage2/tinfold`, `std/` and `runtime/`), searched upward from `projectRoot` to `workspaceRoot` |
 
 ### 5.2 Data-Driven `WorkspaceDetector`
 One `EcosystemProbe` table defines manifests, local toolchains, and run strategies:
-- **Tinfold**: `tinfold.json` or `compiler/` + `lib/`
-  - LSP: `build/lsp/tinfold-lsp` (or `tinfold-lsp` on `$PATH` / `~/.tinfold/bin/tinfold-lsp`), passing `libraryRoot` (`lib/`) when not beside binary.
+- **Tinfold**: `tinfold.json` or `compiler/` + `std/` and `runtime/`
+  - LSP: `build/lsp/tinfold-lsp` (or `tinfold-lsp` on `$PATH` / `~/.tinfold/bin/tinfold-lsp`), passing `home` when not beside binary.
   - Compiler for Run: `build/stage2/tinfold`, `build/stage1/tinfold`, `tinfold` on `$PATH`, or `~/.tinfold/bin/tinfold`.
   - Default entry detection: `main.tin` or `src/main.tin` in the project root (or active `.tin` file if it is named `main.tin`).
 - **Swift**: `Package.swift` → `sourcekit-lsp`; Run: `swift run`.
@@ -122,7 +122,7 @@ One `EcosystemProbe` table defines manifests, local toolchains, and run strategi
 
 **Authoritative upward resolution** (`WorkspaceDetector.resolveProject(for:in:language:)`):
 - Walks upward from `Paths.parent(filePath)` to `workspaceRoot` (canonicalized, no depth cap) to find `projectRoot`.
-- Independently walks upward from `projectRoot` to `workspaceRoot` for repo-local toolchains/`lib/` (so nested projects like `tools/tinstudy/server/tinfold.json` use their own `projectRoot` while finding the repo's `build/lsp/tinfold-lsp` and `lib/`).
+- Independently walks upward from `projectRoot` to `workspaceRoot` for repo-local toolchains/`std/` and `runtime/` (so nested projects like `tools/tinstudy/server/tinfold.json` use their own `projectRoot` while finding the repo's `build/lsp/tinfold-lsp` and `std/` and `runtime/`).
 - Cached and invalidated when manifest files change on disk.
 
 ### 5.3 LSP Session Lifecycle & Explicit Trust Provenance
@@ -172,7 +172,7 @@ One `EcosystemProbe` table defines manifests, local toolchains, and run strategi
 - **TinStudy (`swift test --package-path tools/tinstudy/app`)**: all existing integration tests pass after switching to `TinCodeKit`.
 - **Web runtime (`cd tools/tincode/kit/web && npm run build`)**: `editor.js` and `ink.css` (plus Explainer `ink.css`) build cleanly with Fira Code font stack and host-advertised Vim commands.
 - **TinCodeCore (`swift test --package-path tools/tincode/src/macos --filter TinCodeCoreTests`)**:
-  - `WorkspaceDetectorTests`: Tinfold root + nested `tools/tinstudy/server` project with repo toolchain/`lib/`, Swift/Go/Rust/Node/Python probes, symlinked projects, manifest invalidation.
+  - `WorkspaceDetectorTests`: Tinfold root + nested `tools/tinstudy/server` project with repo toolchain/`std/` and `runtime/`, Swift/Go/Rust/Node/Python probes, symlinked projects, manifest invalidation.
   - LSP lifecycle tests: nested projects in one root, removing a root while detection/trust is pending, watched-file routing, trust prompt on detected absolute executable & inferred options + refusal fallback.
   - `ProgramRunnerTests`: auto-detecting `main.tin` vs missing `main.tin` (triggers configuration), running a process, streaming output, non-zero exit, stopping a running process, trust gating on repo-local compiler.
   - Quick Open cancellation & bounded top-K performance on 50,000 files.

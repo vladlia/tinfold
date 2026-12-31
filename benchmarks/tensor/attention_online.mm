@@ -1,6 +1,6 @@
 // Numerical experiment only. Use the same dot and exp as the ordered path.
 #define TF_BENCH
-#include "../../lib/runtime/tensor.mm"
+#include "../../runtime/tensor.mm"
 #include <time.h>
 
 static void online(const Attention &a, float *out) {

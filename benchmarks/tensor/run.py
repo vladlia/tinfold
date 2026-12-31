@@ -19,7 +19,7 @@ def build(target="tbench"):
     source = "bench" if target == "tbench" else target
     Path("build").mkdir(exist_ok=True)
     subprocess.run([
-        "xcrun", "metal", "-fno-fast-math", "lib/runtime/product.metal",
+        "xcrun", "metal", "-fno-fast-math", "runtime/product.metal",
         "-o", "build/product.metallib",
     ], check=True)
     subprocess.run([
