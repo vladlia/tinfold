@@ -35,4 +35,4 @@ enabled
 <a id="lexeme-literals"></a>
 ## Lexeme Literals (`@[...]`)
 
-`@[...]` produces `&<static>Slice[meta.Lexeme]` at compile time or runtime, exposing DSL-neutral lexemes (`Word`, `Integer`, `Float`, `String`, `Punct`, `Open`, `Close`) with exact source spans and `joint` adjacency. A lexeme literal may follow a call as a trailing argument (`parse(base) @[1 + 2]`). See [Lexeme literals](../LEXEME-LITERALS.md).
+`@[...]` produces `&<static>Slice[meta.Lexeme]` at compile time or runtime, exposing DSL-neutral lexemes (`Word`, `Integer`, `Float`, `String`, `Punct`, `Open`, `Close`) with exact source spans and `joint` adjacency. A lexeme literal may follow a call as a trailing argument (`parse(base) @[1 + 2]`).
