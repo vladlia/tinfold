@@ -114,7 +114,7 @@ AArch64 uses LLVM's default dialect, and x86-64 uses `inteldialect`. The target 
 
 Before this, the emitted IR named no target, and every host produced byte-identical IR. Now:
 
-> The IR depends only on the source and `--target`, never on the host. An `asm` block is the only thing whose IR differs between targets, and only `lib/` may contain one. `compiler/src` has none, so the compiler's own IR is still byte-identical on both hosts, and the self-hosting fixed point is unchanged.
+> The IR depends only on the source and `--target`, never on the host. An `asm` block is the only thing whose IR differs between targets, and only `std/` may contain one. `compiler/src` has none, so the compiler's own IR is still byte-identical on both hosts, and the self-hosting fixed point is unchanged.
 
 A program built for `linux-x64` on macOS gets the same IR as one built on Linux, because the block is chosen by `--target`. The code-generation cache already keys on the target's name.
 

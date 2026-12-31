@@ -18,11 +18,10 @@ Zed editor extension providing Tree-sitter syntax highlighting, bracket matching
      "lsp": {
        "tinfold": {
          "binary": {
-           "path": "/path/to/tinfold-lsp",
-           "arguments": ["--lib", "/path/to/tinfold/lib"]
+           "path": "/path/to/tinfold-lsp"
          },
          "initialization_options": {
-           "libraryRoot": "/path/to/tinfold/lib"
+           "home": "/path/to/tinfold"
          }
        }
      }
@@ -30,7 +29,7 @@ Zed editor extension providing Tree-sitter syntax highlighting, bracket matching
    ```
 2. `tinfold-lsp` found on `$PATH` (`worktree.which("tinfold-lsp")`).
 
-If `tinfold-lsp` is installed outside the Tinfold repository (for example on `$PATH`), configure the standard library root via `lsp.tinfold.initialization_options.libraryRoot` or `lsp.tinfold.binary.arguments: ["--lib", "/path/to/tinfold/lib"]` (when opening the Tinfold repo itself, `<workspace>/lib` is also discovered automatically).
+For a standalone server, point `lsp.tinfold.initialization_options.home` or `--home=/path/to/tinfold` at the toolchain directory containing `std/` and `runtime/`.
 
 ## Queries
 

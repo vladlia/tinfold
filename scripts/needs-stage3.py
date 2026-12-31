@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-ALWAYS_PREFIXES = ("compiler/src/", "lib/runtime/", "bootstrap/")
+ALWAYS_PREFIXES = ("compiler/src/", "runtime/", "bootstrap/")
 ALWAYS_FILES = ("tinfold.json", "scripts/clang-debug-compiler.sh")
 
 
@@ -35,7 +35,7 @@ def compiler_closure(repo: Path) -> tuple[set[str], bool]:
         return set(), True
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    files, fallback = mod.discover(repo / "lib", [], [repo / "compiler/src"], [])
+    files, fallback = mod.discover(repo, [], [repo / "compiler/src"], [])
     rel: set[str] = set()
     for f in files:
         try:
@@ -59,7 +59,7 @@ def main() -> None:
         if path in ALWAYS_FILES or path.startswith(ALWAYS_PREFIXES):
             print("1")
             return
-        if fallback and path.startswith("lib/"):
+        if fallback and path.startswith(("std/", "libs/")):
             print("1")
             return
         if path in closure:

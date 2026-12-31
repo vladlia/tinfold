@@ -24,28 +24,86 @@ if [ ! -x "$compiler" ]; then
     exit 1
 fi
 
+mkdir -p "$home_dir"
+home_dir=$(CDPATH= cd -P "$home_dir" && pwd)
+case "$home_dir" in
+    /|"$repo"|"$repo/std"|"$repo/std"/*|"$repo/runtime"|"$repo/runtime"/*)
+        printf 'error: choose a separate TINFOLD_HOME directory\n' >&2
+        exit 1 ;;
+esac
+if [ -e "$home_dir/compiler/src/main.tin" ]; then
+    printf 'error: cannot install over a compiler checkout\n' >&2
+    exit 1
+fi
 mkdir -p "$home_dir/bin" "$home_dir/deps"
 
-if [ "$link_mode" -eq 1 ]; then
-    ln -sfn "$compiler" "$home_dir/bin/tinfold"
-    if [ -x "$repo/build/tinfold-lib" ]; then
-        ln -sfn "$repo/build/tinfold-lib" "$home_dir/bin/tinfold-lib"
+install_tool() {
+    target="$home_dir/bin/$2"
+    if [ ! -x "$1" ]; then
+        # Keep tools from a previous layout out of the new compiler's search path.
+        if [ -f "$target" ] || [ -L "$target" ] || [ -L "$target.link" ]; then
+            backup=$(mktemp -d "$home_dir/previous.XXXXXX")
+            for file in "$target" "$target.link"; do
+                if [ -f "$file" ] || [ -L "$file" ]; then
+                    mv "$file" "$backup/"
+                fi
+            done
+            printf 'Saved previous %s in %s (no current build)\n' "$2" "$backup" >&2
+        fi
+        return 0
     fi
-    if [ -x "$repo/build/lsp/tinfold-lsp" ]; then
-        ln -sfn "$repo/build/lsp/tinfold-lsp" "$home_dir/bin/tinfold-lsp"
+    # Remove any previous link before writing, so switching modes cannot
+    # overwrite the compiler in a checkout.
+    rm -f "$target" "$target.link"
+    if [ "$link_mode" -eq 1 ]; then
+        # realpath and /proc/self/exe lose the invocation symlink. Set the
+        # default home before entering the executable in the checkout.
+        ln -s "$1" "$target.link"
+        cat > "$target" <<'WRAPPER'
+#!/bin/sh
+# tinfold linked launcher
+set -eu
+script=$0
+while [ -L "$script" ]; do
+    dir=$(CDPATH= cd -P "$(dirname "$script")" && pwd)
+    link=$(readlink "$script")
+    case "$link" in
+        /*) script=$link ;;
+        *) script=$dir/$link ;;
+    esac
+done
+bin=$(CDPATH= cd -P "$(dirname "$script")" && pwd)
+export TINFOLD_HOME="${TINFOLD_HOME:-${bin%/bin}}"
+exec "$bin/$(basename "$script").link" "$@"
+WRAPPER
+        chmod +x "$target"
+    else
+        cp "$1" "$target"
     fi
-    ln -sfn "$repo/lib" "$home_dir/lib"
-else
-    cp "$compiler" "$home_dir/bin/tinfold"
-    if [ -x "$repo/build/tinfold-lib" ]; then
-        cp "$repo/build/tinfold-lib" "$home_dir/bin/tinfold-lib"
+}
+
+for tree in std runtime; do
+    target="$home_dir/$tree"
+    if [ -d "$target" ] && [ ! -L "$target" ]; then
+        marker=drop.tin
+        [ "$tree" = std ] || marker=tinfold-rt.c
+        # Keep unrecognized or incomplete trees intact during repairs.
+        if [ ! -f "$target/$marker" ] && ! rmdir "$target" 2>/dev/null; then
+            backup=$(mktemp -d "$home_dir/previous.XXXXXX")
+            mv "$target" "$backup/"
+            printf 'Saved previous %s in %s\n' "$tree" "$backup" >&2
+        fi
     fi
-    if [ -x "$repo/build/lsp/tinfold-lsp" ]; then
-        cp "$repo/build/lsp/tinfold-lsp" "$home_dir/bin/tinfold-lsp"
+    rm -rf "$target"
+    if [ "$link_mode" -eq 1 ]; then
+        ln -s "$repo/$tree" "$target"
+    else
+        cp -R "$repo/$tree" "$target"
     fi
-    rm -rf "$home_dir/lib"
-    cp -R "$repo/lib" "$home_dir/lib"
-fi
+done
+install_tool "$compiler" tinfold
+install_tool "$repo/build/tinfold-lib" tinfold-lib
+install_tool "$repo/build/lsp/tinfold-lsp" tinfold-lsp
 
 "$home_dir/bin/tinfold" lib --home="$home_dir" link ml "$repo/libs/ml"
 "$home_dir/bin/tinfold" lib --home="$home_dir" link data "$repo/libs/data"

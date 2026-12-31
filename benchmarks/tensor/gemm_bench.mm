@@ -1,7 +1,7 @@
 // Compare production Metal entry points without host staging or policy changes.
 // Build with run.build("gemm_bench") from benchmarks/tensor/run.py.
 #define TF_BENCH
-#include "../../lib/runtime/tensor.mm"
+#include "../../runtime/tensor.mm"
 #include <algorithm>
 #include <array>
 #include <cmath>

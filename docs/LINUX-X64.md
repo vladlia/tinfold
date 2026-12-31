@@ -60,7 +60,7 @@ A sandbox with little memory should set `TINFOLD_JOBS`.
 
 - **No C codegen backend:** Tinfold continues lowering MIR to LLVM IR and invoking Clang.
 - **No 32-bit x86 (`i386`), x32, musl, Android, or static linking.**
-- **No Linux GPU tensor backend (CUDA/Vulkan/ROCm):** Native Metal shaders (`lib/runtime/tensor.mm`, `*.metal`) remain macOS-only.
+- **No Linux GPU tensor backend (CUDA/Vulkan/ROCm):** Native Metal shaders (`runtime/tensor.mm`, `*.metal`) remain macOS-only.
 - **No supported macOS → Linux cross-linking or `--sysroot` in v1:** `--sysroot` is deferred. Experimental cross-compilation via a user-supplied cross-capable `--cc` wrapper is permitted, while unconfigured cross-builds are rejected with `E0915` (§2.4).
 
 ---
@@ -80,12 +80,12 @@ Target descriptors live in `compiler/src/tables/` (no hard-coded string checks):
 
 To keep compiler LLVM IR byte-identical across platforms, host detection happens at runtime via intrinsics (disallowed in `comptime` evaluation):
 
-1. **`@sys_host_target` (`tf_host_target(void)` in `lib/runtime/tinfold-rt.c`, plus seed support in `bootstrap/src/`):**
+1. **`@sys_host_target` (`tf_host_target(void)` in `runtime/tinfold-rt.c`, plus seed support in `bootstrap/src/`):**
    - Returns an explicit host-target tag (`1` = `macos-arm64`, `2` = `linux-x64`, `0` = unknown host).
    - Never silently falls back to `macos-arm64` on an unknown host; an unknown host fails with `E0916` (§2.4).
    - Reports the executing binary's platform (never implicitly reads `TINFOLD_TARGET`).
 2. **`@sys_env_get` and `std.env.get` (prerequisite for `TINFOLD_TARGET` / `TINFOLD_CC`):**
-   - Current `lib/std/env.tin` only exposes `arg_count`, `arg`, and `exit`.
+   - Current `std/env.tin` only exposes `arg_count`, `arg`, and `exit`.
    - Add a table-driven `@sys_env_get` intrinsic, runtime adapter (`tf_env_get`), C11 seed implementation, and:
      ```tin
      @internal
@@ -171,7 +171,7 @@ uwtable "frame-pointer"="non-leaf" "probe-stack"="inline-asm" "stack-probe-size"
 
 ### 3.3 Itanium EH unwinding & C ABI audit
 
-- In `lib/runtime/tinfold-rt.c` (`tf_personality`): use `__builtin_eh_return_data_regno(0)` and `__builtin_eh_return_data_regno(1)` (resolving to `x0`/`x1` on arm64 and `rax`/`rdx` on x86-64).
+- In `runtime/tinfold-rt.c` (`tf_personality`): use `__builtin_eh_return_data_regno(0)` and `__builtin_eh_return_data_regno(1)` (resolving to `x0`/`x1` on arm64 and `rax`/`rdx` on x86-64).
 - Audit `eh_read_enc` in `tf_personality` against Linux Clang-generated `.gcc_except_table` encodings (`readelf -wf`, `objdump -sj .gcc_except_table`) so unsupported DWARF pointer encodings cannot silently return `0`. Clang 21 emits an omitted LPStart, an omitted TType and ULEB128 call sites (*measured*), all of which the reader handles. Confirm the same for Clang 18.
 - Extend compile-time `_Static_assert` checks in `tinfold-rt.c` for all ABI-sensitive structs/offsets (`TfTls`, `TfArena`, `TfLock`, `TfMutexHdr`) and verify narrow `i8`/`i16` returns, `_Bool` vs. `i1`, aggregate returns, callback signatures, and vector stack alignment against Clang-emitted x86-64 IR.
 
@@ -186,7 +186,7 @@ Ordinary generated code targets baseline x86-64 (SSE2) so every compiled binary 
 
 #### 1. Runtime CPU & OS feature detection (`@sys_cpu_features`)
 
-- Add `u64 tf_cpu_features(void)` in `lib/runtime/tinfold-rt.c` (cached once per process) and expose it via `@sys_cpu_features` (runtime-only, disallowed in `comptime`, with seed support returning baseline features).
+- Add `u64 tf_cpu_features(void)` in `runtime/tinfold-rt.c` (cached once per process) and expose it via `@sys_cpu_features` (runtime-only, disallowed in `comptime`, with seed support returning baseline features).
 - **On Linux x86-64:** Query `cpuid` (`__cpuid_count`) **and** verify OS XSAVE state via `xgetbv(0)` before enabling vector tiers—preventing `SIGILL` when a hypervisor or kernel disables extended register saving:
   - `avx2`: requires `OSXSAVE` + `XCR0[2:1] == 0b11` (XMM+YMM) + CPUID `AVX`, `AVX2`, `FMA`, `F16C`.
   - `avx512`: requires `avx2` + `XCR0[7:5] == 0b111` (opmask+ZMM) + CPUID `AVX512F`, `AVX512BW`, `AVX512DQ`, `AVX512VL`.
@@ -196,14 +196,14 @@ Ordinary generated code targets baseline x86-64 (SSE2) so every compiled binary 
 
 Following project configuration-symmetry rules, the active SIMD tier can be inspected and capped (for testing, benchmarking, or debugging) via both environment variable and programmatic API with identical validation and precedence:
 
-- **Programmatic API (`lib/std/simd.tin`):** `simd.active_tier()`, `simd.max_lanes()` (returns `4`, `8`, or `16`), `simd.set_tier(tier)` (cap-down only; requesting a tier unsupported by the host hardware returns a typed error and never enables unsupported instructions, making `SIGILL` impossible).
+- **Programmatic API (`std/simd.tin`):** `simd.active_tier()`, `simd.max_lanes()` (returns `4`, `8`, or `16`), `simd.set_tier(tier)` (cap-down only; requesting a tier unsupported by the host hardware returns a typed error and never enables unsupported instructions, making `SIGILL` impossible).
 - **Environment variable:** `TINFOLD_SIMD=<auto|sse2|avx2|avx512|neon|sme2>` (read when no explicit programmatic override is active; `auto` or empty selects the widest hardware-supported tier).
 
 **Composition with the tensor backend policy.** `ml.tensor.config.configure` already selects a tensor backend per thread (`Backend.Scalar`, `Vector`, `Sme2`, `Gpu`), and `TINFOLD_TEST_TENSOR_ALLOW`, `_DENY` and `_FORCE` do so in `--tensor-test` builds. Keep that policy. The SIMD tier only decides which kernel `Backend.Vector` runs. On `linux-x64`, detection reports `Scalar | Vector`, so forcing `Sme2` or `Gpu` returns `TensorErr.BackendUnavailable` through the existing `configure` path.
 
 #### 3. Widest-ISA codegen while preserving byte-identical IR
 
-- **Portable C/C++ CPU tensor & vector kernels (`lib/runtime/`):** Compile specialized per-tier kernel variants inside the target's native runtime using Clang function-level target attributes (`__attribute__((target("avx2,fma,f16c")))` and `__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))` on `__x86_64__`; NEON/SME2 on `__aarch64__`) and dispatch through a table initialized from `tf_cpu_features()`. Because these live in the native runtime rather than `.ll`, Tinfold's emitted LLVM IR remains **byte-identical** across macOS arm64 and Linux x86-64.
+- **Portable C/C++ CPU tensor & vector kernels (`runtime/`):** Compile specialized per-tier kernel variants inside the target's native runtime using Clang function-level target attributes (`__attribute__((target("avx2,fma,f16c")))` and `__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))` on `__x86_64__`; NEON/SME2 on `__aarch64__`) and dispatch through a table initialized from `tf_cpu_features()`. Because these live in the native runtime rather than `.ll`, Tinfold's emitted LLVM IR remains **byte-identical** across macOS arm64 and Linux x86-64.
 - **Tinfold `std:simd` & `ml:tensor` wider vectors:** Extend `std:simd` and `compiler/src/llvm/simd.tin` with 256-bit (`F32x8` → `<8 x float>`, `Mask8`) and 512-bit (`F32x16` → `<16 x float>`, `Mask16`) alongside `F32x4` (`<4 x float>`), and dispatch high-level slice/tensor kernels (`dot`, `axpy`, `relu`, packed FP16/FP8/FP4 conversions) to the widest active tier (falling back cleanly to 128-bit SSE2 + `-lm` `fmaf` / `libgcc` `__extendhfsf2` when running on baseline x86-64). The imports are confirmed (*measured*): `fmaf`, `__extendhfsf2`, and at `-O0` also `__truncsfhf2`.
 - **Numerical contract:** All tiers preserve NaN, infinity, signed zero, subnormal, tie-breaking, and single-rounding fused FMA semantics; pairwise/multi-accumulator reductions keep deterministic per-tier behavior verified by cross-tier parity evals.
 
@@ -252,7 +252,7 @@ The tensor cache already has the properties this port needs. Its key covers ever
   - **CGU key:** cache schema version + resolved target + compiler fingerprint + effective IR compile options + complete CGU LLVM IR bytes. IR is not preprocessed, so the fingerprint of the resolved C compiler must be explicit.
   - **Runtime key:** reuse `tensorcache.compile`, which keys and compiles the same preprocessed text. That covers `tinfold-rt.c`, `tinfold-dwarf.c`, `tinfold-dwarf.h` and any new header without a hand-kept list. On Linux the preprocessed input is C (`-x cpp-output`).
 - **Atomic publication across filesystems (Docker fix):** Write temporary CGU and runtime `.o` files inside the **destination cache directory** with collision-resistant names (not `/tmp/tinfold-<pid>.o`), then rename within the same filesystem so concurrent `selfhost.sh` / Docker builds never observe partial objects. `store` in `driver/tensor_cache.tin` already does this. PIDs repeat across containers, so its `.<pid>` suffix is not enough when containers share a cache volume.
-- **Read-only installs:** A build must work when the compiler, `lib/` and the cache are read-only and only a temporary directory is writable. A hit reads the cache and writes nothing to it. On a miss, if the cache cannot take the new object, compile to a private temporary file, link it and remove it. Never look up reusable objects in a shared `/tmp`, where another user could plant one. Tested on macOS at `58c43f53` with a read-only `build/cache/`:
+- **Read-only installs:** A build must work when the compiler, `std/`, `runtime/` and the cache are read-only and only a temporary directory is writable. A hit reads the cache and writes nothing to it. On a miss, if the cache cannot take the new object, compile to a private temporary file, link it and remove it. Never look up reusable objects in a shared `/tmp`, where another user could plant one. Tested on macOS at `58c43f53` with a read-only `build/cache/`:
 
   | Case | Result today |
   | --- | --- |
@@ -264,12 +264,12 @@ The tensor cache already has the properties this port needs. Its key covers ever
 - **Parallel compiles:** A program with several CGUs starts all 8 or 10 Clang processes at once, whatever the core count. Limit how many run together to the available processors, with `--jobs=<n>` / `TINFOLD_JOBS` and a programmatic setting. Never change the number of CGUs, because it is part of the emitted IR.
 - `scripts/object-cache.py` checks the tensor, CGU and runtime caches on both hosts.
 
-### 4.3 Portable tensor runtime (`lib/runtime/` & `driver/kernels.tin`)
+### 4.3 Portable tensor runtime (`runtime/` & `driver/kernels.tin`)
 
 `tf_tensor_product` is a multiplexed interface whose operations include portable environment/configuration lookup (e.g., op `379` `storage_env` used by `evals/mainline/llm/storage_policy.tin`), budgeting, quantized matrix lifecycle (`create`, `write_weights`, scales/biases, `project_cpu`, drop), and CPU execution—not just Metal GPU kernels. Blanket weak stubs returning a constant would silently corrupt handles, sizes, and env lookups.
 
 - **Contract on `linux-x64`:**
-  - Separate portable tensor policy, configuration, `storage_env`, budgeting, CPU data ownership (`QuantMatrix` lifecycle), and CPU kernels out of `lib/runtime/tensor.mm` into a portable runtime unit linked only when tensor intrinsics are used.
+  - Separate portable tensor policy, configuration, `storage_env`, budgeting, CPU data ownership (`QuantMatrix` lifecycle), and CPU kernels out of `runtime/tensor.mm` into a portable runtime unit linked only when tensor intrinsics are used.
   - The CPU code is not in separable files today. `tensor.mm` includes about 60 headers, and many mix CPU kernels with Metal objects. The split must also replace these macOS-only dependencies in CPU paths:
     - `tensor-kernels.h` includes `<arm_neon.h>` and `<arm_sme.h>` unconditionally.
     - CPU parallelism uses libdispatch (`dispatch_apply_f` in `tensor-panels.h`, `tensor-projection.h` and `tensor-attention.h`, and `dispatch_apply` with an Objective-C block in `tensor-q4.h`). Linux needs a small pthread-based `parallel_for` that honors `projection_workers`.
@@ -285,7 +285,7 @@ The tensor cache already has the properties this port needs. Its key covers ever
 
 ---
 
-## 5. C runtime port (`lib/runtime/tinfold-rt.c`, `debugger.c`)
+## 5. C runtime port (`runtime/tinfold-rt.c`, `debugger.c`)
 
 Keep `tinfold-rt.c` single-TU with clean `#if defined(__APPLE__)` / `#elif defined(__linux__)` helpers (ordinary programs depend only on glibc/libpthread/libdl/libm/libgcc_s).
 
@@ -318,7 +318,7 @@ Do **not** globally set `SIG_IGN` for `SIGPIPE` (preserving standard `tinfold-ap
 
 - macOS sets `SO_NOSIGPIPE` on each socket in `tf_sock_nosigpipe`. Linux has no such option, so that function compiles to nothing there and the write itself must carry the flag.
 - In `tinfold-rt.c` (`tf_write_all`): on Linux, attempt `send(fd, p, n, MSG_NOSIGNAL)` and fall back to `write(fd, p, n)` when `errno == ENOTSOCK`, keeping the existing `EINTR` and partial-write loops and the SIGINT-aware poll for descriptors above 2. (If the extra syscall on file/stdout writes becomes measurable, split socket writes into a dedicated primitive.)
-- In `lib/runtime/debugger.c` (`send_record`): use `send(0, ..., MSG_NOSIGNAL)` on Linux so a disconnected debugger socket triggers the intended `_exit(125)` path instead of `SIGPIPE`.
+- In `runtime/debugger.c` (`send_record`): use `send(0, ..., MSG_NOSIGNAL)` on Linux so a disconnected debugger socket triggers the intended `_exit(125)` path instead of `SIGPIPE`.
 
 ### 5.5 Hardware guard-page stack overflow (`E0607`) on Linux x86-64
 
@@ -359,7 +359,7 @@ Add the Linux x86-64 `ucontext_t` branch reading `uc->uc_mcontext.gregs[REG_RIP]
 
 ---
 
-## 6. In-process ELF64 + DWARF 4 symbolizer (`lib/runtime/tinfold-dwarf.c`)
+## 6. In-process ELF64 + DWARF 4 symbolizer (`runtime/tinfold-dwarf.c`)
 
 Keep the DWARF 4 parser (`.debug_abbrev`, `.debug_info`, `.debug_ranges`, `.debug_line`, `.debug_str`, `DW_TAG_inlined_subroutine`) 100% shared.
 
@@ -485,8 +485,8 @@ Each stage lands as its own focused commit (with diagnostic catalog updates in t
 
 - **Stage 0 — Docker environment & x86-64 ABI experiments:** Add `docker/linux-x64.Dockerfile` + `scripts/docker-linux-x64.sh` and verify Clang 18 on representative Tinfold IR, function alignment, `"frame-pointer"="all"` impact, inline stack probes, FP16/FMA linkage, `.gcc_except_table` LSDA encodings, main-thread stack materialization (including startup latency/RSS), `SA_ONSTACK` delivery, the first-caller lookup from unwind tables (§5.5), and an end-to-end `.cfi_*` trampoline proof (faulting function → caller `defer` → caller owned `Drop` → worker catch → second invocation in `-O0`, `-O2`, `-Os`).
   Also run the stack, signal and unwinding experiments under gVisor (§7.4).
-- **Stage 1 — Portable runtime foundations (`lib/runtime/tinfold-rt.c`, `debugger.c`, `std:env`):** Platform headers, POSIX `clock_gettime`, `/proc/self/exe` in `tf_canonical_path`, 4-byte Linux futex `TfLock`, `MSG_NOSIGNAL` socket writes (including `debugger.c`), TLS-cached stack bounds, portable EH regnos, `@sys_host_target`, `@sys_cpu_features` (`cpuid` + `xgetbv` on x86-64, NEON/sysctl on arm64), and `@sys_env_get` / `std.env.get` (seed + compiler + bootstrap/mainline evals).
-- **Stage 2 — Native driver, target model, runner substitutions & ELF DWARF (`compiler/src/`, `eval-runner/`, `lib/runtime/tinfold-dwarf.c`):** Target tables, `ResolvedToolchain`, `--target`/`--cc` & `TINFOLD_TARGET`/`TINFOLD_CC` with `E0913`–`E0916` and updated `E0904` (+ `docs/DIAGNOSTICS.md`), `${HOST_TARGET}`/`${OTHER_TARGET}` + env isolation in `eval-runner`, `align 4` on functions, Linux Clang/linker pipeline, target-separated atomic caches with separate CGU/runtime keys, read-only cache support and cache, temporary-directory and job settings (§4.2), the `tinfold-lsp` build and protocol tests (§7.4), ELF64 DWARF 4 loader + `rbp` frame walker, and basic native Linux execution.
+- **Stage 1 — Portable runtime foundations (`runtime/tinfold-rt.c`, `debugger.c`, `std:env`):** Platform headers, POSIX `clock_gettime`, `/proc/self/exe` in `tf_canonical_path`, 4-byte Linux futex `TfLock`, `MSG_NOSIGNAL` socket writes (including `debugger.c`), TLS-cached stack bounds, portable EH regnos, `@sys_host_target`, `@sys_cpu_features` (`cpuid` + `xgetbv` on x86-64, NEON/sysctl on arm64), and `@sys_env_get` / `std.env.get` (seed + compiler + bootstrap/mainline evals).
+- **Stage 2 — Native driver, target model, runner substitutions & ELF DWARF (`compiler/src/`, `eval-runner/`, `runtime/tinfold-dwarf.c`):** Target tables, `ResolvedToolchain`, `--target`/`--cc` & `TINFOLD_TARGET`/`TINFOLD_CC` with `E0913`–`E0916` and updated `E0904` (+ `docs/DIAGNOSTICS.md`), `${HOST_TARGET}`/`${OTHER_TARGET}` + env isolation in `eval-runner`, `align 4` on functions, Linux Clang/linker pipeline, target-separated atomic caches with separate CGU/runtime keys, read-only cache support and cache, temporary-directory and job settings (§4.2), the `tinfold-lsp` build and protocol tests (§7.4), ELF64 DWARF 4 loader + `rbp` frame walker, and basic native Linux execution.
 - **Stage 3 — Stack-overflow recovery & instrumentation:** Main-thread stack materialization with explicit `Uninitialized → Installing → Armed ⇄ Recovering → Teardown` guard state machine, 32 KiB `guard_size` lifecycle, `.cfi_*` x86-64 trampoline, `needs_stack_guard` large-frame audit, Linux `ucontext_t` CPU profiler (`SA_ONSTACK`), `--debugger` with `evals/mainline/debugger/`, sandbox resource measurements (§7.4), and `evals/mainline/platform/linux-x64/` recovery evals.
 - **Stage 4 — Dynamic widest-ISA SIMD, portable tensor runtime & platform eval layout:** Implement `F32x8`/`F32x16`, `std:simd` tier API (`active_tier`, `max_lanes`, `set_tier`, `TINFOLD_SIMD`), per-tier AVX-512 / AVX2+FMA+F16C / SSE2 dispatched CPU tensor kernels (split out of `tensor.mm` and its headers, with a pthread replacement for libdispatch), `TensorErr.BackendUnavailable` for explicit Metal requests, `evals/mainline/platform/<target|capability>/` directory-inherited `requires=` filtering in `eval-runner`, matching `libraries.txt` rows, and the `platform/x64-simd/`, `platform/arm64-simd/`, `platform/metal/`, and `platform/macos-arm64/` eval suites.
 - **Stage 5 — Full qualification & documentation:** Full `TINFOLD_EVAL_LIBRARIES=all scripts/selfhost.sh` green in Linux x86-64 Docker, native Linux x86-64 CI, and macOS arm64; binary inspection gate, `--release-small`, and cross-host IR determinism checks; update `AGENTS.md` (eval organization), `docs/DECISIONS.md` §2 (platform suites and library selection), §5 (native targets) and the callable-header alignment note, `docs/COMPILER.md`, `docs/RUNTIME.md` (its reporter reserve, thread entry and stack sections still describe the old `stack_limit` check, which the runtime now sets to 0), `docs/DIAGNOSTICS.md`, `docs/SIMD.md`, `docs/TENSOR-EXECUTION.md`, and `docs/README.md`.

@@ -170,7 +170,7 @@ An `enum` is **fieldless** iff none of its variants has a payload (neither `: T`
   - **Binding `is`** (`if e is E.Owned(x)` or `if e is (E.Struct { buf, .. })`) on a linear enum consumes `e` on success and preserves `e` live on failure (`else` may still use `e`). Ownership after the `if` follows existing control-flow join rules over **all reachable paths** (for example, if a binding `is` succeeds, a later `&&` conjunct fails, and `else` falls through, `e` is consumed at the join even if `then` diverges). When a binding `is` succeeds and a later `&&` conjunct fails, any bound values with automatic `Drop` are dropped before entering `else` and `e` is already consumed (not usable in `else`); if a bound value is a **manual-drop linear type** (no automatic `Drop`) and a later `&&` conjunct can fail, the expression is rejected (`E0462`).
   - **Match guards (by-value):** On a linear enum, a guard may reference outer locals and `Copy` field bindings, while **linear bindings are not in scope inside the guard** (they become live only in the arm body after the guard succeeds). In addition, the scrutinee and its pending bindings must remain valid (neither moved, reassigned, nor invalidated through an alias) from the tag test through guard evaluation. Consequently, a failed guard never commits a move and leaves the scrutinee intact for subsequent arms.
 - **Borrow-matching (`match &e`, `if &e is ...`, `match &!e`, `if &!e is ...`):**
-  - Motivated by linear enums stored in collections (e.g., `&Slice[Segment]` in `lib/std/http/pattern.tin` where `segments[i]` cannot be moved out).
+  - Motivated by linear enums stored in collections (e.g., `&Slice[Segment]` in `std/http/pattern.tin` where `segments[i]` cannot be moved out).
   - **Accepted borrow sources & address-based lowering:** Accepts any expression of type `&E` or `&!E`, including an existing reference `r: &E` / `r: &!E`, `&e` / `&!e`, an indexed place `&segments[i]` / `&!segments[i]`, or a borrowed temporary. The scrutinee address is evaluated once, the tag is loaded at `[addr + 0]`, and payload/field projections are computed as `addr + payload_offset (+ field_offset)` while preserving the original borrow root and storage tag/proof.
   - **No reference flattening:** If a variant payload or field has type `&U`, matching `&E` binds `&&U` (never silently stripping a reference layer).
   - **Invalidation vs in-place writes (aligned with [MEMORY.md](MEMORY.md#borrow-checking)):**
@@ -251,7 +251,7 @@ Each inline struct variant `V { f1: T1; f2: T2; }` of `E` synthesizes an interna
 
 ### 5.2 `std:meta` schema and tag stability
 
-In [lib/std/meta.tin](file:///Users/vlad/src/tinfold/lib/std/meta.tin):
+In [std/meta.tin](file:///Users/vlad/src/tinfold/std/meta.tin):
 - **Tag stability:** Preserve surviving `TypeKind` numeric values (`Enum = 5`, leave `6` unused/reserved, `Error = 7`, ...), and preserve surviving `TypeDetail` discriminants explicitly (`Enum: EnumInfo = 5; Error: ErrorInfo = 7; ...`). (`EnumInfo` and `EnumVariantInfo` themselves change layout, so the stability guarantee is specifically numeric tag stability.)
 - **Layout-driven `TypeDetail` writer:** Update `meta_info.tin` so the `TypeDetail` blob writer reads `tag_size`, discriminant value, `payload_offset`, and `align` from `TypeDetail`'s actual `EnumDef` layout rather than hardcoding offsets.
 - **Unified `EnumInfo` and `EnumVariantInfo`:**
@@ -431,8 +431,8 @@ Each stage must build cleanly and pass `scripts/selfhost.sh` + `scripts/diagnost
    - Keep `std:meta`'s existing public `EnumInfo` schema untouched in Stage 1 so existing reflection consumers and fixtures remain green: for new payload enums in Stage 1, `meta.type_info[E]()` reports `TypeDetail.Enum` with the existing `repr`, variant names, discriminants, and indices, while compiler-level `@variants[E]()` descriptors expose `v.Payload` and `v.is_struct` immediately. The new `EnumInfo`/`EnumVariantInfo` schema and raw `TypeDetail` tag assertions land atomically in Stage 2.
    - Update `docs/LANGUAGE.md`, `docs/MEMORY.md`, and `docs/DIAGNOSTICS.md` for the new `enum` contract.
 3. **Stage 2 — Atomic `std:meta` switch & `union` → `enum` migration:**
-   - Switch `lib/std/meta.tin` (`EnumInfo`/`EnumVariantInfo`, preserved `TypeKind`/`TypeDetail` tags) and `compiler/src/check/meta_info.tin` atomically with all reflection consumers and fixtures.
-   - Migrate `compiler/src/`, `lib/`, and `evals/` from `union` to `enum` (adding only the corresponding accepting paths to the Rust seed `bootstrap/src/` as `compiler/src` and `lib/std` adopt them, with positive `evals/bootstrap/enums/` cases).
+   - Switch `std/meta.tin` (`EnumInfo`/`EnumVariantInfo`, preserved `TypeKind`/`TypeDetail` tags) and `compiler/src/check/meta_info.tin` atomically with all reflection consumers and fixtures.
+   - Migrate `compiler/src/`, `std/`, and `evals/` from `union` to `enum` (adding only the corresponding accepting paths to the Rust seed `bootstrap/src/` as `compiler/src` and `std` adopt them, with positive `evals/bootstrap/enums/` cases).
    - Update `docs/COMPTIME.md`.
 4. **Stage 3 — Remove `union` keyword:**
    - Remove `union` (`KwUnion`) and transitional handling from both the Tinfold compiler and the Rust seed, update `E0722`, and remove `union` from reference docs.
@@ -550,7 +550,7 @@ Negative (`diag_*` exact stderr):
 
 ### F. Rust seed (`evals/bootstrap/enums/`)
 
-Positive cases added as `compiler/src` and `lib/std` adopt each feature:
+Positive cases added as `compiler/src` and `std` adopt each feature:
 - `enum_fieldless_repr`: `enum[u8]` / `enum[u16]` with discriminants, `@cast`, `<`.
 - `enum_payload_basic`: unit + single-payload + inline struct variants, construction, destructuring `match`, `..`, and `is` (tag-only and parenthesized destructuring).
 - `enum_generic`: generic `enum` instantiation and matching.

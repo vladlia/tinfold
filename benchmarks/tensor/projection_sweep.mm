@@ -1,6 +1,6 @@
 // Isolate the production short-projection scheduler from checkpoint loading.
 #define TF_BENCH
-#include "../../lib/runtime/tensor.mm"
+#include "../../runtime/tensor.mm"
 #include <algorithm>
 #include <time.h>
 

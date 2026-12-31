@@ -629,7 +629,7 @@ The implementation uses `std:meta/ast` and `@splice` to generate a pair of monot
      - Require `rel_arg` to statically resolve to a `&F.rel_name` / `&f.rel_name` projection whose `(FlowDecl, rel_idx)` is known (`E0563` on detached `&Rel[R]` / `&InRel[R]` values whose schema is unknown).
      - Require `pred_arg` to be an inline closure literal `|row| ...` (`E0564` otherwise) and verify predicate purity (§3.7, `E0562`).
      - Validate that every local captured from enclosing scopes is `Copy` (no `&!` mutable captures or non-`Copy` captures).
-2. **Compiler AST & Schema Lowering (`lib/std/meta.tin`):**
+2. **Compiler AST & Schema Lowering (`std/meta.tin`):**
    - Compiler lowers `rel`'s fixed `Indexes(r)` and column descriptors into static values of `meta.FlowRelSchema` and `meta.FlowPredAst`:
      ```tin
      pub type FlowCmpOp enum[u8] { Eq = 0; Ne = 1; Lt = 2; Le = 3; Gt = 4; Ge = 5; }

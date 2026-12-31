@@ -224,7 +224,7 @@ E0104 replaces `LexInvalidHex`, which also covered bad decimal literals. Message
 | E0209 | `` an `asm` block must come before the first statement of a function body `` | `asm` | move the block to the start of the body | `decl/asm_after_statement` |
 | E0209 | `` an `asm` block can't be in a method `` | `asm` | call an `@internal` function from the method | `decl/asm_in_method` |
 | E0209 | `` an `asm` block can't be in a generic function `` | `asm` | write one function per type | `decl/asm_in_generic` |
-| E0209 | `` an `asm` block needs an `@internal` function `` | `asm` | mark the function `@internal` in `lib/` | `decl/asm_needs_internal` |
+| E0209 | `` an `asm` block needs an `@internal` function `` | `asm` | mark the function `@internal` in `std/` | `decl/asm_needs_internal` |
 
 `{found}` describes a token:
 - An identifier renders as ``identifier `name` ``.
@@ -713,7 +713,7 @@ A panic runs the trap: it reports, then unwinds through every frame's defers. [P
 | E0905 | ``could not run `{path}` `` | none (the program was just built) |
 | E0906 | ``could not find the native runtime `{path}` `` | none (cases always run inside the repository) |
 | E0910 | `entry file must be inside its source root` | `driver/namespace_source_root` |
-| E0911 | `could not locate the compiler's library tree` | `driver/namespace_library_missing` |
+| E0911 | `incomplete TINFOLD_HOME (need std/drop.tin and runtime/tinfold-rt.c). Re-run scripts/install-home.sh` | `driver/namespace_library_missing` |
 | E0912 | ``invalid import root `{path}` `` | `driver/import_root_missing` |
 | E0913 | ``unsupported target `{name}` (expected `macos-arm64` or `linux-x64`)`` | `driver/target_unknown`, `driver/target_empty`, `driver/target_environment`, `driver/target_fmt` |
 | E0914 | ``cannot run target `{name}` on this host`` | `driver/target_cross_run` |

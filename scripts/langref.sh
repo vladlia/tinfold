@@ -60,7 +60,7 @@ GEN_BIN="$REPO_ROOT/build/langref/tinfold-langref"
 GEN_STAMP="$REPO_ROOT/build/langref/inputs.key"
 mkdir -p "$REPO_ROOT/build/langref"
 GEN_DEPS="$(python3 "$REPO_ROOT/scripts/module-deps.py" \
-    --lib "$REPO_ROOT/lib" \
+    --home "$REPO_ROOT" \
     --root "$REPO_ROOT/compiler/src" \
     --extra "$COMPILER" \
     --extra "$REPO_ROOT/tools/langref/build.sh" \
@@ -86,7 +86,7 @@ if [[ "$NEED_BUILD" -eq 1 ]]; then
 fi
 
 if [[ -n "$REPO_URL" ]]; then
-    if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- lib/ compiler/ docs/ 2>/dev/null || true)" ]]; then
+    if [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- std/ runtime/ libs/ compiler/ docs/ 2>/dev/null || true)" ]]; then
         echo "langref.sh: --repo-url requires a clean working tree so published blob URLs match source" >&2
         exit 2
     fi

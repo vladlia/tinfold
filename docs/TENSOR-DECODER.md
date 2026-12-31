@@ -47,7 +47,7 @@ multiple calls to `projected`. Each call publishes only its output,
 state and history. A malformed shape, rejected operand or failed command
 leaves all three unchanged.
 
-The [encoder](../lib/runtime/tensor-delta.h) records eight dispatches in
+The [encoder](../runtime/tensor-delta.h) records eight dispatches in
 one command buffer. Four ordered FP32 products compute QKV, Z, A and B.
 Convolution, scan and gating run as above. Gating reuses the filtered
 scratch space after the last scan read. The final product reduces depth
@@ -56,7 +56,7 @@ otherwise. The SIMD reduction can change FP32 rounding. The planner
 counts the padded BF16 rows, projected temporaries and pending outputs
 against the existing budgets.
 
-The [per-layer fallback](../lib/std/llm/delta.tin) calls `prefill_projected`
+The per-layer fallback calls `prefill_projected`
 for multiple rows. It uploads the normalized input and weights per
 chunk, then reads the projected output and continuation state back for
 the next host operations. On rejection it computes separate projections
@@ -96,9 +96,9 @@ committed prefix. The automatic crossover also requires 32 active rows
 and at least 2²¹ recurrent element updates per scan. No device names or
 checkpoint identifiers participate in the decision.
 
-The [runtime](../lib/runtime/tensor-hybrid.h) checks the shapes and
+The [runtime](../runtime/tensor-hybrid.h) checks the shapes and
 resolves all handles before encoding. It rejects immutable or aliased
-destinations and counts shared weights once. The [encoder](../lib/runtime/tensor-hybrid-encode.h)
+destinations and counts shared weights once. The [encoder](../runtime/tensor-hybrid-encode.h)
 uses one scratch region sized to the largest mixer or feed-forward
 operation. It combines each feed-forward residual addition with the
 next input normalization. The last addition writes the pending result.
@@ -115,7 +115,7 @@ to continue without a full host scan or the product input magnitude
 cutoff. Other consumers recheck normal eligibility. Host writes
 invalidate the role. On rejection all candidates are discarded.
 
-The [example adapter](../lib/std/llm/qwen_stack.tin) retains immutable
+The example adapter retains immutable
 weights through the model after a generation. Sessions use shared
 references but separate caches. Each append returns its active residual
 rows for the common logits interface. Host continuation reads only the
@@ -157,7 +157,7 @@ See [measurements](../examples/llm/PERFORMANCE.md#gpu-resident-qwen-continuation
 starting at position zero. It supports four streams, two normalization
 iterations for mixing, paired output projections, 96-wide shared KV with
 16 rotary pairs, two routed experts and one shared expert. The
-[adapter](../lib/std/llm/whale_prefill.tin) supplies weights, embedding
+adapter supplies weights, embedding
 rows and the cosine and sine tables. The model owns the reusable snapshot.
 Each session owns its cache.
 
@@ -185,7 +185,7 @@ first unprocessed position. The all-row logits API uses the portable path.
 
 ## Shared KV and residual streams
 
-The [NanoWhale adapter](../lib/std/llm/whale.tin) passes the same rotated
+The NanoWhale adapter passes the same rotated
 cache slice as both keys and values to grouped attention. It supplies the
 rotation table to `transform.rotate_suffix` and reverses the rotation on
 the head outputs. The prefix outside the rotary coordinates is unchanged.
@@ -386,7 +386,7 @@ and long prefixes. The ordinary minimum workspace remains valid and
 selects one worker. Ordinary `grouped` keeps its original scratch bound.
 
 CPU work is split across KV heads for sufficiently large caches. The
-[tiled CPU kernels](../lib/runtime/tensor-attention-tiles.h) reuse each
+[tiled CPU kernels](../runtime/tensor-attention-tiles.h) reuse each
 key and value tile across query heads and up to two consecutive query rows.
 The second row consumes its extra position separately, so the first row
 cannot observe a future NaN. Explicit prefixes use one row at a time.
@@ -504,7 +504,7 @@ routed stacks support these output contracts.
 | `prefill_greedy`, `blocks_greedy` | Updated | Final residual | One token ID |
 | `blocks_logits` | Updated | Final residual | Full FP32 scores |
 
-[Greedy generation](../lib/std/llm/generation.tin) uses the first three
+Greedy generation uses the first three
 contracts. Earlier prompt chunks only populate the cache. The last chunk
 projects its final row, then each step selects one token. Dense prefill
 consumes the entire activation matrix. Routed prefill accepts an active
@@ -512,9 +512,9 @@ prefix. Generation invalidates its host hidden rows after the draw. Call
 `greedy_append` to preserve the ability to score those rows. A rejected
 head can retry ordinary execution from the last committed position.
 
-The [head planner](../lib/runtime/tensor-block-head.h) checks pipeline
+The [head planner](../runtime/tensor-block-head.h) checks pipeline
 support before reserving scratch. On compatible devices, the
-[fused projection](../lib/runtime/tensor-greedy.metal) keeps four adjacent
+[fused projection](../runtime/tensor-greedy.metal) keeps four adjacent
 FP32 accumulators per lane in increasing depth order. Each 32-lane SIMD
 group writes a single eight-byte score key and ID pair to the former Q
 buffer. Inactive tail lanes lose every tie. A 256-thread merge reads the
@@ -535,7 +535,7 @@ and [interleaved sessions test](../examples/llm/test_sessions.tin).
 
 ### Pipelined greedy continuation
 
-The [window encoder](../lib/runtime/tensor-continuation.h) accepts a seed
+The [window encoder](../runtime/tensor-continuation.h) accepts a seed
 ID from the last draw, an EOS ID, consecutive rotary rows and a bounded
 output slice. Each step gathers one embedding on the GPU, runs the stack
 at the next absolute position and writes the winning ID into scratch for
@@ -567,7 +567,7 @@ two renormalized SwiGLU experts and residuals. Ties favor smaller expert
 indices. Combine the selected outputs in expert order. Different scoring
 rules, shared experts and other top-k values need separate handling.
 
-* [Planning](../lib/runtime/tensor-moe-plan.h) uses active weight bytes
+* [Planning](../runtime/tensor-moe-plan.h) uses active weight bytes
   per layer and across the stack, batching policy, GPU availability and
   resident and staging budgets. The current kernels accept 4–32 experts
   in multiples of four, hidden widths divisible by 16 and head dimensions
@@ -591,20 +591,20 @@ rules, shared experts and other top-k values need separate handling.
   The vocabulary head can independently use the same upload function.
   The router, gains, activations and KV remain FP32. Keep the same
   rounded weights in the host fallback.
-* The [projection kernels](../lib/runtime/tensor-moe-projection.metal)
+* The [projection kernels](../runtime/tensor-moe-projection.metal)
   widen BF16 coefficients to FP32 on load. For fewer than eight rows a
   SIMD group computes eight outputs. Larger batches use 16 × 16 tiles.
   Attention and expert products share the 8 × 16 weight loader. It
   stages BF16 values in the unused half of the output scratch tile,
   leaving room for partial input rows. The trace reports `bf_attention`,
   `bf_experts` and `bf_head` separately.
-* [Routing](../lib/runtime/tensor-moe.metal) keeps one ordered FP32 dot
+* [Routing](../runtime/tensor-moe.metal) keeps one ordered FP32 dot
   per expert. Each lane fetches four input values at once. A 32-lane
   SIMD group handles independent rows in power-of-two subgroups large
   enough for all experts. Padded columns cannot win and tail rows never
   read inputs or publish results. Each subgroup sums masses in expert
   order and selects the smaller ID on ties.
-* [A serial Metal encoder](../lib/runtime/tensor-moe-encode.h) runs the
+* [A serial Metal encoder](../runtime/tensor-moe-encode.h) runs the
   stack in each command buffer. Small batches address both selected experts
   directly. Each SIMD group projects eight adjacent columns in two groups
   of four. It loads each input once per depth index and reuses it for both
@@ -613,11 +613,11 @@ rules, shared experts and other top-k values need separate handling.
   adding it to the pending residual. This saves one dispatch and a
   temporary FP32 write and read per output. At 32 or
   more rows and at least four rows per expert on average before routing,
-  [bucket indices](../lib/runtime/tensor-moe-batch.metal) select active
+  [bucket indices](../runtime/tensor-moe-batch.metal) select active
   8 × 16 tiles. Empty tiles exit before reading weights. Q/K/V storage
   becomes expert scratch. One-row attention uses a SIMD reduction. Longer
   prompts use online attention when eligible.
-* For a single row, the [split selector](../lib/runtime/tensor-block-split.h)
+* For a single row, the [split selector](../runtime/tensor-block-split.h)
   can pair adjacent 48-wide query heads sharing a KV head. It requires
   an even query-to-KV ratio and at least 16 positions per stripe (512
   visible tokens). Both heads consume each KV load, keeping separate
@@ -741,8 +741,7 @@ before preparing a dense, pre-norm stack. For planning, pass the known
 prompt length as the reuse horizon. Each block has seven packed BF16
 projections, two FP32 gains and two mutable cache matrices (FP32 by default). The
 per-head width must be even and query heads must divide into equal KV
-groups. All layers share the same dimensions. See the [example owner and
-migration logic](../lib/std/llm/blocks.tin).
+groups. All layers share the same dimensions.
 
 For a new fast stack, call
 `prefill_rows(prompt, width, hidden, heads, kv, capacity, layers)` in
@@ -814,7 +813,7 @@ Binding traces distinguish `attention=ordered`, `attention=online` and
 #### Cooperative online attention
 
 For fast dense prefill with compact BF16 storage or relaxed FP32 products, the
-[cooperative kernel](../lib/runtime/tensor-block-coop.metal) takes priority
+[cooperative kernel](../runtime/tensor-block-coop.metal) takes priority
 when the Metal 4 pipeline supports a 32-lane SIMD group, the head width is
 64 and both the prefix and chunk lengths are multiples of 32. Otherwise
 the existing online or ordered path remains available.
@@ -912,8 +911,8 @@ to FP32 and activations stay FP32. Other shapes and unavailable pipelines
 use the existing BF16 product. `blocks` and `blocks_online` retain ordered
 projection arithmetic.
 
-The [projection selector](../lib/runtime/tensor-block-projection.h) and
-[snapshot layout](../lib/runtime/tensor-panels.h) share a shape check.
+The [projection selector](../runtime/tensor-block-projection.h) and
+[snapshot layout](../runtime/tensor-panels.h) share a shape check.
 Metal Performance Primitives require a depth divisible by 32 and complete
 64-column tiles. With FP32 activations, two SIMD groups share a 32 × 64
 tile. Require at least two row tiles and 32 tiles in total. This exposes
@@ -943,13 +942,13 @@ products using the relaxed pipeline. A request for relaxed arithmetic
 can still run entirely with ordinary arithmetic.
 
 With 64-wide heads and linear weight snapshots the
-[joined QKV kernel](../lib/runtime/tensor-block-qkv.metal) runs a single
+[joined QKV kernel](../runtime/tensor-block-qkv.metal) runs a single
 grid over independent BF16 weights. Each 32 × 64 tile owns one complete
 head. Q and K exchange rotary halves through threadgroup memory. K and V
 go directly into pending cache rows, with V unrotated. No extra joined
 weight allocation is needed. The cache prefix stays untouched on failure.
 
-The [paired projection](../lib/runtime/tensor-block-ops.metal) computes
+The [paired projection](../runtime/tensor-block-ops.metal) computes
 gate and up together, validates both and stores only the SwiGLU output.
 Strict FP32 uses 32 × 32 tiles. Relaxed FP32 and compact BF16 prefer
 64 × 32 tiles when the entire grid has complete 64-row tiles and the
@@ -1013,7 +1012,7 @@ multiple of 32 and the head width 32, 64 or 128. The selector checks the
 actual pipeline SIMD width, thread count and local storage limits.
 An unavailable pipeline declines the step before publication.
 
-[Grouped attention](../lib/runtime/tensor-block-split.h) checks each
+[Grouped attention](../runtime/tensor-block-split.h) checks each
 draw in a continuation window. With FP32 KV, an even query-to-KV ratio
 and 256–511 visible positions, two queries can share one KV scan and
 merge 32 stripes within one threadgroup. Width 48 uses 12,800 bytes
@@ -1023,7 +1022,7 @@ eight query pairs. The pipeline must support a 32-lane SIMD group,
 use split scans. Other shapes keep the existing vector or split path.
 The trace counts local draws in `local_group_steps`.
 
-In the [grouped scan](../lib/runtime/tensor-block-shared-vector.metal)
+In the [grouped scan](../runtime/tensor-block-shared-vector.metal)
 the greater of the running peak and current score receives unit weight.
 One exponential of the negative absolute difference supplies the other
 weight. The first finite score rescales the empty accumulator by zero.
@@ -1051,7 +1050,7 @@ the portable tile or ordered product instead of the cooperative kernel.
 Use `resident.upload_bf16` for standalone SwiGLU and tied vocabulary
 weights. Those operations reject body panels.
 
-The [GEMV kernel](../lib/runtime/tensor-block-gemv.metal) distributes
+The [GEMV kernel](../runtime/tensor-block-gemv.metal) distributes
 depth among 32 lanes for 16 adjacent outputs and reduces in FP32.
 Each lane reads two aligned 16-byte vectors per depth index, expanding
 eight BF16 weights from each. Two-way loop unrolling exposes independent
@@ -1067,7 +1066,7 @@ against the smallest nonzero BF16 weight exponent recorded during upload.
 For unbiased exponents a and b, the smallest product grid is
 2^(a+b−30). Requiring a+b ≥ −96 keeps that grid normal in FP32.
 
-[Vector attention](../lib/runtime/tensor-block-vector.metal) assigns
+[Vector attention](../runtime/tensor-block-vector.metal) assigns
 a threadgroup to each query head. Teams of eight lanes process 32
 interleaved ranges of positions and merge online softmax partials in
 local memory. Query heads share storage but issue independent KV loads.
@@ -1079,10 +1078,10 @@ report `compact=1` and keep KV packed across submissions. Only a host
 handoff widens that prefix.
 
 For at least 1,024 visible positions and width 64, the
-[split selector](../lib/runtime/tensor-block-split.h) tries groups of four,
+[split selector](../runtime/tensor-block-split.h) tries groups of four,
 three or two queries that divide the query-to-KV ratio. Compact execution
 supports all three and FP32 currently enables groups of three. The
-[scan](../lib/runtime/tensor-block-shared-vector.metal) loads a key and
+[scan](../runtime/tensor-block-shared-vector.metal) loads a key and
 value once per group, keeping separate online accumulators per query.
 It partitions positions into 128 stripes for compact groups of three or
 four and 64 otherwise. The merge rescales partial sums to the common
@@ -1093,7 +1092,7 @@ leave the original vector path available. Traces report `kv_group` and
 `stripes`. Split execution adds one dispatch per layer.
 
 `blocks_logits` extends either fast step with FP32 final RMSNorm and an
-[ordered vocabulary projection](../lib/runtime/tensor-block-head.metal).
+[ordered vocabulary projection](../runtime/tensor-block-head.metal).
 Pass a resident 1 × width gain, a packed BF16 weight and an exact-length
 mutable FP32 output. Automatic selection requires at least 4,096 outputs
 and all paths require a multiple of four. Each thread computes four
@@ -1143,7 +1142,7 @@ On a declined plan or failed submission, the example uses ordinary tensor
 operations. A session leaving the GPU path copies only committed rows via
 `read_rows_into` and releases its stack. Offsets are in destination elements.
 
-[RMSNorm](../lib/runtime/tensor-block-norm.metal) forms a parallel integer
+[RMSNorm](../runtime/tensor-block-norm.metal) forms a parallel integer
 sum of aligned squares for widths up to 65,536. An FP32 quotient proposes
 a significand. An integer residual corrects the estimate and checks whether
 the whole error interval rounds to that value. At a power of two the lower
@@ -1153,7 +1152,7 @@ Both paths implement the same rounding contract.
 
 For FP32 prefill rows and single rows of either format, at widths of
 128–1,024 values, the
-[parallel kernel](../lib/runtime/tensor-block-norm-parallel.metal) uses
+[parallel kernel](../runtime/tensor-block-norm-parallel.metal) uses
 four 32-lane SIMD groups when the pipeline supports them. Each lane
 retains up to eight validated inputs. The groups share the peak exponent
 and four 16-bit limb sums. One thread verifies the mean, replays an
@@ -1234,7 +1233,7 @@ peak and retained memory.
 ## Request and session workspace lifetimes
 
 Each generation enters a lexical arena for request temporaries. The
-caller owns the result tokens. The [session](../lib/std/llm/session.tin)
+caller owns the result tokens. The session
 owns its caches and releases heap-backed buffers on exit, including on
 failure. The model keeps immutable weight snapshots and one slot each
 for input rows, cosine, sine and logits. KV and history stay private.
@@ -1277,7 +1276,7 @@ Status, committed inputs and pending outputs have separate lifetimes.
   results. The low-rank projection survives in the high slot's tail
   until the second query projection consumes it.
 
-[Hybrid transactions](../lib/runtime/tensor-hybrid-encode.h) exchange
+[Hybrid transactions](../runtime/tensor-hybrid-encode.h) exchange
 committed and candidate recurrent state and history after successful
 completion. The GPU lock serializes access to one spare set keyed by
 scan count and key/value head counts. Only fully overwritten exact-size
@@ -1287,7 +1286,7 @@ space. Failure drops the candidates. A successful swap keeps displaced
 buffers charged to staging until reuse, budget eviction or trim.
 The trace counter `state_reused_bytes` reports avoided allocation volume.
 
-[SME2 grouped attention](../lib/runtime/tensor-attention-tiles.h) uses
+[SME2 grouped attention](../runtime/tensor-attention-tiles.h) uses
 one FP32 ZA tile to transpose scores and up to three to accumulate
 contiguous value stripes. With streaming width W, use three stripes
 only if ceil(head width / 3W) is smaller than ceil(head width / 2W).

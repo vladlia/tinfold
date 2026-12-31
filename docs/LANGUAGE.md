@@ -384,7 +384,7 @@ A nominal declaration has one identity in its file. `pub` exposes its original n
 
 Only standard-library modules can publish outermost aliases. The compiler loads core modules (`std:drop`, `std:iter` and `std:nullable`), so `.Drop`, `std.Drop`, `std.Iter`, `std.Iterable`, `std.Nullable` and `std.NullableRef` are available. Unqualified `Drop` can be shadowed. [Drop name resolution](MEMORY.md#drop-name-resolution)
 
-During migration, public standard-library types still support bare names. Use qualified names for declarations in other files. A bare name means the type from a library module that the file imports, if there is one, whatever the rest of the program imports. In a program, a library module's private type never hides another module's public type. The compiler and standard library can resolve shared internal types through a transitional index. The compiler recognizes compiler source by layout: a `compiler/src` source root whose checkout also holds `lib/runtime`. Any checkout can therefore build another.
+During migration, public standard-library types still support bare names. Use qualified names for declarations in other files. A bare name means the type from a library module that the file imports, if there is one, whatever the rest of the program imports. In a program, a library module's private type never hides another module's public type. The compiler and standard library can resolve shared internal types through a transitional index. The compiler recognizes compiler source by layout: a `compiler/src` source root whose checkout also holds `runtime/tinfold-rt.c`. Any checkout can therefore build another.
 
 ### Legacy declaration forms
 
@@ -849,7 +849,7 @@ Tinfold keeps its free-function call style (avoiding ambiguity with function-poi
 
 ### Container iteration
 
-`lib/std/col.tin` defines the standard container trait hierarchy (`Iter`, `Iterable`, `RefIterable`, `Len`, `Push`, `Insert`, `Contains`, `Index`), implements them for `Slice[T]`, `VecBuffer[T]`, `ChunkedBuffer[T]`, `Map[K, V]`, `Set[K]`, and `Queue[T]`, and exports generic wrappers and algorithms (`len`, `is_empty`, `push`, `insert`, `contains`, `at`, `count`, `extend_from`, `fold`).
+`std/col.tin` defines the standard container trait hierarchy (`Iter`, `Iterable`, `RefIterable`, `Len`, `Push`, `Insert`, `Contains`, `Index`), implements them for `Slice[T]`, `VecBuffer[T]`, `ChunkedBuffer[T]`, `Map[K, V]`, `Set[K]`, and `Queue[T]`, and exports generic wrappers and algorithms (`len`, `is_empty`, `push`, `insert`, `contains`, `at`, `count`, `extend_from`, `fold`).
 
 `for x in expr { body }` desugars through `Iterable` / `Iter` (while `for i in a..b { body }` retains range semantics):
 - If `expr` (or its dereferenced target) implements `Iterable`, the compiler calls `Iterable.iter(&expr)` without moving a local container, then loops calling `Iter.next(&!it)` until `none`.
@@ -896,7 +896,7 @@ When insertion of a move-only item must preserve the item on allocation failure 
 
 Map and set iteration visit live entries in arbitrary table order (not insertion order). Removal marks the slot empty when its 8-slot control group already contains an empty slot, or leaves a tombstone otherwise; tombstones are reused on subsequent inserts and cleared on in-place rehash or growth. The compiler rejects use of a borrow across operations that may move or remove its entry.
 
-Maps and sets use a flat SwissTable-style open-addressed layout with a 7/8 (87.5%) maximum load factor. Control bytes are packed 8 per `usize` word (`0x00`..`0x7f` for the 7-bit `h2 = hash >> 57` tag of an occupied slot, `0x80` for empty, `0xfe` for deleted), and `entries` stores only `{key, value}` (or `{key}` for `Set`) directly at each slot index. Lookups probe 8-slot groups with triangular probing and overflow-free SWAR `h2` matching, touching `entries` only on `h2` matches. When remaining empty-slot budget reaches zero, insertion either rehashes in place (clearing tombstones when live occupancy is below half the maximum load) or doubles the table capacity and rehashes in place. [Map implementation](../lib/std/map.tin)
+Maps and sets use a flat SwissTable-style open-addressed layout with a 7/8 (87.5%) maximum load factor. Control bytes are packed 8 per `usize` word (`0x00`..`0x7f` for the 7-bit `h2 = hash >> 57` tag of an occupied slot, `0x80` for empty, `0xfe` for deleted), and `entries` stores only `{key, value}` (or `{key}` for `Set`) directly at each slot index. Lookups probe 8-slot groups with triangular probing and overflow-free SWAR `h2` matching, touching `entries` only on `h2` matches. When remaining empty-slot budget reaches zero, insertion either rehashes in place (clearing tombstones when live occupancy is below half the maximum load) or doubles the table capacity and rehashes in place. [Map implementation](../std/map.tin)
 
 #### Comparison, ordering, and hash traits
 
@@ -931,4 +931,4 @@ fun counts() {
 - **`random.fill(&!bytes)`** in `std:random` fills bytes with random ones from the system that are good enough for keys. After `RandomErr.NoRandomness`, don't use the bytes. In the [sandbox](SANDBOX.md#7-repeatable-runs) they are the same in each run.
 - **`mem.wipe(&!bytes)`** in `std:mem` overwrites a key or password with zeros. Unlike an ordinary loop, no optimizer removes it when nothing reads the bytes again. It doesn't reach copies: reserve a vector's full size before a secret goes in, because growing leaves the old bytes behind.
 
-See the standard-library source for the collection and utility APIs: [vectors](../lib/std/vec.tin), [maps](../lib/std/map.tin), [sets](../lib/std/set.tin), [queues](../lib/std/queue.tin), [chunked buffers](../lib/std/chunked.tin), [sorting](../lib/std/sort.tin), [binary search](../lib/std/search.tin), [comparison traits](../lib/std/cmp.tin), [hashing](../lib/std/hash.tin), [characters](../lib/std/char.tin), [strings](../lib/std/str.tin), [timing](../lib/std/time.tin), and [iteration adapters](../lib/std/col.tin).
+See the standard-library source for the collection and utility APIs: [vectors](../std/vec.tin), [maps](../std/map.tin), [sets](../std/set.tin), [queues](../std/queue.tin), [chunked buffers](../std/chunked.tin), [sorting](../std/sort.tin), [binary search](../std/search.tin), [comparison traits](../std/cmp.tin), [hashing](../std/hash.tin), [characters](../std/char.tin), [strings](../std/str.tin), [timing](../std/time.tin), and [iteration adapters](../std/col.tin).

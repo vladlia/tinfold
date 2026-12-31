@@ -127,13 +127,13 @@ def replace_once(src, old, new):
     return src.replace(old,new)
 
 
-def split_pass(lib, separate):
-    shader=lib/"runtime/tensor-rows.metal"
+def split_pass(base, separate):
+    shader=base/"runtime/tensor-rows.metal"
     patched=replace_once(shader.read_text(),
         "    uint op=d[0], n=d[1];", "    uint op=d[0], n=d[1];\n    if (op==281) { out[i]=x[i]*b[i]; return; }"
     )
     shader.write_text(replace_once(patched,"out[i]=gate*b[i];","out[i]=op==280 ? gate : gate*b[i];"))
-    header = lib/"runtime/tensor-rows-metal.h"
+    header = base/"runtime/tensor-rows-metal.h"
     src = header.read_text()
     a = src.index("  if (!encode_rows(cmd, plan")
     b = src.index("  if (bound && !publish",a)
@@ -154,15 +154,15 @@ def build(label):
     for probe in (True,False):
         base=directory(label,probe)
         base.mkdir(exist_ok=True)
-        root=Path("build/rows-base") if label in BASE else Path(".")
-        lib=base/"lib"
-        shutil.copytree(root/"lib",lib,dirs_exist_ok=True)
+        root=Path("build/rows-base/lib") if label in BASE else Path(".")
+        for tree in ("std", "runtime"):
+            shutil.copytree(root / tree, base / tree, dirs_exist_ok=True)
         shutil.copy2("build/tinfold",base/"tinfold")
         if label in FUSION[:2]:
-            split_pass(lib,label=="separate")
+            split_pass(base,label=="separate")
         if probe:
-            attention.deferred_trace(lib/"runtime/tensor-policy.h")
-            rt=lib/"runtime/tinfold-rt.c"
+            attention.deferred_trace(base/"runtime/tensor-policy.h")
+            rt=base/"runtime/tinfold-rt.c"
             instrument(rt)
             rt.write_text(rt.read_text().replace("CLOCK_MONOTONIC); measure_pools()","CLOCK_UPTIME_RAW); measure_pools()"))
         path=base/"run.tin"

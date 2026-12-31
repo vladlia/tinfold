@@ -505,14 +505,14 @@ def test_types_and_source(client: LspClient, root: Path):
     assert source(13, "Color")["code"] == lines[2]
     assert source(11, "Id")["code"] == lines[1]
     library = source(15, "len")
-    assert library["path"].endswith("lib/std/vec.tin") and "fun len" in library["code"], library
+    assert library["path"].endswith("std/vec.tin") and "fun len" in library["code"], library
     assert library["code"].endswith("}") and library["code"].count("fun ") == 1, library
     for line, word in ((11, "id"), (5, "usize"), (5, "u8")):
         assert source(line, word) is None, word
 
     for line, word in ((0, "vec"), (0, "std"), (15, "vec")):
         module = source(line, word)
-        assert module["name"] == "vec.tin" and module["code"] == (Path(__file__).resolve().parents[2] / "lib/std/vec.tin").read_text(), word
+        assert module["name"] == "vec.tin" and module["code"] == (Path(__file__).resolve().parents[2] / "std/vec.tin").read_text(), word
     for word in ("Color", "u8", "count", "bool"):
         info = request("textDocument/hover", 16, lines[16].index(word))
         assert source(16, word) is None, word
@@ -1587,7 +1587,7 @@ def run_tests(binary: str):
         assert hover_res is not None and "add" in hover_res["contents"]["value"], hover_res
         print(f"[PASS] textDocument/hover ({hover_ms:.2f} ms)")
 
-        # 5b. Go-to-definition on `add` (same file) and `std/vec` (lib/std/vec.tin)
+        # 5b. Go-to-definition on `add` (same file) and `std:vec` (std/vec.tin)
         def_local, _ = client.request(
             "textDocument/definition",
             {"textDocument": {"uri": main_uri}, "position": {"line": 20, "character": 14}},
@@ -1599,8 +1599,8 @@ def run_tests(binary: str):
             "textDocument/definition",
             {"textDocument": {"uri": main_uri}, "position": {"line": 0, "character": 14}},
         )
-        assert def_std is not None and def_std["uri"].endswith("lib/std/vec.tin"), def_std
-        print("[PASS] textDocument/definition (local + lib/std/vec.tin)")
+        assert def_std is not None and def_std["uri"].endswith("std/vec.tin"), def_std
+        print("[PASS] textDocument/definition (local + std/vec.tin)")
 
         # 5c. Document symbols
         syms, _ = client.request(
@@ -1813,9 +1813,9 @@ def run_tests(binary: str):
         assert "secret_local" not in fn2_labels, fn2_labels
         print("[PASS] local/param completion scopes bounded to enclosing function")
 
-        # 6h. Stdlib files (`lib/std/mem.tin`, `lib/std/iter.tin`) open cleanly without E0314/E0308
+        # 6h. Stdlib files (`std/mem.tin`, `std/iter.tin`) open cleanly without E0314/E0308
         repo_root = Path(__file__).resolve().parents[2]
-        for std_rel in ("lib/std/mem.tin", "lib/std/iter.tin"):
+        for std_rel in ("std/mem.tin", "std/iter.tin"):
             std_path = repo_root / std_rel
             std_uri = to_uri(std_path)
             client.notify(

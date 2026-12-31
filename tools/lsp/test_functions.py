@@ -1,7 +1,9 @@
 """Compiler, exhaustive search, incremental refresh and context checks for expression functions."""
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import sys
 import time
 
@@ -397,6 +399,27 @@ def test_file_aliases():
             p.check()
 
 
+def test_replaced_std():
+    with tempfile.TemporaryDirectory() as folder:
+        home = root.Path(folder).resolve()
+        std = home / "std"
+        shutil.copytree(root.REPOSITORY / "std", std)
+        (home / "runtime").symlink_to(root.REPOSITORY / "runtime")
+        (std / "oldmodule.tin").write_text(PAIR)
+        with root.project({"main.tin": MAIN}, home=str(home)) as p:
+            p.open("main.tin")
+
+            def modules():
+                return {i["module"] for i in query(p, scope="std", query="pair")["items"]}
+
+            assert "std:oldmodule" in modules()
+            std.rename(home / "old")
+            assert "std:oldmodule" not in modules()
+            (home / "old/oldmodule.tin").rename(home / "old/newmodule.tin")
+            (home / "old").rename(std)
+            assert "std:newmodule" in modules()
+
+
 def test_directory_events():
     with root.project({"main.tin": MAIN, "sub/ops.tin": PAIR}) as p:
         p.open("main.tin")
@@ -634,6 +657,6 @@ if __name__ == "__main__":
                  test_materialize, test_argument_forms, test_refresh, test_idle_edits, test_disk_batch, test_transitive, test_context,
                  test_manifest_context, test_imports, test_scopes, test_after_expression, test_selection, test_multi_arg,
                  test_nonadjacent_borrows, test_reverse_edges, test_shared_module, test_checked_shapes, test_generic_shapes,
-                 test_callables_and_projections, test_impl_evidence, test_file_aliases, test_directory_events):
+                 test_callables_and_projections, test_impl_evidence, test_file_aliases, test_replaced_std, test_directory_events):
         test()
         print("[PASS]", test.__name__)

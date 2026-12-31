@@ -38,7 +38,7 @@ def main(compiler: Path, cache_path: Path | None = None, only: set[Path] | None 
     new_entries = []
     total = 0
     changed = 0
-    for root in ("compiler/src", "lib/std", "libs"):
+    for root in ("compiler/src", "std", "libs"):
         for path in sorted(Path(root).rglob("*.tin")):
             if only is not None and path not in only:
                 continue

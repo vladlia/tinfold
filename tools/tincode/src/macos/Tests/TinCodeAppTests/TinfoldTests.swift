@@ -59,7 +59,7 @@ private let project = [
 extension Windows {
     @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: realServer), "tools/lsp/build.sh builds it"))
     func tinfoldHasEveryFeature() async throws {
-        let entry: [String: Any] = ["command": [realServer], "initializationOptions": ["libraryRoot": repository + "/lib"]]
+        let entry: [String: Any] = ["command": [realServer], "initializationOptions": ["home": repository]]
         try await withTrial(project, languages: ["tinfold": entry]) { trial in
             let file = try await trial.openWithServer("main.tin"), model = trial.model
             @MainActor func place(_ text: String, in file: OpenFile) throws -> EditorPosition {
@@ -95,7 +95,7 @@ extension Windows {
                 }
                 try await trial.openFromPeek(browser, page, line: 1, character: 4, scroll: 0)
             }
-            #expect(trial.workspace.selected?.path == repository + "/lib/std/vec.tin")
+            #expect(trial.workspace.selected?.path == repository + "/std/vec.tin")
             let library = try #require(trial.workspace.selected)
             #expect(trial.workspace.languages.server(of: library)?.can(.definition) == true)
 

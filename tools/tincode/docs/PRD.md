@@ -135,7 +135,7 @@ A workspace file is JSON. Relative paths start at the file's folder: †
 The command line accepts folders, a workspace file, or files with an optional position: †
 
 ```text
-tincode compiler lib
+tincode compiler std
 tincode project.tincode-workspace
 tincode compiler/src/main.tin:120:8
 ```
@@ -209,7 +209,7 @@ The app has no special case for a language's name. What a server can do comes on
 
 **Finding a server.** An app opened from Finder doesn't get the shell's `$PATH`. TinCode asks the login shell for it once at launch, without blocking the window. †
 
-**Finding `tinfold-lsp`.** Use the configured path, then `build/lsp/tinfold-lsp` in a root, then `$PATH`, then `~/.tinfold/bin/tinfold-lsp`. The server finds `lib/` beside its toolchain or in the root. Otherwise, pass `libraryRoot` as an [initialization option](../../../docs/LSP.md#5-configuration-and-protocol-surface).
+**Finding `tinfold-lsp`.** Use the configured path, then `build/lsp/tinfold-lsp` in a root, then `$PATH`, then `~/.tinfold/bin/tinfold-lsp`. The server finds `std/` and `runtime/` under its toolchain home. Otherwise, pass `home` as an [initialization option](../../../docs/LSP.md#5-configuration-and-protocol-surface).
 
 **Trust.** † A workspace file and a root's `build/` folder can both name a program to run, and either can come from a downloaded repository. Server options can make some servers run programs too. TinCode therefore asks before it uses a server from `build/` or any `languages` entry of a workspace file, and shows the full command and options. It remembers the answer for that root, and asks again if the command or options change. After a no, it uses the next server it finds and ignores the workspace's entry. Servers from `$PATH` and the user's own configuration need no question, and neither does a `languages` entry with only `extensions`. **Restart** in the status bar asks again about refused servers.
 

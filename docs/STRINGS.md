@@ -83,7 +83,7 @@ This specification introduces first-class UTF-8 string and Unicode scalar charac
     ```
     Using explicit `str.as_str(&s)` keeps the compiler independent of a nominal library struct and avoids ambiguity in generic inference and `any` boxing. Automatic coercion may be considered later once its rules for generics and `any` are specified separately.
 - **Relationship to `StrBuf`:**
-  - **`StrBuf` is NOT aliased to `String`.** Existing `lib/std/strbuf.tin` exposes `push_byte`, `push_repeat`, and a public `buf` field that allow arbitrary non-UTF-8 bytes and ignore allocation errors.
+  - **`StrBuf` is NOT aliased to `String`.** Existing `std/strbuf.tin` exposes `push_byte`, `push_repeat`, and a public `buf` field that allow arbitrary non-UTF-8 bytes and ignore allocation errors.
   - `StrBuf` remains a byte builder during migration. Callers building binary/path bytes move to `VecBuffer[u8]` (or keep `StrBuf` explicitly as a byte builder); validated text callers migrate to `str.String`. `StrBuf` is retired only after auditing all call sites.
 
 ---
@@ -152,7 +152,7 @@ Per [Lexeme literals](LEXEME-LITERALS.md), `@[...]` preserves its existing DSL-n
 Existing `std.cmp.Eq`, `std.cmp.Ord`, and `std.hash.Hash` take `Self` by value (`fun eq(a: Self, b: Self) -> bool`, `fun hash(v: Self) -> usize`), and [Language](LANGUAGE.md) requires primitive impls to live in the trait-defining module (orphan rule). Furthermore, `Map[K, V]` and `Set[K]` require `K: Copy`.
 
 Therefore:
-- **`char`** and **`&str`** implement `Eq` and `Ord` in `lib/std/cmp.tin`, and `Hash` in `lib/std/hash.tin`.
+- **`char`** and **`&str`** implement `Eq` and `Ord` in `std/cmp.tin`, and `Hash` in `std/hash.tin`.
 - **`String<s>`** does **not** implement by-value `Eq`/`Ord`/`Hash` (which would consume the owner) and is **not** a `Map`/`Set` key in Stages 1–2.
 - **`Map[&str, V]` and `Set[&str]`** work out of the box (with `str.copy<arena>` to allocate durable borrowed `&<arena>str` keys in an enclosing arena, analogous to `slice.from`, and `map.get_ref_by` / `map.get_mut_by` for custom lookups). Owned `String` keys are deferred to a future borrowed-key / by-ref trait extension.
 - **No implicit `Iterable` on `&str`:** Callers always choose the iteration unit explicitly (`str.chars`, `str.bytes`, `str.lines`).
@@ -441,7 +441,7 @@ pub fun parse_f64(s: &str) -> ?f64
 
 Per [Decisions](DECISIONS.md) §6, all new names live in `compiler/src/tables.tin` and `bootstrap/src/tables.c`:
 - `TypeKind.Char`, `TypeKind.Str`, `TypeKind.MutStr`.
-- Minimal `@internal` intrinsics (usable only inside `lib/std` with `enable @internals`):
+- Minimal `@internal` intrinsics (usable only inside `std` with `enable @internals`):
   - `@str_from_bytes_unchecked<owner>(bytes: &<owner>Slice[u8]) -> &<owner>str`
   - `@str_from_bytes_mut_unchecked<owner>(bytes: &!<owner>Slice[u8]) -> &!<owner>str` *(Stage 3)*
   - `@str_as_bytes<owner>(s: &<owner>str) -> &<owner>Slice[u8]`
@@ -485,7 +485,7 @@ Following [Comptime](COMPTIME.md) §1B:
   - Preserves typed relocations when `&<static>str` is stored inside published structs/arrays.
   - Charges comptime scratch-memory and instruction budgets; comptime `PanicStrBoundary` fails compilation with a comptime trap diagnostic.
 - Public `std.meta.TypeKind` adds `Char` and `Str` (and `MutStr` in Stage 3) alongside compiler-internal `TypeKind`.
-- Layout tests use `meta.size_of` / `meta.align_of` (from `lib/std/meta.tin`), not the unimplemented `std:inspect`.
+- Layout tests use `meta.size_of` / `meta.align_of` (from `std/meta.tin`), not the unimplemented `std:inspect`.
 
 ### 6.4 Diagnostics
 
@@ -498,7 +498,7 @@ Exact diagnostic codes are assigned at implementation time and verified by `scri
 ### 6.5 Rust Seed Policy (`bootstrap/`) and Tooling
 
 Per [Decisions](DECISIONS.md) §1:
-- **Seed (`bootstrap/`):** Gains accepting paths as soon as the transitive source closure needed for self-hosting (including imported `lib/std/` modules) uses `char`, `b"..."`, `'...'`, `&str`, or the `@str_*` / `@char_*` intrinsics. All validation, rejection diagnostics, text-borrow invalidation, and boundary traps live exclusively in the Tinfold compiler. Stage 1A needs no `char` in the seed: it skips the `impl ... for char` blocks in `std:cmp` and `std:hash`, whose type it does not know, and nothing in the compiler's own closure uses them. The seed does support `u32`, and from Stage 1B it reads `&str` as `&Slice[u8]` with `@str_as_bytes` and `@str_from_bytes_unchecked` as copies.
+- **Seed (`bootstrap/`):** Gains accepting paths as soon as the transitive source closure needed for self-hosting (including imported `std/` modules) uses `char`, `b"..."`, `'...'`, `&str`, or the `@str_*` / `@char_*` intrinsics. All validation, rejection diagnostics, text-borrow invalidation, and boundary traps live exclusively in the Tinfold compiler. Stage 1A needs no `char` in the seed: it skips the `impl ... for char` blocks in `std:cmp` and `std:hash`, whose type it does not know, and nothing in the compiler's own closure uses them. The seed does support `u32`, and from Stage 1B it reads `&str` as `&Slice[u8]` with `@str_as_bytes` and `@str_from_bytes_unchecked` as copies.
 - **Tooling (shipped with each syntax stage):** `tinfold fmt`, `tinfold lint`, `tinfold-lsp`, Tree-sitter, Zed, and `tinstudy` are updated in the same stage as any new syntax (`'...'`, `b"..."`, `\u{...}`, `\xHH`).
 
 ---

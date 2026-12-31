@@ -18,7 +18,7 @@ fun main() {
 Hello, Tinfold!
 ```
 
-`io.println` writes a UTF-8 `&str` followed by a newline to standard output and returns `void ! IoErr`. The postfix `!` unwraps the result, panicking if the write fails. See [Optionals and Errors](optionals-and-errors.md#optionals-and-errors) and [`std.io.println`](../../lib/std/io.tin#sym:println).
+`io.println` writes a UTF-8 `&str` followed by a newline to standard output and returns `void ! IoErr`. The postfix `!` unwraps the result, panicking if the write fails. See [Optionals and Errors](optionals-and-errors.md#optionals-and-errors) and [`std.io.println`](../../std/io.tin#sym:println).
 
 <a id="toolchain-commands"></a>
 ## Toolchain Commands

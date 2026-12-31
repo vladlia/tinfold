@@ -1,6 +1,6 @@
 # SIMD and tensor kernels
 
-Use [std:simd](../lib/std/simd.tin) for explicit four-lane FP32 arithmetic, [std:simd/x8](../lib/std/simd/x8.tin) and [std:simd/x16](../lib/std/simd/x16.tin) for eight and sixteen lanes, and [ml:tensor](../libs/ml/tensor.tin) for slice operations and matrix microkernels. The native compiler supports these modules on arm64 macOS and x86-64 Linux. No target flags or external libraries are needed. Use `--release` for performance.
+Use [std:simd](../std/simd.tin) for explicit four-lane FP32 arithmetic, [std:simd/x8](../std/simd/x8.tin) and [std:simd/x16](../std/simd/x16.tin) for eight and sixteen lanes, and [ml:tensor](../libs/ml/tensor.tin) for slice operations and matrix microkernels. The native compiler supports these modules on arm64 macOS and x86-64 Linux. No target flags or external libraries are needed. Use `--release` for performance.
 
 ## Examples
 

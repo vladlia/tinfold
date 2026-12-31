@@ -68,7 +68,7 @@ fun main() {
 <a id="custom-nullable"></a>
 ## Custom Nullable Wrappers (`Nullable` and `NullableRef`)
 
-A wrapper type can reserve a sentinel value by implementing `Nullable[T]` (`from_none`, `into_opt`) and optionally `NullableRef[T]` (`as_opt`), enabling `none`, `if v := w`, `!`, `?`, and `or` with zero extra tag bytes. See [`lib/std/nullable.tin`](../../lib/std/nullable.tin).
+A wrapper type can reserve a sentinel value by implementing `Nullable[T]` (`from_none`, `into_opt`) and optionally `NullableRef[T]` (`as_opt`), enabling `none`, `if v := w`, `!`, `?`, and `or` with zero extra tag bytes. See [`std/nullable.tin`](../../std/nullable.tin).
 
 <a id="panics"></a>
 ## Explicit Panics (`@panic`)

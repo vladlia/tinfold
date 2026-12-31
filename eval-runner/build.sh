@@ -50,7 +50,7 @@ out_bin="$out_dir/tinfold-evals"
 stamp="$out_dir/inputs.key"
 mkdir -p "$out_dir"
 
-deps=$(python3 "$repo/scripts/module-deps.py" --lib "$repo/lib" --extra "$compiler" --extra "$repo/eval-runner/build.sh" "$repo/eval-runner/src")
+deps=$(python3 "$repo/scripts/module-deps.py" --home "$repo" --extra "$compiler" --extra "$repo/eval-runner/build.sh" "$repo/eval-runner/src")
 [ -n "$deps" ]
 key=$(printf '%s\n' "$deps" | python3 "$repo/scripts/input-key.py" --base "$repo" --stdin)
 if [ "${TINFOLD_GATE_FRESH:-0}" != 1 ] && [ -x "$out_bin" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$key" ]; then

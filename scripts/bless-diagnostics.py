@@ -66,9 +66,9 @@ def run(case, settings):
         if "toolchain" in settings:
             argv[0] = shutil.copy2(COMPILER, os.path.join(temp, "tinfold"))
             if overlay := settings["toolchain"]:
-                library = os.path.join(temp, "lib")
-                shutil.copytree(os.path.join(REPO, "lib"), library)
-                shutil.copytree(os.path.join(SUITE, overlay), library, dirs_exist_ok=True)
+                for tree in ("std", "runtime"):
+                    shutil.copytree(os.path.join(REPO, tree), os.path.join(temp, tree))
+                shutil.copytree(os.path.join(SUITE, overlay), temp, dirs_exist_ok=True)
         cwd = SUITE
         scratch = settings.get("scratch")
         if scratch:

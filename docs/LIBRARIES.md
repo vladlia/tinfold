@@ -28,9 +28,8 @@ $TINFOLD_HOME/
 │   ├── tinfold
 │   ├── tinfold-lib          # pure-Tinfold fetcher/archive helper invoked by `tinfold lib`
 │   └── tinfold-lsp
-├── lib/
-│   ├── std/
-│   └── runtime/
+├── std/                                 # includes drop.tin
+├── runtime/                             # includes tinfold-rt.c
 ├── deps/
 │   └── <owner>/<repo>/<40-char-sha>/
 │       ├── .complete                    # written inside temp dir before atomic rename
@@ -47,8 +46,11 @@ Toolchain discovery, project discovery, and source-root selection are independen
 1. **Toolchain (`TINFOLD_HOME`)** — added as `ToolSetting.Home` (`--home=`, `TINFOLD_HOME`) in `compiler/src/tables/target.tin` and `ToolSettings` in `compiler/src/driver/toolchain.tin`:
    1. `--home=<dir>` CLI flag (or `ToolSettings.home`).
    2. `TINFOLD_HOME` environment variable.
-   3. Unresolved executable-path walk-up (so a symlinked `$TINFOLD_HOME/bin/tinfold` finds `$TINFOLD_HOME`), then canonical executable-path walk-up for `lib/runtime/tinfold-rt.c` (so `build/stage2/tinfold` in a git checkout works with no setup).
-   4. `~/.tinfold` default.
+   3. Walk up from the executable to find a toolchain, including a compiler under `build/stage2/` in a checkout. A linked installation's wrapper supplies its own home by default.
+   4. Fall back to `~/.tinfold`.
+
+   The selected home must contain both `std/drop.tin` and `runtime/tinfold-rt.c`. The compiler resolves each source directory independently, so they can link to different locations. The selected home still owns `bin/`, `deps/`, `config.json` and `config.lock`. An incomplete explicit home fails with `E0911`. An installation using the old single library directory needs a fresh install. Run `scripts/install-home.sh --home <dir>` from a built checkout.
+
 2. **Project manifest (`tinfold.json`)**:
    - Unless `--no-manifest` is passed (used by isolated scripts and compiler evals), `tinfold` walks upward from the entry `<file.tin>` (or `--manifest=<file>`) stopping at the first `tinfold.json` (or filesystem root).
    - Passing `--source-root <dir>` overrides the program's source root without disabling manifest loading; `--no-manifest` disables upward manifest discovery.
@@ -57,10 +59,10 @@ Toolchain discovery, project discovery, and source-root selection are independen
 
 ### `tinfold home` and tooling standardization
 
-- `tinfold home [--json]` prints the resolved `TINFOLD_HOME`, `tinfold`, `tinfold-lib`, `tinfold-lsp`, `lib/std`, `lib/runtime`, and active libraries.
+- `tinfold home [--json]` prints the resolved `TINFOLD_HOME`, `tinfold`, `tinfold-lib`, `tinfold-lsp`, `std`, `runtime`, and active libraries.
 - `tools/lsp`, `tools/tincode`, `tools/tinstudy`, `tools/langref`, `tools/memory-profiler`, `tools/tinllm`, and `tools/zed` all resolve the toolchain and libraries through `TINFOLD_HOME` instead of ad-hoc `TINFOLD` / `TINFOLD_COMPILER` / `build/stage2` lookups.
 - `tinfold-lsp` shares the compiler's `SourceRoots` and manifest loader directly, so external libraries automatically get go-to-definition, hover, completion, and diagnostics.
-- `scripts/install-home.sh [--link]` populates a `TINFOLD_HOME` (default `~/.tinfold`) from a checkout, symlinking `bin/` and `lib/` and registering `ml` and `data` links in `config.json` for zero-copy local development. When `lib` is a link, `config.json`, `deps/` and `bin/` are still those of the home, not of the checkout behind the link.
+- `scripts/install-home.sh [--home <dir>]` copies binaries, `std/` and `runtime/` into the home and registers local `ml` and `data` links. Add `--link` for development. This links the source trees and installs wrappers that run the checkout's binaries while keeping the installation's configuration and dependency cache.
 
 ## 3. Libraries, namespaces, and repository layout
 
@@ -96,7 +98,7 @@ import local "image/png"
 import codec "image:png"
 ```
 
-- `std:vec` loads `$TINFOLD_HOME/lib/std/vec.tin`. Named modules, program directories and external libraries cannot override this choice.
+- `std:vec` loads `$TINFOLD_HOME/std/vec.tin`. Named modules, program directories and external libraries cannot override this choice.
 - `image/png` looks for a named module, then the file under the program's source root, then under each `--import-root`. No library is searched.
 - `image:png` loads `png.tin` under the registered `image` library's `source_root` (defaulting to the library directory). No program directory is searched.
 
@@ -229,7 +231,7 @@ To keep TLS, HTTP client, and archive extraction out of the compiler's bootstrap
 | `tinfold lib link <name> <dir>` | Register a local directory as a global default in `$TINFOLD_HOME/config.json`. |
 | `tinfold lib unlink <name>` | Remove a local link from `$TINFOLD_HOME/config.json`. |
 | `tinfold lib list` | Print each resolved library, its source layer, and its path or `rev`. |
-| `tinfold home [--json]` | Print resolved `TINFOLD_HOME`, binaries, `lib/std`, `lib/runtime`, and active libraries. |
+| `tinfold home [--json]` | Print resolved `TINFOLD_HOME`, binaries, `std`, `runtime`, and active libraries. |
 
 ## 6. Testing, compile-time checks, and library evals
 

@@ -11,7 +11,7 @@ mkdir -p "$contents/MacOS" "$scratch/module-cache"
 "$compiler" build --release -o "$scratch/tinfold-replay" tools/memory-profiler/engine/main.tin
 xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wno-override-module \
     -fno-unwind-tables -fno-asynchronous-unwind-tables \
-    "$scratch/tinfold-replay.ll" lib/runtime/tinfold-rt.c -o "$contents/MacOS/tinfold-replay"
+    "$scratch/tinfold-replay.ll" runtime/tinfold-rt.c -o "$contents/MacOS/tinfold-replay"
 xcrun swiftc -target arm64-apple-macosx14.0 -module-cache-path "$scratch/module-cache" \
     -swift-version 5 -O -framework AppKit -framework MetalKit \
     tools/memory-profiler/app/*.swift -o "$contents/MacOS/TinfoldMemoryProfiler"

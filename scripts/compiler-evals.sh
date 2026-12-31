@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the Tinfold compiler against the bootstrap suite (the seed's contract)
 # and the mainline suite. By default it uses the native self-built
-# build/stage2/tinfold, rebuilding stages 1-2 when compiler/src or lib changed;
+# build/stage2/tinfold, rebuilding stages 1-2 when compiler/src, std or runtime changed;
 # --hosted runs the compiler on the C11 seed instead.
 # Usage: compiler-evals.sh [--hosted] [--release] [--fast] [--suite bootstrap|mainline|ml|data] [runner options...]
 set -eu
@@ -54,7 +54,7 @@ if [ "$need_seed" = true ]; then
 fi
 compiler=scripts/compiler-hosted.sh
 if [ "$hosted" = false ]; then
-    if [ ! -x "$stage2" ] || [ -n "$(find compiler/src lib -newer "$stage2" -print | head -1)" ]; then
+    if [ ! -x "$stage2" ] || [ -n "$(find compiler/src std runtime -newer "$stage2" -print | head -1)" ]; then
         mkdir -p build/stage1 build/stage2
         if [ "$fast" = true ] && [ -x build/release2/tinfold ]; then
             echo "== rebuilding build/stage2 (fast via release2)"

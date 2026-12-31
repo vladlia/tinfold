@@ -276,11 +276,11 @@ seed_file_cache() {
 
 eval_reuse_base_key() {
     erb_comp=$1
-    erb_deps=$(deps_key --lib lib \
+    erb_deps=$(deps_key --home . \
         --extra "$erb_comp" \
         --extra "$runner" \
         --extra tinfold.json \
-        lib/std/drop.tin lib/std/iter.tin lib/std/nullable.tin lib/std/meta.tin)
+        std/drop.tin std/iter.tin std/nullable.tin std/meta.tin)
     printf '%s|%s\n' "$repo" "$erb_deps" | \
         python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
 }
@@ -294,7 +294,7 @@ deps_key() {
 
 seed_dir="build/seed"
 if [ "$fresh" = 1 ]; then
-    # Keep fresh seed and object cache under $repo/build so current_exe() ancestor walks find $repo/lib/.
+    # Keep fresh seed and object cache under $repo/build so current_exe() ancestor walks find $repo/std/ and $repo/runtime/.
     mkdir -p "$repo/build"
     fresh_seed=$(mktemp -d "$repo/build/fresh-seed.XXXXXX")
     fresh_cache=$(mktemp -d "$repo/build/fresh-cache.XXXXXX")
@@ -514,7 +514,7 @@ same_as_proof() {
 
 # What the seed chain reads (conservative transitive std closure, fail-closed), and what it made.
 source_key() {
-    deps_key --lib lib --extra scripts/module-deps.py --extra "$seed" --extra scripts/clang-debug-compiler.sh compiler/src
+    deps_key --home . --extra scripts/module-deps.py --extra "$seed" --extra scripts/clang-debug-compiler.sh compiler/src
 }
 result_key() {
     python3 scripts/input-key.py --base "$repo" build/stage2/tinfold build/stage2/tinfold.ll \
@@ -670,7 +670,7 @@ self_check() {
 }
 
 check_library_cached() {
-    cl_key=$(python3 scripts/input-key.py --base "$repo" build/release2/tinfold scripts/check-library.sh tinfold.json lib/std libs)
+    cl_key=$(python3 scripts/input-key.py --base "$repo" build/release2/tinfold scripts/check-library.sh tinfold.json std libs)
     step_cached "library" "$cl_key" ./scripts/check-library.sh build/release2/tinfold
 }
 
@@ -685,7 +685,7 @@ formatting() {
 }
 
 lexeme_blobs() {
-    lb_key=$(deps_key --lib lib --root evals/mainline --extra build/release2/tinfold --extra scripts/selfhost.sh evals/mainline/lexemes/lexeme_comptime_only.tin)
+    lb_key=$(deps_key --home . --root evals/mainline --extra build/release2/tinfold --extra scripts/selfhost.sh evals/mainline/lexemes/lexeme_comptime_only.tin)
     step_cached "lexeme_blobs" "$lb_key" sh -eu -c '
         rm -f build/lexeme-comptime-only.ll
         build/release2/tinfold build --release -o build/lexeme-comptime-only evals/mainline/lexemes/lexeme_comptime_only.tin
@@ -697,7 +697,7 @@ lexeme_blobs() {
 
 # The compiler does not itself use every syntax transformer operation.
 expansion() {
-    ex_key=$(deps_key --lib lib --root evals/mainline --extra build/stage2/tinfold --extra build/release2/tinfold --extra scripts/selfhost.sh evals/mainline/ast/flow_where.tin)
+    ex_key=$(deps_key --home . --root evals/mainline --extra build/stage2/tinfold --extra build/release2/tinfold --extra scripts/selfhost.sh evals/mainline/ast/flow_where.tin)
     step_cached "expansion" "$ex_key" sh -eu -c '
         check_exp() {
             m=$1; c=$2; shift 2
@@ -716,7 +716,7 @@ expansion() {
 # Pin the published representation independently of the runtime decoder.
 # Bool states, sparse enum gap, Some(None), first-field tie, offset field and array.
 optional_bytes() {
-    ob_key=$(deps_key --lib lib --root evals/mainline --extra build/stage2/tinfold --extra build/release2/tinfold --extra scripts/selfhost.sh evals/mainline/niche/optional_published.tin)
+    ob_key=$(deps_key --home . --root evals/mainline --extra build/stage2/tinfold --extra build/release2/tinfold --extra scripts/selfhost.sh evals/mainline/niche/optional_published.tin)
     step_cached "optional_bytes" "$ob_key" sh -eu -c '
         check_ob() {
             m=$1; c=$2; shift 2
@@ -732,7 +732,7 @@ optional_bytes() {
 
 # Check the release IR before Clang chooses target-specific vector widths.
 optional_lowering() {
-    ol_key=$(deps_key --lib lib --root evals/mainline --extra build/release2/tinfold --extra scripts/selfhost.sh evals/mainline/niche/optional_scalar_return.tin evals/mainline/types/result_split_returns.tin)
+    ol_key=$(deps_key --home . --root evals/mainline --extra build/release2/tinfold --extra scripts/selfhost.sh evals/mainline/niche/optional_scalar_return.tin evals/mainline/types/result_split_returns.tin)
     step_cached "optional_lowering" "$ol_key" sh -eu -c '
         rm -f build/optional-scalar.ll build/result-split.ll
         build/release2/tinfold build --release -o build/optional-scalar evals/mainline/niche/optional_scalar_return.tin
@@ -765,7 +765,7 @@ PY'
 }
 
 langref_cached() {
-    lr_key=$(python3 scripts/input-key.py --base "$repo" build/release2/tinfold "$runner" scripts/langref.sh docs/langref tools/langref compiler/src lib)
+    lr_key=$(python3 scripts/input-key.py --base "$repo" build/release2/tinfold "$runner" scripts/langref.sh docs/langref tools/langref compiler/src std runtime libs)
     step_cached "langref" "$lr_key" env TINFOLD_SHARED_CACHE_PUBLISH="$runner_publish" ./scripts/langref.sh --check --compiler build/release2/tinfold
 }
 

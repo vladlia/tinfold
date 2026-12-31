@@ -56,7 +56,7 @@ public struct ResolvedProject: Equatable, Sendable {
     /// Canonicalized path to a repo-local language server binary, if discovered.
     public let toolchainExecutable: String?
     public let toolchainArguments: [String]
-    /// Sorted-key JSON initializationOptions inferred from the repo (e.g. `libraryRoot`).
+    /// Sorted-key JSON initializationOptions inferred from the repo (e.g. `home`).
     public let inferredOptions: String?
 
     public init(
@@ -154,7 +154,7 @@ public enum WorkspaceDetector {
         // 2. Independently walk upward from projectRoot to workspaceRoot for repo-local toolchain/libraries.
         var localExe: String?
         var localArgs: [String] = []
-        var libraryRoot: String?
+        var toolchainHome: String?
         dir = resolvedRoot
         while Paths.contains(workspaceRoot, dir) {
             if localExe == nil {
@@ -167,23 +167,20 @@ public enum WorkspaceDetector {
                     }
                 }
             }
-            if probe.ecosystem == .tinfold, libraryRoot == nil {
-                let libDir = Paths.join(dir, "lib")
-                if isDirectory(libDir, fm) {
-                    libraryRoot = Paths.canonical(libDir) ?? libDir
-                }
+            if probe.ecosystem == .tinfold, toolchainHome == nil, isToolchainHome(dir, fm) {
+                toolchainHome = dir
             }
             if dir == workspaceRoot || dir == "/" { break }
             dir = Paths.parent(dir)
         }
 
-        // Only emit inferred options when Tinfold found a lib/ root not beside a toolchain binary.
+        // Only emit inferred options when Tinfold found a home not beside a toolchain binary.
         var inferredOptions: String?
-        if probe.ecosystem == .tinfold, let lib = libraryRoot {
-            let besideBinary = localExe.map { Paths.join(Paths.parent(Paths.parent($0)), "lib") == lib } ?? false
+        if probe.ecosystem == .tinfold, let home = toolchainHome {
+            let besideBinary = localExe.map { Paths.parent(Paths.parent($0)) == home } ?? false
             if !besideBinary,
                 let data = try? JSONSerialization.data(
-                    withJSONObject: ["libraryRoot": lib], options: [.sortedKeys, .withoutEscapingSlashes])
+                    withJSONObject: ["home": home], options: [.sortedKeys, .withoutEscapingSlashes])
             {
                 inferredOptions = String(decoding: data, as: UTF8.self)
             }
@@ -215,7 +212,7 @@ public enum WorkspaceDetector {
             if Task.isCancelled { return [] }
             let ignore = showsIgnored ? nil : Ignore(root: root)
 
-            // Tinfold repo-level components (compiler, lib, deps in tinfold.json, tools/*).
+            // Tinfold repo-level components (compiler, std, deps in tinfold.json, tools/*).
             if matchesManifest(EcosystemProbe.all[0], in: root, fm: fm) {
                 discoverTinfoldRoot(root: root, fm: fm, add: add)
             }
@@ -261,10 +258,10 @@ public enum WorkspaceDetector {
                 name: "compiler", path: compilerDir, relativePath: "compiler",
                 workspaceRoot: root, ecosystem: .tinfold, kind: .compiler))
         }
-        let libDir = Paths.join(root, "lib")
-        if isDirectory(libDir, fm) {
+        let stdDir = Paths.join(root, "std")
+        if isDirectory(stdDir, fm) {
             add(WorkspaceComponent(
-                name: "lib", path: libDir, relativePath: "lib",
+                name: "std", path: stdDir, relativePath: "std",
                 workspaceRoot: root, ecosystem: .tinfold, kind: .library))
         }
         // Parse `deps` from tinfold.json (e.g. libs/ml, libs/data, libs/firebase).
@@ -473,10 +470,15 @@ public enum WorkspaceDetector {
         return nil
     }
 
+    private static func isToolchainHome(_ folder: String, _ fm: FileManager) -> Bool {
+        fm.fileExists(atPath: Paths.join(folder, "std/drop.tin"))
+            && fm.fileExists(atPath: Paths.join(folder, "runtime/tinfold-rt.c"))
+    }
+
     private static func matchesManifest(_ probe: EcosystemProbe, in folder: String, fm: FileManager) -> Bool {
         if probe.manifests.contains(where: { fm.fileExists(atPath: Paths.join(folder, $0)) }) { return true }
         if probe.ecosystem == .tinfold {
-            return isDirectory(Paths.join(folder, "compiler"), fm) && isDirectory(Paths.join(folder, "lib"), fm)
+            return isDirectory(Paths.join(folder, "compiler"), fm) && isToolchainHome(folder, fm)
         }
         return false
     }

@@ -19,4 +19,4 @@ Tags immediately precede `pub fun`, `fun`, `pub type`, or `type`:
 All intrinsics and their signatures are rows in [`compiler/src/tables.tin`](../../compiler/src/tables.tin#sym:builtin_rows).
 
 - **Available everywhere:** `@cast(T, expr)`, `@panic(msg)`, `@enum_tag(e)`, `@has_feature("name")`, and compile-time reflection forms (`@fields`, `@variants`, `@field`, `@field_mut`, `@variant`).
-- **Restricted to `@internal` in `lib/std/` (`E0442`):** Platform and runtime primitives (`@sys_*`, `@mem_*`, `@meta_*`, `@panic_*`, `@buf_*`, `@checked_*`, `@wrapping_*`, `@atomic_*`, `@thread_*`, `@chan_*`, `@mutex_*`, `@simd_*`). User code calls the safe standard library wrappers instead.
+- **Restricted to `@internal` in `std/` (`E0442`):** Platform and runtime primitives (`@sys_*`, `@mem_*`, `@meta_*`, `@panic_*`, `@buf_*`, `@checked_*`, `@wrapping_*`, `@atomic_*`, `@thread_*`, `@chan_*`, `@mutex_*`, `@simd_*`). User code calls the safe standard library wrappers instead.
