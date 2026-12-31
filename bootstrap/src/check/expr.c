@@ -18,11 +18,11 @@ static bool lower_none(Lowerer *l, Type expected, Span span, Place *out_p, Type 
     return l_wrap_if_needed(l, place, target, expected, span, out_p, out_ty);
 }
 
-Type l_integer_hint(const Expr *expr) {
+Type l_integer_hint(const Expr *expr, Type fallback) {
     if (expr->kind != EX_INT) return TYPE_NONE;
     Str word = expr->u.text.text;
     Type suffix = tables_integer_suffix(&word);
-    return suffix == TYPE_NONE ? TY_USIZE : suffix;
+    return suffix == TYPE_NONE ? fallback : suffix;
 }
 
 static bool lower_integer(Lowerer *l, Text text, Type value_expected, Type expected,
@@ -1331,7 +1331,8 @@ static bool lower_comparison(Lowerer *l, ExprBinOp op, const Expr *left, const E
                              Type expected, Span span, Place *out_p, Type *out_ty) {
     Place lp;
     Type ty;
-    if (!l_lower_expr(l, left, TYPE_NONE, &lp, &ty)) return false;
+    Type hint = left->kind == EX_INT ? l_integer_hint(right, TYPE_NONE) : TYPE_NONE;
+    if (!l_lower_expr(l, left, hint, &lp, &ty)) return false;
     bool comparable = type_is_integer(ty) || ty == TY_BOOL || type_kind(&l->st->types, ty) == TK_ENUM;
     if (type_kind(&l->st->types, ty) == TK_STRUCT && (op == EB_EQ || op == EB_NE))
         comparable = l->st->types.structs.data[type_payload(&l->st->types, ty)].bit_word != TYPE_NONE;
@@ -1385,6 +1386,8 @@ bool l_lower_int_binary(Lowerer *l, BinOp op, const Expr *left, const Expr *righ
     }
     Place lp;
     Type ty;
+    if (operand_ty == TYPE_NONE && left->kind == EX_INT)
+        operand_ty = l_integer_hint(right, TYPE_NONE);
     if (!l_lower_expr(l, left, operand_ty, &lp, &ty)) return false;
     if (!type_is_integer(ty)) {
         Buf tb;
@@ -1432,7 +1435,7 @@ static bool lower_array_lit(Lowerer *l, Expr *const *elems, uint32_t count,
     }
     Place *vals = count > 0 ? ARENA_ARR(&l->st->scratch, Place, count) : NULL;
     for (uint32_t i = 0; i < count; i++) {
-        if (elem_ty == TYPE_NONE) elem_ty = l_integer_hint(elems[i]);
+        if (elem_ty == TYPE_NONE) elem_ty = l_integer_hint(elems[i], TY_USIZE);
         Type got;
         if (!l_lower_take(l, elems[i], elem_ty, &vals[i], &got)) return false;
         if (elem_ty == TYPE_NONE) elem_ty = got;
@@ -1493,7 +1496,7 @@ static bool lower_array_repeat(Lowerer *l, const Expr *expr,
         if (k == TK_SLICE || k == TK_MUT_SLICE) elem_ty = type_inner(&l->st->types, value_expected);
         else if (k == TK_ARRAY) elem_ty = l->st->types.arrays.data[type_payload(&l->st->types, value_expected)].elem;
     }
-    if (elem_ty == TYPE_NONE) elem_ty = l_integer_hint(value);
+    if (elem_ty == TYPE_NONE) elem_ty = l_integer_hint(value, TY_USIZE);
     Place vp;
     if (!l_lower_take(l, value, elem_ty, &vp, &elem_ty)) return false;
     uint32_t width = types_width(&l->st->types, elem_ty);
@@ -1538,7 +1541,7 @@ static bool lower_array_repeat(Lowerer *l, const Expr *expr,
 
 bool l_lower_expr(Lowerer *l, const Expr *expr, Type expected, Place *out_p, Type *out_ty) {
     if (expected == TY_ANY) {
-        Type hint = l_integer_hint(expr);
+        Type hint = l_integer_hint(expr, TY_USIZE);
         Place p;
         Type ty;
         if (!l_lower_expr(l, expr, hint, &p, &ty)) return false;

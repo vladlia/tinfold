@@ -469,7 +469,7 @@ bool l_bind_pattern_fields(Lowerer *l, Place place, Type ty, const MatchPat *pat
 bool l_emit_bind_payload(Lowerer *l, PatBinding bind);
 
 /* expr.c */
-Type l_integer_hint(const Expr *expr);
+Type l_integer_hint(const Expr *expr, Type fallback);
 bool l_lower_expr(Lowerer *l, const Expr *expr, Type expected, Place *out_p, Type *out_ty);
 bool l_lower_field(Lowerer *l, const Expr *target, Text field, Type expected, Span span, Place *out_p, Type *out_ty);
 bool l_generic_enum_target(Lowerer *l, const Expr *target, bool *found, Text *out_name, uint32_t *out_enum_id);

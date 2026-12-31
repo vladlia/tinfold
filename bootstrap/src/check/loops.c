@@ -10,10 +10,15 @@ static void push_loop(Lowerer *l, LoopCtx ctx) {
 
 bool l_lower_for_range(Lowerer *l, Text var, const Expr *start, const Expr *end, Stmt *const *body, uint32_t count) {
     Place sp, ep;
-    Type dummy;
-    if (!l_lower_expr(l, start, TY_USIZE, &sp, &dummy)) return false;
-    if (!l_lower_expr(l, end, TY_USIZE, &ep, &dummy)) return false;
-    Place iter_p = l_alloc_place(l, TY_USIZE);
+    Type ty, dummy;
+    if (start->kind == EX_INT && l_integer_hint(start, TYPE_NONE) == TYPE_NONE) {
+        if (!l_lower_expr(l, end, l_integer_hint(end, TY_USIZE), &ep, &ty)) return false;
+        if (!l_lower_expr(l, start, ty, &sp, &dummy)) return false;
+    } else {
+        if (!l_lower_expr(l, start, TYPE_NONE, &sp, &ty)) return false;
+        if (!l_lower_expr(l, end, ty, &ep, &dummy)) return false;
+    }
+    Place iter_p = l_alloc_place(l, ty);
     MirInst ci = {.op = MIR_COPY};
     ci.u.pair.dst = iter_p;
     ci.u.pair.src = sp;
@@ -37,7 +42,7 @@ bool l_lower_for_range(Lowerer *l, Text var, const Expr *start, const Expr *end,
     l_switch_to(l, body_bb);
     l_push_scope(l);
     push_loop(l, (LoopCtx){step_bb, exit_bb, l->scope_depth - 1});
-    bool ok = l_define_local(l, var, (Local){iter_p, TY_USIZE});
+    bool ok = l_define_local(l, var, (Local){iter_p, ty});
     if (ok) ok = l_lower_block(l, body, count);
     l->loop_len--;
     if (!ok) return false;
@@ -45,12 +50,14 @@ bool l_lower_for_range(Lowerer *l, Text var, const Expr *start, const Expr *end,
     if (!l->terminated) l_terminate(l, (Terminator){TERM_GOTO, false, {0, 0}, step_bb, 0});
 
     l_switch_to(l, step_bb);
-    Place one = l_alloc_place(l, TY_USIZE);
-    MirInst st1 = {.op = MIR_STORE, .sub0 = INT_USIZE};
+    Place one = l_alloc_place(l, ty);
+    IntType width = INT_USIZE;
+    type_to_int_type(ty, &width);
+    MirInst st1 = {.op = MIR_STORE, .sub0 = (uint8_t)width};
     st1.u.store.place = one;
     st1.u.store.val = 1;
     l_emit(l, st1);
-    Place next = l_alloc_place(l, TY_USIZE);
+    Place next = l_alloc_place(l, ty);
     MirInst add = {.op = MIR_BINARY, .sub0 = BIN_ADD, .span = var.span};
     add.u.bin.dst = next;
     add.u.bin.left = iter_p;

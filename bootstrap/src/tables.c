@@ -131,10 +131,14 @@ Type tables_integer_suffix(Str *word) {
         end--;
     if (end <= 1 || word->ptr[end - 1] != 'u') return TYPE_NONE;
     Str suffix = str_slice(word->ptr, end - 1, word->len);
+    Type ty = TY_USIZE;
+    if (suffix.len > 1) {
+        const PrimSpec *spec = tables_prim_str(suffix);
+        if (!spec) return TYPE_NONE;
+        ty = spec->ty;
+    }
     word->len = end - 1;
-    if (suffix.len == 1) return TY_USIZE;
-    const PrimSpec *spec = tables_prim_str(suffix);
-    return spec ? spec->ty : TYPE_NONE;
+    return ty;
 }
 
 const PrimSpec *tables_prim_str(Str name) {
