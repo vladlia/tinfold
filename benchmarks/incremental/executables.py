@@ -120,6 +120,15 @@ class Programs(unittest.TestCase):
         self.native()
         self.native(hit=True)
 
+    def test_panic_color(self):
+        self.source.write_text('fun main() { @panic("oops"); }\n')
+        for color in ("never", "always", "always", "never"):
+            p = subprocess.run([CC, "run", f"--color={color}", self.source], cwd=self.root,
+                               env=self.env, capture_output=True, timeout=30)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(b"oops", p.stderr)
+            self.assertEqual(b"\x1b[" in p.stderr, color == "always", p.stderr)
+
     def test_live_args(self):
         self.source.write_text('import io "std:io"\nimport env "std:env"\n'
                                'fun main() { arg := env.arg(0)!; io.write_stdout(&arg)!; }\n')

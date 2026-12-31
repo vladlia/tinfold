@@ -50,6 +50,15 @@ class SharedRunner(unittest.TestCase):
             self.assertEqual(self.compare(*flags), (b"PASS a.expect\nPASS b.expect\n2/2 evals passed\n", b""))
         self.assertIn(b"FAIL", self.compare("--no-manifest", "--isolate", status=1)[0])
 
+    def test_group_arguments(self):
+        source = 'import env "std:env"\nfun main() {\n    if env.arg_count() != 0 { env.exit(3); }\n}\n'
+        for name in ("first", "second"):
+            self.case(name, source)
+        direct = self.invoke(CC, "eval", "--jobs=2")
+        self.assertEqual(self.invoke(CC, "eval", "--jobs=1"), direct)
+        gate, _ = self.invoke(EVAL, "--compiler", CC, "--suite", self.suite, "--jobs", "1")
+        self.assertIn(b"2/2 passed", gate)
+
     def test_parser_and_gate(self):
         self.case("support/src", 'import io "std:io"\nfun main() { io.write_stdout(b"ok")!; }\n')
         (self.suite / "support/src.expect").unlink()

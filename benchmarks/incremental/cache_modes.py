@@ -170,7 +170,8 @@ class CacheModes(unittest.TestCase):
     def test_case_overrides(self):
         suite = self.root / "suite"
         suite.mkdir()
-        for i, setting in enumerate(("args=--cache-mode=refresh", "env=TINFOLD_CACHE_MODE=read-write")):
+        for i, setting in enumerate(("args=--cache-mode=refresh", "env=TINFOLD_CACHE_MODE=read-write",
+                                     "env=TINFOLD_CACHE_MODE=")):
             (suite / f"case{i}.tin").write_text("fun main() {}\n")
             (suite / f"case{i}.expect").write_text(f"exit=0\ncommand=check\n{setting}\n")
         for mode in ("--fresh", "--cache-mode=read-only"):
