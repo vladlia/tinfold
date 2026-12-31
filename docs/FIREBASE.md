@@ -1,6 +1,6 @@
 # Firebase for Tinfold
 
-**Status:** [phase 1](#phases), checking tokens with keys that the program gives, is done in `libs/firebase/auth.tin`. Phase 3's requests for email and password are done in `libs/firebase/sign_in.tin`. The rest is a plan.
+**Status:** [phase 1](#phases), checking tokens with keys that the program gives, is done in `libs/firebase/auth.tin`. Phase 3's requests for email and password are done in `libs/firebase/sign_in.tin`. The library also builds Firestore and Auth Admin requests.
 
 A small library for [Firebase Authentication](https://firebase.google.com/docs/auth): signing people in by email or Google, and checking who they are. It uses Firebase's [web API](https://firebase.google.com/docs/reference/rest/auth) through the [HTTP client](HTTP-CLIENT.md) and [TLS](TLS.md), all in Tinfold.
 
@@ -10,7 +10,23 @@ A small library for [Firebase Authentication](https://firebase.google.com/docs/a
 2. **The server checks tokens itself,** with Google's public keys. It doesn't ask Google about each one.
 3. **The library makes requests and reads replies, but sends nothing.** The program sends them, and can wait or use events.
 4. **It is a [source library](LIBRARIES.md) in `libs/firebase/`,** because it is about one company's service. `std` gets only the general parts. Its `tinfold.json` names it `firebase`, the repository's `tinfold.json` adds it as a local `path`, and programs import `"firebase/auth"`. Like every external library, it may import only `std`: no `@internal` and no `asm`.
-5. **Only Authentication.** Other products can follow the same pattern when something needs them.
+
+## Firestore and Auth Admin endpoints
+
+In v0.2.0, pass a borrowed endpoint in place of the project and token arguments to Firestore CRUD, query and commit builders and to `admin.delete_user`. The Firestore transaction module shares `firestore.Endpoint` and keeps its existing wrappers and `custom_endpoint` constructor.
+
+```tin
+import firestore "firebase/firestore"
+
+ep := firestore.default_endpoint(project_id, access_token);
+page := firestore.list_docs(&ep, b"users", 50, page_token)?;
+defer firestore.wipe(&!page);
+req := firestore.request(&page, &!headers);
+```
+
+Builders validate configuration when preparing requests. Production requires a token. For emulators use the corresponding module's `emulator_endpoint(base_url, project_id, access_token)` with a trusted HTTP or HTTPS projects prefix. An empty token omits Authorization. Firestore typically uses `http://localhost:8080/v1/projects/`. Auth Admin uses its own `AdminEndpoint`, for example with `http://localhost:9099/identitytoolkit.googleapis.com/v1/projects/`. Keep the prepared request and two header slots alive while sending. Always defer the module's `wipe`, including in emulator code.
+
+`list_docs` and `list_collection_ids` omit an empty first-page token. An empty document path lists root collections. `delete_resource` takes a raw document name from the same project and default database, checks alternating collection and document segments, and URL-encodes each segment once. The application is responsible for authorization and traversing subcollections.
 
 ## Who uses it
 
@@ -35,7 +51,7 @@ user := firebase.check(&keys, token, now)?;            // in the caller's scope
 user.id; user.email; user.email_verified; user.expires;
 ```
 
-- **`read_keys` takes the body of Google's answer** and the time its `Cache-Control` gives. Phase 2 adds `keys_request` and reading the whole reply. If the text can't be read, the old keys stay.
+- **`read_keys` takes the body of Google's answer** and the time its `Cache-Control` gives. Use `auth.parse_cache_max_age(cache_control)` to read the lifetime in seconds and add it to the current time with checked arithmetic. If the text can't be read, the old keys stay.
 - **`user.id` and `user.email` are byte buffers;** `email` is empty if the account has none.
 - **`check` works in an arena of its own,** freed when it returns, so a server that checks a token for each request doesn't grow. Only the `User` goes to the caller's scope.
 - **Measured** against Rust's [`jsonwebtoken`](https://crates.io/crates/jsonwebtoken) 12 with aws-lc, for a 2,048-bit key on an M-series Mac: about 12.5 µs a check for both, and 2.4 MB at most for 20,000 checks, against 2.75 MB. Reading two keys takes about 50 µs, which includes reading their certificates.

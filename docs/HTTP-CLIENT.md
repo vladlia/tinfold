@@ -126,6 +126,8 @@ flowchart LR
 
 **1. The address.** A new `std/url` splits it into scheme, server, port, path and query, and encodes text for queries and forms. `url.encode` and `url.add_field` do the latter. It refuses a name and password inside an address, spaces and control characters. Header values can't contain line breaks, so data can't add a header.
 
+`url.decode(&!out, text)` appends percent-decoded bytes and preserves literal `+`. Use `url.decode_query_value` for form fields where a literal `+` means space. Both restore the original buffer length on invalid escapes or allocation failure. For fixed storage, `url.decode_into(&!dst[..], text)` returns the number of bytes written and allocates nothing. A destination as long as the input always fits. On `InvalidEncoding` or `BufferTooSmall` the destination can contain a partial result.
+
 **2. The server's name** (phase 2). `getaddrinfo` from the system's library knows about `/etc/hosts`, company networks and local names, so we don't write our own. But it blocks, for many seconds if the network is down. So the C runtime calls it on its own thread, which writes up to 8 addresses into a pipe, and the loop [adopts](NET.md#3-api) the pipe. The thread shares no memory with the program, and a cancelled lookup simply finds its pipe closed. At most 2 run at a time.
 
 **3. The connection.** The client tries the addresses in order (phase 2). Only IPv4 at first, like the loop.

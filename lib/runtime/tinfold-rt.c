@@ -3138,8 +3138,7 @@ static char *cstr(const u8 *ptr, u64 len) {
     return s;
 }
 
-// An fd, or -1. Mode 0 reads; mode 1 writes, creating and truncating with
-// permissions 0644.
+// An fd, or -1. Mode 0 reads, 1 truncates, 2 appends, 3 reads regular files only.
 int64_t tf_open(const u8 *ptr, u64 len, u64 mode) {
     TF_FFI_ENTER(FFI_OPEN);
     char stack_path[512];
@@ -3151,8 +3150,19 @@ int64_t tf_open(const u8 *ptr, u64 len, u64 mode) {
         path = cstr(ptr, len);
         if (!path) { TF_FFI_EXIT(); return -1; }
     }
-    int flags = mode == 0 ? O_RDONLY : (mode == 2 ? (O_WRONLY | O_CREAT | O_APPEND) : (O_WRONLY | O_CREAT | O_TRUNC));
-    int fd = mode == 0 ? open(path, flags) : open(path, flags, 0644);
+    int fd = -1;
+    if (mode == 0) fd = open(path, O_RDONLY);
+    else if (mode == 1) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    else if (mode == 2) fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    else if (mode == 3) {
+        // Avoid blocking on a FIFO before we can check the descriptor.
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+        struct stat st;
+        if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+            close(fd);
+            fd = -1;
+        }
+    }
     if (path != stack_path) tf_rt_free(path);
     TF_FFI_EXIT();
     return fd;
