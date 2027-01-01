@@ -97,7 +97,7 @@ def report(message):
         print(message, flush=True)
 
 
-def run_cases(compiler, runner, suites, jobs, work, env, modes):
+def run_cases(compiler, runner, suites, jobs, work, env, modes, batch):
     failures = []
     work.mkdir()
     env = dict(env, TINFOLD_JOBS=str(jobs), TMPDIR=str(work), TINFOLD_TEMP_DIR=str(work),
@@ -109,7 +109,7 @@ def run_cases(compiler, runner, suites, jobs, work, env, modes):
         only.write_text(",".join(ids))
         for mode in modes:
             flags = ["--release", "--no-panic-snippets"] if mode == "release" else []
-            label = f"{suite}/{mode}"
+            label = f"{suite}/{mode}{batch}"
             report(f"== {label} ({len(ids)})")
             results = work / f"{suite}-{mode}"
             command = [runner, "--compiler", compiler, "--suite", "evals/" + suite,
@@ -132,7 +132,7 @@ def run_cases(compiler, runner, suites, jobs, work, env, modes):
 def schedule(suites, jobs, heavy):
     # Already enough independent work to fill the pool? Keep the runner's normal batching.
     if not heavy or jobs < 4 or sum(map(len, suites.values())) > jobs:
-        return [(suites, jobs, ("debug", "release"))]
+        return [(suites, jobs, ("debug", "release"), "")]
     small, large = {}, {}
     for suite, ids in suites.items():
         for name in ids:
@@ -141,9 +141,10 @@ def schedule(suites, jobs, heavy):
     # Release spends more time optimizing. Leave a worker for ordinary cases.
     available = jobs - bool(small)
     debug = available // 3
-    tasks = [(large, available - debug, ("release",)), (large, debug, ("debug",))]
+    tasks = [(large, available - debug, ("release",), "/compiler"),
+             (large, debug, ("debug",), "/compiler")]
     if small:
-        tasks.append((small, 1, ("debug", "release")))
+        tasks.append((small, 1, ("debug", "release"), "/ordinary"))
     return tasks
 
 
@@ -151,8 +152,8 @@ def evaluate(suites, jobs, work, env, heavy):
     compiler, runner = build(work, env, bool(heavy))
     tasks = schedule(suites, jobs, heavy)
     with ThreadPoolExecutor(len(tasks)) as pool:
-        running = [pool.submit(run_cases, compiler, runner, cases, budget, work / str(i), env, modes)
-                   for i, (cases, budget, modes) in enumerate(tasks)]
+        running = [pool.submit(run_cases, compiler, runner, cases, budget, work / str(i), env, modes, batch)
+                   for i, (cases, budget, modes, batch) in enumerate(tasks)]
         failures = [failure for task in running for failure in task.result()]
     if failures:
         raise ValueError("\n".join(failures))
