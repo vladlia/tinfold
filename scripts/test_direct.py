@@ -22,6 +22,18 @@ import direct_index as index
 
 @unittest.skipUnless(Path("build/release2/tinfold").is_file(), "requires freshly built compiler")
 class CompilerReports(unittest.TestCase):
+    def test_emit_ir_skips_native_tools(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder, "program")
+            ir = Path(folder, "proof.ll")
+            cmd = ["build/release2/tinfold", "build", "--cache-mode=off"]
+            source = "evals/mainline/support/empty_program.tin"
+            subprocess.run([*cmd, "--cc=/missing/clang", "--emit-ir", "-o", ir, source], check=True)
+            self.assertEqual(list(Path(folder).iterdir()), [ir])
+            self.assertTrue(ir.stat().st_size)
+            subprocess.run([*cmd, "-o", out, source], check=True)
+            self.assertEqual(ir.read_bytes(), out.with_suffix(".ll").read_bytes())
+
     def test_batch_reports_do_not_change_ordinary_checks(self):
         source = b"modules/comptime_import_folders.tin"
         missing = b"modules/diag_decl_discard_import.tin"
@@ -51,6 +63,40 @@ class CompilerReports(unittest.TestCase):
         self.assertIn(b"E0307", frames[1])
         self.assertEqual(decode(frames[2]), ({"std:bogus": ""}, {}))
         self.assertEqual(frames[3], b"")
+
+
+class SelectedVerification(unittest.TestCase):
+    def test_eligibility(self):
+        request = dict(jobs=["runner", "planner", "sources"], cases={"mainline/debug": ["one.tin"]})
+        self.assertTrue(verify.small_selection(request))
+        self.assertTrue(verify.small_selection(dict(request, jobs=["library"])))
+        for job in ("full", "fixed_point", "seed", "lsp", "unknown"):
+            self.assertFalse(verify.small_selection(dict(request, jobs=[job])))
+        for updates in [dict(refresh="all"), dict(feature_checks={"x": {}}),
+                        dict(cases={"mainline/lld-debug": ["one.tin"]}),
+                        dict(cases={"mainline/debug": list(range(19))}), dict(jobs=["planner"], cases={})]:
+            self.assertFalse(verify.small_selection(dict(request, **updates)))
+
+    def test_ir_mismatch_fails(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(jobs, "run"):
+            driver = Path(folder, "tinfold")
+            driver.with_suffix(".ll").write_bytes(b"abc")
+            driver.with_name("proof.ll").write_bytes(b"abd")
+            with self.assertRaisesRegex(ValueError, "IR differ"):
+                jobs.compare_ir(driver)
+
+    def test_target_failure_and_manual_budget(self):
+        plans = [dict(tree="HEAD", target=t, jobs=["runner"], cases={}) for t in (MAC, LINUX)]
+        identities = {t: ("env", None) for t in (MAC, LINUX)}
+        with patch.object(os, "cpu_count", return_value=10), patch.object(verify, "execute") as execute:
+            verify.run_targets(plans, identities, 1, None, False)
+            self.assertEqual([call.args[2] for call in execute.call_args_list], [1, 1])
+            self.assertTrue(all("stage1" not in call.args[0] for call in execute.call_args_list))
+            execute.reset_mock()
+            execute.side_effect = [None, ValueError("failed target")]
+            with self.assertRaisesRegex(ValueError, "failed target"):
+                verify.run_targets(plans, identities, None, None, False)
+            self.assertTrue(all(call.args[0]["stage1"] for call in execute.call_args_list))
 
 
 class GitFixture(unittest.TestCase):

@@ -219,6 +219,10 @@ The seed's closures keep the language's accepting paths but use the seed's own l
 
 ## Self-hosting fixed point
 
+`tinfold build --emit-ir -o program.ll main.tin` writes only the IR that a normal build saves beside its executable. It skips native compilation and linking. For large programs this is a deterministic concatenation of LLVM modules for comparison. It cannot be used with `--debugger`.
+
+Small direct verification plans on hosts with at least ten logical CPUs build a fresh release stage 1 and compare its IR with a second emission by that compiler. Stage 1 drives all selected modes, including debug and interpretation. Stage 0 builds the debug runner tools. Both targets can run concurrently in disposable checkouts. This applies to at most 18 mainline case/mode pairs and only source, runner, library, planner and diagnostic coverage jobs. Explicit job budgets, full index refreshes, feature checks, LLD and compiler, runtime or bootstrap changes keep the standard schedule.
+
 The seed compiles the compiler source through C (`bootstrap/src/native/`) to the stage 0 executable, which has the interpreter's semantics: `scripts/bootstrap-evals.sh` runs the bootstrap suite both ways. Stage 0 builds stage 1 in release mode, and stage 1 builds stage 2 and release 2. Stage 1 and release 2 must have byte-identical LLVM IR: the compiler that the seed built and the one that it built itself are then the same program. `scripts/selfhost.sh --stage3` also builds the source with stage 2 and with release 2 and requires the same IR once more, which shows that the debug build of the compiler compiles itself correctly. The Linux qualification always does this. Clang and the linker are outside that fixed point. The native stages run independently of the seed.
 
 ## LLVM lowering

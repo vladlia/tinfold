@@ -165,7 +165,7 @@ def build_stage1(plan, budget, pool):
     run("bootstrap/build.sh", "--jobs", budget, "-o", seed, env=dict(os.environ, CFLAGS="-O0"))
     stage0 = Path("build/stage0/tinfold").resolve()
     stage0.parent.mkdir()
-    run(seed, "build", "-o", stage0, "compiler/src/main.tin")
+    run(seed, "build", "-o", stage0, "compiler/src/main.tin", env=dict(os.environ, TINFOLD_JOBS=budget))
     tools = []
     env = dict(os.environ, TINFOLD=str(stage0), TINFOLD_JOBS="1")
     if plan["cases"] or "runner" in jobs:
@@ -213,7 +213,7 @@ def small_run(plan, budget):
             tasks.append(pool.submit(run, "python3", "-B", "scripts/test_direct.py", "CompilerReports"))
         dependencies(plan)
         for group, ids in sorted(plan["cases"].items(), reverse=True):
-            slots = min(int(budget), 4) if group.endswith("/release") else 2
+            slots = min(int(budget) - 1, 4) if group.endswith("/release") else 2
             tasks.append(pool.submit(evaluate, group, ids, str(slots), str(driver)))
         for task in tasks:
             task.result()
