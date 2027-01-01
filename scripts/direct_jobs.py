@@ -1,4 +1,6 @@
 """Execute exact selected jobs in a disposable checkout, on either target."""
+from concurrent.futures import ThreadPoolExecutor
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -56,11 +58,11 @@ def account(path, expected):
         raise ValueError(f"missing results for {sorted(left)}")
 
 
-def evaluate(group, ids, budget):
+def evaluate(group, ids, budget, driver=None):
     suite, mode = group.split("/")
     if not ids or len(ids) != len(set(ids)) or any("," in i or not i.endswith(".tin") for i in ids):
         raise ValueError(f"invalid case list for {group}")
-    compiler = DEBUG if mode == "debug" else RELEASE
+    compiler = driver or (DEBUG if mode == "debug" else RELEASE)
     flags = {"debug": [], "release": ["--release", "--no-panic-snippets"], "interpret": ["--engine", "interpret"]}
     args = flags[mode.removeprefix("lld-")]
     env = linked_env() if mode.startswith("lld-") else os.environ.copy()
@@ -112,14 +114,7 @@ def standalone(jobs):
         run("python3", "tools/memory-profiler/test.py", RELEASE, engine)
 
 
-def selected(plan, budget):
-    jobs = set(plan["jobs"])
-    if jobs - JOBS:
-        raise ValueError(f"unknown jobs {jobs - JOBS}")
-    os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
-    dependencies(plan)
-    if plan["cases"] or jobs & {"runner", "langref"}:
-        run("sh", "eval-runner/build.sh")
+def check_sources(plan, jobs):
     if "sources" in jobs:
         sources = plan["reasons"]["job:sources"]
         # Check formatter idempotence on scratch copies. Several tools have
@@ -133,6 +128,17 @@ def selected(plan, budget):
         run("python3", "scripts/lint-sources.py", RELEASE, "--", *sources)
     if "library" in jobs:
         run("scripts/check-library.sh", RELEASE)
+
+
+def selected(plan, budget):
+    jobs = set(plan["jobs"])
+    if jobs - JOBS:
+        raise ValueError(f"unknown jobs {jobs - JOBS}")
+    os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
+    dependencies(plan)
+    if plan["cases"] or jobs & {"runner", "langref"}:
+        run("sh", "eval-runner/build.sh")
+    check_sources(plan, jobs)
     if "langref" in jobs:
         run("scripts/langref.sh", "--check", "--compiler", RELEASE)
     if "lsp" in jobs:
@@ -146,6 +152,75 @@ def selected(plan, budget):
         evaluate(group, ids, budget)
 
 
+def planner_tests():
+    if not Path("scripts/test_direct.py").is_file():
+        raise ValueError("missing planner tests")
+    run("python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py")
+
+
+def build_stage1(plan, budget, pool):
+    jobs = set(plan["jobs"])
+    tests = pool.submit(planner_tests) if "planner" in jobs else None
+    seed = "build/seed/tinfold"
+    run("bootstrap/build.sh", "--jobs", budget, "-o", seed, env=dict(os.environ, CFLAGS="-O0"))
+    stage0 = Path("build/stage0/tinfold").resolve()
+    stage0.parent.mkdir()
+    run(seed, "build", "-o", stage0, "compiler/src/main.tin")
+    tools = []
+    env = dict(os.environ, TINFOLD=str(stage0), TINFOLD_JOBS="1")
+    if plan["cases"] or "runner" in jobs:
+        Path(RUNNER).parent.mkdir()
+        tools.append(pool.submit(run, stage0, "build", "--import-root", "compiler/src", "--import-root", "tools",
+                                 "--source-root", "eval-runner/src", "-o", RUNNER, "eval-runner/src/main.tin", env=env))
+    if "runner" in jobs:
+        tools.append(pool.submit(run, "bash", "tools/tinfold-lib/build.sh", "--debug", env=env))
+    driver = Path("build/stage1/tinfold").resolve()
+    driver.parent.mkdir()
+    run(stage0, "build", "--release", "-o", driver, "main.tin", cwd="compiler/src",
+        env=dict(os.environ, TINFOLD_JOBS=str(int(budget) - len(tools))))
+    for task in tools:
+        task.result()
+    if tests:
+        tests.result()
+    # RunnerChecks and CompilerReports expect the release driver here.
+    # This alias exists only in the disposable archive, never in a developer build.
+    Path(RELEASE).parent.mkdir()
+    Path(RELEASE).symlink_to(driver)
+    return driver
+
+
+def compare_ir(driver):
+    proof = driver.with_name("proof.ll")
+    run(driver, "build", "--release", "--emit-ir", "-o", proof, "main.tin", cwd="compiler/src")
+    if not proof.stat().st_size or not filecmp.cmp(proof, driver.with_suffix(".ll"), shallow=False):
+        raise ValueError("stage1 and self-compiled release IR differ")
+    print("identical release IR", flush=True)
+
+
+def small_run(plan, budget):
+    jobs = set(plan["jobs"])
+    temp = Path("build/tmp").resolve()
+    temp.mkdir(parents=True)
+    os.environ.update(TINFOLD_TEMP_DIR=str(temp), TINFOLD_JOBS="1")
+    with ThreadPoolExecutor(6) as pool:
+        driver = build_stage1(plan, budget, pool)
+        os.environ["TINFOLD"] = str(driver)
+        tasks = [pool.submit(compare_ir, driver), pool.submit(check_sources, plan, jobs)]
+        if "runner" in jobs:
+            tasks.append(pool.submit(run, "python3", "benchmarks/incremental/shared_runner.py", "RunnerChecks"))
+        if "planner" in jobs:
+            # Discovery during bootstrap skipped the compiler-dependent checks.
+            tasks.append(pool.submit(run, "python3", "-B", "scripts/test_direct.py", "CompilerReports"))
+        dependencies(plan)
+        for group, ids in sorted(plan["cases"].items(), reverse=True):
+            slots = min(int(budget), 4) if group.endswith("/release") else 2
+            tasks.append(pool.submit(evaluate, group, ids, str(slots), str(driver)))
+        for task in tasks:
+            task.result()
+    if any(temp.iterdir()):
+        raise ValueError(f"temporary files left behind: {list(temp.iterdir())}")
+
+
 def execute(file, budget):
     plan = json.loads(file.read_text())
     actual = {("Darwin", "arm64"): MAC, ("Linux", "x86_64"): LINUX}[platform.system(), platform.machine()]
@@ -155,7 +230,9 @@ def execute(file, budget):
     if "coverage" in jobs:
         run("scripts/diagnostics-coverage.sh")
     flags = ["--gate-lock", "none", "--shared-cache", "none", "--fresh", "--jobs", budget]
-    if jobs == {"full"}:
+    if plan.get("stage1"):
+        small_run(plan, budget)
+    elif jobs == {"full"}:
         script = "scripts/selfhost.sh" if actual == MAC else "scripts/qualify-linux-x64.sh"
         run(script, "--stage3", "--all-suites", *flags)
         dependencies(plan)
@@ -168,10 +245,8 @@ def execute(file, budget):
             flags.append("--stage3")
         run("scripts/selfhost.sh", "--direct-plan", file.resolve(), *flags)
     # Use the freshly built compiler for protocol tests when this plan needed one.
-    if jobs & {"planner", "full"}:
-        if not Path("scripts/test_direct.py").is_file():
-            raise ValueError("missing planner tests")
-        run("python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py")
+    if jobs & {"planner", "full"} and not plan.get("stage1"):
+        planner_tests()
     print(f"verified {actual} {plan['tree']}", flush=True)
 
 
