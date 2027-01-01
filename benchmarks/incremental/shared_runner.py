@@ -110,6 +110,21 @@ class SharedRunner(unittest.TestCase):
         self.assertIn("batch-check 1", calls)
         self.assertLessEqual(calls.count("batch-check 1"), 2)
 
+    def test_group_compiler_jobs(self):
+        log = self.root / "calls"
+        wrapper = self.root / "compiler"
+        wrapper.write_text(f'#!/bin/sh\necho "$1 $TINFOLD_JOBS" >> "{log}"\nexec "{CC}" "$@"\n')
+        wrapper.chmod(0o755)
+        for name in ("one", "two"):
+            self.case(name, "fun main() {\n}\n", "args=--import-root support\nexit=0\n")
+        (self.suite / "support").mkdir()
+        self.case("other", "fun main() {}\n", "isolate=true\nexit=0\n")
+        for jobs, expected in ((1, 1), (3, 2), (6, 5)):
+            log.write_text("")
+            out, _ = self.invoke(EVAL, "--compiler", wrapper, "--suite", self.suite, "--jobs", str(jobs))
+            self.assertIn(b"3/3 passed", out)
+            self.assertCountEqual(log.read_text().splitlines(), [f"build {expected}", "run 1"])
+
     def test_solo_compiler_jobs(self):
         self.case("theme/solo", "fun main() {}\n")
         log = self.root / "calls"

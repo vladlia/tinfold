@@ -34,13 +34,13 @@ class LocalEvals(unittest.TestCase):
         return local["selection"](self.base, local["MAC"], local["changes"](self.base))
 
     def test_staged_and_untracked_keep_index(self):
-        self.assertEqual(self.selected(), ({}, [], False))
+        self.assertEqual(self.selected(), ({}, [], set()))
         self.module.write_text("// changed\n")
         git("add", str(self.module))
         tree = git("write-tree")
         self.case.with_name("new.tin").write_text("fun main() {}\n")
         self.case.with_name("new.expect").write_text("exit=0\n")
-        self.assertEqual(self.selected(), ({"mainline": ["demo/new.tin", "demo/one.tin"]}, ["library", "sources"], False))
+        self.assertEqual(self.selected(), ({"mainline": ["demo/new.tin", "demo/one.tin"]}, ["library", "sources"], set()))
         self.assertEqual(git("write-tree"), tree)
 
     def test_expectation_rebind_and_delete(self):
@@ -54,7 +54,7 @@ class LocalEvals(unittest.TestCase):
     def test_full_job_cannot_mask_case(self):
         self.case.write_text("fun main() {}\n")
         Path("unknown").touch()
-        self.assertEqual(self.selected(), ({"mainline": ["demo/one.tin"]}, ["full"], False))
+        self.assertEqual(self.selected(), ({"mainline": ["demo/one.tin"]}, ["full"], set()))
 
     def test_optimize_for_compiler_import(self):
         Path("compiler/src").mkdir(parents=True)
@@ -63,7 +63,22 @@ class LocalEvals(unittest.TestCase):
                                            "compiler/src/helper.tin\towner\tevals/mainline/demo/one.expect\n")
         self.case.write_text('import helper "helper"\n')
         self.case.with_suffix(".expect").write_text("exit=0\nargs=--import-root ../../compiler/src\n")
-        self.assertTrue(self.selected()[2])
+        self.assertEqual(self.selected()[2], {("mainline", "demo/one.tin")})
+
+    def test_schedule_covers_each_case_and_mode_once(self):
+        cases = {"mainline": ["a", "b", "c"], "bootstrap": ["a"]}
+        expected = [(suite, name, mode) for suite, names in cases.items()
+                    for name in names for mode in ("debug", "release")]
+        for jobs in (1, 3, 4, 8):
+            for heavy in (set(), {("mainline", "a"), ("mainline", "c")}, {(s, n) for s, n, _ in expected}):
+                tasks = local["schedule"](cases, jobs, heavy)
+                self.assertEqual(sum(b for _, b, _ in tasks), jobs)
+                self.assertTrue(all(b > 0 for _, b, _ in tasks))
+                actual = [(suite, name, mode) for part, _, modes in tasks
+                          for suite, names in part.items() for name in names for mode in modes]
+                self.assertCountEqual(actual, expected)
+        tasks = local["schedule"](cases, 8, {("mainline", "a"), ("mainline", "c")})
+        self.assertEqual([b for _, b, _ in tasks], [5, 2, 1])
 
     def test_plan_needs_no_scratch(self):
         self.case.write_text("fun main() {}\n")

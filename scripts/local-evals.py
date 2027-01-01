@@ -56,7 +56,7 @@ class WorkingTree(Tree):
 
 def selection(base, target, delta):
     if not delta:
-        return {}, [], False
+        return {}, [], set()
     old = Tree(snapshot(base), {})
     cases, triggers = select(old, WorkingTree(old, delta), set(delta))
     # A full job supersedes evals in CI. Keep direct matches for local feedback.
@@ -65,9 +65,9 @@ def selection(base, target, delta):
     suites = {group.split("/")[0]: ids for group, ids in plan["cases"].items()
               if group.endswith("/debug")}
     # Compiling the compiler inside an eval costs more than optimizing stage 0.
-    optimize = any(path.startswith("compiler/src/") for key in plan["reasons"]
-                   if key in cases for path in cases[key].inputs)
-    return suites, plan["jobs"] + (["full"] if full else []), optimize
+    heavy = {(suite, name) for suite, names in suites.items() for name in names
+             if any(p.startswith("compiler/src/") for p in cases[f"evals/{suite}/{name[:-4]}.expect"].inputs)}
+    return suites, plan["jobs"] + (["full"] if full else []), heavy
 
 
 def build(work, env, optimize):
@@ -88,20 +88,51 @@ def build(work, env, optimize):
     return compiler, runner
 
 
-def evaluate(suites, jobs, work, env, optimize):
-    compiler, runner = build(work, env, optimize)
+def run_cases(compiler, runner, suites, jobs, work, env, modes):
+    work.mkdir()
+    env = dict(env, TINFOLD_JOBS=str(jobs), TMPDIR=str(work), TINFOLD_TEMP_DIR=str(work),
+               TINFOLD_CACHE_DIR=str(work / "cache"))
     for suite, ids in sorted(suites.items()):
         if any("," in name or not name.endswith(".tin") for name in ids):
             raise ValueError(f"invalid case list for {suite}")
         only = work / "cases"
         only.write_text(",".join(ids))
-        for mode, flags in (("debug", []), ("release", ["--release", "--no-panic-snippets"])):
+        for mode in modes:
+            flags = ["--release", "--no-panic-snippets"] if mode == "release" else []
             print(f"== {suite}/{mode} ({len(ids)})", flush=True)
             results = work / f"{suite}-{mode}"
             subprocess.run([runner, "--compiler", compiler, "--suite", "evals/" + suite,
                             "--only-file", only, "--observations", results, "--jobs", str(jobs),
                             "--cache-mode=off", "--timeout-ms", "300000", *flags], env=env, check=True)
             account(results, ids)
+
+
+def schedule(suites, jobs, heavy):
+    # Already enough independent work to fill the pool? Keep the runner's normal batching.
+    if not heavy or jobs < 4 or sum(map(len, suites.values())) > jobs:
+        return [(suites, jobs, ("debug", "release"))]
+    small, large = {}, {}
+    for suite, ids in suites.items():
+        for name in ids:
+            group = large if (suite, name) in heavy else small
+            group.setdefault(suite, []).append(name)
+    # Release spends more time optimizing. Leave a worker for ordinary cases.
+    available = jobs - bool(small)
+    debug = available // 3
+    tasks = [(large, available - debug, ("release",)), (large, debug, ("debug",))]
+    if small:
+        tasks.append((small, 1, ("debug", "release")))
+    return tasks
+
+
+def evaluate(suites, jobs, work, env, heavy):
+    compiler, runner = build(work, env, bool(heavy))
+    tasks = schedule(suites, jobs, heavy)
+    with ThreadPoolExecutor(len(tasks)) as pool:
+        running = [pool.submit(run_cases, compiler, runner, cases, budget, work / str(i), env, modes)
+                   for i, (cases, budget, modes) in enumerate(tasks)]
+        for task in running:
+            task.result()
 
 
 def local(base, target, args):
@@ -111,12 +142,12 @@ def local(base, target, args):
         return
     print("Local native evals only (stage 0). No interpreter, LLD or fixed-point checks.", flush=True)
     def plan():
-        suites, deferred, optimize = selection(base, target, delta)
+        suites, deferred, heavy = selection(base, target, delta)
         if deferred:
             print("Deferred jobs:", ", ".join(deferred), flush=True)
         if not suites:
             print("No directly selected native evals.")
-        return suites, optimize
+        return suites, heavy
 
     if args.plan:
         suites, _ = plan()
@@ -139,14 +170,14 @@ def local(base, target, args):
         # Overlap the C build with planning for likely source edits.
         early = args.jobs > 1 and any(p.endswith((".tin", ".expect")) for p in delta)
         pending = pool.submit(seed) if early else None
-        suites, optimize = plan()
+        suites, heavy = plan()
         if not suites:
             return
         if pending:
             pending.result()
         else:
             seed()
-        evaluate(suites, args.jobs, work, env, optimize)
+        evaluate(suites, args.jobs, work, env, heavy)
 
 
 def main():
