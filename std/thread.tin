@@ -4,6 +4,7 @@ enable @internals
 import atomic "std:atomic"
 import env "std:env"
 import panic "std:panic"
+import par "std:thread/par"
 import worker "std:worker"
 
 // `ThreadErr` as a member of `std`.
@@ -14,39 +15,19 @@ pub type ThreadErr error {
     SpawnFailed;
 }
 
-// Cooperative cancellation flag shared across parallel workers.
-pub type CancelToken struct {
-    flag: Atomic[bool];
-}
-
-// Outcome of `try_for_each`: `Panicked` takes precedence over `Err`, lowest chunk index wins.
-pub type ParOutcome[E] enum {
-    Ok;
-    Err: E;
-    Panicked: Panic;
-}
-
 // Creates an uncancelled `CancelToken`.
 pub fun new_cancel_token() -> CancelToken {
-    return CancelToken {
-        flag = atomic.new[bool](false),
-    };
+    return CancelToken { flag = atomic.new[bool](false) };
 }
 
 // Signals cooperative cancellation to workers polling `tok`.
-pub fun cancel(tok: &CancelToken) {
-    atomic.store[bool](&tok.flag, true);
-}
+pub fun cancel(tok: &CancelToken) { atomic.store[bool](&tok.flag, true); }
 
 // Returns whether `cancel` has been called on `tok`.
-pub fun is_cancelled(tok: &CancelToken) -> bool {
-    return atomic.load[bool](&tok.flag);
-}
+pub fun is_cancelled(tok: &CancelToken) -> bool { return atomic.load[bool](&tok.flag); }
 
 // The smallest stack that a worker thread can have, in bytes.
-pub fun min_stack_size() -> usize {
-    return 256 * 1024;
-}
+pub fun min_stack_size() -> usize { return 256 * 1024; }
 
 fun valid_stack_size(stack: usize) -> bool {
     return stack == 0 || (stack >= min_stack_size() && stack <= 1024 * 1024 * 1024);
@@ -293,82 +274,8 @@ pub fun map_into[T, U: Copy](src: &Slice[T], dst: &!Slice[U], work: &fun(&T) -> 
     return map_into_with_workers[T, U](0, src, dst, work);
 }
 
-@internal
-fun run_priv[A, R](arg: A, site: &!PanicSite, work: &fun(A) -> R) -> R ! Panic {
-    prev := @panic_enter();
-    return @panic_catch(prev, site, arg, work);
-}
-
-type CombinePair[Acc] struct {
-    left: Acc;
-    right: Acc;
-}
-
-fun reduce_one[T, Acc: DropSafe](
-    items: &Slice[T],
-    init: &fun() -> Acc,
-    fold: &fun(&!Acc, &Slice[T])
-) -> Acc ! Panic {
-    site := empty_site();
-    return worker.run[&Slice[T], Acc](items, &!site, |sl| {
-        acc := init();
-        fold(&!acc, sl);
-        return acc;
-    });
-}
-
-@internal
-fun combine_checked[Acc: DropSafe](left: Acc, right: Acc, combine: &fun(&!Acc, Acc)) -> Acc ! Panic {
-    site := empty_site();
-    return run_priv[CombinePair[Acc], Acc](CombinePair[Acc] { left, right }, &!site, |p| {
-        acc := p.left;
-        combine(&!acc, p.right);
-        return acc;
-    });
-}
-
-fun reduce_seq[T, Acc: DropSafe](
-    items: &Slice[T],
-    chunks: usize,
-    init: &fun() -> Acc,
-    fold: &fun(&!Acc, &Slice[T]),
-    combine: &fun(&!Acc, Acc)
-) -> Acc ! Panic {
-    if chunks <= 1 {
-        return reduce_one[T, Acc](items, init, fold);
-    }
-    mid := chunk_len(items.len, chunks);
-    left := reduce_one[T, Acc](items[0..mid], init, fold)?;
-    right := reduce_seq[T, Acc](items[mid..items.len], chunks - 1, init, fold, combine)?;
-    return combine_checked[Acc](left, right, combine);
-}
-
-fun reduce_fan[T, Acc: DropSafe](
-    g: &!Workers,
-    items: &Slice[T],
-    chunks: usize,
-    init: &fun() -> Acc,
-    fold: &fun(&!Acc, &Slice[T]),
-    combine: &fun(&!Acc, Acc)
-) -> Acc ! Panic {
-    if chunks <= 1 {
-        return reduce_one[T, Acc](items, init, fold);
-    }
-    mid := chunk_len(items.len, chunks);
-    h := spawn_in[&Slice[T], Acc](g, items[0..mid], |sl| {
-        acc := init();
-        fold(&!acc, sl);
-        return acc;
-    }) or (_e) {
-        return reduce_seq[T, Acc](items, chunks, init, fold, combine);
-    };
-    right_res := reduce_fan[T, Acc](g, items[mid..items.len], chunks - 1, init, fold, combine);
-    left := join_in[Acc](h)?;
-    right := right_res?;
-    return combine_checked[Acc](left, right, combine);
-}
-
 // Reduces `items` in parallel with up to `workers` OS threads, combining results left-to-right.
+@internal
 pub fun reduce_with_workers[T, Acc: DropSafe](
     workers: usize,
     items: &Slice[T],
@@ -376,21 +283,11 @@ pub fun reduce_with_workers[T, Acc: DropSafe](
     fold: &fun(&!Acc, &Slice[T]),
     combine: &fun(&!Acc, Acc)
 ) -> Acc ! Panic {
-    if items.len == 0 {
-        site := empty_site();
-        dummy: usize = 0;
-        return worker.run[usize, Acc](dummy, &!site, |_u| init());
-    }
-    n := clamp_workers(workers, items.len);
-    if n <= 1 {
-        return reduce_one[T, Acc](items, init, fold);
-    }
-    with workers g {
-        return reduce_fan[T, Acc](&!g, items, n, init, fold, combine);
-    }
+    return par.reduce_impl[T, Acc](clamp_workers(workers, items.len), items, init, fold, combine);
 }
 
 // Reduces `items` in parallel, combining results left-to-right.
+@internal
 pub fun reduce[T, Acc: DropSafe](
     items: &Slice[T],
     init: &fun() -> Acc,
@@ -400,96 +297,21 @@ pub fun reduce[T, Acc: DropSafe](
     return reduce_with_workers[T, Acc](0, items, init, fold, combine);
 }
 
-fun merge_outcome[E](left: ParOutcome[E], right: ParOutcome[E]) -> ParOutcome[E] {
-    match left {
-        Panicked(p) -> { return ParOutcome.Panicked(p); }
-        Err(e) -> {
-            match right {
-                Panicked(p) -> { return ParOutcome.Panicked(p); }
-                _ -> { return ParOutcome.Err(e); }
-            }
-        }
-        Ok -> { return right; }
-    }
-}
-
-fun try_chunk_run[T, E](
-    items: &Slice[T],
-    tok: &CancelToken,
-    work: &fun(&Slice[T], &CancelToken) -> void ! E
-) -> ?E {
-    if is_cancelled(tok) { return none; }
-    work(items, tok) or (e) {
-        cancel(tok);
-        return e;
-    };
-    return none;
-}
-
-fun try_one[T, E](
-    items: &Slice[T],
-    tok: &CancelToken,
-    work: &fun(&Slice[T], &CancelToken) -> void ! E
-) -> ParOutcome[E] {
-    site := empty_site();
-    res := worker.run[&Slice[T], ?E](items, &!site, |sl| try_chunk_run[T, E](sl, tok, work)) or (p) {
-        cancel(tok);
-        return ParOutcome.Panicked(p);
-    };
-    if err := res { return ParOutcome.Err(err); }
-    return ParOutcome.Ok;
-}
-
-fun try_for_each_seq[T, E](
-    items: &Slice[T],
-    chunks: usize,
-    tok: &CancelToken,
-    work: &fun(&Slice[T], &CancelToken) -> void ! E
-) -> ParOutcome[E] {
-    if chunks <= 1 { return try_one[T, E](items, tok, work); }
-    mid := chunk_len(items.len, chunks);
-    left := try_one[T, E](items[0..mid], tok, work);
-    right := try_for_each_seq[T, E](items[mid..items.len], chunks - 1, tok, work);
-    return merge_outcome[E](left, right);
-}
-
-fun try_for_each_fan[T, E](
-    g: &!Workers,
-    items: &Slice[T],
-    chunks: usize,
-    tok: &CancelToken,
-    work: &fun(&Slice[T], &CancelToken) -> void ! E
-) -> ParOutcome[E] {
-    if chunks <= 1 { return try_one[T, E](items, tok, work); }
-    mid := chunk_len(items.len, chunks);
-    h := spawn_in[&Slice[T], ?E](g, items[0..mid], |sl| try_chunk_run[T, E](sl, tok, work)) or (_e) {
-        return try_for_each_seq[T, E](items, chunks, tok, work);
-    };
-    right := try_for_each_fan[T, E](g, items[mid..items.len], chunks - 1, tok, work);
-    left_res := join_in[?E](h) or (p) {
-        cancel(tok);
-        return ParOutcome.Panicked(p);
-    };
-    if err := left_res { return merge_outcome[E](ParOutcome.Err(err), right); }
-    return right;
-}
-
 // Runs fallible `work` over disjoint chunks of `items` in parallel with cooperative cancellation.
+@internal
 pub fun try_for_each_with_workers[T, E](
     workers: usize,
     items: &Slice[T],
     work: &fun(&Slice[T], &CancelToken) -> void ! E
 ) -> ParOutcome[E] {
-    n := clamp_workers(workers, items.len);
-    if n == 0 { return ParOutcome.Ok; }
-    tok := new_cancel_token();
-    if n == 1 { return try_one[T, E](items, &tok, work); }
-    with workers g {
-        return try_for_each_fan[T, E](&!g, items, n, &tok, work);
-    }
+    return par.try_for_each_impl[T, E](clamp_workers(workers, items.len), items, work);
 }
 
 // Runs fallible `work` over disjoint chunks of `items` in parallel with cooperative cancellation.
-pub fun try_for_each[T, E](items: &Slice[T], work: &fun(&Slice[T], &CancelToken) -> void ! E) -> ParOutcome[E] {
+@internal
+pub fun try_for_each[T, E](
+    items: &Slice[T],
+    work: &fun(&Slice[T], &CancelToken) -> void ! E
+) -> ParOutcome[E] {
     return try_for_each_with_workers[T, E](0, items, work);
 }
