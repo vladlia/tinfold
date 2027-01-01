@@ -1,4 +1,5 @@
 """Isolated selection and failure tests for the local development command."""
+import io
 import os
 from pathlib import Path
 import runpy
@@ -79,6 +80,19 @@ class LocalEvals(unittest.TestCase):
                 self.assertCountEqual(actual, expected)
         tasks = local["schedule"](cases, 8, {("mainline", "a"), ("mainline", "c")})
         self.assertEqual([b for _, b, _ in tasks], [5, 2, 1])
+
+    def test_concurrent_failures_identify_both_modes(self):
+        runner = Path.cwd() / "runner"
+        runner.write_text('#!/bin/sh\necho "case failed" >&2\nexit 3\n')
+        runner.chmod(0o700)
+        evaluate = local["evaluate"]
+        out = io.StringIO()
+        with patch.dict(evaluate.__globals__, build=lambda *_: ("cc", runner)), patch("sys.stdout", out):
+            with self.assertRaises(ValueError) as error:
+                evaluate({"mainline": ["one.tin"]}, 6, Path.cwd(), os.environ, {("mainline", "one.tin")})
+        for mode in ("debug", "release"):
+            self.assertIn(f"[mainline/{mode}] case failed", out.getvalue())
+            self.assertIn(f"mainline/{mode} exited with 3", str(error.exception))
 
     def test_plan_needs_no_scratch(self):
         self.case.write_text("fun main() {}\n")

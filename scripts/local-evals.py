@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Lock
 
 sys.dont_write_bytecode = True
 from direct_inputs import Tree, git, snapshot
@@ -88,7 +89,16 @@ def build(work, env, optimize):
     return compiler, runner
 
 
+output_lock = Lock()
+
+
+def report(message):
+    with output_lock:
+        print(message, flush=True)
+
+
 def run_cases(compiler, runner, suites, jobs, work, env, modes):
+    failures = []
     work.mkdir()
     env = dict(env, TINFOLD_JOBS=str(jobs), TMPDIR=str(work), TINFOLD_TEMP_DIR=str(work),
                TINFOLD_CACHE_DIR=str(work / "cache"))
@@ -99,12 +109,24 @@ def run_cases(compiler, runner, suites, jobs, work, env, modes):
         only.write_text(",".join(ids))
         for mode in modes:
             flags = ["--release", "--no-panic-snippets"] if mode == "release" else []
-            print(f"== {suite}/{mode} ({len(ids)})", flush=True)
+            label = f"{suite}/{mode}"
+            report(f"== {label} ({len(ids)})")
             results = work / f"{suite}-{mode}"
-            subprocess.run([runner, "--compiler", compiler, "--suite", "evals/" + suite,
-                            "--only-file", only, "--observations", results, "--jobs", str(jobs),
-                            "--cache-mode=off", "--timeout-ms", "300000", *flags], env=env, check=True)
-            account(results, ids)
+            command = [runner, "--compiler", compiler, "--suite", "evals/" + suite,
+                       "--only-file", only, "--observations", results, "--jobs", str(jobs),
+                       "--cache-mode=off", "--timeout-ms", "300000", *flags]
+            try:
+                with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, errors="backslashreplace") as child:
+                    for line in child.stdout:
+                        report(f"[{label}] " + line.rstrip("\n"))
+                if child.returncode:
+                    failures.append(f"{label} exited with {child.returncode}")
+                else:
+                    account(results, ids)
+            except (OSError, ValueError) as error:
+                failures.append(f"{label} {error}")
+    return failures
 
 
 def schedule(suites, jobs, heavy):
@@ -131,8 +153,9 @@ def evaluate(suites, jobs, work, env, heavy):
     with ThreadPoolExecutor(len(tasks)) as pool:
         running = [pool.submit(run_cases, compiler, runner, cases, budget, work / str(i), env, modes)
                    for i, (cases, budget, modes) in enumerate(tasks)]
-        for task in running:
-            task.result()
+        failures = [failure for task in running for failure in task.result()]
+    if failures:
+        raise ValueError("\n".join(failures))
 
 
 def local(base, target, args):
