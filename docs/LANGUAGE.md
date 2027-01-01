@@ -515,7 +515,7 @@ work: fun<heap>(usize) -> usize = (|x| x + base)?;
 - **Functions that store a closure take `&fun` and copy it themselves**, reporting failure through their own error type. So callers never handle closure allocation:
 
 ```tin
-t := thread.spawn(arg) |x| { return x + base; }?;   // spawn copies `work`; failure is ThreadErr
+t := thread.spawn_in(&!g, arg, |x| { return x + base; })?;   // spawn copies `work`; failure is ThreadErr
 ```
 
 **Loops.** Each evaluation of a literal reuses its frame slot. A `&fun` kept past its loop iteration is an error (E0474). To keep one per iteration, store `fun<heap>`:

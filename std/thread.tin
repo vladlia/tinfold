@@ -1,77 +1,64 @@
-// Owned and scoped OS threads (docs/RUNTIME.md §1-§3).
+// Structured OS worker threads (`with workers g { ... }`, docs/MULTITHREADING.md).
 enable @internals
 
+import atomic "std:atomic"
+import env "std:env"
 import panic "std:panic"
+import par "std:thread/par"
+import worker "std:worker"
 
 // `ThreadErr` as a member of `std`.
 pub alias std.ThreadErr = ThreadErr
 
-// The system can't start the thread.
+// The system can't start the worker thread.
 pub type ThreadErr error {
     SpawnFailed;
 }
 
-// The smallest stack that a thread can have, in bytes.
-pub fun min_stack_size() -> usize {
-    return 256 * 1024;
+// Creates an uncancelled `CancelToken`.
+pub fun new_cancel_token() -> CancelToken {
+    return CancelToken { flag = atomic.new[bool](false) };
 }
+
+// Signals cooperative cancellation to workers polling `tok`.
+pub fun cancel(tok: &CancelToken) { atomic.store[bool](&tok.flag, true); }
+
+// Returns whether `cancel` has been called on `tok`.
+pub fun is_cancelled(tok: &CancelToken) -> bool { return atomic.load[bool](&tok.flag); }
+
+// The smallest stack that a worker thread can have, in bytes.
+pub fun min_stack_size() -> usize { return 256 * 1024; }
 
 fun valid_stack_size(stack: usize) -> bool {
     return stack == 0 || (stack >= min_stack_size() && stack <= 1024 * 1024 * 1024);
 }
 
-// Runs `work(arg)` on a new thread. The result must be passed to `join`.
-//
-// - **Errors:** `SpawnFailed`.
-//
-// ```tinfold
-// t := thread.spawn(20, double)?;
-// result := thread.join(t)?;
-// ```
-@internal
-pub fun spawn[A, R](arg: A, work: fun(A) -> R) -> Thread[R] ! ThreadErr {
-    return @thread_spawn(arg, work);
+fun clamp_workers(requested: usize, len: usize) -> usize {
+    if len == 0 { return 0; }
+    w := requested;
+    if w == 0 { w = env.cpu_count(); }
+    if w == 0 { w = 1; }
+    if w > 64 { w = 64; }
+    if w > len { w = len; }
+    return w;
 }
 
-// Like `spawn`, with a stack of `stack_bytes`. 0 is the usual size.
-//
-// - **Errors:** `SpawnFailed`, also if the size is below `min_stack_size` or over 1 GiB.
-@internal
-pub fun spawn_with_stack[A: DropSafe, R](arg: A, stack_bytes: usize, work: fun(A) -> R) -> Thread[R] ! ThreadErr {
-    if !valid_stack_size(stack_bytes) {
-        return ThreadErr.SpawnFailed;
-    }
-    return @thread_spawn_stack(arg, stack_bytes, work);
+fun chunk_len(len: usize, chunks: usize) -> usize {
+    if chunks <= 1 { return len; }
+    return (len + chunks - 1) / chunks;
 }
 
-// Waits for a thread and returns its result.
-//
-// - **Errors:** the `Panic` that ended the thread.
-@internal
-pub fun join[R](t: Thread[R]) -> R ! Panic {
-    return @thread_join(t);
+fun empty_site() -> PanicSite {
+    return PanicSite { file = b"", line = 0, column = 0 };
 }
 
-// Creates a scope for threads that borrow from this function. `defer join_all` must follow.
-//
-// ```tinfold
-// s := thread.scope();
-// defer thread.join_all(s);
-// t := thread.spawn_in(&!s, &numbers, sum)?;
-// total := thread.join_scoped(t)?;
-// ```
-@internal
-pub fun scope() -> Scope {
-    return @thread_scope();
-}
-
-// Runs `work(arg)` on a new thread of the scope. `arg` can borrow what was declared before the
-// scope. The result must be passed to `join_scoped`.
+// Runs `work(arg)` on a new worker in `g`. `arg` can borrow what was declared before the
+// `with workers` block. The result must be passed to `join_in`.
 //
 // - **Errors:** `SpawnFailed`.
 @internal
-pub fun spawn_in[A, R](s: &!Scope, arg: A, work: fun(A) -> R) -> Scoped[R] ! ThreadErr {
-    return @thread_spawn_in(s, arg, work);
+pub fun spawn_in[A: DropSafe, R](g: &!Workers, arg: A, work: &fun(A) -> R) -> Worker[R] ! ThreadErr {
+    return @thread_spawn_in(g, arg, work);
 }
 
 // Like `spawn_in`, with a stack of `stack` bytes. 0 is the usual size.
@@ -79,27 +66,252 @@ pub fun spawn_in[A, R](s: &!Scope, arg: A, work: fun(A) -> R) -> Scoped[R] ! Thr
 // - **Errors:** `SpawnFailed`, also if the size is below `min_stack_size` or over 1 GiB.
 @internal
 pub fun spawn_in_with_stack[A: DropSafe, R](
-    s: &!Scope,
+    g: &!Workers,
     arg: A,
     stack: usize,
-    work: fun(A) -> R
-) -> Scoped[R] ! ThreadErr {
+    work: &fun(A) -> R
+) -> Worker[R] ! ThreadErr {
     if !valid_stack_size(stack) {
         return ThreadErr.SpawnFailed;
     }
-    return @thread_spawn_in_stack(s, arg, stack, work);
+    return @thread_spawn_in_stack(g, arg, stack, work);
 }
 
-// Waits for a thread of a scope and returns its result.
-//
-// - **Errors:** the `Panic` that ended the thread.
+// Runs `work(arg)` on a new worker of `g`, taking `arg` from `pending` only if spawn succeeds.
+// On `SpawnFailed`, `*pending` remains intact so manual-drop owners can be cleaned up by the caller.
 @internal
-pub fun join_scoped[R](h: Scoped[R]) -> R ! Panic {
+pub fun spawn_in_pending[A, R](g: &!Workers, pending: &!?A, work: &fun(A) -> R) -> Worker[R] ! ThreadErr {
+    return @thread_spawn_in_pending(g, pending, work);
+}
+
+// Waits for a worker and returns its result.
+//
+// - **Errors:** the `Panic` that ended the worker.
+@internal
+pub fun join_in[R](h: Worker[R]) -> R ! Panic {
     return @thread_join_scoped(h);
 }
 
-// Waits for all threads of the scope that still run. Use it in a `defer` right after `scope`.
+fun run_void_chunk[T](items: &Slice[T], work: &fun(&Slice[T])) -> u8 ! Panic {
+    site := empty_site();
+    return worker.run[&Slice[T], u8](items, &!site, |s| {
+        work(s);
+        return 0;
+    });
+}
+
+fun for_each_seq[T](items: &Slice[T], chunks: usize, work: &fun(&Slice[T])) -> void ! Panic {
+    if chunks <= 1 {
+        _ok := run_void_chunk[T](items, work)?;
+        return;
+    }
+    mid := chunk_len(items.len, chunks);
+    _ok := run_void_chunk[T](items[0..mid], work)?;
+    return for_each_seq[T](items[mid..items.len], chunks - 1, work);
+}
+
+fun for_each_fan[T](g: &!Workers, items: &Slice[T], chunks: usize, work: &fun(&Slice[T])) -> void ! Panic {
+    if chunks <= 1 {
+        _ok := run_void_chunk[T](items, work)?;
+        return;
+    }
+    mid := chunk_len(items.len, chunks);
+    h := spawn_in[&Slice[T], u8](g, items[0..mid], |s| {
+        work(s);
+        return 0;
+    }) or (_e) {
+        return for_each_seq[T](items, chunks, work);
+    };
+    right := for_each_fan[T](g, items[mid..items.len], chunks - 1, work);
+    _ok := join_in[u8](h)?;
+    return right;
+}
+
+// Runs `work` over disjoint chunks of `items` in parallel with up to `workers` OS threads.
+pub fun for_each_with_workers[T](workers: usize, items: &Slice[T], work: &fun(&Slice[T])) -> void ! Panic {
+    n := clamp_workers(workers, items.len);
+    if n == 0 { return; }
+    if n == 1 {
+        _ok := run_void_chunk[T](items, work)?;
+        return;
+    }
+    with workers g { return for_each_fan[T](&!g, items, n, work); }
+}
+
+// Runs `work` over disjoint chunks of `items` in parallel.
+pub fun for_each[T](items: &Slice[T], work: &fun(&Slice[T])) -> void ! Panic {
+    return for_each_with_workers[T](0, items, work);
+}
+
+fun run_void_mut_chunk[T](items: &!Slice[T], work: &fun(&!Slice[T])) -> u8 ! Panic {
+    site := empty_site();
+    return worker.run[&!Slice[T], u8](items, &!site, |s| {
+        work(s);
+        return 0;
+    });
+}
+
 @internal
-pub fun join_all(s: Scope) {
-    @thread_join_all(s);
+fun for_each_mut_seq[T](items: &!Slice[T], chunks: usize, work: &fun(&!Slice[T])) -> void ! Panic {
+    if chunks <= 1 {
+        _ok := run_void_mut_chunk[T](items, work)?;
+        return;
+    }
+    mid := chunk_len(items.len, chunks);
+    left := @slice_disjoint_sub_mut(items, 0, mid);
+    rest := @slice_disjoint_sub_mut(items, mid, items.len);
+    _ok := run_void_mut_chunk[T](left, work)?;
+    return for_each_mut_seq[T](rest, chunks - 1, work);
+}
+
+@internal
+fun for_each_mut_fan[T](g: &!Workers, items: &!Slice[T], chunks: usize, work: &fun(&!Slice[T])) -> void ! Panic {
+    if chunks <= 1 {
+        _ok := run_void_mut_chunk[T](items, work)?;
+        return;
+    }
+    mid := chunk_len(items.len, chunks);
+    left := @slice_disjoint_sub_mut(items, 0, mid);
+    rest := @slice_disjoint_sub_mut(items, mid, items.len);
+    h := spawn_in[&!Slice[T], u8](g, left, |s| {
+        work(s);
+        return 0;
+    }) or (_e) {
+        return for_each_mut_seq[T](items, chunks, work);
+    };
+    right := for_each_mut_fan[T](g, rest, chunks - 1, work);
+    _ok := join_in[u8](h)?;
+    return right;
+}
+
+// Runs `work` over disjoint mutable chunks of `items` in parallel with up to `workers` OS threads.
+@internal
+pub fun for_each_mut_with_workers[T](workers: usize, items: &!Slice[T], work: &fun(&!Slice[T])) -> void ! Panic {
+    n := clamp_workers(workers, items.len);
+    if n == 0 { return; }
+    if n == 1 {
+        _ok := run_void_mut_chunk[T](items, work)?;
+        return;
+    }
+    with workers g { return for_each_mut_fan[T](&!g, items, n, work); }
+}
+
+// Runs `work` over disjoint mutable chunks of `items` in parallel.
+@internal
+pub fun for_each_mut[T](items: &!Slice[T], work: &fun(&!Slice[T])) -> void ! Panic {
+    return for_each_mut_with_workers[T](0, items, work);
+}
+
+fun map_chunk_run[T, U: Copy](src: &Slice[T], dst: &!Slice[U], work: &fun(&T) -> U) -> u8 {
+    for i in 0..src.len {
+        dst[i] = work(&src[i]);
+    }
+    return 0;
+}
+
+@internal
+fun map_into_seq[T, U: Copy](src: &Slice[T], dst: &!Slice[U], chunks: usize, work: &fun(&T) -> U) -> void ! Panic {
+    site := empty_site();
+    if chunks <= 1 {
+        _ok := worker.run[&!Slice[U], u8](dst, &!site, |d| map_chunk_run[T, U](src, d, work))?;
+        return;
+    }
+    mid := chunk_len(src.len, chunks);
+    src_l := src[0..mid];
+    dst_l := @slice_disjoint_sub_mut(dst, 0, mid);
+    dst_r := @slice_disjoint_sub_mut(dst, mid, dst.len);
+    _ok := worker.run[&!Slice[U], u8](dst_l, &!site, |d| map_chunk_run[T, U](src_l, d, work))?;
+    return map_into_seq[T, U](src[mid..src.len], dst_r, chunks - 1, work);
+}
+
+@internal
+fun map_into_fan[T, U: Copy](
+    g: &!Workers,
+    src: &Slice[T],
+    dst: &!Slice[U],
+    chunks: usize,
+    work: &fun(&T) -> U
+) -> void ! Panic {
+    if chunks <= 1 {
+        site := empty_site();
+        _ok := worker.run[&!Slice[U], u8](dst, &!site, |d| map_chunk_run[T, U](src, d, work))?;
+        return;
+    }
+    mid := chunk_len(src.len, chunks);
+    src_l := src[0..mid];
+    dst_l := @slice_disjoint_sub_mut(dst, 0, mid);
+    dst_r := @slice_disjoint_sub_mut(dst, mid, dst.len);
+    h := spawn_in[&!Slice[U], u8](g, dst_l, |d| map_chunk_run[T, U](src_l, d, work)) or (_e) {
+        return map_into_seq[T, U](src, dst, chunks, work);
+    };
+    right := map_into_fan[T, U](g, src[mid..src.len], dst_r, chunks - 1, work);
+    _ok := join_in[u8](h)?;
+    return right;
+}
+
+// Maps each element of `src` into `dst` in parallel with up to `workers` OS threads.
+@internal
+pub fun map_into_with_workers[T, U: Copy](
+    workers: usize,
+    src: &Slice[T],
+    dst: &!Slice[U],
+    work: &fun(&T) -> U
+) -> void ! Panic {
+    if src.len != dst.len { @panic("thread.map_into: slice lengths differ"); }
+    n := clamp_workers(workers, src.len);
+    if n == 0 { return; }
+    if n == 1 {
+        site := empty_site();
+        _ok := worker.run[&!Slice[U], u8](dst, &!site, |d| map_chunk_run[T, U](src, d, work))?;
+        return;
+    }
+    with workers g { return map_into_fan[T, U](&!g, src, dst, n, work); }
+}
+
+// Maps each element of `src` into `dst` in parallel.
+@internal
+pub fun map_into[T, U: Copy](src: &Slice[T], dst: &!Slice[U], work: &fun(&T) -> U) -> void ! Panic {
+    return map_into_with_workers[T, U](0, src, dst, work);
+}
+
+// Reduces `items` in parallel with up to `workers` OS threads, combining results left-to-right.
+@internal
+pub fun reduce_with_workers[T, Acc: DropSafe](
+    workers: usize,
+    items: &Slice[T],
+    init: &fun() -> Acc,
+    fold: &fun(&!Acc, &Slice[T]),
+    combine: &fun(&!Acc, Acc)
+) -> Acc ! Panic {
+    return par.reduce_impl[T, Acc](clamp_workers(workers, items.len), items, init, fold, combine);
+}
+
+// Reduces `items` in parallel, combining results left-to-right.
+@internal
+pub fun reduce[T, Acc: DropSafe](
+    items: &Slice[T],
+    init: &fun() -> Acc,
+    fold: &fun(&!Acc, &Slice[T]),
+    combine: &fun(&!Acc, Acc)
+) -> Acc ! Panic {
+    return reduce_with_workers[T, Acc](0, items, init, fold, combine);
+}
+
+// Runs fallible `work` over disjoint chunks of `items` in parallel with cooperative cancellation.
+@internal
+pub fun try_for_each_with_workers[T, E](
+    workers: usize,
+    items: &Slice[T],
+    work: &fun(&Slice[T], &CancelToken) -> void ! E
+) -> ParOutcome[E] {
+    return par.try_for_each_impl[T, E](clamp_workers(workers, items.len), items, work);
+}
+
+// Runs fallible `work` over disjoint chunks of `items` in parallel with cooperative cancellation.
+@internal
+pub fun try_for_each[T, E](
+    items: &Slice[T],
+    work: &fun(&Slice[T], &CancelToken) -> void ! E
+) -> ParOutcome[E] {
+    return try_for_each_with_workers[T, E](0, items, work);
 }

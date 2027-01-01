@@ -2273,11 +2273,12 @@ struct TfThread {
     u64 ret_size;
     u64 panicked;
     u64 panic_code;
-    u64 joined;
+    TfThread **prev_link;
     u64 charged;
     TfThread *next;
     u8 payload[];
 };
+_Static_assert(sizeof(TfThread) == 80, "TfThread size must match interpreter accounting");
 
 static u64 thread_ret_offset(u64 arg_size) {
     return (arg_size + 7ull) & ~7ull;
@@ -2305,7 +2306,7 @@ static void *tf_thread_start(void *raw) {
     return 0;
 }
 
-void *tf_thread_spawn(tf_tramp_fn tramp, void *fn, const void *arg, u64 arg_size, u64 ret_size, u64 stack_size) {
+static void *tf_thread_spawn(tf_tramp_fn tramp, void *fn, const void *arg, u64 arg_size, u64 ret_size, u64 stack_size) {
     size_t stack = TF_MAIN_STACK_SIZE;
     if (stack_size != 0) {
         if (stack_size < TF_MIN_STACK_SIZE || stack_size >= (1ull << 62)) return 0;
@@ -2315,8 +2316,12 @@ void *tf_thread_spawn(tf_tramp_fn tramp, void *fn, const void *arg, u64 arg_size
         if (rounded < stack_size || rounded > (u64)SIZE_MAX) return 0;
         stack = (size_t)rounded;
     }
+    const u64 *fn_obj = (const u64 *)fn;
+    u64 fn_hdr = fn_obj[0];
+    u64 fn_size = (fn_hdr & 1ull) ? fn_obj[1] : 0ull;
     u64 ret_off = thread_ret_offset(arg_size);
-    u64 total = sizeof(TfThread) + ret_off + ret_size;
+    u64 fn_off = ret_off + thread_ret_offset(ret_size);
+    u64 total = fn_size ? (sizeof(TfThread) + fn_off + fn_size) : (sizeof(TfThread) + ret_off + ret_size);
     if (total < sizeof(TfThread) || total >= (1ull << 62)) return 0;
     u64 charge = 0;
     if (!tf_mem_try_charge(total, &charge)) return 0;
@@ -2324,12 +2329,18 @@ void *tf_thread_spawn(tf_tramp_fn tramp, void *fn, const void *arg, u64 arg_size
     if (!t) goto fail_no_free;
     t->charged = charge;
     t->tramp = tramp;
-    t->fn = fn;
     t->arg_size = arg_size;
     t->ret_size = ret_size;
     if (arg_size) {
         runtime_copy(arg_size);
         memcpy(t->payload, arg, arg_size);
+    }
+    if (fn_size) {
+        runtime_copy(fn_size);
+        memcpy(t->payload + fn_off, fn, fn_size);
+        t->fn = (void *)((uintptr_t)(t->payload + fn_off) | 1ull);
+    } else {
+        t->fn = (void *)(uintptr_t)(fn_hdr & ~3ull);
     }
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) goto fail;
@@ -2348,9 +2359,20 @@ fail_no_free:
     return 0;
 }
 
-// Joins `raw`, writing the result into `ret_out` when non-panicking.
-// Returns 0 on normal return, or `panic_code + 1` if the thread panicked.
-u64 tf_thread_join(void *raw, void *ret_out) {
+void *tf_scope_spawn(void **scope_head, tf_tramp_fn tramp, void *fn,
+        const void *arg, u64 arg_size, u64 ret_size, u64 stack_size) {
+    TfThread *t = (TfThread *)tf_thread_spawn(tramp, fn, arg, arg_size, ret_size, stack_size);
+    if (!t) return 0;
+    TfThread **head_ptr = (TfThread **)scope_head;
+    TfThread *first = *head_ptr;
+    t->next = first;
+    t->prev_link = head_ptr;
+    if (first) first->prev_link = &t->next;
+    *head_ptr = t;
+    return t;
+}
+
+u64 tf_scope_join(void *raw, void *ret_out) {
     TfThread *t = (TfThread *)raw;
     pthread_join(t->tid, 0);
     u64 result = 0;
@@ -2361,30 +2383,13 @@ u64 tf_thread_join(void *raw, void *ret_out) {
         runtime_copy(t->ret_size);
         memcpy(ret_out, t->payload + thread_ret_offset(t->arg_size), t->ret_size);
     }
+    if (t->prev_link) {
+        *(t->prev_link) = t->next;
+        if (t->next) t->next->prev_link = t->prev_link;
+    }
     free(t);
     if (charge) tf_mem_unaccount(charge);
     return result;
-}
-
-void *tf_scope_spawn(void **scope_head, tf_tramp_fn tramp, void *fn,
-        const void *arg, u64 arg_size, u64 ret_size, u64 stack_size) {
-    TfThread *t = (TfThread *)tf_thread_spawn(tramp, fn, arg, arg_size, ret_size, stack_size);
-    if (!t) return 0;
-    t->next = (TfThread *)(*scope_head);
-    *scope_head = t;
-    return t;
-}
-
-u64 tf_scope_join(void *raw, void *ret_out) {
-    TfThread *t = (TfThread *)raw;
-    pthread_join(t->tid, 0);
-    t->joined = 1;
-    if (t->panicked) return t->panic_code + 1;
-    if (t->ret_size) {
-        runtime_copy(t->ret_size);
-        memcpy(ret_out, t->payload + thread_ret_offset(t->arg_size), t->ret_size);
-    }
-    return 0;
 }
 
 void tf_scope_join_all(void *raw_head) {
@@ -2392,7 +2397,7 @@ void tf_scope_join_all(void *raw_head) {
     while (cur) {
         TfThread *next = cur->next;
         u64 charge = cur->charged;
-        if (!cur->joined) pthread_join(cur->tid, 0);
+        pthread_join(cur->tid, 0);
         free(cur);
         if (charge) tf_mem_unaccount(charge);
         cur = next;

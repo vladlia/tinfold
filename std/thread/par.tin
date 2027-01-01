@@ -1,0 +1,250 @@
+// Internal parallel reduce and fallible try_for_each helpers for `std:thread`.
+enable @internals
+
+import atomic "std:atomic"
+import mem "std:mem"
+import panic "std:panic"
+import vec "std:vec"
+import worker "std:worker"
+
+// Cooperative cancellation flag shared across parallel workers.
+pub type CancelToken struct {
+    flag: Atomic[bool];
+}
+
+// Outcome of `try_for_each`: `Panicked` takes precedence over `Err`, lowest chunk index wins.
+pub type ParOutcome[E] enum {
+    Ok;
+    Err: E;
+    Panicked: Panic;
+}
+
+fun chunk_len(len: usize, chunks: usize) -> usize {
+    if chunks <= 1 { return len; }
+    return (len + chunks - 1) / chunks;
+}
+
+fun empty_site() -> PanicSite {
+    return PanicSite { file = b"", line = 0, column = 0 };
+}
+
+@internal
+fun spawn_in_priv[A: DropSafe, R](g: &!Workers, arg: A, work: &fun(A) -> R) -> Worker[R] ! ThreadErr {
+    return @thread_spawn_in(g, arg, work);
+}
+
+@internal
+fun join_in_priv[R](h: Worker[R]) -> R ! Panic {
+    return @thread_join_scoped(h);
+}
+
+fun reduce_one[T, Acc: DropSafe](
+    items: &Slice[T],
+    init: &fun() -> Acc,
+    fold: &fun(&!Acc, &Slice[T])
+) -> Acc ! Panic {
+    site := empty_site();
+    with heap {
+        return worker.run[&Slice[T], Acc](items, &!site, |sl| {
+            with heap {
+                acc := init();
+                fold(&!acc, sl);
+                return acc;
+            }
+        });
+    }
+}
+
+fun combine_checked[Acc: DropSafe](left: &!Acc, right: Acc, combine: &fun(&!Acc, Acc)) -> void ! Panic {
+    site := empty_site();
+    _ok := worker.run[Acc, u8](right, &!site, |r| {
+        combine(left, r);
+        return 0;
+    })?;
+}
+
+fun reduce_seq_direct[T, Acc: DropSafe](
+    items: &Slice[T],
+    chunks: usize,
+    init: &fun() -> Acc,
+    fold: &fun(&!Acc, &Slice[T]),
+    combine: &fun(&!Acc, Acc)
+) -> Acc ! Panic {
+    first_mid := chunk_len(items.len, chunks);
+    acc := reduce_one[T, Acc](items[0..first_mid], init, fold)?;
+    rem := items[first_mid..items.len];
+    c := chunks - 1;
+    for c > 0 {
+        mid := chunk_len(rem.len, c);
+        next := reduce_one[T, Acc](rem[0..mid], init, fold)?;
+        combine_checked[Acc](&!acc, next, combine)?;
+        rem = rem[mid..rem.len];
+        c = c - 1;
+    }
+    return acc;
+}
+
+fun reduce_seq_collect[T, Acc: DropSafe](
+    items: &Slice[T],
+    chunks: usize,
+    idx: usize,
+    init: &fun() -> Acc,
+    fold: &fun(&!Acc, &Slice[T]),
+    out: &!VecBuffer[?Acc]
+) -> void ! Panic {
+    rem := items;
+    c := chunks;
+    k := idx;
+    for c > 0 {
+        mid := chunk_len(rem.len, c);
+        val := reduce_one[T, Acc](rem[0..mid], init, fold)?;
+        _old := mem.replace[?Acc](&!out[k], val);
+        rem = rem[mid..rem.len];
+        c = c - 1;
+        k = k + 1;
+    }
+}
+
+@internal
+fun reduce_fan_collect[T, Acc: DropSafe](
+    g: &!Workers,
+    items: &Slice[T],
+    chunks: usize,
+    idx: usize,
+    init: &fun() -> Acc,
+    fold: &fun(&!Acc, &Slice[T]),
+    out: &!VecBuffer[?Acc]
+) -> void ! Panic {
+    if chunks <= 1 {
+        val := reduce_one[T, Acc](items, init, fold)?;
+        _old := mem.replace[?Acc](&!out[idx], val);
+        return;
+    }
+    mid := chunk_len(items.len, chunks);
+    h := spawn_in_priv[&Slice[T], Acc](g, items[0..mid], |sl| {
+        with heap {
+            acc := init();
+            fold(&!acc, sl);
+            return acc;
+        }
+    }) or (_e) {
+        return reduce_seq_collect[T, Acc](items, chunks, idx, init, fold, out);
+    };
+    right := reduce_fan_collect[T, Acc](g, items[mid..items.len], chunks - 1, idx + 1, init, fold, out);
+    left := join_in_priv[Acc](h)?;
+    _old := mem.replace[?Acc](&!out[idx], left);
+    return right;
+}
+
+@internal
+pub fun reduce_impl[T, Acc: DropSafe](
+    n: usize,
+    items: &Slice[T],
+    init: &fun() -> Acc,
+    fold: &fun(&!Acc, &Slice[T]),
+    combine: &fun(&!Acc, Acc)
+) -> Acc ! Panic {
+    if items.len == 0 {
+        site := empty_site();
+        dummy: usize = 0;
+        return worker.run[usize, Acc](dummy, &!site, |_u| init());
+    }
+    if n <= 1 { return reduce_one[T, Acc](items, init, fold); }
+    slots := vec.with_cap[?Acc](n)<heap> or (_e) {
+        return reduce_seq_direct[T, Acc](items, n, init, fold, combine);
+    };
+    for _i in 0..n { vec.push[?Acc](&!slots, none)!; }
+    with workers g { reduce_fan_collect[T, Acc](&!g, items, n, 0, init, fold, &!slots)?; }
+    acc := mem.replace[?Acc](&!slots[0], none) or { @panic("reduce: missing slot 0"); return init(); };
+    for i in 1..n {
+        next := mem.replace[?Acc](&!slots[i], none) or { @panic("reduce: missing slot"); return acc; };
+        combine_checked[Acc](&!acc, next, combine)?;
+    }
+    return acc;
+}
+
+fun merge_outcome[E](left: ParOutcome[E], right: ParOutcome[E]) -> ParOutcome[E] {
+    match left {
+        Panicked(p) -> { return ParOutcome.Panicked(p); }
+        Err(e) -> {
+            match right {
+                Panicked(p) -> { return ParOutcome.Panicked(p); }
+                _ -> { return ParOutcome.Err(e); }
+            }
+        }
+        Ok -> { return right; }
+    }
+}
+
+fun try_chunk_run[T, E](
+    items: &Slice[T],
+    tok: &CancelToken,
+    work: &fun(&Slice[T], &CancelToken) -> void ! E
+) -> ?E {
+    if atomic.load[bool](&tok.flag) { return none; }
+    work(items, tok) or (e) {
+        atomic.store[bool](&tok.flag, true);
+        return e;
+    };
+    return none;
+}
+
+fun try_one[T, E](
+    items: &Slice[T],
+    tok: &CancelToken,
+    work: &fun(&Slice[T], &CancelToken) -> void ! E
+) -> ParOutcome[E] {
+    site := empty_site();
+    res := worker.run[&Slice[T], ?E](items, &!site, |sl| try_chunk_run[T, E](sl, tok, work)) or (p) {
+        atomic.store[bool](&tok.flag, true);
+        return ParOutcome.Panicked(p);
+    };
+    if err := res { return ParOutcome.Err(err); }
+    return ParOutcome.Ok;
+}
+
+fun try_for_each_seq[T, E](
+    items: &Slice[T],
+    chunks: usize,
+    tok: &CancelToken,
+    work: &fun(&Slice[T], &CancelToken) -> void ! E
+) -> ParOutcome[E] {
+    if chunks <= 1 { return try_one[T, E](items, tok, work); }
+    mid := chunk_len(items.len, chunks);
+    left := try_one[T, E](items[0..mid], tok, work);
+    right := try_for_each_seq[T, E](items[mid..items.len], chunks - 1, tok, work);
+    return merge_outcome[E](left, right);
+}
+
+@internal
+fun try_for_each_fan[T, E](
+    g: &!Workers,
+    items: &Slice[T],
+    chunks: usize,
+    tok: &CancelToken,
+    work: &fun(&Slice[T], &CancelToken) -> void ! E
+) -> ParOutcome[E] {
+    if chunks <= 1 { return try_one[T, E](items, tok, work); }
+    mid := chunk_len(items.len, chunks);
+    h := spawn_in_priv[&Slice[T], ParOutcome[E]](g, items[0..mid], |sl| try_one[T, E](sl, tok, work)) or (_e) {
+        return try_for_each_seq[T, E](items, chunks, tok, work);
+    };
+    right := try_for_each_fan[T, E](g, items[mid..items.len], chunks - 1, tok, work);
+    left := join_in_priv[ParOutcome[E]](h) or (p) {
+        atomic.store[bool](&tok.flag, true);
+        return ParOutcome.Panicked(p);
+    };
+    return merge_outcome[E](left, right);
+}
+
+@internal
+pub fun try_for_each_impl[T, E](
+    n: usize,
+    items: &Slice[T],
+    work: &fun(&Slice[T], &CancelToken) -> void ! E
+) -> ParOutcome[E] {
+    if n == 0 { return ParOutcome.Ok; }
+    tok := CancelToken { flag = atomic.new[bool](false) };
+    if n == 1 { return try_one[T, E](items, &tok, work); }
+    with workers g { return try_for_each_fan[T, E](&!g, items, n, &tok, work); }
+}
