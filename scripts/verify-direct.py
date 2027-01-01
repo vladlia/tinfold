@@ -18,7 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "plan", "inventory"))
     parser.add_argument("--target", choices=(MAC, LINUX, "both"), default="both")
-    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--jobs", type=int, help="set a per-target job budget and run targets serially")
     parser.add_argument("--ref", help="committed candidate, default clean HEAD")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--base", help="replay a comparison without publishing success")
