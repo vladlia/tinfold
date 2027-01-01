@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from direct_plan import JOBS, MAC, LINUX, needs_compiler, request
 from direct_collect import collect
@@ -217,8 +218,12 @@ def small_run(plan, budget):
             tasks.append(pool.submit(evaluate, group, ids, str(slots), str(driver)))
         for task in tasks:
             task.result()
-    if any(temp.iterdir()):
-        raise ValueError(f"temporary files left behind: {list(temp.iterdir())}")
+    # As in selfhost.sh, allow the asynchronous exit watcher to finish.
+    for _ in range(10):
+        if not any(temp.iterdir()):
+            return
+        time.sleep(0.2)
+    raise ValueError(f"temporary files left behind: {list(temp.iterdir())}")
 
 
 def execute(file, budget):
