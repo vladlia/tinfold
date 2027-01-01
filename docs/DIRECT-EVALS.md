@@ -16,6 +16,10 @@ Run `scripts/local-evals.py` in a Git checkout on macOS arm64 or Linux x64. It c
 
 The command uses the conservative two-tree selector. It can include inactive conditional imports. For likely source changes the C seed builds alongside selection. If cases match, the seed builds a stage 0 compiler, which builds the shared eval runner and compiles the selected programs in both debug and release modes. Both modes use the same compiler. Cases importing compiler modules justify the seed’s usual optimization pass. Other selections use `-O0` for fast startup. Each case has the same five-minute timeout as direct verification. All build outputs live in temporary scratch and are discarded on exit.
 
+For small selections that import compiler modules, the local command runs debug and release concurrently with separate scratch directories. At least four jobs are needed. If other cases are selected, one worker handles them. Debug gets a third of the remaining jobs, rounded down, and release gets the rest. Larger selections with more cases than jobs retain normal suite batching.
+
+Compatible cases such as `record_blocks` and `record_sites` share one build per mode. The runner can spend their reserved slots on compiling the shared program before it launches each case in its own process. Each case still has its own assertions, diagnostics, exit check and result record.
+
 This is a development check. Stage 0 lacks the interpreter and some self-hosted features. Interpreter-specific fixtures can therefore fail locally. The command reports deferred jobs and leaves interpreter passes, LLD, fixed-point comparisons and verification records to the verifier. A zero-case result only describes the native selection. For example, a documentation change can still require a reference check. Use `python3 -B scripts/test_local_evals.py` for the local selection tests.
 
 ## Why change

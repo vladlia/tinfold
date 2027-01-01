@@ -107,7 +107,7 @@ def standalone(jobs):
         run("bash", "tools/tinfold-lib/build.sh")
         run("python3", "benchmarks/incremental/shared_runner.py", "SharedRunner.test_group_arguments",
             "SharedRunner.test_parser_and_gate", "SharedRunner.test_group_memory_hooks",
-            "SharedRunner.test_solo_compiler_jobs")
+            "SharedRunner.test_solo_compiler_jobs", "SharedRunner.test_group_compiler_jobs")
     if "profiler" in jobs:
         engine = "build/verify-profiler"
         run(RELEASE, "build", "--release", "-o", engine, "tools/memory-profiler/engine/main.tin")
