@@ -2316,8 +2316,12 @@ static void *tf_thread_spawn(tf_tramp_fn tramp, void *fn, const void *arg, u64 a
         if (rounded < stack_size || rounded > (u64)SIZE_MAX) return 0;
         stack = (size_t)rounded;
     }
+    const u64 *fn_obj = (const u64 *)fn;
+    u64 fn_hdr = fn_obj[0];
+    u64 fn_size = (fn_hdr & 1ull) ? fn_obj[1] : 0ull;
     u64 ret_off = thread_ret_offset(arg_size);
-    u64 total = sizeof(TfThread) + ret_off + ret_size;
+    u64 fn_off = ret_off + thread_ret_offset(ret_size);
+    u64 total = fn_size ? (sizeof(TfThread) + fn_off + fn_size) : (sizeof(TfThread) + ret_off + ret_size);
     if (total < sizeof(TfThread) || total >= (1ull << 62)) return 0;
     u64 charge = 0;
     if (!tf_mem_try_charge(total, &charge)) return 0;
@@ -2325,12 +2329,18 @@ static void *tf_thread_spawn(tf_tramp_fn tramp, void *fn, const void *arg, u64 a
     if (!t) goto fail_no_free;
     t->charged = charge;
     t->tramp = tramp;
-    t->fn = fn;
     t->arg_size = arg_size;
     t->ret_size = ret_size;
     if (arg_size) {
         runtime_copy(arg_size);
         memcpy(t->payload, arg, arg_size);
+    }
+    if (fn_size) {
+        runtime_copy(fn_size);
+        memcpy(t->payload + fn_off, fn, fn_size);
+        t->fn = (void *)((uintptr_t)(t->payload + fn_off) | 1ull);
+    } else {
+        t->fn = (void *)(uintptr_t)(fn_hdr & ~3ull);
     }
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) goto fail;
