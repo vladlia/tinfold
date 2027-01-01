@@ -1,5 +1,6 @@
 """One-hop trigger selection. Reading a selected program's imports never queues another scan."""
 from collections import defaultdict
+import re
 
 from direct_inputs import Tree, checked, git, snapshot
 
@@ -9,8 +10,11 @@ FEATURES = "compiler/src/tables.tin"
 JOBS = {"fixed_point", "library", "sources", "coverage", "langref", "lsp", "runner",
         "linux_object_cache", "linux_inspect_elf", "planner", "profiler", "seed"}
 LLD = {"runtime", "platform", "concurrency", "debugger"}
-POLICY = ("compiler/src/driver/direct_deps.tin", "scripts/direct_", "scripts/verify-direct.py", "scripts/module-deps.py",
-          "scripts/selfhost.sh", "scripts/qualify-linux-x64.sh", "evals/suites.txt")
+# Changes to selection, dependency facts or baseline trust invalidate prior evidence.
+POLICY = {"compiler/src/driver/direct_deps.tin", "scripts/direct_collect.py", "scripts/direct_index.py",
+          "scripts/direct_inputs.py", "scripts/direct_plan.py", "scripts/direct_verify.py",
+          "scripts/verify-direct.py", "scripts/module-deps.py", "scripts/selfhost.sh",
+          "scripts/qualify-linux-x64.sh", "evals/suites.txt"}
 
 
 def production(p):
@@ -74,8 +78,13 @@ def modes(key, case, target):
 
 
 def jobs_for(path, used):
-    if path.startswith(POLICY):
+    if path in POLICY:
         return {"full"}
+    if path == "scripts/direct_jobs.py":
+        return {"planner", "runner"}
+    # Match top-level unittest discovery in direct_jobs.
+    if path == "scripts/local-evals.py" or re.fullmatch(r"scripts/test_\w*\.py", path):
+        return {"planner"}
     if path.startswith(("docs/langref/", "tools/langref/")):
         return {"langref"}
     if path == "docs/DIAGNOSTICS.md":
@@ -151,7 +160,11 @@ def select(old, new, delta):
             continue
         if path.endswith(".tin") and path in new.files and production(path):
             triggers["job:sources"].add(path)
-        for job in jobs_for(path, used):
+        jobs = jobs_for(path, used)
+        if ("full" in jobs and path not in POLICY and path not in old.files
+                and path.startswith("scripts/") and path.endswith((".py", ".sh"))):
+            raise ValueError(f"register a check for new script {path} in {TABLE} or classify it in direct_plan.py")
+        for job in jobs:
             triggers["job:" + job].add(path)
     return cases, triggers
 

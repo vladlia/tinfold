@@ -282,6 +282,8 @@ def verify(targets, *, ref=None, jobs=4, force=False, root=STATE, base=None, dry
         updates = {}
         for request in requests:
             target = request["target"]
+            if "full" in request["jobs"]:
+                print(f"{target} full verification triggered by " + ", ".join(request["reasons"]["job:full"]), flush=True)
             if not request["jobs"] and not request["cases"]:
                 print(f"{target} {tree[:12]} no applicable changes", flush=True)
                 if base:

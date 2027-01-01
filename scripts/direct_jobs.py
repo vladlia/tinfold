@@ -105,9 +105,7 @@ def standalone(jobs):
         run("bootstrap/build.sh", "--test")
     if "runner" in jobs:
         run("bash", "tools/tinfold-lib/build.sh")
-        run("python3", "benchmarks/incremental/shared_runner.py", "SharedRunner.test_group_arguments",
-            "SharedRunner.test_parser_and_gate", "SharedRunner.test_group_memory_hooks",
-            "SharedRunner.test_solo_compiler_jobs", "SharedRunner.test_group_compiler_jobs")
+        run("python3", "benchmarks/incremental/shared_runner.py", "RunnerChecks")
     if "profiler" in jobs:
         engine = "build/verify-profiler"
         run(RELEASE, "build", "--release", "-o", engine, "tools/memory-profiler/engine/main.tin")
@@ -154,15 +152,12 @@ def execute(file, budget):
     if plan["version"] != 1 or actual != plan["target"]:
         raise ValueError("wrong execution platform or plan version")
     jobs = set(plan["jobs"])
-    if "planner" in jobs:
-        run("python3", "-B", "scripts/test_direct.py")
     if "coverage" in jobs:
         run("scripts/diagnostics-coverage.sh")
     flags = ["--gate-lock", "none", "--shared-cache", "none", "--fresh", "--jobs", budget]
     if jobs == {"full"}:
         script = "scripts/selfhost.sh" if actual == MAC else "scripts/qualify-linux-x64.sh"
         run(script, "--stage3", "--all-suites", *flags)
-        run("python3", "-B", "scripts/test_direct.py")
         dependencies(plan)
         os.environ["TINFOLD"] = str(Path(RELEASE).resolve())
         standalone({"seed", "runner", "profiler"} if actual == MAC else {"seed", "runner"})
@@ -172,6 +167,11 @@ def execute(file, budget):
         if "fixed_point" in jobs:
             flags.append("--stage3")
         run("scripts/selfhost.sh", "--direct-plan", file.resolve(), *flags)
+    # Use the freshly built compiler for protocol tests when this plan needed one.
+    if jobs & {"planner", "full"}:
+        if not Path("scripts/test_direct.py").is_file():
+            raise ValueError("missing planner tests")
+        run("python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py")
     print(f"verified {actual} {plan['tree']}", flush=True)
 
 

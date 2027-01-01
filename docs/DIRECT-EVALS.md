@@ -20,7 +20,7 @@ For small selections that import compiler modules, the local command runs debug 
 
 Compatible cases such as `record_blocks` and `record_sites` share one build per mode. The runner can spend their reserved slots on compiling the shared program before it launches each case in its own process. Each case still has its own assertions, diagnostics, exit check and result record.
 
-This is a development check. Stage 0 lacks the interpreter and some self-hosted features. Interpreter-specific fixtures can therefore fail locally. The command reports deferred jobs and leaves interpreter passes, LLD, fixed-point comparisons and verification records to the verifier. A zero-case result only describes the native selection. For example, a documentation change can still require a reference check. Use `python3 -B scripts/test_local_evals.py` for the local selection tests.
+This is a development check. Stage 0 lacks the interpreter and some self-hosted features. Interpreter-specific fixtures can therefore fail locally. The command reports deferred jobs and leaves interpreter passes, LLD, fixed-point comparisons and verification records to the verifier. A zero-case result only describes the native selection. For example, a documentation change can still require a reference check. Use `python3 -B scripts/test_direct.py LocalEvals` for the local selection tests.
 
 ## Why change
 
@@ -44,7 +44,14 @@ A module is a repository-relative source path with its extension. Identify a cas
 | Added, deleted, renamed or shadowed input | Cases matching either resolution, and a coverage check for additions and removals |
 | Changed suite eligibility, roots or manifest | Recompute placement and direct bindings. Select cases with changed bindings, applicability or invocation |
 | Only classified prose | No compiler or container. Executable documentation and generated reference inputs have their own jobs |
+| Local eval command or top-level Python test module under `scripts/test_*.py` | Planner and local-command tests. A planner-only job needs no compiler build |
+| `scripts/direct_jobs.py` | Planner tests and the shared runner checks |
+| New Python or shell script under `scripts/` without a check | Stop planning and name the script so its author can register a check in `evals/owners.tsv` |
 | Unknown classification, unsupported resolution or lost baseline | Explain the cause and run the smallest provably complete suite, otherwise a full verification |
+
+Both the dependency index and two-tree replay use the same script rules. The verifier prints the reason for each full run. Selection, baseline and dependency collection changes still require a full pass. If a job change alters what counts as verified, bump `SCHEMA` in `scripts/direct_verify.py` to invalidate earlier records.
+
+Put new shared runner checks in `RunnerChecks` in [shared_runner.py](../benchmarks/incremental/shared_runner.py). The verifier runs that class as a unit. Run all planner and local tests with `python3 -B -m unittest discover -s scripts -p 'test_*.py'`.
 
 Content changes to helpers imported by a directly imported module stop at that helper's own checks. Compiler, runner and runtime sources follow the same ownership rule. Do not inject the compiler binary digest or all implicit standard imports into every trigger. Give implicit behavior, import resolution, diagnostics, bootstrap, fixed-point comparisons and platform integration dedicated checks.
 
