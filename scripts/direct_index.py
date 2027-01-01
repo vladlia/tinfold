@@ -6,7 +6,7 @@ import json
 import zlib
 
 from direct_inputs import Case, fields, git, interprets
-from direct_plan import FEATURES, TABLE, jobs_for, mappings, modes, production, request
+from direct_plan import FEATURES, TABLE, jobs_for, mappings, modes, needs_compiler, production, request
 
 
 def build(rows):
@@ -191,7 +191,7 @@ def lookup(index, tree, target, delta, owners=None):
         for i in index["queries"]:
             refresh.update(names[j] for j in index["peers"].get(i, ()))
     if refresh:
-        if result["cases"] or result["jobs"]:
+        if needs_compiler(result):
             result["refresh"] = sorted(refresh)
         else:
             result["reconcile"] = True

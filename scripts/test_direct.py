@@ -336,6 +336,22 @@ class Trees(GitFixture):
             (root / ("index-" + token)).write_bytes(b"bad")
             self.assertEqual(verify.prepare(tree, [MAC], {MAC: prior}, root=root)[0][0]["jobs"], ["full"])
 
+    def test_indexed_planner_edit_with_filtered_case(self):
+        key = "evals/mainline/demo/consumer.expect"
+        self.write(key, "exit=0\nrequires=linux-x64\n")
+        self.write("scripts/local-evals.py", "# edit")
+        tree = self.tree()
+        idx = self.indexed()
+        delta = {key, "scripts/local-evals.py"}
+        mac = index.lookup(idx, tree, MAC, delta)
+        self.assertEqual(mac["jobs"], ["planner"])
+        self.assertFalse(mac["cases"])
+        self.assertNotIn("refresh", mac)
+        self.assertTrue(mac["reconcile"])
+        linux = index.lookup(idx, tree, LINUX, delta)
+        self.assertEqual(linux["refresh"], [key])
+        self.assertEqual(linux["cases"]["mainline/debug"], ["demo/consumer.tin"])
+
     def test_refresh_changed_entry(self):
         idx = self.indexed()
         path = "evals/mainline/demo/consumer"
