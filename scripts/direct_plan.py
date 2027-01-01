@@ -1,5 +1,6 @@
 """One-hop trigger selection. Reading a selected program's imports never queues another scan."""
 from collections import defaultdict
+import re
 
 from direct_inputs import Tree, checked, git, snapshot
 
@@ -8,9 +9,17 @@ TABLE = "evals/owners.tsv"
 FEATURES = "compiler/src/tables.tin"
 JOBS = {"fixed_point", "library", "sources", "coverage", "langref", "lsp", "runner",
         "linux_object_cache", "linux_inspect_elf", "planner", "profiler", "seed"}
+JOB_IDS = {"job:" + name for name in JOBS} | {"job:full"}
 LLD = {"runtime", "platform", "concurrency", "debugger"}
-POLICY = ("compiler/src/driver/direct_deps.tin", "scripts/direct_", "scripts/verify-direct.py", "scripts/module-deps.py",
-          "scripts/selfhost.sh", "scripts/qualify-linux-x64.sh", "evals/suites.txt")
+# Changes to selection, dependency facts or baseline trust invalidate prior evidence.
+POLICY = {"compiler/src/driver/direct_deps.tin", "scripts/direct_collect.py", "scripts/direct_index.py",
+          "scripts/direct_inputs.py", "scripts/direct_plan.py", "scripts/direct_verify.py",
+          "scripts/verify-direct.py", "scripts/module-deps.py", "scripts/selfhost.sh",
+          "scripts/qualify-linux-x64.sh", "evals/suites.txt"}
+
+
+def needs_compiler(plan):
+    return bool(plan["cases"] or set(plan["jobs"]) - {"planner", "coverage"})
 
 
 def production(p):
@@ -42,7 +51,7 @@ def mappings(tree, only=None):
         if (only is None and checked(path) not in tree.files) or role not in ("owner", "input") or not keys:
             raise ValueError(f"{TABLE}:{n}: missing input or invalid role for {path}")
         for key in keys:
-            if entries is not None and key not in entries and not (key.startswith("job:") and key[4:] in JOBS):
+            if entries is not None and key not in entries and key not in JOB_IDS:
                 raise ValueError(f"{TABLE}:{n}: unknown check {key}")
             if key in table[path] or (role == "input" and not key.startswith("job:")):
                 raise ValueError(f"{TABLE}:{n}: duplicate or invalid binding {key}")
@@ -53,8 +62,13 @@ def mappings(tree, only=None):
 
 
 def inventory(tree):
-    _, owned = mappings(tree)
-    return sorted(p for p in tree.files if production(p) and p not in owned)
+    registered, owned = mappings(tree)
+    return sorted(p for p in tree.files if (production(p) and p not in owned) or unregistered(p, registered))
+
+
+def unregistered(path, registered):
+    return (path.startswith("scripts/") and path.endswith((".py", ".sh"))
+            and path not in POLICY and path not in registered and jobs_for(path, registered) == {"full"})
 
 
 def modes(key, case, target):
@@ -74,8 +88,13 @@ def modes(key, case, target):
 
 
 def jobs_for(path, used):
-    if path.startswith(POLICY):
+    if path in POLICY:
         return {"full"}
+    if path == "scripts/direct_jobs.py":
+        return {"planner", "runner"}
+    # Match top-level unittest discovery in direct_jobs.
+    if path == "scripts/local-evals.py" or re.fullmatch(r"scripts/test_\w*\.py", path):
+        return {"planner"}
     if path.startswith(("docs/langref/", "tools/langref/")):
         return {"langref"}
     if path == "docs/DIAGNOSTICS.md":
@@ -107,6 +126,9 @@ def jobs_for(path, used):
 def check_ids(old, new, delta):
     before, former = mappings(old)
     after, owners = mappings(new)
+    for path in delta | (before.keys() - after.keys()):
+        if path in new.files and unregistered(path, after):
+            raise ValueError(f"register a check for script {path} in {TABLE} or classify it in direct_plan.py")
     missing = {p for p in (delta | (former - owners)) if p in new.files and production(p)} - owners
     if missing:
         raise ValueError(f"missing owner in {TABLE} for " + ", ".join(sorted(missing)))

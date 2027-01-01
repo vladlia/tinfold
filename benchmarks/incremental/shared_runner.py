@@ -11,7 +11,7 @@ from cache_modes import snapshot
 from measure import CC, EVAL, LIB, ROOT, environment
 
 
-class SharedRunner(unittest.TestCase):
+class RunnerFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -38,18 +38,8 @@ class SharedRunner(unittest.TestCase):
             self.assertEqual(self.invoke(CC, *cmd, *args, status=status), reference)
         return reference
 
-    def test_library(self):
-        (self.root / "tinfold.json").write_text('{"deps":{"dep":{"path":"dep"}}}')
-        (self.root / "dep").mkdir()
-        (self.root / "dep/api.tin").write_text('pub fun number() -> usize { return 9; }\n')
-        src = 'import a "dep:api"\nfun main() {\n    if a.number() != 9 { @panic("wrong"); }\n}\n'
-        self.case("a", src)
-        self.case("b", src)
-        (self.suite / "helper.tin").write_text("pub fun helper() {}\n")
-        for flags in ((), ("--jobs=1",), ("--isolate",), ("--interpret",)):
-            self.assertEqual(self.compare(*flags), (b"PASS a.expect\nPASS b.expect\n2/2 evals passed\n", b""))
-        self.assertIn(b"FAIL", self.compare("--no-manifest", "--isolate", status=1)[0])
 
+class RunnerChecks(RunnerFixture):
     def test_group_arguments(self):
         source = 'import env "std:env"\nfun main() {\n    if env.arg_count() != 0 { env.exit(3); }\n}\n'
         for name in ("first", "second"):
@@ -81,34 +71,6 @@ class SharedRunner(unittest.TestCase):
         self.assertEqual(library.replace(b".expect", b".tin").replace(b" evals passed", b" passed"), gate)
         self.case("theme/bad", "fun main() {}\n", "exit=0\nunknown=yes\n")
         self.assertIn(b"unknown", self.compare(status=2)[1])
-
-    def test_batch_and_fallback(self):
-        home = self.root / "home"
-        (home / "bin").mkdir(parents=True)
-        for name in ("std", "runtime"):
-            (home / name).symlink_to(ROOT / name)
-        (home / "bin/tinfold-lib").symlink_to(LIB)
-        log = self.root / "calls"
-        wrapper = home / "bin/tinfold"
-        wrapper.write_text(f'#!/bin/sh\necho "$1 $TINFOLD_JOBS" >> "{log}"\nexec "{CC}" "$@"\n')
-        wrapper.chmod(0o755)
-        self.env["TINFOLD_HOME"] = str(home)
-        for i in range(3):
-            self.case(f"theme/diag_{i}", "fun main() { missing(); }\n",
-                      "command=check\nexit=1\nstderr_contains=missing\n")
-        self.case("theme/diag_alone", "fun main() { missing(); }\n",
-                  "command=check\nargs=--warn-copy=0\nexit=1\nstderr_contains=missing\n")
-        self.case("theme/diag_exit", 'import env "std:env"\nfun main() { env.exit(1); }\n', "exit=1\n")
-        for name in ("first", "second"):
-            self.case(f"theme/{name}", "fun main() {\n}\n")
-        out, _ = self.invoke(CC, "eval", "--jobs=1")
-        self.assertIn(b"7/7 evals passed", out)
-        calls = log.read_text().splitlines()
-        self.assertEqual(calls.count("build 1"), 1, calls)
-        self.assertEqual(calls.count("check 1"), 1, calls)
-        self.assertEqual(calls.count("run 1"), 1, calls)
-        self.assertIn("batch-check 1", calls)
-        self.assertLessEqual(calls.count("batch-check 1"), 2)
 
     def test_group_compiler_jobs(self):
         log = self.root / "calls"
@@ -146,6 +108,48 @@ class SharedRunner(unittest.TestCase):
         self.case("theme/another", "fun main() {}\n")
         self.invoke(*args, "--isolate")
         self.assertNotIn("--jobs=4", log.read_text())
+
+
+class SharedRunner(RunnerFixture):
+    def test_library(self):
+        (self.root / "tinfold.json").write_text('{"deps":{"dep":{"path":"dep"}}}')
+        (self.root / "dep").mkdir()
+        (self.root / "dep/api.tin").write_text('pub fun number() -> usize { return 9; }\n')
+        src = 'import a "dep:api"\nfun main() {\n    if a.number() != 9 { @panic("wrong"); }\n}\n'
+        self.case("a", src)
+        self.case("b", src)
+        (self.suite / "helper.tin").write_text("pub fun helper() {}\n")
+        for flags in ((), ("--jobs=1",), ("--isolate",), ("--interpret",)):
+            self.assertEqual(self.compare(*flags), (b"PASS a.expect\nPASS b.expect\n2/2 evals passed\n", b""))
+        self.assertIn(b"FAIL", self.compare("--no-manifest", "--isolate", status=1)[0])
+
+    def test_batch_and_fallback(self):
+        home = self.root / "home"
+        (home / "bin").mkdir(parents=True)
+        for name in ("std", "runtime"):
+            (home / name).symlink_to(ROOT / name)
+        (home / "bin/tinfold-lib").symlink_to(LIB)
+        log = self.root / "calls"
+        wrapper = home / "bin/tinfold"
+        wrapper.write_text(f'#!/bin/sh\necho "$1 $TINFOLD_JOBS" >> "{log}"\nexec "{CC}" "$@"\n')
+        wrapper.chmod(0o755)
+        self.env["TINFOLD_HOME"] = str(home)
+        for i in range(3):
+            self.case(f"theme/diag_{i}", "fun main() { missing(); }\n",
+                      "command=check\nexit=1\nstderr_contains=missing\n")
+        self.case("theme/diag_alone", "fun main() { missing(); }\n",
+                  "command=check\nargs=--warn-copy=0\nexit=1\nstderr_contains=missing\n")
+        self.case("theme/diag_exit", 'import env "std:env"\nfun main() { env.exit(1); }\n', "exit=1\n")
+        for name in ("first", "second"):
+            self.case(f"theme/{name}", "fun main() {\n}\n")
+        out, _ = self.invoke(CC, "eval", "--jobs=1")
+        self.assertIn(b"7/7 evals passed", out)
+        calls = log.read_text().splitlines()
+        self.assertEqual(calls.count("build 1"), 1, calls)
+        self.assertEqual(calls.count("check 1"), 1, calls)
+        self.assertEqual(calls.count("run 1"), 1, calls)
+        self.assertIn("batch-check 1", calls)
+        self.assertLessEqual(calls.count("batch-check 1"), 2)
 
     def test_gate_diagnostics(self):
         work = self.root / "sample"
