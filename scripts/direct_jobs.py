@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from direct_plan import JOBS, MAC, LINUX, request
+from direct_plan import JOBS, MAC, LINUX, needs_compiler, request
 from direct_collect import collect
 from direct_inputs import Case
 
@@ -163,7 +163,7 @@ def execute(file, budget):
         standalone({"seed", "runner", "profiler"} if actual == MAC else {"seed", "runner"})
         if actual == MAC:
             lsp(actual)
-    elif jobs - {"planner", "coverage"} or plan["cases"] or "collect" in plan:
+    elif needs_compiler(plan) or "collect" in plan:
         if "fixed_point" in jobs:
             flags.append("--stage3")
         run("scripts/selfhost.sh", "--direct-plan", file.resolve(), *flags)

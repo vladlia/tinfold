@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from direct_inputs import git, snapshot, read_blobs, join
-from direct_plan import MAC, LINUX, plan, full, Tree, inventory
+from direct_plan import MAC, LINUX, plan, full, Tree, inventory, needs_compiler
 
 import direct_index as index
 
@@ -135,7 +135,9 @@ def prepare(tree, targets, records, force=False, base=None, root=STATE):
                 requests[target] = index.lookup(cached[token], tree, target, delta, owners)
     for old, group in groups.items():
         for request in plan(old, tree, group):
-            if old != tree and not base and (request["jobs"] or request["cases"]):
+            # Test modules do not affect import resolution. For plans with no
+            # compiler, reconcile any removed or platform-filtered entries locally.
+            if old != tree and not base and needs_compiler(request):
                 request["refresh"] = "all"
                 request["feature_checks"] = index.queried(cached[records[request["target"]]["index"]])
             elif old != tree and not base:

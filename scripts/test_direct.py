@@ -227,8 +227,16 @@ class Trees(GitFixture):
     def test_planner_only_needs_no_build(self):
         self.write("scripts/local-evals.py", "")
         self.write("scripts/test_direct.py", "")
+        root = Path(".git/state")
+        root.mkdir()
+        token = index.save(root, self.indexed())
+        prior = dict(tree=self.start, env="stable", policy=verify.SCHEMA, index=token)
+        with patch.object(verify, "identity", return_value=("stable", None)):
+            requests, _ = verify.prepare(self.tree(), [MAC], {MAC: prior}, root=root)
+        self.assertEqual(requests[0]["jobs"], ["planner"])
+        self.assertNotIn("refresh", requests[0])
         target = Path("plan.json")
-        target.write_text(json.dumps(self.select()[0]))
+        target.write_text(json.dumps(requests[0]))
         with patch.object(jobs.platform, "system", return_value="Darwin"), \
                 patch.object(jobs.platform, "machine", return_value="arm64"), patch.object(jobs, "run") as run:
             jobs.execute(target, "4")
@@ -242,8 +250,12 @@ class Trees(GitFixture):
         self.write("scripts/direct_extra.py", "")
         with self.assertRaisesRegex(ValueError, "register a check.*direct_extra.py"):
             self.select()
+        with self.assertRaisesRegex(ValueError, "missing owners.*direct_extra.py"):
+            verify.validate_full(self.tree())
         self.write(TABLE, Path(TABLE).read_text() + "scripts/direct_extra.py\tinput\tjob:runner\n")
         self.assertEqual(self.select()[0]["jobs"], ["runner"])
+        self.write(TABLE, Path(TABLE).read_text().replace("job:runner", "job:full"))
+        self.assertEqual(self.select()[0]["jobs"], ["full"])
 
     def test_deleted_input(self):
         self.write("evals/mainline/demo/watched.expect", "exit=0\n")
