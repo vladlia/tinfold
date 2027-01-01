@@ -184,38 +184,41 @@ fun count(text: VecBuffer[u8]) -> usize {
     return words(&text);
 }
 
-t := thread.spawn(text, count)?;   // `text` moves into the thread
-n := thread.join(t)?;
+with workers g {
+    t := thread.spawn_in(&!g, text, count)?;   // `text` moves into the worker
+    n := thread.join_in(t)?;
+}
 ```
 
-### 3. Scoped threads
+### 3. Structured workers (`with workers`)
 
-Scoped threads may borrow their parent's data, because the scope joins them all before that data can end.
+Every worker is spawned inside a lexical `with workers g { ... }` block, which automatically joins all workers on every exit path (normal exit, `return`, `?`, or panic unwind). Workers may borrow their parent's data, because the block joins them all before that data can end.
 
 ```tin
 fun sum(items: &Slice[usize]) -> usize { ... }
 
-s := thread.scope();
-defer thread.join_all(s);
-v := &items;
-left := thread.spawn_in(&!s, v[0..mid], sum)?;    // both threads share `items`
-right := thread.spawn_in(&!s, v[mid..n], sum)?;
-total := thread.join_scoped(left)? + thread.join_scoped(right)?;
+with workers g {
+    v := &items;
+    left := thread.spawn_in(&!g, v[0..mid], sum)?;    // both workers share `items`
+    right := thread.spawn_in(&!g, v[mid..n], sum)?;
+    total := thread.join_in(left)? + thread.join_in(right)?;
+}
 ```
 
-Results come back through `join_scoped`. Regions don't track element indices, so lending `&!out[0]` to one thread and `&!out[1]` to another counts as two exclusive borrows of the same region (E0422). Give each thread its own output local, or return the result.
+Results come back through `join_in`. Regions don't track element indices, so lending `&!out[0]` to one worker and `&!out[1]` to another counts as two exclusive borrows of the same region (E0422). Give each worker its own output local, or return the result.
 
-- **`join_all(s)` must be the operand of a `defer`** declared right after `scope()` (E0423). `Scope` cannot be returned, stored in a struct or buffer, or moved anywhere else. On the normal path every `Scoped[R]` has been joined already, and `join_all` returns at once. During unwinding it waits for every thread still running, before any frame they borrow from is popped. An explicit `join_all` after a panic point would never run (Decisions §8), so it isn't accepted.
-- **Handle lifetime:** a `Scoped[R]` handle borrows its `Scope`, so returning it or escaping it past `join_all` is rejected (`E0418`/`E0419`).
-- **Lent memory must outlive the scope.** Every region in `arg` must have a root declared before the `Scope`, a parameter's root, `thread` or `static` (E0423). Defers run innermost first, so each owner's cleanup then runs after `join_all`.
-- **The handle holds what it was lent.** `Scoped[R]` carries `arg`'s region set, each region marked **shared** (it came from a `&`) or **exclusive** (it came from a `&!`). Until the handle is joined:
+- **`Workers` is lexically scoped and thread-affine.** `Workers` cannot be moved, returned, or stored in a type or buffer (E0423), and neither `Workers` nor `Worker[R]` (nor references to them) may cross a thread boundary (E0421). On the normal path every `Worker[R]` has been joined already, and the block's implicit join returns at once. During unwinding it waits for every worker still running, after any inner `defer`s have run and before any outer frame they borrow from is popped.
+- **Handle lifetime:** a `Worker[R]` handle borrows its `Workers` group, so returning it or escaping it past the `with workers` block is rejected (`E0418`/`E0419`).
+- **Lent memory must outlive the workers group.** Every region in `arg` must have a root declared before the `with workers` block, a parameter's root, `thread` or `static` (E0423). Defers run innermost first, so each owner's cleanup then runs after the block joins.
+- **The handle holds what it was lent.** `Worker[R]` carries `arg`'s region set, each region marked **shared** (it came from a `&`) or **exclusive** (it came from a `&!`). Until the handle is joined:
   - nobody may write or invalidate a shared region;
   - nobody else may read, write or invalidate an exclusive region;
   - two live handles may not hold overlapping regions where either one is exclusive.
 
   A violation is E0422, naming the handle and the access.
 - **Writes count here.** Single-threaded, a write through a `&!` is never a conflict ([Borrow checking](MEMORY.md#borrow-checking) §1). Across threads it's a data race. So this check uses the `Write` facts and the summaries' **writes** entry ([Borrow checking](MEMORY.md#borrow-checking) §5, §8), and compares them against the live handles.
-- **`R` must be sendable,** as for owned threads: a result can't borrow the child's frame or its thread arena.
+- **`R` must be sendable:** a result can't borrow the child's frame or its thread arena.
+- **Linear arguments:** `spawn_in` requires `A: DropSafe`; for linear (non-`DropSafe`) arguments such as `Sender[T]` or `Receiver[T]`, use `spawn_in_pending(&!g, &!pending, work)` which atomically consumes `pending: ?A` on spawn success and leaves it intact for caller cleanup on `ThreadErr`.
 - **Each child has its own allocation context.** Its initial result destination is its own thread arena. A child can receive a loan of parent data, but parent allocator capabilities do not cross the thread boundary. Reclamation of a parent arena with lent data must wait for the child to join, including during unwinding.
 - **The shared read-only data in the API list is just this:** a `&` lent to several scoped threads, which nobody writes until they're joined.
 

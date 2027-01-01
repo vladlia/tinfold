@@ -5352,9 +5352,6 @@ fun lower_builtin_stmt(c: &!Checker, scoped: CallExpr, idx: usize) -> bool ! Fai
         AtomicStore -> {
             atomics.lower_atomic_store[Lowerer](c, call)?;
         }
-        ThreadJoinAll -> {
-            syncops.lower_thread_join_all[Lowerer](c, call)?;
-        }
         ChanClose -> {
             syncops.lower_chan_close[Lowerer](c, call)?;
         }
@@ -5860,17 +5857,11 @@ fun lower_builtin_expr(c: &!Checker, scoped: CallExpr, idx: usize, expected: ?Ty
         PanicLeave -> {
             return coerce.wrap_if_needed(c, system.lower_panic_leave[Lowerer](c, call)?, expected, call.span)?;
         }
-        ThreadSpawn -> {
-            return syncops.lower_thread_spawn[Lowerer](c, call, expected, false)?;
-        }
-        ThreadJoin -> {
-            return syncops.lower_thread_join[Lowerer](c, call, expected)?;
-        }
-        ThreadScope -> {
-            return syncops.lower_thread_scope(c, call, expected)?;
-        }
         ThreadSpawnIn -> {
             return syncops.lower_thread_spawn_in[Lowerer](c, call, expected, false)?;
+        }
+        ThreadSpawnInPending -> {
+            return syncops.lower_thread_spawn_in_pending[Lowerer](c, call, expected)?;
         }
         ThreadJoinScoped -> {
             return syncops.lower_thread_join_scoped[Lowerer](c, call, expected)?;
@@ -9229,36 +9220,6 @@ fun lower_any_match(c: &!Checker, stmt: MatchStmt, scrut: TypedPlace, expected: 
     return void_tp;
 }
 
-fun is_join_all_call(c: &!Checker, dc: CallExpr) -> bool {
-    if callscope.positional_len(dc.args_len, callscope.destination(c, dc.args_start, dc.args_len)) != 1 {
-        return false;
-    }
-    bidx := system.builtin_row(c, dc.callee) or {
-        return false;
-    };
-    return c.t.builtins[bidx].op == Builtin.ThreadJoinAll;
-}
-
-fun is_join_all_qual_call(c: &!Checker, dqc: QualCallExpr) -> bool {
-    if callscope.positional_len(dqc.args_len, callscope.destination(c, dqc.args_start, dqc.args_len)) != 1 {
-        return false;
-    }
-    if !bytes.same[u8](checkslots.span_text(c, dqc.member), c.t.names.thread_join_all) {
-        return false;
-    }
-    match chunked.at[Expr](c.exprs, dqc.target) {
-        Var(mod_span) -> {
-            imp_idx := checklookup.find_sym(c, SymKind.Import, c.current_mod, checkslots.span_text(c, mod_span)) or {
-                return false;
-            };
-            return checklookup.module_has_path(c, c.imports[imp_idx].target_mod, c.t.names.thread_mod);
-        }
-        _ -> {
-            return false;
-        }
-    }
-}
-
 fun lower_defer_block(c: &!Checker, blk: DeferredBlock) -> void ! Fail {
     locals := c.local_count;
     returned := c.returned;
@@ -9287,14 +9248,14 @@ fun lower_defer(c: &!Checker, d: Deferred) -> void ! Fail {
         }
         Call(call) -> {
             saved := deferral.enter(c, call.site);
-            c.in_defer = is_join_all_call(c, call.call);
+            c.in_defer = false;
             res := lower_stmt_call(c, call.call);
             deferral.leave(c, call.site, saved);
             return res;
         }
         QualCall(call) -> {
             saved := deferral.enter(c, call.site);
-            c.in_defer = is_join_all_qual_call(c, call.call);
+            c.in_defer = false;
             res := lower_defer_qual_call(c, call.call);
             deferral.leave(c, call.site, saved);
             return res;
@@ -9311,6 +9272,19 @@ fun lower_defer(c: &!Checker, d: Deferred) -> void ! Fail {
             inst := checkslots.bare_inst(MirOp.ArenaClose, 0, 0);
             inst.lhs_off = cleanup.place.offset;
             _close := checkslots.emit_inst(c, inst);
+            c.cur_span = saved_span;
+        }
+        Workers(cleanup) -> {
+            saved_span := c.cur_span;
+            c.cur_span = cleanup.span;
+            inst := checkslots.bare_inst(MirOp.ThreadJoinAll, 0, 0);
+            inst.lhs_off = cleanup.place.offset;
+            _ja := checkslots.emit_inst(c, inst);
+            if cleanup.local_idx < c.local_count {
+                slot := c.locals[cleanup.local_idx];
+                slot.avail = avail.MOVED;
+                c.locals[cleanup.local_idx] = slot;
+            }
             c.cur_span = saved_span;
         }
     }
@@ -9382,6 +9356,44 @@ fun lower_arena_scope(c: &!Checker, stmt: ArenaScopeStmt) -> void ! Fail {
     checklookup.truncate_locals(c, locals);
 }
 
+fun lower_workers_scope(c: &!Checker, stmt: WorkersScopeStmt) -> void ! Fail {
+    defers := c.defer_count;
+    top := c.unwind_top;
+    locals := c.local_count;
+    c.cur_span = stmt.name;
+    scope_ty := mir.prim(TypeKind.Scope);
+    place := checkslots.alloc_slot(c, scope_ty);
+    if _ide := c.ide {
+        scope_end := ide_rec.enclosing_scope_end(c.source, stmt.name.end, c.root_len, stmt.name.start);
+        ide_rec.record_local(c, DefKind.Local, stmt.name, scope_ty, stmt.name.start, scope_end);
+    }
+    open := checkslots.bare_inst(MirOp.ThreadScope, 0, 0);
+    open.dst_off = place.offset;
+    open.dst_width = place.width;
+    _open := checkslots.emit_inst(c, open);
+    group_slot := avail.live_slot(stmt.name, scope_ty, place);
+    checklookup.push_local(c, group_slot);
+    register_defer(
+        c,
+        Deferred.Workers(
+            WorkersCleanup {
+                place,
+                span = stmt.name,
+                local_idx = locals,
+            }
+        )
+    )?;
+    lower_block(c, stmt.body_start, stmt.body_len)?;
+    if !c.returned {
+        run_defers(c, defers)?;
+    }
+    if !c.returned {
+        ownership.check_consumed(c, locals + 1, none)?;
+    }
+    ownership.restore_cleanup(c, defers, top);
+    checklookup.truncate_locals(c, locals);
+}
+
 fun lower_heap_scope(c: &!Checker, stmt: HeapScopeStmt) -> void ! Fail {
     defers := c.defer_count;
     top := c.unwind_top;
@@ -9403,40 +9415,10 @@ fun lower_heap_scope(c: &!Checker, stmt: HeapScopeStmt) -> void ! Fail {
     checklookup.truncate_locals(c, locals);
 }
 
-fun is_scope_arg(c: &!Checker, arg_id: usize, scope_name: Span) -> bool {
-    match chunked.at[Expr](c.exprs, arg_id) {
-        Var(sp) -> {
-            return bytes.same[u8](checkslots.span_text(c, sp), checkslots.span_text(c, scope_name));
-        }
-        _ -> {
-            return false;
-        }
-    }
-}
-
-fun is_scope_defer(c: &!Checker, stmt: Stmt, scope_name: Span) -> bool {
-    match stmt {
-        DeferQualCall(dqc) -> {
-            return is_join_all_qual_call(c, dqc) && is_scope_arg(c, c.arg_ids[dqc.args_start], scope_name);
-        }
-        DeferCall(dc) -> {
-            return is_join_all_call(c, dc) && is_scope_arg(c, c.arg_ids[dc.args_start], scope_name);
-        }
-        _ -> {
-            return false;
-        }
-    }
-}
-
-fun lower_one_stmt(c: &!Checker, start: usize, len: usize, i: usize) -> void ! Fail {
+fun lower_one_stmt(c: &!Checker, start: usize, i: usize) -> void ! Fail {
     match chunked.at[Stmt](c.stmts, start + i) {
         Local(ls) -> {
             lower_local_stmt(c, ls, start + i)?;
-            if c.local_count > 0 && c.locals[c.local_count - 1].ty.kind == TypeKind.Scope {
-                if i + 1 >= len || !is_scope_defer(c, chunked.at[Stmt](c.stmts, start + i + 1), ls.name) {
-                    return diag.fail(c.pending, diag.at(DiagCode.ScopedNeedsDefer, ls.name));
-                }
-            }
         }
         Stmt.Assign(asg) -> {
             lower_assign_stmt(c, asg)?;
@@ -9507,6 +9489,9 @@ fun lower_one_stmt(c: &!Checker, start: usize, len: usize, i: usize) -> void ! F
         Stmt.HeapScope(scope) -> {
             lower_heap_scope(c, scope)?;
         }
+        WorkersScope(scope) -> {
+            lower_workers_scope(c, scope)?;
+        }
         Stmt.Break(ctl) -> {
             lower_loop_exit(c, true, ctl)?;
         }
@@ -9551,7 +9536,7 @@ fun lower_stmt_list(c: &!Checker, start: usize, len: usize) -> void ! Fail {
                 start,
                 len = i,
             };
-            lower_one_stmt(c, start, len, i)?;
+            lower_one_stmt(c, start, i)?;
         }
     }
     c.before_stmt = saved;

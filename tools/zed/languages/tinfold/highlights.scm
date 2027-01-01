@@ -117,9 +117,9 @@
   (#any-of? @type.builtin
     "u8" "u16" "u32" "u64" "usize"
     "i8" "i16" "i32" "i64" "isize"
-    "f32" "f64" "bool" "char" "str" "any" "void" "Scope"
+    "f32" "f64" "bool" "char" "str" "any" "void" "Workers"
     "Self" "Slice" "VecBuffer" "Map" "Set" "Queue" "ChunkedBuffer" "RingBuf"
-    "Atomic" "Thread" "Scoped" "Channel" "Sender" "Receiver" "Mutex" "Guard"
+    "Atomic" "Worker" "Channel" "Sender" "Receiver" "Mutex" "Guard"
     "Copy" "Drop" "Iter" "Iterable" "AllocErr" "IoErr" "TypeId" "TypeInfo"))
 
 ; Parameters and fields
