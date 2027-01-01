@@ -72,6 +72,8 @@ class SelectedVerification(unittest.TestCase):
         self.assertTrue(verify.small_selection(dict(request, jobs=["library"])))
         for job in ("full", "fixed_point", "seed", "lsp", "unknown"):
             self.assertFalse(verify.small_selection(dict(request, jobs=[job])))
+        script = dict(request, reasons={"job:runner": ["eval-runner/build.sh"]})
+        self.assertFalse(verify.small_selection(script))
         for updates in [dict(refresh="all"), dict(feature_checks={"x": {}}),
                         dict(cases={"mainline/lld-debug": ["one.tin"]}),
                         dict(cases={"mainline/debug": list(range(19))}), dict(jobs=["planner"], cases={})]:
@@ -84,6 +86,19 @@ class SelectedVerification(unittest.TestCase):
             driver.with_name("proof.ll").write_bytes(b"abd")
             with self.assertRaisesRegex(ValueError, "IR differ"):
                 jobs.compare_ir(driver)
+
+    def test_later_target_failure_cancels_earlier_target(self):
+        def execute(plan, image, budget, root, cancel):
+            if plan["target"] == LINUX:
+                raise ValueError("linux failed")
+            if not cancel.wait(3):
+                raise AssertionError("Mac was not cancelled")
+
+        plans = [dict(tree="HEAD", target=t, jobs=["runner"], cases={}) for t in (MAC, LINUX)]
+        identities = {t: ("env", None) for t in (MAC, LINUX)}
+        with patch.object(os, "cpu_count", return_value=10), patch.object(verify, "execute", execute):
+            with self.assertRaisesRegex(ValueError, "linux failed"):
+                verify.run_targets(plans, identities, None, None, False)
 
     def test_target_failure_and_manual_budget(self):
         plans = [dict(tree="HEAD", target=t, jobs=["runner"], cases={}) for t in (MAC, LINUX)]

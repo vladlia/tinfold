@@ -1,5 +1,5 @@
 """Plan and execute verification with only Git IDs and environment hashes retained."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Event
 from contextlib import contextmanager
 import fcntl
@@ -267,6 +267,8 @@ def exclusive(root):
 def small_selection(request):
     return (needs_compiler(request)
             and set(request["jobs"]) <= {"sources", "planner", "runner", "library", "coverage"}
+            # The fast build invokes stage0 directly for the debug runner.
+            and "eval-runner/build.sh" not in request.get("reasons", {}).get("job:runner", ())
             and not request.get("feature_checks") and request.get("refresh") != "all"
             and sum(map(len, request["cases"].values())) <= 18
             and all(group.startswith("mainline/") and "lld-" not in group for group in request["cases"]))
@@ -289,7 +291,9 @@ def run_targets(requests, identities, jobs, root, replay):
             try:
                 tasks = [pool.submit(run, dict(r, stage1=True), 6 if r["target"] == LINUX else 4, cancel)
                          for r in requests]
-                return [task.result() for task in tasks]
+                # Notice either failure immediately, but preserve target order for index publication.
+                results = {task: task.result() for task in as_completed(tasks)}
+                return [results[task] for task in tasks]
             finally:
                 cancel.set()
     return [run(r, jobs or 4) if r["jobs"] or r["cases"] else None for r in requests]
