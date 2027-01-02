@@ -1,0 +1,157 @@
+// Phase 2 eval for std:net/loop portable Notifier (docs/BLOCKING-WEB-WORKERS.md §3.1):
+// - 4 concurrent producer threads wake 1 net.Loop via coalesced NotifySender across 200 items
+// - Zero lost wakeups under SeqCst reset-before-lock drain protocol
+// - notify(&tx) after receiver loop closes returns false cleanly (EPIPE) without crashing
+// - Failed adopt_notifier on a full loop cleanly closes NotifyReceiver
+import fmt "std:fmt"
+import io "std:io"
+import mutex "std:mutex"
+import net "std:net/loop"
+import thread "std:thread"
+import vec "std:vec"
+
+type Shared struct {
+    tx: net.NotifySender;
+    inbox: Mutex[VecBuffer[usize]];
+}
+
+fun producer(s: &Shared) -> usize {
+    for i in 1..51 {
+        g := mutex.lock[VecBuffer[usize]](&s.inbox) or (_e) { return 0; };
+        vec.push[usize](mutex.value[VecBuffer[usize]](&!g), i) or (_e) {
+            mutex.unlock[VecBuffer[usize]](g);
+            return 0;
+        };
+        mutex.unlock[VecBuffer[usize]](g);
+        _ok := net.notify(&s.tx);
+    }
+    return 50;
+}
+
+fun drain_all(s: &Shared, sum: &!usize, count: &!usize) {
+    net.reset_notifier_pending(&s.tx);
+    g := mutex.lock[VecBuffer[usize]](&s.inbox) or (_e) { return; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    buf := mutex.value[VecBuffer[usize]](&!g);
+    for i in 0..buf.len {
+        *sum = *sum + buf[i];
+        *count = *count + 1;
+    }
+    vec.clear[usize](buf);
+}
+
+fun put_line(label: &Slice[u8], n: usize) {
+    out := vec.with_cap[u8](64)<heap> or (_e) { return; };
+    vec.extend[u8](&!out, label) or (_e) { return; };
+    fmt.push_dec[usize](&!out, n);
+    vec.push[u8](&!out, b'\n') or (_e) { return; };
+    io.write_stdout(&out) or (_e) { return; };
+}
+
+fun try_adopt(l: &!net.Loop, rx: net.NotifyReceiver) -> bool {
+    _c := net.adopt_notifier(l, rx) or (_err) {
+        return false;
+    };
+    return true;
+}
+
+fun main() {
+    // Regression 1: notify on closed unadopted receiver BEFORE any net.Loop opens (no SIGPIPE).
+    early_no_sigpipe: usize = 0;
+    if true {
+        e0 := net.open_notifier()!;
+        t0 := net.take_notify_sender(&!e0)!;
+        if true {
+            _r0 := net.take_notify_receiver(&!e0)!;
+        }
+        if !net.notify(&t0) {
+            early_no_sigpipe = 1;
+        }
+    }
+
+    // Regression 2: saturating an unread nonblocking pipe returns promptly (never blocks).
+    sat_ok: usize = 0;
+    if true {
+        es := net.open_notifier()!;
+        ts := net.take_notify_sender(&!es)!;
+        _rs := net.take_notify_receiver(&!es)!;
+        for _k in 0..80000 {
+            net.reset_notifier_pending(&ts);
+            _ok := net.notify(&ts);
+        }
+        sat_ok = 1;
+    }
+
+    ends := net.open_notifier()!;
+    tx := net.take_notify_sender(&!ends)!;
+    rx := net.take_notify_receiver(&!ends)!;
+
+    shared := Shared {
+        tx,
+        inbox = mutex.new[VecBuffer[usize]](vec.with_cap[usize](256)<heap>!),
+    };
+
+    sum: usize = 0;
+    count: usize = 0;
+
+    if true {
+        l := net.open(net.Config { connections = 4, receive = 4096, send = 4096 })!;
+        defer net.close(l);
+        nconn := net.adopt_notifier(&!l, rx)!;
+
+        with workers g {
+            w1 := thread.spawn_in[&Shared, usize](&!g, &shared, producer)!;
+            w2 := thread.spawn_in[&Shared, usize](&!g, &shared, producer)!;
+            w3 := thread.spawn_in[&Shared, usize](&!g, &shared, producer)!;
+            w4 := thread.spawn_in[&Shared, usize](&!g, &shared, producer)!;
+
+            for count < 200 {
+                net.wait(&!l)!;
+                for true {
+                    ev := net.next(&!l) or { break; };
+                    if ev is Received(r) {
+                        if r.conn.slot == nconn.slot && r.conn.gen == nconn.gen {
+                            net.drain_notifier_bytes(&!l, nconn, r);
+                            drain_all(&shared, &!sum, &!count);
+                        }
+                    }
+                }
+            }
+            _n1 := thread.join_in(w1)!;
+            _n2 := thread.join_in(w2)!;
+            _n3 := thread.join_in(w3)!;
+            _n4 := thread.join_in(w4)!;
+        }
+    }
+
+    // Loop is now closed (read_fd closed): notify(&shared.tx) must return false cleanly.
+    net.reset_notifier_pending(&shared.tx);
+    after_close: usize = if !net.notify(&shared.tx) { 1 } else { 0 };
+
+    // Test failed adopt_notifier on a full loop (connections = 1, slot already taken).
+    fail_adopt: usize = 0;
+    if true {
+        l2 := net.open(net.Config { connections = 1, receive = 4096, send = 4096 })!;
+        defer net.close(l2);
+        e1 := net.open_notifier()!;
+        _t1 := net.take_notify_sender(&!e1)!;
+        r1 := net.take_notify_receiver(&!e1)!;
+        _c1 := net.adopt_notifier(&!l2, r1)!;
+        e2 := net.open_notifier()!;
+        _t2 := net.take_notify_sender(&!e2)!;
+        r2 := net.take_notify_receiver(&!e2)!;
+        if !try_adopt(&!l2, r2) {
+            fail_adopt = 1;
+        }
+    }
+
+    let Shared{tx: _tx, inbox} = shared;
+    _ib := mutex.into_inner[VecBuffer[usize]](inbox);
+
+    put_line(b"early_no_sigpipe=", early_no_sigpipe);
+    put_line(b"sat_ok=", sat_ok);
+    put_line(b"count=", count);
+    put_line(b"sum=", sum);
+    put_line(b"after_close=", after_close);
+    put_line(b"fail_adopt=", fail_adopt);
+}

@@ -66,6 +66,7 @@ HTTP serialization
 | `libs/web/log.tin` | Canonical wide-event `install`, opt-in `install_request_id`, defensive `app_note` decoding |
 | `libs/web/html.tin` | `escape_into`, `escape_bytes_into`, `script_json_into`, `is_safe_href`, startup pre-split `Template` |
 | `libs/web/later.tin` | Stack-bounded fail-closed deferred replies (`fail`, `answer_html`, `answer_json`, `answer_redirect`) |
+| `libs/web/blocking.tin`, `blocking_net.tin`, `blocking_state.tin` | Fixed-slot blocking worker pool (`BlockingPool[S]`, `ServeOptions`, `serve`), non-generic network bridge, owned transport state |
 | `libs/web/res.tin` | Sync HTML/JSON/redirect/static/header response helpers and `later` |
 | `std/http.tin`, `std/http/{types,router,proto,status}.tin` | `res_reset`, `res_has_header`, `*_boxed` hooks, `SeeOther = 303`, `UnsupportedMediaType = 415` |
 | `std/json/codec.tin`, `std/json/emit.tin` | `codec.to_json` writing directly to `&!VecBuffer[u8]` (no `StrBuf` shim) |
@@ -77,7 +78,7 @@ HTTP serialization
 - **Sync vs deferred `Cache-Control`:** `web:later` falls back to `Cache-Control: no-store` when neither `extra` nor `sec.cache_control` sets caching; synchronous `web.html*` relies on `headers.install_after` or explicit `web.no_store(res)` (`http.res_reset` still clears partial `web.html_body` output on `WebErr`).
 - **`http.limit_owner` is per network thread:** With `workers = N`, one owner may hold up to `N * most` in-flight requests server-wide.
 - **`ProxyConfig` trust boundary:** `SingleHeader` and `RightmostXff` require a trusted reverse proxy (since `http.Request` does not carry peer socket IP).
-- **Phase 2 (deferred):** A bounded `res_later` blocking worker pool for CPU/FFI workloads is deferred pending a standalone concurrency prototype (admission at `Event.Later`, legal SPSC wakeup lifetimes, and an explicit shutdown timer for `Phase.Waiting`).
+- **`web:blocking`:** Fixed-slot (`K = max_outstanding`) bounded blocking worker pool bridging `std:http` event-loop ingress (`std:net/loop` portable `Notifier` + recovery timer) to straight-line blocking OS workers ([BLOCKING-WEB-WORKERS.md](BLOCKING-WEB-WORKERS.md)). Reuses the exact `web.Req[S]` / `web.Res` handler signatures (plus `web.is_cancelled(req)`), runs `AuthRoutes.extract` on the worker, enforces `max_queued_bytes`, `max_reply_bytes`, `max_reply_header_bytes`, retained-capacity compaction, `std:worker.run` panic isolation, and single-event `std:log` terminal logging. See [`examples/web/blocking_workers.tin`](../examples/web/blocking_workers.tin).
 
 ## Related Docs
 

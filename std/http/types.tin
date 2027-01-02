@@ -69,6 +69,7 @@ pub type Response struct {
     close_requested: bool;
     is_light: bool;
     later: ?usize;
+    later_blocking: bool;
 }
 
 // The address, threads and limits of a server. Start with `default_config`.
@@ -98,6 +99,10 @@ pub type ServerConfig struct {
     head_ms: usize;
     stall_ms: usize;
     transfer_ms: usize;
+    // Time limit while waiting for a deferred (`res_later`) answer (0 = unlimited).
+    waiting_ms: usize;
+    // Shutdown grace period after SIGINT/SIGTERM for in-flight requests and replies.
+    shutdown_ms: usize;
     // Connections of each thread that the program opens itself, such as pipes.
     own_connections: usize;
 }
@@ -154,6 +159,8 @@ pub type Limits struct {
     head_ms: usize;
     stall_ms: usize;
     transfer_ms: usize;
+    waiting_ms: usize;
+    shutdown_ms: usize;
     own_connections: usize;
 }
 
@@ -175,6 +182,8 @@ pub fun limits_of(c: &ServerConfig) -> Limits {
         head_ms = or_default(c.head_ms, d.head_ms),
         stall_ms = or_default(c.stall_ms, d.stall_ms),
         transfer_ms = or_default(c.transfer_ms, d.transfer_ms),
+        waiting_ms = c.waiting_ms,
+        shutdown_ms = or_default(c.shutdown_ms, d.shutdown_ms),
         own_connections = c.own_connections,
     };
 }
@@ -199,6 +208,8 @@ pub fun default_config() -> ServerConfig {
         head_ms = 10000,
         stall_ms = 30000,
         transfer_ms = 60000,
+        waiting_ms = 30000,
+        shutdown_ms = 5000,
         own_connections = 0,
     };
 }
@@ -317,7 +328,7 @@ fun append_header_line(out: &!VecBuffer[u8], name: &Slice[u8], value: &Slice[u8]
 pub fun make_response(status: wire.Status, out: &!Reply) -> Response {
     return Response {
         status, out, header_count = 0, has_content_type = false, has_connection = false,
-        close_requested = false, is_light = false, later = none,
+        close_requested = false, is_light = false, later = none, later_blocking = false,
     };
 }
 
@@ -352,6 +363,13 @@ pub fun add_response_header(res: &!Response, name: &Slice[u8], value: &Slice[u8]
     if res.header_count >= MAX_RESPONSE_HEADERS {
         return HeaderWriteErr.HeadersTooLarge;
     }
+    line_len := num.checked_add[usize](name.len, value.len) or { return HeaderWriteErr.HeadersTooLarge; };
+    add_len := num.checked_add[usize](line_len, 4) or { return HeaderWriteErr.HeadersTooLarge; };
+    hdr_total := num.checked_add[usize](res.out.headers.len, add_len) or { return HeaderWriteErr.HeadersTooLarge; };
+    need := num.checked_add[usize](hdr_total, HEADER_FRAMING_HEADROOM) or { return HeaderWriteErr.HeadersTooLarge; };
+    if res.out.head_limit > 0 && need > res.out.head_limit {
+        return HeaderWriteErr.HeadersTooLarge;
+    }
     append_header_line(&!res.out.headers, name, value)?;
     res.header_count = res.header_count + 1;
     if wire.eq_ignore_ascii_case(name, b"Content-Type") {
@@ -381,33 +399,25 @@ pub fun res_header(res: &!Response, name: &Slice[u8], value: &Slice[u8]) -> void
     };
 }
 
-// Adds `data` to the body, and sets the content type if there is none yet.
-//
-// - **Errors:** as `res_header`.
-pub fun res_bytes(res: &!Response, content_type: &Slice[u8], data: &Slice[u8]) -> void ! HttpErr {
-    if !res.has_content_type {
-        res_header(res, b"Content-Type", content_type)?;
+pub fun res_write(res: &!Response, data: &Slice[u8]) -> void ! HttpErr {
+    if res.out.body_limit > 0 {
+        next_len := num.checked_add[usize](res.out.body.len, data.len) or { return HttpErr.InternalError; };
+        if next_len > res.out.body_limit { return HttpErr.InternalError; }
     }
-    vec.extend[u8](&!res.out.body, data) or (_e) {
-        return HttpErr.OutOfMemory;
-    };
+    vec.extend[u8](&!res.out.body, data) or (_e) { return HttpErr.OutOfMemory; };
 }
-
-// Appends a trusted pre-formatted `Content-Type: ...\r\n` line when unset, then `data`.
+pub fun res_bytes(res: &!Response, content_type: &Slice[u8], data: &Slice[u8]) -> void ! HttpErr {
+    if !res.has_content_type { res_header(res, b"Content-Type", content_type)?; }
+    return res_write(res, data);
+}
 fun res_bytes_static(res: &!Response, ct_line: &Slice[u8], data: &Slice[u8]) -> void ! HttpErr {
     if !res.has_content_type {
-        if res.header_count >= MAX_RESPONSE_HEADERS {
-            return HttpErr.HeadersTooLarge;
-        }
-        vec.extend[u8](&!res.out.headers, ct_line) or (_e) {
-            return HttpErr.OutOfMemory;
-        };
+        if res.header_count >= MAX_RESPONSE_HEADERS { return HttpErr.HeadersTooLarge; }
+        vec.extend[u8](&!res.out.headers, ct_line) or (_e) { return HttpErr.OutOfMemory; };
         res.header_count = res.header_count + 1;
         res.has_content_type = true;
     }
-    vec.extend[u8](&!res.out.body, data) or (_e) {
-        return HttpErr.OutOfMemory;
-    };
+    return res_write(res, data);
 }
 
 // Adds `text` to the body, as plain UTF-8 text.
@@ -427,6 +437,14 @@ pub fun res_json(res: &!Response, json: &Slice[u8]) -> void ! HttpErr {
 // The program answers this request later, and gets the tag in `Later`.
 pub fun res_later(res: &!Response, tag: usize) {
     res.later = tag;
+    res.later_blocking = false;
+}
+
+// Marks this request for blocking worker-pool dispatch. Only honored when set by a
+// blocking-registered route handler after `use_before` hooks succeed.
+pub fun res_later_blocking(res: &!Response, tag: usize) {
+    res.later = tag;
+    res.later_blocking = true;
 }
 
 // Resets status, headers, body, and any pending `res_later` tag so an error formatter
@@ -442,6 +460,7 @@ pub fun res_reset(res: &!Response) {
     res.has_connection = false;
     res.close_requested = false;
     res.later = none;
+    res.later_blocking = false;
 }
 
 // Returns whether a header with `name` (case-insensitive) has already been added.

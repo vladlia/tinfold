@@ -1,0 +1,218 @@
+// Canonical blocking web-workers + co-located background-workers server (docs/BLOCKING-WEB-WORKERS.md).
+// Demonstrates Tinfold's idiomatic alternative to async/await:
+//   1. Fast sync routes (/healthz) run zero-alloc directly on std:http event-loop threads.
+//   2. Multi-step DB/I/O routes (POST /orders/:id, GET /auth/profile) run straight-line Tinfold
+//      on a bounded fixed-slot blocking worker pool (`web:blocking`) with identical signatures.
+//   3. Co-located background workers run in a lexical `with workers bg` block sharing `&AppState`,
+//      a `Channel[usize]` work queue, and a `CancelToken` with clean LIFO shutdown.
+//
+// Usage: blocking_workers [port] [max_requests]
+import atomic "std:atomic"
+import bytes "std:bytes"
+import chan "std:chan"
+import env "std:env"
+import http "std:http"
+import io "std:io"
+import log "std:log"
+import num "std:num"
+import proto "std:http/proto"
+import str "std:str"
+import thread "std:thread"
+import auth "web:auth"
+import blocking "web:blocking"
+import web_headers "web:headers"
+import web_log "web:log"
+import web "web:web"
+
+type AppState struct {
+    orders_created: Atomic[usize];
+    bg_processed: Atomic[usize];
+    bg_jobs: Channel[usize];
+    stop: CancelToken;
+}
+
+type Principal struct {
+    user: &str;
+}
+
+type CreateOrderReq struct {
+    item: &Slice[u8];
+    qty: usize;
+}
+
+type OrderReply struct {
+    order_id: &str;
+    item: &Slice[u8];
+    qty: usize;
+    total_orders: usize;
+}
+
+type ProfileReply struct {
+    user: &str;
+    orders_created: usize;
+    bg_processed: usize;
+}
+
+fun arg_usize(index: usize, fallback: usize) -> usize {
+    if env.arg_count() <= index { return fallback; }
+    raw := env.arg(index) or (_e) { return fallback; };
+    return num.parse_uint[usize](&raw, 10) or { return fallback; };
+}
+
+// --- 1. Fast synchronous route (runs zero-alloc directly on the event loop) ---
+fun handle_healthz(_v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    web.ok_text(res, "ok\n")?;
+}
+
+// --- 2. Blocking routes (straight-line multi-step I/O on the bounded worker pool) ---
+fun handle_create_order(v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    order_id := web.param_raw(v.raw, "id")?;
+    buf := web.body_scratch(v.raw, 4096)?;
+    req := web.decode_json[CreateOrderReq](&!buf, v.config.json_limits)?;
+    if req.qty == 0 {
+        return web.fail(res, web.WebErr.BadRequest, "qty must be positive");
+    }
+    // Advisory cancellation check before starting multi-step work.
+    if web.is_cancelled(v) {
+        return web.fail(res, web.WebErr.ServiceUnavailable, "client disconnected");
+    }
+    // Linear transaction / outbox pattern: rollback via `defer` if uncommitted.
+    committed := false;
+    defer {
+        if !committed {
+            // tx.rollback() would run here on early `?` return or panic unwind.
+        }
+    }
+    n := atomic.add(&v.state.orders_created, 1) + 1;
+    // Enqueue asynchronous follow-up (email/webhook) to a co-located background worker.
+    tx := chan.sender(&v.state.bg_jobs);
+    defer chan.release_sender(tx);
+    _dropped := chan.send(&tx, n);
+    committed = true;
+
+    reply := OrderReply { order_id, item = req.item, qty = req.qty, total_orders = n };
+    web.ok_json[OrderReply](res, &reply)?;
+}
+
+// Worker-side auth extractor (safe to perform blocking DB session lookups here).
+fun extract_session(v: &web.Req[AppState], meta: &!web.ErrorMeta) -> Principal ! web.WebErr {
+    tok := web.bearer(v.raw) or (_e) {
+        return web.reject_meta(meta, web.WebErr.Unauthorized, "unauth", "missing bearer token", 0);
+    };
+    if !bytes.same[u8](str.as_bytes(tok), b"demo-token") {
+        return web.reject_meta(meta, web.WebErr.Unauthorized, "unauth", "invalid token", 0);
+    }
+    return Principal { user = "alice" };
+}
+
+fun handle_profile(v: &web.Req[AppState], res: web.Res, p: &Principal) -> void ! web.WebErr {
+    reply := ProfileReply {
+        user = p.user,
+        orders_created = atomic.load[usize](&v.state.orders_created),
+        bg_processed = atomic.load[usize](&v.state.bg_processed),
+    };
+    web.ok_json[ProfileReply](res, &reply)?;
+}
+
+// --- 3. Co-located background worker (ordinary blocking loop in `with workers bg`) ---
+fun background_dispatcher(state: &AppState) -> usize {
+    rx := chan.receiver(&state.bg_jobs);
+    defer chan.release_receiver(rx);
+    for !thread.is_cancelled(&state.stop) {
+        _order_num := chan.recv(&rx) or { break; };
+        with arena tick(4096, 65536) {
+            // Straight-line blocking work: send webhook / email / billing sync.
+            _n := atomic.add(&state.bg_processed, 1);
+        }
+    }
+    return atomic.load[usize](&state.bg_processed);
+}
+
+fun free_state(state: AppState) {
+    let AppState{orders_created: _, bg_processed: _, bg_jobs, stop: _} = state;
+    chan.free_with[usize](bg_jobs, |_n: usize| {});
+}
+
+fun main() {
+    port := arg_usize(0, 8080);
+    max_requests := arg_usize(1, 0);
+
+    stop := thread.new_cancel_token();
+    bg_jobs := chan.open[usize](64)!;
+    state := AppState {
+        orders_created = atomic.new[usize](0),
+        bg_processed = atomic.new[usize](0),
+        bg_jobs,
+        stop,
+    };
+    defer free_state(state);
+    wcfg := web.default_config();
+    root := web.routes[AppState](&state, &wcfg)!;
+    authed := auth.group[AppState, Principal](&root, "/auth", extract_session)!;
+
+    lg := log.default();
+    sec := web_headers.default_security();
+
+    pcfg := blocking.default_config();
+    pcfg.workers = 8;
+    pcfg.max_outstanding = 32;
+    pool := blocking.new[AppState](pcfg);
+
+    router := http.router_new();
+    web_log.install_request_id(&!router, web_log.default_request_id_config())!;
+    web_log.install(&!router, lg, web_log.default_config(&wcfg))!;
+    web_headers.install_after(&!router, &sec)!;
+
+    // Sync route on event loop:
+    web.get[AppState](&!router, &root, "/healthz", handle_healthz)!;
+    // Blocking routes on fixed-slot worker pool:
+    blocking.post[AppState](&!router, &!pool, &root, "/orders/:id", handle_create_order)!;
+    blocking.auth_get[AppState, Principal](&!router, &!pool, &authed, "/profile", handle_profile)!;
+
+    opts := blocking.default_options();
+    opts.sec = &sec;
+    opts.logger = &lg;
+    opts.req_id_header = b"X-Request-Id";
+
+    scfg := http.default_config();
+    scfg.port = port;
+    scfg.workers = 2;
+    scfg.max_requests = max_requests;
+    srv := http.bind(scfg)!;
+    io.printf("listening on http://127.0.0.1:{}\n", [http.local_port(&srv)])!;
+
+    // Co-located background workers alongside `blocking.serve`, with clean LIFO shutdown.
+    if true {
+        with workers bg {
+            defer {
+                thread.cancel(&state.stop);
+                chan.close(&state.bg_jobs);
+            }
+            bg1 := thread.spawn_in_with_stack[&AppState, usize](
+                &!bg, &state, 256 * 1024, background_dispatcher,
+            )!;
+            _serve_err := run_blocking_serve(&router, srv, &pool, &state, &wcfg, &opts);
+            thread.cancel(&state.stop);
+            chan.close(&state.bg_jobs);
+            _done := join_bg(bg1);
+        }
+    }
+}
+
+fun join_bg(h: Worker[usize]) -> usize {
+    return thread.join_in(h) or (_p) { return 0; };
+}
+
+fun run_blocking_serve(
+    router: &http.Router,
+    srv: http.Server,
+    pool: &blocking.BlockingPool[AppState],
+    state: &AppState,
+    wcfg: &web.AppConfig,
+    opts: &blocking.ServeOptions,
+) -> ?http.HttpErr {
+    blocking.serve[AppState](router, srv, pool, state, wcfg, opts) or (err) {
+        return err;
+    };
+    return none;
+}

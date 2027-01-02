@@ -29,6 +29,7 @@ Run any example from the repository root with `tinfold run <path>` (or open the 
 ## Web Framework (`web/`)
 
 - [`web/app.tin`](web/app.tin) — canonical `libs/web` server with SSR HTML, typed JSON, security headers, request IDs, and `web:log`
+- [`web/blocking_workers.tin`](web/blocking_workers.tin) — hybrid event-loop + fixed-slot `web:blocking` worker pool with worker-side auth and co-located background workers
 
 ## Optionals & Niche Layout (`optional/`)
 

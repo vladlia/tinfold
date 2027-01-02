@@ -614,10 +614,17 @@ int64_t tf_loop_write(u64 fd, const u8 *src, u64 len) {
 
 u8 tf_loop_pipe(u8 *out, u64 out_len) {
     if (out_len < 16) return 0;
+    int nonblock = (out[0] == 1);
     int p[2];
     if (pipe(p) != 0) return 0;
-    tf_set_cloexec(p[0]);
-    tf_set_cloexec(p[1]);
+    if (nonblock) {
+        tf_loop_ignore_sigpipe();
+        tf_set_nonblock_cloexec(p[0]);
+        tf_set_nonblock_cloexec(p[1]);
+    } else {
+        tf_set_cloexec(p[0]);
+        tf_set_cloexec(p[1]);
+    }
     put64(out, (u64)p[0]);
     put64(out + 8, (u64)p[1]);
     return 1;
