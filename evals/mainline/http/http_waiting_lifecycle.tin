@@ -1,0 +1,217 @@
+// Phase 1 eval for std:http Phase.Waiting lifecycle (docs/BLOCKING-WEB-WORKERS.md §3.2):
+// - waiting_ms timeout -> 504 Gateway Timeout + Gone (discarding partial later_reply)
+// - answer_with_outcome honors Connection: close and returns exact DeferredOutcome
+// - snapshot_later + later_snapshot_size + later_req_id
+// - stub-verified is_blocking identity & conditional use_after skip (including use_before short-circuit)
+import atomic "std:atomic"
+import closure "std:closure"
+import fmt "std:fmt"
+import http "std:http"
+import io "std:io"
+import net "std:net"
+import net_loop "std:net/loop"
+import proto "std:http/proto"
+import thread "std:thread"
+import vec "std:vec"
+
+type Shared struct {
+    after_hits: Atomic[usize];
+    gone_hits: Atomic[usize];
+    blocking_ok: Atomic[usize];
+    forged_blocked: Atomic[usize];
+    snap_ok: Atomic[usize];
+    outcome_ok: Atomic[usize];
+    blocking_route_id: usize;
+}
+
+fun serve_loop(seat: net_loop.Seat[http.Site[Shared]]) -> usize {
+    site := http.site[Shared](&seat);
+    h := http.join[Shared](seat) or (_e) { return 1; };
+    defer http.close_thread(h);
+    for !http.is_done(&h) {
+        http.wait(&!h) or (_e) { return 1; };
+        for true {
+            ev := http.next(&!h, site.router) or { break; };
+            match ev {
+                http.Event.Later(l) -> {
+                    if l.tag == 1 {
+                        // Never answer: write partial body to verify timeout discards it and sends 504 + Gone.
+                        if out := http.later_reply(&!h, l.ticket) {
+                            vec.extend[u8](out, b"partial-leak") or (_e) { continue; };
+                        }
+                    } else if l.tag == 2 {
+                        // Verify stub-verified blocking identity + snapshot_later + later_req_id + answer_with_outcome.
+                        if l.is_blocking {
+                            if rid := l.route_id {
+                                if rid == site.app.blocking_route_id {
+                                    _n := atomic.add(&site.app.blocking_ok, 1);
+                                }
+                            }
+                        }
+                        if sz := http.later_snapshot_size(&h, l.ticket) {
+                            buf := vec.with_cap[u8](sz)<heap> or (_e) { continue; };
+                            if snap := http.snapshot_later(&h, l.ticket, &!buf) {
+                                if snap.body_len == 5 && snap.req_id_len == 6 {
+                                    _n := atomic.add(&site.app.snap_ok, 1);
+                                }
+                            }
+                        }
+                        if out := http.later_reply(&!h, l.ticket) {
+                            vec.extend[u8](out, b"hello") or (_e) { continue; };
+                        }
+                        hdrs := [proto.Header; 1] {
+                            proto.Header { name = b"Connection", value = b"close" }
+                        };
+                        outcome := http.answer_with_outcome(&!h, l.ticket, proto.Status.Ok, hdrs[0..1], true);
+                        if outcome.consumed && outcome.final_status == proto.Status.Ok
+                            && outcome.intended_body_bytes == 5
+                            && outcome.reason == http.TerminalReason.Completed {
+                            _n := atomic.add(&site.app.outcome_ok, 1);
+                        }
+                    } else if l.tag == 3 {
+                        // Forged via use_before short-circuit or non-blocking route: is_blocking MUST be false.
+                        if !l.is_blocking {
+                            _n := atomic.add(&site.app.forged_blocked, 1);
+                        }
+                        _ok := http.answer(&!h, l.ticket, proto.Status.Forbidden, b"text/plain");
+                    }
+                }
+                http.Event.Gone(_t) -> {
+                    _n := atomic.add(&site.app.gone_hits, 1);
+                }
+                _ -> {}
+            }
+        }
+    }
+    return 0;
+}
+
+fun send_raw(port: usize, raw: &Slice[u8]) -> VecBuffer[u8] {
+    out := vec.with_cap[u8](512)<heap> or (_e) { return vec.new[u8]()<heap>; };
+    c := net.connect(b"127.0.0.1", port) or (_e) { return out; };
+    defer net.close_stream(c);
+    net.write_all(&c, raw) or (_e) { return out; };
+    for true {
+        n := net.read(&c, &!out) or (_e) { break; };
+        if n == 0 { break; }
+    }
+    return out;
+}
+
+fun has_prefix(hay: &Slice[u8], pre: &Slice[u8]) -> bool {
+    if hay.len < pre.len { return false; }
+    for i in 0..pre.len {
+        if hay[i] != pre[i] { return false; }
+    }
+    return true;
+}
+
+fun contains_bytes(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len == 0 || hay.len < needle.len { return false; }
+    for i in 0..(hay.len - needle.len + 1) {
+        ok := true;
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+fun put_line(label: &Slice[u8], n: usize) {
+    out := vec.with_cap[u8](64)<heap> or (_e) { return; };
+    vec.extend[u8](&!out, label) or (_e) { return; };
+    fmt.push_dec[usize](&!out, n);
+    vec.push[u8](&!out, b'\n') or (_e) { return; };
+    io.write_stdout(&out) or (_e) { return; };
+}
+
+fun main() {
+    r := http.router_new();
+    shared := Shared {
+        after_hits = atomic.new[usize](0),
+        gone_hits = atomic.new[usize](0),
+        blocking_ok = atomic.new[usize](0),
+        forged_blocked = atomic.new[usize](0),
+        snap_ok = atomic.new[usize](0),
+        outcome_ok = atomic.new[usize](0),
+        blocking_route_id = 0,
+    };
+
+    // Route 0: manual later that times out via waiting_ms.
+    http.get(&!r, b"/timeout") |_req, res| {
+        http.res_later(res, 1);
+    }!;
+
+    // Route 1: blocking-registered route (skips use_after, sets is_blocking = true).
+    b_stub := closure.heap(|_req: &http.Request, res: &!http.Response| -> void ! http.HttpErr {
+        http.res_later_blocking(res, 2);
+    })!;
+    b_id := http.route_blocking_boxed(&!r, proto.Method.Post, b"/block", b_stub)!;
+    shared.blocking_route_id = b_id;
+
+    // use_before: attach req_id, and short-circuit "/block" when X-Forge: 1 is sent.
+    http.use_before(&!r) |req, res| {
+        http.res_set_request_id(res, b"req-42");
+        if _f := http.req_header(req, b"X-Forge") {
+            http.res_later_blocking(res, 3);
+            return false;
+        }
+        return true;
+    }!;
+
+    // use_after: should run for /timeout and forged short-circuit, but NOT for blocking /block.
+    after_ref := &shared.after_hits;
+    http.use_after(&!r) |_req, _res| {
+        _n := atomic.add(after_ref, 1);
+    }!;
+
+    cfg := http.default_config();
+    cfg.port = 0;
+    cfg.workers = 1;
+    cfg.waiting_ms = 80;
+    cfg.max_requests = 3;
+    srv := http.bind(cfg)!;
+    port := http.local_port(&srv);
+
+    r1_504: usize = 0;
+    r1_clean: usize = 0;
+    r2_200: usize = 0;
+    r3_403: usize = 0;
+
+    with workers g {
+        h := thread.spawn_in[usize, usize](&!g, port, |p: usize| -> usize {
+            // 1. Timeout -> 504 without leaked partial body
+            res1 := send_raw(p, b"GET /timeout HTTP/1.1\r\nHost: x\r\n\r\n");
+            ok1: usize = if has_prefix(&res1, b"HTTP/1.1 504 Gateway Timeout") { 1 } else { 0 };
+            clean1: usize = if !contains_bytes(&res1, b"partial-leak") { 1 } else { 0 };
+            // 2. Blocking route -> 200 + Connection: close
+            res2 := send_raw(p, b"POST /block HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nworld");
+            ok2: usize = if has_prefix(&res2, b"HTTP/1.1 200 OK") && contains_bytes(&res2, b"hello") { 1 } else { 0 };
+            // 3. Forged use_before short-circuit -> 403, is_blocking == false
+            res3 := send_raw(p, b"POST /block HTTP/1.1\r\nHost: x\r\nX-Forge: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            ok3: usize = if has_prefix(&res3, b"HTTP/1.1 403 Forbidden") { 1 } else { 0 };
+            return (ok1 << 3) | (clean1 << 2) | (ok2 << 1) | ok3;
+        })!;
+        http.serve_with[Shared](srv, &r, &shared, serve_loop)!;
+        bits := thread.join_in(h)!;
+        r1_504 = (bits >> 3) & 1;
+        r1_clean = (bits >> 2) & 1;
+        r2_200 = (bits >> 1) & 1;
+        r3_403 = bits & 1;
+    }
+
+    put_line(b"r1_504=", r1_504);
+    put_line(b"r1_clean=", r1_clean);
+    put_line(b"r2_200=", r2_200);
+    put_line(b"r3_403=", r3_403);
+    put_line(b"after_hits=", atomic.load[usize](&shared.after_hits));
+    put_line(b"gone_hits=", atomic.load[usize](&shared.gone_hits));
+    put_line(b"blocking_ok=", atomic.load[usize](&shared.blocking_ok));
+    put_line(b"forged_blocked=", atomic.load[usize](&shared.forged_blocked));
+    put_line(b"snap_ok=", atomic.load[usize](&shared.snap_ok));
+    put_line(b"outcome_ok=", atomic.load[usize](&shared.outcome_ok));
+}
