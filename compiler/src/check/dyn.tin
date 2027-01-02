@@ -8,12 +8,25 @@ import checkemit "check/emit"
 import chunked "std:chunked"
 import checklookup "check/lookup"
 import checkslots "check/slots"
+import closures "check/closure"
+import coerce "check/coerce"
+import coverage "check/drop_coverage"
 import ctype "check/properties"
 import diag "diagnostics/diagnostic"
 import dyntypes "check/dyn_types"
+import instances "check/instances"
+import map "std:map"
 import mir "mir"
+import monopool "check/mono_pool"
+import placeemit "check/place_emit"
+import publish "check/publish"
+import symbols "symbols"
 import syntaxtraits "syntax/traits"
 import typeintern "check/intern"
+
+pub fun concrete_err(c: &!Checker, span: Span, concrete: TypeId, trait_name: Span, reason: &Slice[u8]) -> Fail {
+    return dyn_concrete_err(c, span, concrete, trait_name, reason);
+}
 
 fun dyn_concrete_err(c: &!Checker, span: Span, concrete: TypeId, trait_name: Span, reason: &Slice[u8]) -> Fail {
     d := checkdiag.typed(c, DiagCode.DynInvalidConcrete, span, concrete);
@@ -34,8 +47,21 @@ fun find_vtable(c: &Checker, tid: usize, concrete: TypeId) -> ?usize {
 
 // Interns a 1-based canonical vtable for `(tid, concrete)` with method slots
 // ordered strictly by trait declaration order.
-pub fun intern_vtable[L: Lowering](c: &!Checker, tid: usize, concrete: TypeId, span: Span) -> usize ! Fail {
+pub fun intern_vtable[L: Lowering](
+    c: &!Checker,
+    tid: usize,
+    concrete: TypeId,
+    drop_fn: ?usize,
+    span: Span
+) -> usize ! Fail {
     if existing := find_vtable(c, tid, concrete) {
+        if df := drop_fn {
+            vt := c.vtables[existing - 1];
+            if vt.drop_fn is None {
+                vt.drop_fn = df;
+                c.vtables[existing - 1] = vt;
+            }
+        }
         return existing;
     }
     td := c.traits.trait_decls[tid];
@@ -64,7 +90,7 @@ pub fun intern_vtable[L: Lowering](c: &!Checker, tid: usize, concrete: TypeId, s
             concrete_ty = concrete,
             methods_start = mstart,
             methods_len = td.funs_len,
-            drop_fn = none,
+            drop_fn,
         }
     );
     return c.vtables.len;
@@ -118,6 +144,16 @@ pub fun coerce_ref[L: Lowering](c: &!Checker, tp: TypedPlace, target: TypeId, sp
         return diag.fail(c.pending, checkdiag.mismatch(c, span, target, tp.ty));
     }
     concrete := typeintern.ref_inner(c, tp.ty);
+    // Borrowing `&x` or `&!x` of `x: dyn<heap> Trait` loads its 16-byte fat pointer directly.
+    if concrete.kind == TypeKind.DynHeap && concrete.id == tid {
+        dst := checkslots.alloc_slot(c, target);
+        load := checkslots.dst_inst(MirOp.LoadPtr, dst.offset, 16, tp.place.offset);
+        _ld := checkemit.emit_inst(c, load);
+        return TypedPlace {
+            place = dst,
+            ty = target,
+        };
+    }
     if concrete.kind is SliceU8 | MutSlice | Str {
         return dyn_concrete_err(c, span, concrete, td.name, b"unsized types cannot be coerced to `&dyn`");
     }
@@ -133,7 +169,7 @@ pub fun coerce_ref[L: Lowering](c: &!Checker, tp: TypedPlace, target: TypeId, sp
             b"closures, `any`, and nested `dyn` are not supported inside `&dyn`"
         );
     }
-    vtable_id := intern_vtable[L](c, tid, concrete, span)?;
+    vtable_id := intern_vtable[L](c, tid, concrete, none, span)?;
     dst := checkslots.alloc_slot(c, target);
     saved_span := c.cur_span;
     c.cur_span = span;
@@ -260,4 +296,201 @@ fun emit_call_dyn(
         }
     );
     c.cur_span = saved_span;
+}
+
+fun synthesize_dyn_drop[L: Lowering](c: &!Checker, ty: TypeId, span: Span) -> usize ! Fail {
+    key := symbols.type_key(TypeTable.SynthDrop, ty, mir.prim(TypeKind.DynHeap));
+    if existing := map.get[TypeKey, usize](c.interned, key) {
+        return existing;
+    }
+    ptr_ty := typeintern.intern_ref(c, ty);
+    params_start := c.sig_params.len;
+    checkslots.grow_push[TypeId](c, c.sig_params, ptr_ty);
+    sig := FunSig {
+        ast_args = none,
+        module_id = c.current_mod,
+        is_pub = false,
+        name = span,
+        params_start,
+        params_len = 1,
+        ret_ty = mir.prim(TypeKind.Void),
+        storage = ReturnStorage.Unspecified,
+        out_allows_heap = false,
+        element_outlives = 0,
+        named_scope = none,
+        elements = mir.empty_element_scopes(),
+        return_source = 0,
+        owner_return = OwnerReturn.No,
+        addr_taken = false,
+        vtable_target = true,
+        enclosing_name = diag.none_span(),
+    };
+    sig_idx := instances.reserve_function(c, sig);
+    map.insert[TypeKey, usize](c.interned, key, sig_idx) or (_err) {
+        c.alloc_failed = true;
+        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
+    };
+    if sc := instances.pool_scratch(c) {
+        synth_dyn_drop_body[L](c, sig_idx, span, ty, sc)?;
+        return sig_idx;
+    }
+    with arena mono_scratch(8192) {
+        slot := monopool.empty_slot()<mono_scratch>;
+        synth_dyn_drop_body[L](c, sig_idx, span, ty, instances.slot_scratch(&!slot))?;
+    }
+    return sig_idx;
+}
+
+fun emit_dyn_drop_steps[L: Lowering](
+    nested: &!Checker, name: Span, ty: TypeId, data_place: MirPlace, arena_place: MirPlace
+) -> void ! Fail {
+    w := ctype.width(nested, ty);
+    if target := Lowering.drop_fn[L](nested, ty, name)? {
+        val_place := checkslots.alloc_slot(nested, ty);
+        if w > 0 {
+            ld := checkslots.dst_inst(MirOp.LoadPtr, val_place.offset, w, data_place.offset);
+            _ld := checkemit.push_inst(nested, ld);
+        }
+        args := callvalues.reserve_call_args(nested, 2)?;
+        if !nested.no_emit {
+            nested.out_call_args[args] = val_place;
+            nested.out_call_args[args + 1] = arena_place;
+        }
+        call_inst := checkslots.bare_inst(MirOp.Call, 0, target);
+        call_inst.args_start = args;
+        call_inst.args_len = 2;
+        _call := checkemit.push_inst(nested, call_inst);
+        if w > 0 {
+            uw_idx := checkemit.push_inst(nested, checkslots.bare_inst(MirOp.UnwindCheck, 0, 1));
+            fr := checkslots.bare_inst(MirOp.DynFree, 0, 0);
+            fr.lhs_off = data_place.offset;
+            _fr := checkemit.push_inst(nested, fr);
+            _ret := checkemit.push_inst(nested, checkslots.bare_inst(MirOp.Return, 0, 0));
+            cleanup_pc := nested.fn_inst_count;
+            checkemit.patch_inst(nested, uw_idx, checkslots.bare_inst(MirOp.UnwindCheck, cleanup_pc, 1));
+            _ue := checkemit.push_inst(nested, checkslots.bare_inst(MirOp.UnwindEnter, 0, 0));
+            _fr2 := checkemit.push_inst(nested, fr);
+            _ul := checkemit.push_inst(nested, checkslots.bare_inst(MirOp.UnwindLeave, 0, 0));
+        } else {
+            _uw := checkemit.push_inst(nested, checkslots.bare_inst(MirOp.UnwindCheck, 0, 0));
+            _ret := checkemit.push_inst(nested, checkslots.bare_inst(MirOp.Return, 0, 0));
+        }
+        return;
+    }
+    if w > 0 {
+        fr := checkslots.bare_inst(MirOp.DynFree, 0, 0);
+        fr.lhs_off = data_place.offset;
+        _fr := checkemit.push_inst(nested, fr);
+    }
+    _ret := checkemit.push_inst(nested, checkslots.bare_inst(MirOp.Return, 0, 0));
+}
+
+fun synth_dyn_drop_body[L: Lowering](
+    c: &!Checker, sig_idx: usize, name: Span, ty: TypeId, sc: MonoScratch
+) -> void ! Fail {
+    nested := instances.mono_checker(c, sc);
+    defer instances.merge_mono_progress(c, &!nested);
+    nested.cur_span = name;
+    nested.scope_count = nested.scope_count + 1;
+    nested.fn_scope = nested.scope_count;
+    nested.fn_defer_base = nested.defer_count;
+    nested.unwind_top = nested.defer_count;
+    mir_params_start := nested.out_params.len;
+    data_place := placeemit.alloc_ptr_slot(&!nested);
+    checkslots.grow_push[MirPlace](&!nested, nested.out_params, data_place);
+    arena_place := placeemit.alloc_ptr_slot(&!nested);
+    nested.entry_arena = arena_place;
+    checkslots.grow_push[MirPlace](&!nested, nested.out_params, arena_place);
+    emit_dyn_drop_steps[L](&!nested, name, ty, data_place, arena_place)?;
+    code := publish.publish_code(&!nested, name)?;
+    nested.out_funs[sig_idx] = MirFun {
+        frame_size = nested.frame_size,
+        storage = ReturnStorage.Unspecified,
+        return_source = 0,
+        owner_return = OwnerReturn.No,
+        element_outlives = 0,
+        named_scope = none,
+        elements = mir.empty_element_scopes(),
+        addr_taken = false,
+        vtable_target = true,
+        has_env = false,
+        is_inline = false,
+        is_cold = false,
+        enclosing_name = diag.none_span(),
+        slots_start = code.slots_start,
+        slots_len = nested.fn_slot_count,
+        ret_width = 0,
+        tagged_halves = false,
+        ret_is_ptr = false,
+        returns_buffer = false,
+        allow_heap_fields = false,
+        params_start = mir_params_start,
+        params_len = 2,
+        insts_start = code.insts_start,
+        insts_len = nested.fn_inst_count,
+        blocks = Span { start = 0, end = 0 },
+    };
+}
+
+pub fun lower_dyn_heap_value[L: Lowering](
+    c: &!Checker, qc: QualCallExpr, tid: usize, targ_span: Span, val: TypedPlace, expected: ?TypeId
+) -> TypedPlace ! Fail {
+    dyntypes.check_compatible[L](c, tid, targ_span)?;
+    td := c.traits.trait_decls[tid];
+    concrete := val.ty;
+    if concrete.kind is SliceU8 | MutSlice | Str {
+        return concrete_err(c, qc.span, concrete, td.name, b"unsized types cannot be boxed into `dyn<heap>`");
+    }
+    if !ctype.is_sendable(c, concrete) {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.NotSendable, qc.span, concrete));
+    }
+    if dyntypes.has_opaque_carrier(c, concrete) {
+        return concrete_err(
+            c,
+            qc.span,
+            concrete,
+            td.name,
+            b"closures, `any`, and nested `dyn` are not supported inside `dyn<heap>`"
+        );
+    }
+    if !coverage.covers[L](c, concrete) {
+        return concrete_err(c, qc.span, concrete, td.name, b"type must be `DropSafe` for `dyn<heap>`");
+    }
+    df := synthesize_dyn_drop[L](c, concrete, qc.span)?;
+    vtable_id := intern_vtable[L](c, tid, concrete, df, qc.span)?;
+    dyn_ty := TypeId { kind = TypeKind.DynHeap, id = tid };
+    res_ty := typeintern.intern_result(c, dyn_ty, closures.alloc_err_type());
+    dst := checkslots.alloc_slot(c, res_ty);
+    saved_span := c.cur_span;
+    c.cur_span = qc.span;
+    box_inst := MirInst {
+        op = MirOp.DynHeap,
+        bin_op = BinOp.Add,
+        dst_off = dst.offset,
+        dst_width = dst.width,
+        lhs_off = val.place.offset,
+        rhs_off = ctype.width(c, concrete),
+        imm = vtable_id,
+        callee = c.result_defs[res_ty.id].payload_offset,
+        args_start = ctype.align(c, concrete),
+        args_len = 0,
+    };
+    _b := checkemit.emit_inst(c, box_inst);
+    if dt := Lowering.drop_fn[L](c, concrete, qc.span)? {
+        br := checkslots.bare_inst(MirOp.BranchFalse, 0, 0);
+        br.lhs_off = dst.offset;
+        br_idx := checkemit.push_inst(c, br);
+        args := callvalues.reserve_call_args(c, 2)?;
+        if !c.no_emit {
+            c.out_call_args[args] = val.place;
+            c.out_call_args[args + 1] = c.entry_arena or MirPlace { offset = 0, width = 0, is_ptr = false };
+        }
+        ci := checkslots.bare_inst(MirOp.Call, 0, dt);
+        ci.args_start = args;
+        ci.args_len = 2;
+        _c := checkemit.emit_inst(c, ci);
+        checkemit.patch_target(c, br_idx, br);
+    }
+    c.cur_span = saved_span;
+    return coerce.wrap_if_needed(c, TypedPlace { place = dst, ty = res_ty }, expected, qc.span);
 }
