@@ -39,6 +39,7 @@ A snapshot of the Tinfold language, compiler, runtime, standard library, and too
 - [Gzip and DEFLATE](GZIP.md) — pure-Tinfold `std:crc32`, `std:deflate`, and `std:gzip`.
 - [Async networking](NET.md) — event loop, nonblocking sockets, timers, and channels.
 - [HTTP/1.1 (`std:http`)](HTTP.md) — wire parser/serializer, router, workers, and panic isolation.
+- [Web framework (`libs/web`)](WEB.md) — typed state, route groups, auth, rate limiting, CORS, and headers over `std:http`.
 - [HTTP client (`std:http/client`)](HTTP-CLIENT.md) — event-loop and blocking outbound HTTP/HTTPS requests.
 - [TLS (`std:tls` & `std:crypto`)](TLS.md) — signatures, X.509 certificates, and TLS 1.3.
 - [Firebase (`libs/firebase`)](FIREBASE.md) — user sign-in and token verification.

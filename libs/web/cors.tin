@@ -1,0 +1,233 @@
+// Explicit CORS preflight and `http.use_after` response headers (docs/WEB.md §5.2).
+import bytes "std:bytes"
+import closure "std:closure"
+import fmt "std:fmt"
+import http "std:http"
+import proto "std:http/proto"
+import str "std:str"
+import vec "std:vec"
+import errs "error"
+import web "web"
+
+// Explicit CORS configuration. Wildcard `"*"` with `allow_credentials = true` is rejected.
+pub type CorsConfig struct {
+    allowed_origins: &Slice[&Slice[u8]];
+    allowed_methods: &Slice[u8];
+    allowed_headers: &Slice[u8];
+    max_age_sec: u32;
+    allow_credentials: bool;
+}
+
+// Validates `cfg`, rejecting wildcard `"*"` combined with `allow_credentials = true`.
+pub fun validate(cfg: &CorsConfig) -> void ! errs.WebErr {
+    if !cfg.allow_credentials {
+        return;
+    }
+    for origin in cfg.allowed_origins {
+        if bytes.same[u8](origin, b"*") {
+            return errs.WebErr.BadRequest;
+        }
+    }
+}
+
+// Returns whether `req` is a CORS preflight request (`OPTIONS` + `Origin` + `Access-Control-Request-Method`).
+pub fun is_preflight(req: &http.Request) -> bool {
+    if req.method != proto.Method.Options {
+        return false;
+    }
+    if http.req_header(req, b"Origin") is None {
+        return false;
+    }
+    return http.req_header(req, b"Access-Control-Request-Method") is Some;
+}
+
+fun match_origin(origin: &Slice[u8], cfg: &CorsConfig) -> ?&Slice[u8] {
+    for allowed in cfg.allowed_origins {
+        if bytes.same[u8](allowed, b"*") {
+            if !cfg.allow_credentials {
+                return b"*";
+            }
+            continue;
+        }
+        if bytes.same[u8](allowed, origin) {
+            return allowed;
+        }
+    }
+    return none;
+}
+
+fun trim_ows(s: &Slice[u8]) -> &Slice[u8] {
+    lo: usize = 0;
+    for lo < s.len && (s[lo] == b' ' || s[lo] == b'\t') {
+        lo = lo + 1;
+    }
+    hi := s.len;
+    for hi > lo && (s[hi - 1] == b' ' || s[hi - 1] == b'\t') {
+        hi = hi - 1;
+    }
+    return s[lo..hi];
+}
+
+fun list_contains_ci(csv: &Slice[u8], needle: &Slice[u8]) -> bool {
+    rest := csv;
+    for rest.len > 0 {
+        comma := bytes.find_byte(rest, b',') or rest.len;
+        item := trim_ows(rest[0..comma]);
+        if proto.eq_ignore_ascii_case(item, needle) {
+            return true;
+        }
+        if comma >= rest.len {
+            break;
+        }
+        rest = rest[comma + 1..];
+    }
+    return false;
+}
+
+fun headers_allowed(requested: &Slice[u8], allowed_csv: &Slice[u8]) -> bool {
+    rest := requested;
+    for rest.len > 0 {
+        comma := bytes.find_byte(rest, b',') or rest.len;
+        item := trim_ows(rest[0..comma]);
+        if item.len > 0 && !list_contains_ci(allowed_csv, item) {
+            return false;
+        }
+        if comma >= rest.len {
+            break;
+        }
+        rest = rest[comma + 1..];
+    }
+    return true;
+}
+
+// Handles a CORS preflight request inside an explicit `OPTIONS` route (registered outside `auth.group`).
+// Returns `false` if `req.raw` is an ordinary non-preflight `OPTIONS` request.
+pub fun preflight[S](req: &web.Req[S], res: web.Res, cfg: &CorsConfig) -> bool ! errs.WebErr {
+    if !is_preflight(req.raw) {
+        return false;
+    }
+    origin := http.req_header(req.raw, b"Origin") or {
+        return false;
+    };
+    req_method := http.req_header(req.raw, b"Access-Control-Request-Method") or {
+        return false;
+    };
+    allow_origin := match_origin(origin, cfg) or {
+        return errs.WebErr.Forbidden;
+    };
+    if !list_contains_ci(cfg.allowed_methods, trim_ows(req_method)) {
+        return errs.WebErr.Forbidden;
+    }
+    for i in 0..req.raw.headers.len {
+        h := &req.raw.headers[i];
+        if proto.eq_ignore_ascii_case(h.name, b"Access-Control-Request-Headers") {
+            if !headers_allowed(h.value, cfg.allowed_headers) {
+                return errs.WebErr.Forbidden;
+            }
+        }
+    }
+    http.res_status(res.raw, proto.Status.NoContent);
+    http.res_header(res.raw, b"Access-Control-Allow-Origin", allow_origin) or (_e) {
+        return errs.WebErr.Internal;
+    };
+    if cfg.allow_credentials {
+        http.res_header(res.raw, b"Access-Control-Allow-Credentials", b"true") or (_e) {
+            return errs.WebErr.Internal;
+        };
+    }
+    if cfg.allowed_methods.len > 0 {
+        http.res_header(res.raw, b"Access-Control-Allow-Methods", cfg.allowed_methods) or (_e) {
+            return errs.WebErr.Internal;
+        };
+    }
+    if cfg.allowed_headers.len > 0 {
+        http.res_header(res.raw, b"Access-Control-Allow-Headers", cfg.allowed_headers) or (_e) {
+            return errs.WebErr.Internal;
+        };
+    }
+    if cfg.max_age_sec > 0 {
+        age_buf := vec.with_cap[u8](16) or (_e) {
+            return errs.WebErr.Internal;
+        };
+        fmt.push_dec[u32](&!age_buf, cfg.max_age_sec);
+        http.res_header(res.raw, b"Access-Control-Max-Age", &age_buf) or (_e) {
+            return errs.WebErr.Internal;
+        };
+    }
+    vary := b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
+    http.res_header(res.raw, b"Vary", vary) or (_e) {
+        return errs.WebErr.Internal;
+    };
+    return true;
+}
+
+fun needs_vary_origin(cfg: &CorsConfig) -> bool {
+    return cfg.allowed_origins.len > 0;
+}
+
+// Installs a router `use_after` hook that adds permitted CORS headers on non-preflight responses
+// (including formatted `401`/`403`/`429`/`500` errors), skipping preflight requests exclusively.
+pub fun install_after(r: &!http.Router, cfg: &CorsConfig) -> void ! http.HttpErr {
+    boxed := closure.heap(
+        |req: &http.Request, res: &!http.Response| -> void ! http.HttpErr {
+            if is_preflight(req) {
+                if !http.res_has_header(res, b"Vary") {
+                    vary := b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
+                    http.res_header(res, b"Vary", vary)?;
+                }
+                return;
+            }
+            if needs_vary_origin(cfg) {
+                http.res_header(res, b"Vary", b"Origin")?;
+            }
+            origin := http.req_header(req, b"Origin") or {
+                return;
+            };
+            allow_origin := match_origin(origin, cfg) or {
+                return;
+            };
+            http.res_header(res, b"Access-Control-Allow-Origin", allow_origin)?;
+            if cfg.allow_credentials {
+                http.res_header(res, b"Access-Control-Allow-Credentials", b"true")?;
+            }
+        }
+    ) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    return http.use_after_boxed(r, boxed);
+}
+
+// Appends permitted CORS headers to `out` for deferred `http.answer_with` replies.
+pub fun append_headers(out: &!VecBuffer[proto.Header], req_origin: ?&str, cfg: &CorsConfig,) -> void ! AllocErr {
+    if needs_vary_origin(cfg) {
+        vec.push[proto.Header](
+            out,
+            proto.Header {
+                name = b"Vary",
+                value = b"Origin",
+            }
+        )?;
+    }
+    origin := req_origin or {
+        return;
+    };
+    allow_origin := match_origin(str.as_bytes(origin), cfg) or {
+        return;
+    };
+    vec.push[proto.Header](
+        out,
+        proto.Header {
+            name = b"Access-Control-Allow-Origin",
+            value = allow_origin,
+        }
+    )?;
+    if cfg.allow_credentials {
+        vec.push[proto.Header](
+            out,
+            proto.Header {
+                name = b"Access-Control-Allow-Credentials",
+                value = b"true",
+            }
+        )?;
+    }
+}

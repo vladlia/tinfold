@@ -1,0 +1,444 @@
+// Sharded fixed-memory token-bucket rate limiter and `std:http` owner-limit helper (docs/WEB.md).
+import _drop "std:drop"
+import bytes "std:bytes"
+import http "std:http"
+import meta "std:meta"
+import mutex "std:mutex"
+import num "std:num"
+import random "std:random"
+import time "std:time"
+import vec "std:vec"
+import errs "error"
+import web "web"
+
+pub const MAX_BURST: u32 = 4_000_000;
+
+const PROBE_LIMIT: usize = 8;
+
+const FLAG_USED: u32 = 1;
+
+// Why `ratelimit.open` failed.
+pub type LimitErr error {
+    InvalidConfig;
+    OutOfMemory;
+}
+
+// Fixed-capacity token-bucket configuration.
+pub type Config struct {
+    shards: usize;
+    max_entries: usize;
+    burst: u32;
+    refill_tokens: u32;
+    refill_window_ms: u64;
+}
+
+// Outcome of a rate-limit check.
+pub type Decision struct {
+    allowed: bool;
+    remaining: u32;
+    retry_after_sec: u32;
+}
+
+// 32-byte fixed bucket record (`key_hash`, `last_ms`, `rem`, `tokens_milli`, `flags`).
+type Bucket struct {
+    key_hash: u64;
+    last_ms: u64;
+    rem: u64;
+    tokens_milli: u32;
+    flags: u32;
+}
+
+type Shard struct {
+    buckets: VecBuffer[Bucket];
+    overflow: Bucket;
+}
+
+// Sharded fixed-memory token-bucket limiter (safe to share by `&Limiter` across threads).
+pub type Limiter struct {
+    priv shards: VecBuffer[Mutex[Shard]];
+    priv seed: u64;
+    priv per_shard: usize;
+    priv max_tokens_milli: u32;
+    priv refill_tokens: u32;
+    priv refill_window_ms: u64;
+}
+
+fun drop_shard_mutex(m: Mutex[Shard]) {
+    _sh := mutex.into_inner[Shard](m);
+}
+
+impl Drop for Limiter {
+    fun drop(self: Self) {
+        let Limiter{shards, seed: _, per_shard: _, max_tokens_milli: _, refill_tokens: _, refill_window_ms: _} = self;
+        vec.drop_with[Mutex[Shard]](shards, drop_shard_mutex);
+    }
+}
+
+fun is_power_of_two(n: usize) -> bool {
+    return n > 0 && (n & (n - 1)) == 0;
+}
+
+// Maximum refill window (30 days in ms) so `r * rate_milli` and `from_r * window_ms`
+// never overflow `u64` (2.592e9 * 4e9 = 1.0368e19 < u64::MAX).
+pub const MAX_WINDOW_MS: u64 = 2592000000;
+
+fun checked_memory_bytes(cfg: &Config) -> ?usize {
+    if !is_power_of_two(cfg.shards) {
+        return none;
+    }
+    if cfg.max_entries < cfg.shards {
+        return none;
+    }
+    if cfg.burst == 0 || cfg.burst > MAX_BURST {
+        return none;
+    }
+    if cfg.refill_tokens == 0 || cfg.refill_tokens > MAX_BURST {
+        return none;
+    }
+    if cfg.refill_window_ms == 0 || cfg.refill_window_ms > MAX_WINDOW_MS {
+        return none;
+    }
+    max_sz := num.wrapping_sub[usize](0, 1);
+    bucket_sz := meta.size_of[Bucket]();
+    shard_sz := meta.size_of[Mutex[Shard]]();
+    per_shard := cfg.max_entries / cfg.shards;
+    total_buckets := per_shard * cfg.shards;
+    if total_buckets > max_sz / bucket_sz {
+        return none;
+    }
+    if cfg.shards > max_sz / shard_sz {
+        return none;
+    }
+    buckets_bytes := total_buckets * bucket_sz;
+    shards_bytes := cfg.shards * shard_sz;
+    if buckets_bytes > max_sz - shards_bytes {
+        return none;
+    }
+    return buckets_bytes + shards_bytes;
+}
+
+fun validate_cfg(cfg: &Config) -> bool {
+    return checked_memory_bytes(cfg) is Some;
+}
+
+// Reports the fixed startup allocation size in bytes for `cfg` (0 if `cfg` is invalid).
+pub fun memory_bytes(cfg: &Config) -> usize {
+    return checked_memory_bytes(cfg) or 0;
+}
+
+fun empty_bucket() -> Bucket {
+    return Bucket {
+        key_hash = 0,
+        last_ms = 0,
+        rem = 0,
+        tokens_milli = 0,
+        flags = 0,
+    };
+}
+
+fun random_seed() -> u64 {
+    raw := [u8; 8] { 0; 8 };
+    random.fill(&!raw[0..8]) or (_e) {
+        return 0x9e3779b97f4a7c15 ^ @cast(u64, time.now_us());
+    };
+    return bytes.read_u64_be(raw[0..8], 0);
+}
+
+// Opens a fixed-memory sharded rate limiter with all bucket storage preallocated upfront.
+pub fun open(cfg: Config) -> Limiter ! LimitErr {
+    if !validate_cfg(&cfg) {
+        return LimitErr.InvalidConfig;
+    }
+    per_shard := cfg.max_entries / cfg.shards;
+    shards := vec.with_cap[Mutex[Shard]](cfg.shards)<heap> or (_e) {
+        return LimitErr.OutOfMemory;
+    };
+    for _i in 0..cfg.shards {
+        buckets := vec.with_cap[Bucket](per_shard)<heap> or (_e) {
+            vec.drop_with[Mutex[Shard]](shards, drop_shard_mutex);
+            return LimitErr.OutOfMemory;
+        };
+        for _j in 0..per_shard {
+            vec.push[Bucket](&!buckets, empty_bucket()) or (_e) {
+                vec.drop_with[Mutex[Shard]](shards, drop_shard_mutex);
+                return LimitErr.OutOfMemory;
+            };
+        }
+        sh := Shard {
+            buckets,
+            overflow = empty_bucket(),
+        };
+        pending: ?Mutex[Shard] = mutex.new[Shard](sh);
+        vec.push_pending[Mutex[Shard]](&!shards, &!pending) or (_e) {
+            if m := pending {
+                drop_shard_mutex(m);
+            }
+            vec.drop_with[Mutex[Shard]](shards, drop_shard_mutex);
+            return LimitErr.OutOfMemory;
+        };
+        if m := pending {
+            drop_shard_mutex(m);
+        }
+    }
+    seed := random_seed();
+    max_tokens_milli := cfg.burst * 1000;
+    return Limiter {
+        shards,
+        seed,
+        per_shard,
+        max_tokens_milli,
+        refill_tokens = cfg.refill_tokens,
+        refill_window_ms = cfg.refill_window_ms,
+    };
+}
+
+// Monotonic millisecond clock suitable for `check` / `peek`.
+pub fun now_ms() -> u64 {
+    return @cast(u64, time.now_us() / 1000);
+}
+
+// Keyed 64-bit FNV-1a + splitmix finalizer (zero allocations, per-process random seed).
+fun hash_key(seed: u64, key: &Slice[u8]) -> u64 {
+    h: u64 = 0xcbf29ce484222325 ^ seed;
+    for b in key {
+        h = h ^ @cast(u64, b);
+        h = num.wrapping_mul[u64](h, 0x100000001b3);
+    }
+    h = h ^ (h >> 30);
+    h = num.wrapping_mul[u64](h, 0xbf58476d1ce4e5b9);
+    h = h ^ (h >> 27);
+    h = num.wrapping_mul[u64](h, 0x94d049bb133111eb);
+    return h ^ (h >> 31);
+}
+
+type RefillResult struct {
+    tokens_milli: u32;
+    rem: u64;
+    last_ms: u64;
+}
+
+// Computes exact refilled `tokens_milli` and numerator remainder `< refill_window_ms`
+// without overflow, starvation, or double-counting fractional refill time.
+fun refilled_state(lim: &Limiter, b: &Bucket, now: u64) -> RefillResult {
+    if now <= b.last_ms {
+        return RefillResult { tokens_milli = b.tokens_milli, rem = b.rem, last_ms = b.last_ms };
+    }
+    max_milli := @cast(u64, lim.max_tokens_milli);
+    cur := @cast(u64, b.tokens_milli);
+    if cur >= max_milli {
+        return RefillResult { tokens_milli = lim.max_tokens_milli, rem = 0, last_ms = now };
+    }
+    elapsed := now - b.last_ms;
+    need := max_milli - cur;
+    rate_milli := @cast(u64, lim.refill_tokens) * 1000;
+    win := lim.refill_window_ms;
+    full_windows := elapsed / win;
+    rem_ms := elapsed % win;
+    windows_for_need := (need + rate_milli - 1) / rate_milli;
+    if full_windows >= windows_for_need {
+        return RefillResult { tokens_milli = lim.max_tokens_milli, rem = 0, last_ms = now };
+    }
+    from_q := full_windows * rate_milli;
+    numer := rem_ms * rate_milli + b.rem;
+    from_r := numer / win;
+    next_rem := numer % win;
+    added := from_q + from_r;
+    if added >= need {
+        return RefillResult { tokens_milli = lim.max_tokens_milli, rem = 0, last_ms = now };
+    }
+    return RefillResult {
+        tokens_milli = @cast(u32, cur + added),
+        rem = next_rem,
+        last_ms = now,
+    };
+}
+
+fun retry_after_for(lim: &Limiter, tokens_milli: u32, rem: u64) -> u32 {
+    if tokens_milli >= 1000 {
+        return 0;
+    }
+    need_num := @cast(u64, 1000 - tokens_milli) * lim.refill_window_ms - rem;
+    rate_milli := @cast(u64, lim.refill_tokens) * 1000;
+    wait_ms := (need_num + rate_milli - 1) / rate_milli;
+    secs := (wait_ms + 999) / 1000;
+    if secs == 0 {
+        return 1;
+    }
+    if secs > 0xffffffff {
+        return 0xffffffff;
+    }
+    return @cast(u32, secs);
+}
+
+fun apply_bucket(lim: &Limiter, b: &!Bucket, key_hash: u64, now: u64, deduct: bool) -> Decision {
+    tokens: u32 = lim.max_tokens_milli;
+    rem: u64 = 0;
+    next_last := now;
+    if (b.flags & FLAG_USED) != 0 {
+        refilled := refilled_state(lim, b, now);
+        tokens = refilled.tokens_milli;
+        rem = refilled.rem;
+        next_last = refilled.last_ms;
+    }
+    if tokens < 1000 {
+        if deduct && (b.flags & FLAG_USED) != 0 && next_last > b.last_ms {
+            b.tokens_milli = tokens;
+            b.rem = rem;
+            b.last_ms = next_last;
+        }
+        return Decision {
+            allowed = false,
+            remaining = 0,
+            retry_after_sec = retry_after_for(lim, tokens, rem),
+        };
+    }
+    next_tokens := tokens - 1000;
+    if deduct {
+        b.key_hash = key_hash;
+        b.tokens_milli = next_tokens;
+        b.rem = rem;
+        b.last_ms = next_last;
+        b.flags = FLAG_USED;
+    }
+    return Decision {
+        allowed = true,
+        remaining = next_tokens / 1000,
+        retry_after_sec = 0,
+    };
+}
+
+fun run_shard(lim: &Limiter, key: &Slice[u8], now: u64, deduct: bool) -> Decision {
+    h := hash_key(lim.seed, key);
+    shard_idx := @cast(usize, h) & (lim.shards.len - 1);
+    g := mutex.lock[Shard](&lim.shards[shard_idx]) or (_p) {
+        // Fail closed on poisoned mutex.
+        return Decision {
+            allowed = false,
+            remaining = 0,
+            retry_after_sec = 1,
+        };
+    };
+    defer mutex.unlock[Shard](g);
+    sh := mutex.value[Shard](&!g);
+    per_shard := lim.per_shard;
+    probes := PROBE_LIMIT;
+    if per_shard < probes {
+        probes = per_shard;
+    }
+    start := @cast(usize, h >> 16) % per_shard;
+    first_reusable: ?usize = none;
+    for p in 0..probes {
+        idx := (start + p) % per_shard;
+        b := &sh.buckets[idx];
+        if (b.flags & FLAG_USED) == 0 {
+            if first_reusable is None {
+                first_reusable = idx;
+            }
+            continue;
+        }
+        if b.key_hash == h {
+            return apply_bucket(lim, &!sh.buckets[idx], h, now, deduct);
+        }
+        if first_reusable is None && refilled_state(lim, b, now).tokens_milli >= lim.max_tokens_milli {
+            first_reusable = idx;
+        }
+    }
+    if slot := first_reusable {
+        seed_b := empty_bucket();
+        if (sh.overflow.flags & FLAG_USED) != 0 {
+            ov := refilled_state(lim, &sh.overflow, now);
+            if ov.tokens_milli < lim.max_tokens_milli {
+                seed_b = Bucket {
+                    key_hash = h,
+                    last_ms = ov.last_ms,
+                    rem = ov.rem,
+                    tokens_milli = ov.tokens_milli,
+                    flags = FLAG_USED,
+                };
+            }
+        }
+        if deduct {
+            sh.buckets[slot] = seed_b;
+            return apply_bucket(lim, &!sh.buckets[slot], h, now, true);
+        }
+        return apply_bucket(lim, &!seed_b, h, now, false);
+    }
+    return apply_bucket(lim, &!sh.overflow, 0, now, deduct);
+}
+
+// Evaluates and deducts one token for `key` at `now`.
+pub fun check(lim: &Limiter, key: &Slice[u8], now: u64) -> Decision {
+    return run_shard(lim, key, now, true);
+}
+
+// Read-only check for `key` at `now` without deducting a token.
+pub fun peek(lim: &Limiter, key: &Slice[u8], now: u64) -> Decision {
+    return run_shard(lim, key, now, false);
+}
+
+// Dual-scope check (`client_lim` + `global_lim`): peeks `client_lim` first so an already-denied
+// client does not drain `global_lim`, then checks `global_lim`, then deducts `client_lim`.
+// Never holds two shard locks simultaneously (bounded `workers - 1` race window across threads).
+pub fun check_pair(
+    client_lim: &Limiter,
+    client_key: &Slice[u8],
+    global_lim: &Limiter,
+    global_key: &Slice[u8],
+    now: u64,
+) -> Decision {
+    c_peek := peek(client_lim, client_key, now);
+    if !c_peek.allowed {
+        return c_peek;
+    }
+    g_dec := check(global_lim, global_key, now);
+    if !g_dec.allowed {
+        return g_dec;
+    }
+    return check(client_lim, client_key, now);
+}
+
+// Guard helper: denies with `429 TooManyRequests` and populates `meta.retry_after_sec`.
+pub fun guard(lim: &Limiter, key: &Slice[u8], meta: &!errs.ErrorMeta) -> void ! errs.WebErr {
+    dec := check(lim, key, now_ms());
+    if !dec.allowed {
+        return errs.reject_meta(
+            meta,
+            errs.WebErr.TooManyRequests,
+            "rate_limited",
+            "too many requests",
+            dec.retry_after_sec,
+        );
+    }
+}
+
+// Dual-scope guard helper combining per-client and global limiters.
+pub fun guard_pair(
+    client_lim: &Limiter,
+    client_key: &Slice[u8],
+    global_lim: &Limiter,
+    global_key: &Slice[u8],
+    meta: &!errs.ErrorMeta,
+) -> void ! errs.WebErr {
+    dec := check_pair(client_lim, client_key, global_lim, global_key, now_ms());
+    if !dec.allowed {
+        return errs.reject_meta(
+            meta,
+            errs.WebErr.TooManyRequests,
+            "rate_limited",
+            "too many requests",
+            dec.retry_after_sec,
+        );
+    }
+}
+
+// Configures `std:http` pre-body per-owner concurrency limiting once at the router level.
+// Note: `http.limit_owner` counts in-progress requests per network thread (`workers * most` total).
+pub fun limit_owner[S](
+    router: &!http.Router,
+    r: &web.Routes[S],
+    most: usize,
+    owner: fun(&web.Req[S]) -> u64,
+) -> void ! http.HttpErr {
+    web.use_owner[S](router, r, owner)?;
+    http.limit_owner(router, most);
+}

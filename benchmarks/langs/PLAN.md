@@ -77,7 +77,7 @@ All shared input fixtures are generated deterministically by `runner.py` into `b
   - `float_parse`: Parse 200,000 decimal float strings to nearest `f64` (exact IEEE-754 bit-pattern XOR checksum).
   - `fmt_ints`: Format 500,000 `u64` integers into a reusable buffer (total formatted bytes + FNV-1a checksum).
 - **Libraries:**
-  - Tinfold: `std/str` (`search`, `float`), `std/utf8`, `std/strbuf`
+  - Tinfold: `std/str` (`search`, `float`), `std/utf8`, `std/vec`, `std/fmt`
   - C: `memmem`, Björn Höhrmann UTF-8 DFA validator, `strtod`, `snprintf`
   - Rust: `str::find` (stdlib), `std::str::from_utf8`, `str::parse::<f64>`, `std::fmt::Write`
   - Zig: `std.mem.indexOfPos`, `std.unicode.utf8ValidateSlice`, `std.fmt.parseFloat`, `std.fmt.bufPrint`

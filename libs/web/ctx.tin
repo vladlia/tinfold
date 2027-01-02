@@ -1,0 +1,485 @@
+// Per-request read view (`ReqView[S]`), mutable context (`Ctx[S]`), request extractors,
+// and response writers (docs/WEB.md).
+import bytes "std:bytes"
+import http "std:http"
+import cookie "std:http/cookie"
+import multipart "std:http/multipart"
+import proto "std:http/proto"
+import json "std:json"
+import codec "std:json/codec"
+import num "std:num"
+import str "std:str"
+import percent "std:url/percent"
+import vec "std:vec"
+import errs "error"
+import ip "ip"
+
+// Custom or default error response formatter.
+pub type ErrorFn = fun(&http.Request, &!http.Response, errs.WebErr, errs.ErrorMeta) -> void ! http.HttpErr;
+
+// Frozen immutable application configuration shared by all routes.
+pub type AppConfig struct {
+    on_error: ErrorFn;
+    proxy: ip.ProxyConfig;
+    json_limits: json.Limits;
+}
+
+// Read-only request view passed to guards, `Auth` extractors, pre-body hooks, and handlers.
+pub type Req[S] struct {
+    raw: &http.Request;
+    state: &S;
+    config: &AppConfig;
+}
+
+// Per-request response handle passed by value (16 bytes / 2 registers, zero eager buffers).
+pub type Res struct {
+    raw: &!http.Response;
+    err: &!errs.ErrorMeta;
+}
+
+// Default application configuration with strict proxy settings and explicit positive JSON limits.
+pub fun default_config() -> AppConfig {
+    return AppConfig {
+        on_error = errs.default_on_error,
+        proxy = ip.default_proxy(),
+        json_limits = json.default_limits(),
+    };
+}
+
+// Validates that `limits` has no zero (unbounded) fields.
+pub fun validate_json_limits(limits: json.Limits) -> void ! errs.WebErr {
+    if limits.max_depth == 0 || limits.max_string == 0 || limits.max_items == 0 || limits.max_bytes == 0 {
+        return errs.WebErr.Internal;
+    }
+}
+
+// Validates an `AppConfig` before freezing it into `App[S]`.
+pub fun validate_config(cfg: &AppConfig) -> void ! errs.WebErr {
+    validate_json_limits(cfg.json_limits)?;
+    if cfg.proxy.mode == ip.TrustedProxy.SingleHeader && cfg.proxy.header.len == 0 {
+        return errs.WebErr.BadRequest;
+    }
+    if cfg.proxy.mode == ip.TrustedProxy.RightmostXff && cfg.proxy.trusted_hops == 0 {
+        return errs.WebErr.BadRequest;
+    }
+}
+
+// --- Zero-copy UTF-8 request extractors ---
+// Returns the raw path parameter `:name` as valid UTF-8, or `BadRequest` if absent/invalid.
+pub fun param_raw(req: &http.Request, name: &str) -> &str ! errs.WebErr {
+    raw := http.req_param(req, str.as_bytes(name)) or {
+        return errs.WebErr.BadRequest;
+    };
+    return str.from_utf8(raw) or (_e) {
+        return errs.WebErr.BadRequest;
+    };
+}
+
+// Returns the raw query parameter `name` as valid UTF-8, `none` if absent, or `BadRequest` on invalid UTF-8.
+pub fun query_raw(req: &http.Request, name: &str) -> ?&str ! errs.WebErr {
+    raw := http.req_query_param(req, str.as_bytes(name)) or {
+        return none;
+    };
+    val := str.from_utf8(raw) or (_e) {
+        return errs.WebErr.BadRequest;
+    };
+    return val;
+}
+
+// Raw byte header escape hatch (case-insensitive).
+pub fun header_bytes(req: &http.Request, name: &str) -> ?&Slice[u8] {
+    return http.req_header(req, str.as_bytes(name));
+}
+
+// Case-insensitive header lookup validated as UTF-8.
+pub fun header(req: &http.Request, name: &str) -> ?&str ! errs.WebErr {
+    raw := http.req_header(req, str.as_bytes(name)) or {
+        return none;
+    };
+    val := str.from_utf8(raw) or (_e) {
+        return errs.WebErr.BadRequest;
+    };
+    return val;
+}
+
+// First cookie matching `name`, validated as UTF-8.
+pub fun cookie_get(req: &http.Request, name: &str) -> ?&str ! errs.WebErr {
+    raw := cookie.get(req.headers, str.as_bytes(name)) or {
+        return none;
+    };
+    val := str.from_utf8(raw) or (_e) {
+        return errs.WebErr.BadRequest;
+    };
+    return val;
+}
+
+// Unique cookie matching `name` (returns `none` if absent OR duplicated to prevent cookie shadowing).
+pub fun cookie_unique(req: &http.Request, name: &str) -> ?&str ! errs.WebErr {
+    raw := cookie.get_unique(req.headers, str.as_bytes(name)) or {
+        return none;
+    };
+    val := str.from_utf8(raw) or (_e) {
+        return errs.WebErr.BadRequest;
+    };
+    return val;
+}
+
+// Extracts `Authorization: Bearer <token>` as valid UTF-8, or `Unauthorized`.
+pub fun bearer(req: &http.Request) -> &str ! errs.WebErr {
+    raw := http.req_header(req, b"Authorization") or {
+        return errs.WebErr.Unauthorized;
+    };
+    if raw.len < 8 || !proto.eq_ignore_ascii_case(raw[0..7], b"Bearer ") {
+        return errs.WebErr.Unauthorized;
+    }
+    pos: usize = 7;
+    for pos < raw.len && raw[pos] == b' ' {
+        pos = pos + 1;
+    }
+    if pos >= raw.len {
+        return errs.WebErr.Unauthorized;
+    }
+    return str.from_utf8(raw[pos..]) or (_e) {
+        return errs.WebErr.Unauthorized;
+    };
+}
+
+// Strict same-origin check: allows missing `Origin` on `GET`/`HEAD` (rejecting present mismatch
+// or duplicate `Origin` headers), and requires a single exact `Origin == expected_origin` on
+// all non-`GET`/`HEAD` methods.
+pub fun is_same_origin(req: &http.Request, expected_origin: &str) -> bool {
+    expected := str.as_bytes(expected_origin);
+    found := false;
+    matched := false;
+    for i in 0..req.headers.len {
+        h := &req.headers[i];
+        if proto.eq_ignore_ascii_case(h.name, b"Origin") {
+            if found {
+                return false;
+            }
+            found = true;
+            matched = bytes.same[u8](h.value, expected);
+        }
+    }
+    if found {
+        return matched;
+    }
+    return req.method == proto.Method.Get || req.method == proto.Method.Head;
+}
+
+// Guard helper enforcing `is_same_origin`, returning `403 Forbidden` on failure.
+pub fun check_same_origin[S](v: &Req[S], expected_origin: &str, meta: &!errs.ErrorMeta) -> void ! errs.WebErr {
+    if !is_same_origin(v.raw, expected_origin) {
+        return errs.reject_meta(meta, errs.WebErr.Forbidden, "origin_mismatch", "invalid origin", 0);
+    }
+}
+
+// --- Zero-alloc scalar parsers ---
+fun parse_i64_bytes(raw: &Slice[u8]) -> ?i64 {
+    if raw.len == 0 {
+        return none;
+    }
+    neg := raw[0] == b'-';
+    digits := raw;
+    if neg {
+        digits = raw[1..];
+        if digits.len == 0 {
+            return none;
+        }
+    }
+    mag := num.parse_uint[u64](digits, 10)?;
+    if !neg {
+        if mag > 9223372036854775807 {
+            return none;
+        }
+        return @cast(i64, mag);
+    }
+    if mag == 9223372036854775808 {
+        return -9223372036854775807 - 1;
+    }
+    if mag > 9223372036854775807 {
+        return none;
+    }
+    return -@cast(i64, mag);
+}
+
+// Parses path param `:name` as `usize`.
+pub fun param_usize(req: &http.Request, name: &str) -> usize ! errs.WebErr {
+    raw := http.req_param(req, str.as_bytes(name)) or {
+        return errs.WebErr.BadRequest;
+    };
+    return num.parse_uint[usize](raw, 10) or {
+        return errs.WebErr.BadRequest;
+    };
+}
+
+// Parses path param `:name` as `i64`.
+pub fun param_i64(req: &http.Request, name: &str) -> i64 ! errs.WebErr {
+    raw := http.req_param(req, str.as_bytes(name)) or {
+        return errs.WebErr.BadRequest;
+    };
+    return parse_i64_bytes(raw) or {
+        return errs.WebErr.BadRequest;
+    };
+}
+
+// Parses query param `name` as `usize`, clamping to `max_val` (returns `default_val` if absent/invalid).
+pub fun query_usize(req: &http.Request, name: &str, default_val: usize, max_val: usize) -> usize {
+    raw := http.req_query_param(req, str.as_bytes(name)) or {
+        return default_val;
+    };
+    val := num.parse_uint[usize](raw, 10) or {
+        return default_val;
+    };
+    if val > max_val {
+        return max_val;
+    }
+    return val;
+}
+
+// Parses query param `name` as `i64` (returns `default_val` if absent/invalid).
+pub fun query_i64(req: &http.Request, name: &str, default_val: i64) -> i64 {
+    raw := http.req_query_param(req, str.as_bytes(name)) or {
+        return default_val;
+    };
+    return parse_i64_bytes(raw) or default_val;
+}
+
+// Parses query param `name` as `bool` (`1`/`true` -> true, `0`/`false` -> false, else `default_val`).
+pub fun query_bool(req: &http.Request, name: &str, default_val: bool) -> bool {
+    raw := http.req_query_param(req, str.as_bytes(name)) or {
+        return default_val;
+    };
+    if bytes.same[u8](raw, b"1") || proto.eq_ignore_ascii_case(raw, b"true") {
+        return true;
+    }
+    if bytes.same[u8](raw, b"0") || proto.eq_ignore_ascii_case(raw, b"false") {
+        return false;
+    }
+    return default_val;
+}
+
+// --- Arena-backed decoded UTF-8 strings (`String<out>`) ---
+fun decode_bytes_to_string(raw: &Slice[u8], form: bool) -> str.String<out> ! errs.WebErr {
+    buf := vec.with_cap[u8](raw.len)<out> or (_e) {
+        return errs.WebErr.Internal;
+    };
+    percent.append_decoded(&!buf, raw, form) or (err) {
+        if err == percent.DecodeErr.OutOfMemory {
+            return errs.WebErr.Internal;
+        }
+        return errs.WebErr.BadRequest;
+    };
+    return str.from_utf8_owned(buf) or (_e) {
+        return errs.WebErr.BadRequest;
+    };
+}
+
+// Percent-decodes path param `:name` into a UTF-8 `String<out>`.
+pub fun param_decoded(req: &http.Request, name: &str) -> str.String<out> ! errs.WebErr {
+    raw := http.req_param(req, str.as_bytes(name)) or {
+        return errs.WebErr.BadRequest;
+    };
+    return decode_bytes_to_string(raw, false)<out>;
+}
+
+// Decodes query param `name` (`+` and `%XX`) into a UTF-8 `String<out>` (empty if absent).
+pub fun query_decoded(req: &http.Request, name: &str) -> str.String<out> ! errs.WebErr {
+    raw := http.req_query_param(req, str.as_bytes(name)) or {
+        return str.new()<out>;
+    };
+    return decode_bytes_to_string(raw, true)<out>;
+}
+
+// Decodes required non-empty query param `name` into a UTF-8 `String<out>`.
+pub fun query_req_decoded(req: &http.Request, name: &str) -> str.String<out> ! errs.WebErr {
+    raw := http.req_query_param(req, str.as_bytes(name)) or {
+        return errs.WebErr.BadRequest;
+    };
+    if raw.len == 0 {
+        return errs.WebErr.BadRequest;
+    }
+    return decode_bytes_to_string(raw, true)<out>;
+}
+
+// Decodes query param `name` into a reusable caller-owned `String<s>` (clears `out` first).
+pub fun query_decoded_into<s>(req: &http.Request, name: &str, out: &!str.String<s>) -> void ! errs.WebErr {
+    str.clear(out);
+    raw := http.req_query_param(req, str.as_bytes(name)) or {
+        return;
+    };
+    with arena scratch {
+        decoded := decode_bytes_to_string(raw, true)?;
+        str.push(out, str.as_str(&decoded)) or (_e) {
+            return errs.WebErr.Internal;
+        };
+    }
+}
+
+// --- Bounded JSON, form, and multipart helpers ---
+// Copies `req.body` into a request-arena scratch buffer for in-place `decode_json[T]`.
+pub fun body_scratch(req: &http.Request, max_bytes: usize) -> VecBuffer[u8]<out> ! errs.WebErr {
+    if req.body.len > max_bytes {
+        return errs.WebErr.PayloadTooLarge;
+    }
+    return vec.from[u8](req.body)<out> or (_e) {
+        return errs.WebErr.Internal;
+    };
+}
+
+fun map_json_err(err: json.JsonErr) -> errs.WebErr {
+    match err {
+        json.JsonErr.AllocFailed -> {
+            return errs.WebErr.Internal;
+        }
+        json.JsonErr.LimitExceeded -> {
+            return errs.WebErr.PayloadTooLarge;
+        }
+        json.JsonErr.NestingTooDeep -> {
+            return errs.WebErr.PayloadTooLarge;
+        }
+        _ -> {
+            return errs.WebErr.BadRequest;
+        }
+    }
+}
+
+// Decodes typed JSON directly from `scratch` with explicit positive `limits`.
+pub fun decode_json[T](scratch: &!VecBuffer[u8], limits: json.Limits) -> T ! errs.WebErr {
+    validate_json_limits(limits)?;
+    buf: &!Slice[u8] = &!scratch[0..scratch.len];
+    return codec.decode_with[T](buf, limits) or (err) {
+        return map_json_err(err);
+    };
+}
+
+// Decodes typed JSON into a reusable destination `dst` with explicit positive `limits`.
+pub fun decode_json_into[T](dst: &!T, scratch: &!VecBuffer[u8], limits: json.Limits) -> void ! errs.WebErr {
+    validate_json_limits(limits)?;
+    buf: &!Slice[u8] = &!scratch[0..scratch.len];
+    codec.decode_into_with[T](dst, buf, limits) or (err) {
+        return map_json_err(err);
+    };
+}
+
+fun form_name_matches(encoded: &Slice[u8], target: &Slice[u8]) -> bool {
+    i: usize = 0;
+    j: usize = 0;
+    for i < encoded.len {
+        if j >= target.len {
+            return false;
+        }
+        b := encoded[i];
+        dec: u8 = b;
+        if b == b'+' {
+            dec = b' ';
+            i = i + 1;
+        } else if b == b'%' {
+            if i + 2 >= encoded.len {
+                return false;
+            }
+            hi := num.digit_value(encoded[i + 1]) or {
+                return false;
+            };
+            lo := num.digit_value(encoded[i + 2]) or {
+                return false;
+            };
+            if hi >= 16 || lo >= 16 {
+                return false;
+            }
+            dec = @cast(u8, hi * 16 + lo);
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+        if dec != target[j] {
+            return false;
+        }
+        j = j + 1;
+    }
+    return j == target.len;
+}
+
+fun find_form_field(body: &Slice[u8], key: &Slice[u8]) -> ?&Slice[u8] {
+    rest := body;
+    for rest.len > 0 {
+        amp := bytes.find_byte(rest, b'&') or rest.len;
+        pair := rest[0..amp];
+        eq := bytes.find_byte(pair, b'=') or pair.len;
+        if form_name_matches(pair[0..eq], key) {
+            if eq < pair.len {
+                return pair[eq + 1..];
+            }
+            return b"";
+        }
+        if amp >= rest.len {
+            break;
+        }
+        rest = rest[amp + 1..];
+    }
+    return none;
+}
+
+// Decodes an `application/x-www-form-urlencoded` field into an arena-backed UTF-8 `String<out>`
+// (empty if absent, matching `query_decoded`).
+pub fun form_decoded(body: &Slice[u8], name: &str) -> str.String<out> ! errs.WebErr {
+    raw := find_form_field(body, str.as_bytes(name)) or {
+        return str.new()<out>;
+    };
+    return decode_bytes_to_string(raw, true)<out>;
+}
+
+// Decodes an `application/x-www-form-urlencoded` field directly into caller-owned `out` as raw
+// bytes without UTF-8 validation (avoiding arena retention for secrets/passwords). Returns written
+// length, or `none` if absent.
+pub fun form_decoded_into(body: &Slice[u8], name: &str, out: &!Slice[u8]) -> ?usize ! errs.WebErr {
+    raw := find_form_field(body, str.as_bytes(name)) or {
+        return none;
+    };
+    written: usize = 0;
+    i: usize = 0;
+    for i < raw.len {
+        b := raw[i];
+        dec: u8 = b;
+        if b == b'+' {
+            dec = b' ';
+            i = i + 1;
+        } else if b == b'%' {
+            if i + 2 >= raw.len {
+                return errs.WebErr.BadRequest;
+            }
+            hi := num.digit_value(raw[i + 1]) or {
+                return errs.WebErr.BadRequest;
+            };
+            lo := num.digit_value(raw[i + 2]) or {
+                return errs.WebErr.BadRequest;
+            };
+            if hi >= 16 || lo >= 16 {
+                return errs.WebErr.BadRequest;
+            }
+            dec = (hi << 4) | lo;
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+        if written >= out.len {
+            return errs.WebErr.PayloadTooLarge;
+        }
+        out[written] = dec;
+        written = written + 1;
+    }
+    return written;
+}
+
+// Opens a zero-copy `multipart/form-data` parser over `req.body` with explicit `limits`.
+pub fun multipart_open(req: &http.Request, limits: multipart.Limits) -> multipart.Parser ! errs.WebErr {
+    ct := http.req_header(req, b"Content-Type") or {
+        return errs.WebErr.BadRequest;
+    };
+    boundary := multipart.extract_boundary(ct) or {
+        return errs.WebErr.BadRequest;
+    };
+    return multipart.open(req.body, boundary, limits) or (_e) {
+        return errs.WebErr.BadRequest;
+    };
+}

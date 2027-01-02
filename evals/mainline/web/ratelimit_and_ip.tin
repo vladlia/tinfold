@@ -1,0 +1,313 @@
+import bytes "std:bytes"
+import http "std:http"
+import proto "std:http/proto"
+import io "std:io"
+import thread "std:thread"
+import ip "web:ip"
+import ratelimit "web:ratelimit"
+import web "web:web"
+
+fun test_invalid_configs() {
+    bad_shards := ratelimit.Config {
+        shards = 3,
+        max_entries = 16,
+        burst = 10,
+        refill_tokens = 1,
+        refill_window_ms = 1000,
+    };
+    if ratelimit.memory_bytes(&bad_shards) != 0 {
+        @panic("bad shards should report 0 memory");
+    }
+    bad_burst := ratelimit.Config {
+        shards = 4,
+        max_entries = 16,
+        burst = 0,
+        refill_tokens = 1,
+        refill_window_ms = 1000,
+    };
+    if ratelimit.memory_bytes(&bad_burst) != 0 {
+        @panic("bad burst should report 0 memory");
+    }
+}
+
+fun test_sub_second_and_clock() {
+    // TinStudy sign-in rate: 10 burst, 1 per 60 seconds
+    cfg := ratelimit.Config {
+        shards = 4,
+        max_entries = 64,
+        burst = 10,
+        refill_tokens = 1,
+        refill_window_ms = 60_000,
+    };
+    if ratelimit.memory_bytes(&cfg) == 0 {
+        @panic("expected non-zero memory_bytes");
+    }
+    lim := ratelimit.open(cfg)!;
+    t0: u64 = 1_000_000;
+    for i in 0..10 {
+        d := ratelimit.check(&lim, b"alice", t0);
+        if !d.allowed {
+            @panic("expected burst allow");
+        }
+        if d.remaining != @cast(u32, 9 - i) {
+            @panic("unexpected remaining");
+        }
+    }
+    denied := ratelimit.check(&lim, b"alice", t0);
+    if denied.allowed || denied.retry_after_sec != 60 {
+        @panic("expected 60s retry_after");
+    }
+
+    // Backward clock must not panic or grant tokens
+    back := ratelimit.check(&lim, b"alice", t0 - 5000);
+    if back.allowed {
+        @panic("backward clock must stay denied");
+    }
+
+    // After 60_000ms exactly 1 token is refilled
+    after60 := ratelimit.check(&lim, b"alice", t0 + 60_000);
+    if !after60.allowed || after60.remaining != 0 {
+        @panic("expected 1 token after 60s");
+    }
+
+    // Huge timestamp jump saturates cleanly without overflow
+    far := ratelimit.check(&lim, b"alice", t0 + 100_000_000_000);
+    if !far.allowed || far.remaining != 9 {
+        @panic("expected saturated burst after huge jump");
+    }
+}
+
+fun test_pair_and_saturation() {
+    client_lim := ratelimit.open(ratelimit.Config {
+        shards = 1,
+        max_entries = 2,
+        burst = 1,
+        refill_tokens = 1,
+        refill_window_ms = 60_000,
+    })!;
+    global_lim := ratelimit.open(ratelimit.Config {
+        shards = 1,
+        max_entries = 4,
+        burst = 2,
+        refill_tokens = 1,
+        refill_window_ms = 60_000,
+    })!;
+    now: u64 = 5000;
+
+    // First request succeeds and consumes 1 from both
+    d1 := ratelimit.check_pair(&client_lim, b"c1", &global_lim, b"all", now);
+    if !d1.allowed {
+        @panic("expected first pair allow");
+    }
+    // Second request from c1 is denied by client_lim and must NOT drain global_lim
+    d2 := ratelimit.check_pair(&client_lim, b"c1", &global_lim, b"all", now);
+    if d2.allowed {
+        @panic("expected second c1 deny");
+    }
+    // Another client c2 must still get the remaining global token
+    d3 := ratelimit.check_pair(&client_lim, b"c2", &global_lim, b"all", now);
+    if !d3.allowed {
+        @panic("global bucket was drained by denied client");
+    }
+
+    // Saturation: c1 and c2 occupy all 2 slots; c3 hits overflow bucket without evicting c1
+    d4 := ratelimit.check(&client_lim, b"c3", now);
+    if !d4.allowed {
+        @panic("overflow bucket should allow first burst");
+    }
+    d5 := ratelimit.check(&client_lim, b"c1", now);
+    if d5.allowed {
+        @panic("c1 should not have been evicted and restored");
+    }
+
+    // Fractional refill preservation: polling every 50ms on 1 token / 60_000ms must not starve.
+    t := now;
+    for _i in 0..1199 {
+        t = t + 50;
+        d_poll := ratelimit.check(&client_lim, b"c1", t);
+        if d_poll.allowed {
+            @panic("c1 allowed before 60s window elapsed");
+        }
+    }
+    t = t + 50;
+    d_ok := ratelimit.check(&client_lim, b"c1", t);
+    if !d_ok.allowed {
+        @panic("c1 starved by frequent denied checks");
+    }
+
+    // Overflow safety: max burst + max window with huge elapsed must not panic; >MAX_WINDOW_MS rejected.
+    bad_win := ratelimit.open(ratelimit.Config {
+        shards = 1,
+        max_entries = 1,
+        burst = 1,
+        refill_tokens = 1,
+        refill_window_ms = ratelimit.MAX_WINDOW_MS + 1,
+    });
+    match bad_win {
+        Err(e) -> {
+            if e != ratelimit.LimitErr.InvalidConfig {
+                @panic("expected InvalidConfig for >MAX_WINDOW_MS");
+            }
+        }
+        Ok(l) -> {
+            Drop.drop(l);
+            @panic("expected InvalidConfig for >MAX_WINDOW_MS");
+        }
+    }
+    huge := ratelimit.open(ratelimit.Config {
+        shards = 1,
+        max_entries = 1,
+        burst = ratelimit.MAX_BURST,
+        refill_tokens = 1,
+        refill_window_ms = ratelimit.MAX_WINDOW_MS,
+    })!;
+    _h1 := ratelimit.check(&huge, b"k", 1000);
+    h2 := ratelimit.check(&huge, b"k", 10_000_000_000_000);
+    if !h2.allowed || h2.remaining != ratelimit.MAX_BURST - 1 {
+        @panic("huge elapsed refill failed");
+    }
+
+    // Exact fractional refill without double-counting: 1 token / 1500ms polled every 1ms
+    // must remain denied at t=1499 and allow at t=1500.
+    non_int := ratelimit.open(ratelimit.Config {
+        shards = 1,
+        max_entries = 1,
+        burst = 1,
+        refill_tokens = 1,
+        refill_window_ms = 1500,
+    })!;
+    if !ratelimit.check(&non_int, b"p", 0).allowed {
+        @panic("non_int initial allow failed");
+    }
+    for ms in 1..1500 {
+        if ratelimit.check(&non_int, b"p", @cast(u64, ms)).allowed {
+            @panic("non_int allowed early due to double-counted fractional refill");
+        }
+    }
+    if !ratelimit.check(&non_int, b"p", 1500).allowed {
+        @panic("non_int not allowed at exact 1500ms");
+    }
+
+    // Overflow promotion: client B draining overflow at t=999 must not get a fresh burst at t=1000.
+    ov_lim := ratelimit.open(ratelimit.Config {
+        shards = 1,
+        max_entries = 1,
+        burst = 1,
+        refill_tokens = 1,
+        refill_window_ms = 1000,
+    })!;
+    if !ratelimit.check(&ov_lim, b"A", 0).allowed {
+        @panic("ov A initial allow failed");
+    }
+    if !ratelimit.check(&ov_lim, b"B", 999).allowed {
+        @panic("ov B overflow allow failed");
+    }
+    if ratelimit.check(&ov_lim, b"B", 1000).allowed {
+        @panic("ov B got extra burst upon slot promotion");
+    }
+
+    // Memory accounting overflow guard: huge max_entries must return 0 / InvalidConfig.
+    overflow_cfg := ratelimit.Config {
+        shards = 1,
+        max_entries = 0x7fffffffffffffff,
+        burst = 1,
+        refill_tokens = 1,
+        refill_window_ms = 1000,
+    };
+    if ratelimit.memory_bytes(&overflow_cfg) != 0 {
+        @panic("overflow memory_bytes must return 0");
+    }
+}
+
+fun test_ip_normalization() {
+    k_v4 := ip.normalize_ip_key("203.0.113.42")!;
+    expected_v4 := [u8; 8] { 0, 0, 0xff, 0xff, 203, 0, 113, 42 };
+    if !bytes.same[u8](k_v4[0..8], expected_v4[0..8]) {
+        @panic("ipv4 prefix mismatch");
+    }
+    k_v4_zero := ip.normalize_ip_key("0.0.0.0")!;
+    k_v6_loop := ip.normalize_ip_key("::1")!;
+    if bytes.same[u8](k_v4_zero[0..8], k_v6_loop[0..8]) {
+        @panic("0.0.0.0 must not collide with ::1");
+    }
+    k_mapped := ip.normalize_ip_key("::ffff:203.0.113.42")!;
+    if !bytes.same[u8](k_mapped[0..8], expected_v4[0..8]) {
+        @panic("ipv4-mapped ipv6 mismatch");
+    }
+    k_v6_a := ip.normalize_ip_key("2001:db8:abcd:1234::1")!;
+    k_v6_b := ip.normalize_ip_key("2001:db8:abcd:1234:ffff:eeee:dddd:cccc")!;
+    if !bytes.same[u8](k_v6_a[0..8], k_v6_b[0..8]) {
+        @panic("ipv6 /64 prefix should match");
+    }
+    expected_v6 := [u8; 8] { 0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0x12, 0x34 };
+    if !bytes.same[u8](k_v6_a[0..8], expected_v6[0..8]) {
+        @panic("ipv6 /64 bytes mismatch");
+    }
+
+    // Duplicate SingleHeader must return none
+    dup_hdrs := [proto.Header; 2] {
+        proto.Header { name = b"Do-Connecting-Ip", value = b"1.2.3.4" },
+        proto.Header { name = b"do-connecting-ip", value = b"5.6.7.8" },
+    };
+    empty_params := [http.Param; 0] {};
+    req_dup := http.Request {
+        method = proto.Method.Get,
+        version = proto.Version.Http11,
+        target = b"/",
+        path = b"/",
+        query = b"",
+        headers = dup_hdrs[0..2],
+        body = b"",
+        params = empty_params[0..0],
+        keep_alive = true,
+    };
+    proxy := ip.single_header_proxy("do-connecting-ip");
+    if web.client_ip(&req_dup, &proxy) is Some {
+        @panic("duplicate SingleHeader must return none");
+    }
+}
+
+fun test_concurrent_limiter() {
+    lim := ratelimit.open(ratelimit.Config {
+        shards = 8,
+        max_entries = 128,
+        burst = 50,
+        refill_tokens = 1,
+        refill_window_ms = 60_000,
+    })!;
+    lim_ref := &lim;
+    with workers g {
+        t1 := thread.spawn_in[u8, u32](&!g, 0, |_a| {
+            ok: u32 = 0;
+            for _i in 0..40 {
+                if ratelimit.check(lim_ref, b"shared", 1000).allowed {
+                    ok = ok + 1;
+                }
+            }
+            return ok;
+        })!;
+        t2 := thread.spawn_in[u8, u32](&!g, 0, |_a| {
+            ok: u32 = 0;
+            for _i in 0..40 {
+                if ratelimit.check(lim_ref, b"shared", 1000).allowed {
+                    ok = ok + 1;
+                }
+            }
+            return ok;
+        })!;
+        c1 := thread.join_in(t1)!;
+        c2 := thread.join_in(t2)!;
+        if c1 + c2 != 50 {
+            @panic("concurrent burst count mismatch");
+        }
+    }
+}
+
+fun main() {
+    test_invalid_configs();
+    test_sub_second_and_clock();
+    test_pair_and_saturation();
+    test_ip_normalization();
+    test_concurrent_limiter();
+    io.println("ok")!;
+}

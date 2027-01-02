@@ -1,0 +1,440 @@
+// Idiomatic zero-cost web layer over `std:http` (docs/WEB.md).
+import _drop "std:drop"
+import closure "std:closure"
+import http "std:http"
+import http_cookie "std:http/cookie"
+import http_multipart "std:http/multipart"
+import proto "std:http/proto"
+import std_json "std:json"
+import net "std:net/loop"
+import str "std:str"
+import vec "std:vec"
+import ctx "ctx"
+import errs "error"
+import ip "ip"
+import resmod "res"
+
+// Re-exports so callers can import `web "web:web"` for core types and helpers.
+pub type WebErr = errs.WebErr;
+pub type ErrorMeta = errs.ErrorMeta;
+pub type TrustedProxy = ip.TrustedProxy;
+pub type ProxyConfig = ip.ProxyConfig;
+pub type ErrorFn = ctx.ErrorFn;
+pub type AppConfig = ctx.AppConfig;
+pub type Req = ctx.Req;
+pub type Res = ctx.Res;
+
+// Maximum nested guard depth per route group (stored inline with zero heap allocation).
+pub const MAX_GUARDS: usize = 4;
+// Maximum byte length of a composed group prefix (stored inline with zero heap allocation).
+pub const MAX_PREFIX_BYTES: usize = 128;
+
+// Immutable composable route group carrying shared state, config, inline prefix, and guards.
+pub type Routes[S] struct {
+    state: &S;
+    config: &AppConfig;
+    prefix_buf: [u8; MAX_PREFIX_BYTES];
+    prefix_len: usize;
+    guards: [?fun(&Req[S], &!ErrorMeta) -> void ! WebErr; MAX_GUARDS];
+    guard_count: usize;
+}
+
+// Default application configuration.
+pub fun default_config() -> AppConfig {
+    return ctx.default_config();
+}
+
+// Creates a root `Routes[S]` handle binding shared `state` and validated `config`.
+pub fun routes[S](state: &S, config: &AppConfig) -> Routes[S] ! WebErr {
+    ctx.validate_config(config)?;
+    return Routes[S] {
+        state,
+        config,
+        prefix_buf = [u8; MAX_PREFIX_BYTES] { 0; MAX_PREFIX_BYTES },
+        prefix_len = 0,
+        guards = [?fun(&Req[S], &!ErrorMeta) -> void ! WebErr; MAX_GUARDS] { none; MAX_GUARDS },
+        guard_count = 0,
+    };
+}
+
+// Validates a group prefix (`""`, or starting with `'/'` and not ending with `'/'`).
+pub fun validate_prefix(prefix: &str) -> void ! http.HttpErr {
+    if prefix.len == 0 {
+        return;
+    }
+    b := str.as_bytes(prefix);
+    if b[0] != b'/' || b[b.len - 1] == b'/' {
+        return http.HttpErr.InvalidPattern;
+    }
+}
+
+// Joins group `prefix` bytes and route `path` into `out` according to docs/WEB.md §4.5.
+pub fun join_route_path(prefix: &Slice[u8], path: &str, out: &!VecBuffer[u8]) -> void ! http.HttpErr {
+    vec.clear[u8](out);
+    if path.len == 0 {
+        if prefix.len == 0 {
+            vec.extend[u8](out, b"/") or (_e) {
+                return http.HttpErr.OutOfMemory;
+            };
+            return;
+        }
+        vec.extend[u8](out, prefix) or (_e) {
+            return http.HttpErr.OutOfMemory;
+        };
+        return;
+    }
+    pb := str.as_bytes(path);
+    if pb[0] != b'/' {
+        return http.HttpErr.InvalidPattern;
+    }
+    if prefix.len == 0 {
+        vec.extend[u8](out, pb) or (_e) {
+            return http.HttpErr.OutOfMemory;
+        };
+        return;
+    }
+    if pb.len == 1 {
+        vec.extend[u8](out, prefix) or (_e) {
+            return http.HttpErr.OutOfMemory;
+        };
+        return;
+    }
+    vec.extend[u8](out, prefix) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    vec.extend[u8](out, pb) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+}
+
+// Builds a child `Routes[S]` inheriting `parent`'s prefix and guard stack (zero heap allocations).
+pub fun group[S](
+    parent: &Routes[S],
+    prefix: &str,
+    guard: ?fun(&Req[S], &!ErrorMeta) -> void ! WebErr,
+) -> Routes[S] ! http.HttpErr {
+    validate_prefix(prefix)?;
+    pb := str.as_bytes(prefix);
+    if parent.prefix_len + pb.len > MAX_PREFIX_BYTES {
+        return http.HttpErr.InvalidPattern;
+    }
+    next_buf := parent.prefix_buf;
+    for i in 0..pb.len {
+        next_buf[parent.prefix_len + i] = pb[i];
+    }
+    next_guards := parent.guards;
+    next_count := parent.guard_count;
+    if g := guard {
+        if next_count >= MAX_GUARDS {
+            return http.HttpErr.InvalidPattern;
+        }
+        next_guards[next_count] = g;
+        next_count = next_count + 1;
+    }
+    return Routes[S] {
+        state = parent.state,
+        config = parent.config,
+        prefix_buf = next_buf,
+        prefix_len = parent.prefix_len + pb.len,
+        guards = next_guards,
+        guard_count = next_count,
+    };
+}
+
+// Registers a route on `router` using group `r` for `method` and `path`.
+pub fun route[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    method: proto.Method,
+    path: &str,
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    full := vec.with_cap[u8](r.prefix_len + path.len + 1) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    join_route_path(r.prefix_buf[0..r.prefix_len], path, &!full)?;
+    state := r.state;
+    cfg := r.config;
+    guards := r.guards;
+    gcount := r.guard_count;
+    on_error := cfg.on_error;
+    boxed := closure.heap(
+        |raw_req: &http.Request, raw_res: &!http.Response| -> void ! http.HttpErr {
+            req := Req[S] {
+                raw = raw_req,
+                state,
+                config = cfg,
+            };
+            for i in 0..gcount {
+                if g := guards[i] {
+                    gm := errs.empty_meta();
+                    g(&req, &!gm) or (err) {
+                        http.res_reset(raw_res);
+                        return on_error(raw_req, raw_res, err, gm);
+                    };
+                }
+            }
+            em := errs.empty_meta();
+            res := Res {
+                raw = raw_res,
+                err = &!em,
+            };
+            handler(&req, res) or (err) {
+                http.res_reset(raw_res);
+                return on_error(raw_req, raw_res, err, em);
+            };
+        }
+    ) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    return http.route_boxed(router, method, &full, boxed);
+}
+
+pub fun get[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    path: &str,
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    return route[S](router, r, proto.Method.Get, path, handler);
+}
+
+pub fun head[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    path: &str,
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    return route[S](router, r, proto.Method.Head, path, handler);
+}
+
+pub fun post[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    path: &str,
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    return route[S](router, r, proto.Method.Post, path, handler);
+}
+
+pub fun put[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    path: &str,
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    return route[S](router, r, proto.Method.Put, path, handler);
+}
+
+pub fun patch[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    path: &str,
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    return route[S](router, r, proto.Method.Patch, path, handler);
+}
+
+pub fun delete[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    path: &str,
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    return route[S](router, r, proto.Method.Delete, path, handler);
+}
+
+pub fun options[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    path: &str,
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    return route[S](router, r, proto.Method.Options, path, handler);
+}
+
+// --- Pre-body & fallback wrappers ---
+// Registers a pre-body screening hook with typed `Req[S]` (runs before body buffering).
+pub fun use_first[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    check: fun(&Req[S]) -> ?proto.Status,
+) -> void ! http.HttpErr {
+    state := r.state;
+    cfg := r.config;
+    boxed := closure.heap(
+        |raw_req: &http.Request| -> ?proto.Status {
+            req := Req[S] {
+                raw = raw_req,
+                state,
+                config = cfg,
+            };
+            return check(&req);
+        }
+    ) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    return http.use_first_boxed(router, boxed);
+}
+
+// Registers a per-owner identifier hook with typed `Req[S]` (pair with `http.limit_owner`).
+pub fun use_owner[S](router: &!http.Router, r: &Routes[S], owner: fun(&Req[S]) -> u64) -> void ! http.HttpErr {
+    state := r.state;
+    cfg := r.config;
+    boxed := closure.heap(
+        |raw_req: &http.Request| -> u64 {
+            req := Req[S] {
+                raw = raw_req,
+                state,
+                config = cfg,
+            };
+            return owner(&req);
+        }
+    ) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    return http.use_owner_boxed(router, boxed);
+}
+
+// Registers a custom 404 handler with typed `Req[S]` and `Res`.
+pub fun not_found[S](
+    router: &!http.Router,
+    r: &Routes[S],
+    handler: fun(&Req[S], Res) -> void ! WebErr,
+) -> void ! http.HttpErr {
+    state := r.state;
+    cfg := r.config;
+    on_error := cfg.on_error;
+    boxed := closure.heap(
+        |raw_req: &http.Request, raw_res: &!http.Response| -> void ! http.HttpErr {
+            req := Req[S] {
+                raw = raw_req,
+                state,
+                config = cfg,
+            };
+            em := errs.empty_meta();
+            res := Res {
+                raw = raw_res,
+                err = &!em,
+            };
+            handler(&req, res) or (err) {
+                http.res_reset(raw_res);
+                return on_error(raw_req, raw_res, err, em);
+            };
+        }
+    ) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    return http.set_not_found_boxed(router, boxed);
+}
+
+// --- Server lifecycle helpers ---
+// Binds and serves `router` using `http.listen_and_serve`.
+pub fun serve(router: &http.Router, cfg: http.ServerConfig) -> void ! http.HttpErr {
+    return http.listen_and_serve(cfg, router);
+}
+
+// Serves an already-bound `http.Server` (for callers needing `http.bind` + `http.local_port`).
+pub fun serve_bound(router: &http.Router, srv: http.Server) -> void ! http.HttpErr {
+    return http.serve(srv, router);
+}
+
+// Serves an already-bound `http.Server` with a custom per-network-thread event-loop program.
+pub fun serve_with[LoopState](
+    router: &http.Router,
+    srv: http.Server,
+    loop_state: &LoopState,
+    run_fn: fun(net.Seat[http.Site[LoopState]]) -> usize,
+) -> void ! http.HttpErr {
+    return http.serve_with[LoopState](srv, router, loop_state, run_fn);
+}
+
+// --- Forwarded extractor & response helpers ---
+pub fun param_raw(req: &http.Request, name: &str) -> &str ! WebErr { return ctx.param_raw(req, name); }
+pub fun query_raw(req: &http.Request, name: &str) -> ?&str ! WebErr { return ctx.query_raw(req, name); }
+pub fun header_bytes(req: &http.Request, name: &str) -> ?&Slice[u8] { return ctx.header_bytes(req, name); }
+pub fun header(req: &http.Request, name: &str) -> ?&str ! WebErr { return ctx.header(req, name); }
+pub fun cookie(req: &http.Request, name: &str) -> ?&str ! WebErr { return ctx.cookie_get(req, name); }
+pub fun cookie_unique(req: &http.Request, name: &str) -> ?&str ! WebErr { return ctx.cookie_unique(req, name); }
+pub fun bearer(req: &http.Request) -> &str ! WebErr { return ctx.bearer(req); }
+pub fun client_ip(req: &http.Request, proxy: &ProxyConfig) -> ?&str { return ip.client_ip(req, proxy); }
+pub fun client_ip_key(req: &http.Request, proxy: &ProxyConfig) -> ?[u8; 8] { return ip.client_ip_key(req, proxy); }
+pub fun is_same_origin(req: &http.Request, expected_origin: &str) -> bool {
+    return ctx.is_same_origin(req, expected_origin);
+}
+pub fun check_same_origin[S](v: &Req[S], expected_origin: &str, meta: &!ErrorMeta) -> void ! WebErr {
+    return ctx.check_same_origin[S](v, expected_origin, meta);
+}
+pub fun param_usize(req: &http.Request, name: &str) -> usize ! WebErr { return ctx.param_usize(req, name); }
+pub fun param_i64(req: &http.Request, name: &str) -> i64 ! WebErr { return ctx.param_i64(req, name); }
+pub fun query_usize(req: &http.Request, name: &str, default_val: usize, max_val: usize) -> usize {
+    return ctx.query_usize(req, name, default_val, max_val);
+}
+pub fun query_i64(req: &http.Request, name: &str, default_val: i64) -> i64 {
+    return ctx.query_i64(req, name, default_val);
+}
+pub fun query_bool(req: &http.Request, name: &str, default_val: bool) -> bool {
+    return ctx.query_bool(req, name, default_val);
+}
+pub fun param_decoded(req: &http.Request, name: &str) -> str.String<out> ! WebErr {
+    return ctx.param_decoded(req, name)<out>;
+}
+pub fun query_decoded(req: &http.Request, name: &str) -> str.String<out> ! WebErr {
+    return ctx.query_decoded(req, name)<out>;
+}
+pub fun query_req_decoded(req: &http.Request, name: &str) -> str.String<out> ! WebErr {
+    return ctx.query_req_decoded(req, name)<out>;
+}
+pub fun query_decoded_into<s>(req: &http.Request, name: &str, out: &!str.String<s>) -> void ! WebErr {
+    return ctx.query_decoded_into(req, name, out);
+}
+pub fun body_scratch(req: &http.Request, max_bytes: usize) -> VecBuffer[u8]<out> ! WebErr {
+    return ctx.body_scratch(req, max_bytes)<out>;
+}
+pub fun decode_json[T](scratch: &!VecBuffer[u8], limits: std_json.Limits) -> T ! WebErr {
+    return ctx.decode_json[T](scratch, limits);
+}
+pub fun decode_json_into[T](dst: &!T, scratch: &!VecBuffer[u8], limits: std_json.Limits) -> void ! WebErr {
+    return ctx.decode_json_into[T](dst, scratch, limits);
+}
+pub fun form_decoded(body: &Slice[u8], name: &str) -> str.String<out> ! WebErr {
+    return ctx.form_decoded(body, name)<out>;
+}
+pub fun form_decoded_into(body: &Slice[u8], name: &str, out: &!Slice[u8]) -> ?usize ! WebErr {
+    return ctx.form_decoded_into(body, name, out);
+}
+pub fun multipart(req: &http.Request, limits: http_multipart.Limits) -> http_multipart.Parser ! WebErr {
+    return ctx.multipart_open(req, limits);
+}
+pub fun json[T](res: Res, status: proto.Status, val: &T) -> void ! WebErr {
+    return resmod.json_reply[T](res, status, val);
+}
+pub fun ok_json[T](res: Res, val: &T) -> void ! WebErr { return resmod.ok_json[T](res, val); }
+pub fun raw_json(res: Res, status: proto.Status, raw: &str) -> void ! WebErr {
+    return resmod.raw_json(res, status, raw);
+}
+pub fun text(res: Res, status: proto.Status, body: &str) -> void ! WebErr { return resmod.text(res, status, body); }
+pub fun ok_text(res: Res, body: &str) -> void ! WebErr { return resmod.ok_text(res, body); }
+pub fun bytes(res: Res, status: proto.Status, content_type: &str, data: &Slice[u8]) -> void ! WebErr {
+    return resmod.send_bytes(res, status, content_type, data);
+}
+pub fun no_content(res: Res) -> void ! WebErr { return resmod.no_content(res); }
+pub fun redirect(res: Res, status: proto.Status, location: &str) -> void ! WebErr {
+    return resmod.redirect(res, status, location);
+}
+pub fun attachment(res: Res, content_type: &str, filename: &str, data: &Slice[u8]) -> void ! WebErr {
+    return resmod.attachment(res, content_type, filename, data);
+}
+pub fun set_cookie(res: Res, sc: &http_cookie.SetCookie) -> void ! WebErr { return resmod.set_cookie(res, sc); }
+pub fun set_header(res: Res, name: &str, value: &str) -> void ! WebErr { return resmod.set_header(res, name, value); }
+pub fun no_store(res: Res) -> void ! WebErr { return resmod.no_store(res); }
+pub fun fail(res: Res, err: WebErr, detail: &str) -> WebErr { return resmod.fail(res, err, detail); }
+pub fun fail_code(res: Res, err: WebErr, code: &str, detail: &str) -> WebErr {
+    return resmod.fail_code(res, err, code, detail);
+}
+pub fun fail_retry(res: Res, err: WebErr, detail: &str, retry_after_sec: u32) -> WebErr {
+    return resmod.fail_retry(res, err, detail, retry_after_sec);
+}
+pub fun reject_meta(meta: &!ErrorMeta, err: WebErr, code: &str, detail: &str, retry_after_sec: u32) -> WebErr {
+    return errs.reject_meta(meta, err, code, detail, retry_after_sec);
+}
