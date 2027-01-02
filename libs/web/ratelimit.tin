@@ -39,10 +39,11 @@ pub type Decision struct {
     retry_after_sec: u32;
 }
 
-// 24-byte fixed bucket record (`key_hash`, `last_ms`, `tokens_milli`, `flags`).
+// 32-byte fixed bucket record (`key_hash`, `last_ms`, `rem`, `tokens_milli`, `flags`).
 type Bucket struct {
     key_hash: u64;
     last_ms: u64;
+    rem: u64;
     tokens_milli: u32;
     flags: u32;
 }
@@ -115,6 +116,7 @@ fun empty_bucket() -> Bucket {
     return Bucket {
         key_hash = 0,
         last_ms = 0,
+        rem = 0,
         tokens_milli = 0,
         flags = 0,
     };
@@ -197,19 +199,20 @@ fun hash_key(seed: u64, key: &Slice[u8]) -> u64 {
 
 type RefillResult struct {
     tokens_milli: u32;
+    rem: u64;
     last_ms: u64;
 }
 
-// Computes refilled `tokens_milli` and exact credited `last_ms` without overflow or
-// losing fractional refill progress across frequent checks.
+// Computes exact refilled `tokens_milli` and numerator remainder `< refill_window_ms`
+// without overflow, starvation, or double-counting fractional refill time.
 fun refilled_state(lim: &Limiter, b: &Bucket, now: u64) -> RefillResult {
     if now <= b.last_ms {
-        return RefillResult { tokens_milli = b.tokens_milli, last_ms = b.last_ms };
+        return RefillResult { tokens_milli = b.tokens_milli, rem = b.rem, last_ms = b.last_ms };
     }
     max_milli := @cast(u64, lim.max_tokens_milli);
     cur := @cast(u64, b.tokens_milli);
     if cur >= max_milli {
-        return RefillResult { tokens_milli = lim.max_tokens_milli, last_ms = now };
+        return RefillResult { tokens_milli = lim.max_tokens_milli, rem = 0, last_ms = now };
     }
     elapsed := now - b.last_ms;
     need := max_milli - cur;
@@ -219,36 +222,30 @@ fun refilled_state(lim: &Limiter, b: &Bucket, now: u64) -> RefillResult {
     rem_ms := elapsed % win;
     windows_for_need := (need + rate_milli - 1) / rate_milli;
     if full_windows >= windows_for_need {
-        return RefillResult { tokens_milli = lim.max_tokens_milli, last_ms = now };
+        return RefillResult { tokens_milli = lim.max_tokens_milli, rem = 0, last_ms = now };
     }
     from_q := full_windows * rate_milli;
-    from_r := (rem_ms * rate_milli) / win;
+    numer := rem_ms * rate_milli + b.rem;
+    from_r := numer / win;
+    next_rem := numer % win;
     added := from_q + from_r;
     if added >= need {
-        return RefillResult { tokens_milli = lim.max_tokens_milli, last_ms = now };
+        return RefillResult { tokens_milli = lim.max_tokens_milli, rem = 0, last_ms = now };
     }
-    if added == 0 {
-        return RefillResult { tokens_milli = b.tokens_milli, last_ms = b.last_ms };
-    }
-    credited_ms := full_windows * win + (from_r * win) / rate_milli;
     return RefillResult {
         tokens_milli = @cast(u32, cur + added),
-        last_ms = b.last_ms + credited_ms,
+        rem = next_rem,
+        last_ms = now,
     };
 }
 
-fun retry_after_for(lim: &Limiter, tokens_milli: u32, uncredited_ms: u64) -> u32 {
+fun retry_after_for(lim: &Limiter, tokens_milli: u32, rem: u64) -> u32 {
     if tokens_milli >= 1000 {
         return 0;
     }
-    need_milli := @cast(u64, 1000 - tokens_milli);
+    need_num := @cast(u64, 1000 - tokens_milli) * lim.refill_window_ms - rem;
     rate_milli := @cast(u64, lim.refill_tokens) * 1000;
-    wait_ms := (need_milli * lim.refill_window_ms + rate_milli - 1) / rate_milli;
-    if uncredited_ms < wait_ms {
-        wait_ms = wait_ms - uncredited_ms;
-    } else {
-        wait_ms = 1;
-    }
+    wait_ms := (need_num + rate_milli - 1) / rate_milli;
     secs := (wait_ms + 999) / 1000;
     if secs == 0 {
         return 1;
@@ -261,36 +258,32 @@ fun retry_after_for(lim: &Limiter, tokens_milli: u32, uncredited_ms: u64) -> u32
 
 fun apply_bucket(lim: &Limiter, b: &!Bucket, key_hash: u64, now: u64, deduct: bool) -> Decision {
     tokens: u32 = lim.max_tokens_milli;
-    credited_last := now;
+    rem: u64 = 0;
+    next_last := now;
     if (b.flags & FLAG_USED) != 0 {
         refilled := refilled_state(lim, b, now);
         tokens = refilled.tokens_milli;
-        credited_last = refilled.last_ms;
+        rem = refilled.rem;
+        next_last = refilled.last_ms;
     }
     if tokens < 1000 {
-        if deduct && (b.flags & FLAG_USED) != 0 && credited_last > b.last_ms {
+        if deduct && (b.flags & FLAG_USED) != 0 && next_last > b.last_ms {
             b.tokens_milli = tokens;
-            b.last_ms = credited_last;
-        }
-        uncredited: u64 = 0;
-        if now > credited_last {
-            uncredited = now - credited_last;
+            b.rem = rem;
+            b.last_ms = next_last;
         }
         return Decision {
             allowed = false,
             remaining = 0,
-            retry_after_sec = retry_after_for(lim, tokens, uncredited),
+            retry_after_sec = retry_after_for(lim, tokens, rem),
         };
     }
     next_tokens := tokens - 1000;
     if deduct {
         b.key_hash = key_hash;
         b.tokens_milli = next_tokens;
-        if (b.flags & FLAG_USED) == 0 {
-            b.last_ms = now;
-        } else if credited_last > b.last_ms {
-            b.last_ms = credited_last;
-        }
+        b.rem = rem;
+        b.last_ms = next_last;
         b.flags = FLAG_USED;
     }
     return Decision {
@@ -337,14 +330,24 @@ fun run_shard(lim: &Limiter, key: &Slice[u8], now: u64, deduct: bool) -> Decisio
         }
     }
     if slot := first_reusable {
-        if deduct {
-            sh.buckets[slot] = empty_bucket();
+        seed_b := empty_bucket();
+        if (sh.overflow.flags & FLAG_USED) != 0 {
+            ov := refilled_state(lim, &sh.overflow, now);
+            if ov.tokens_milli < lim.max_tokens_milli {
+                seed_b = Bucket {
+                    key_hash = h,
+                    last_ms = ov.last_ms,
+                    rem = ov.rem,
+                    tokens_milli = ov.tokens_milli,
+                    flags = FLAG_USED,
+                };
+            }
         }
-        fresh := empty_bucket();
         if deduct {
+            sh.buckets[slot] = seed_b;
             return apply_bucket(lim, &!sh.buckets[slot], h, now, true);
         }
-        return apply_bucket(lim, &!fresh, h, now, false);
+        return apply_bucket(lim, &!seed_b, h, now, false);
     }
     return apply_bucket(lim, &!sh.overflow, 0, now, deduct);
 }
