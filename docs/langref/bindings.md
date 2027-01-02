@@ -29,9 +29,14 @@ fun main() {
 ```
 
 <a id="let-destructuring"></a>
-## Consuming Struct Destructuring (`let`)
+## Destructuring Bindings (`let`)
 
-`let Pair { first, second } = pair;` consumes an intact struct local inside its defining module, moving its fields out individually (required when implementing `Drop.drop` for a linear owner; see [Ownership and Drop](memory-and-scopes.md#ownership-and-drop)).
+`let` destructures flat tuples (`let (a, b) = expr;`, 1-tuples `let (x,) = expr;`) and structs (`let Pair { first, second } = expr;`) from any RHS expression:
+
+- **Wildcard holes (`_`):** Any position or field may be `_` to ignore a `Copy` element. `_` cannot discard a linear/move-only field (including `VecBuffer[u8]`).
+- **Exhaustiveness & scope:** Tuple arity must match exactly; struct unpacking is restricted to its defining module and must cover every field once with no duplicates. A borrowed tuple (`&(A, B)`) cannot be unpacked as an owned tuple.
+- **No expected type on RHS:** Untyped integer literals in tuple literals (`let (a, b) = (1, 2);`) fail with `E0513`; use typed expressions or suffixed literals (`1u`, `2u`).
+- **Move vs copy & `Drop`:** Unpacking a move-only local moves it (skipping the outer struct's `Drop` while registering individual `Drop` on newly bound owners — required when implementing `Drop.drop`; see [Ownership and Drop](memory-and-scopes.md#ownership-and-drop)). Unpacking a `Copy` local copies it and leaves the original usable.
 
 ```tin run name=let_destructure
 import io "std:io"
@@ -41,16 +46,25 @@ type Pair struct {
     second: usize;
 }
 
-fun main() {
-    p := Pair {
+fun make_pair() -> Pair {
+    return Pair {
         first = 4,
         second = 9,
     };
-    let Pair{first, second} = p;
-    io.printf("{}\n", [first + second])!;
+}
+
+fun divmod(a: usize, b: usize) -> (usize, usize) {
+    return (a / b, a % b);
+}
+
+fun main() {
+    let Pair{first, second} = make_pair();
+    let (q, r) = divmod(17, 5);
+    let (_, only_rem) = divmod(10, 3);
+    io.printf("{} {} {} {}\n", [first + second, q, r, only_rem])!;
 }
 ```
 
 ```output
-13
+13 3 2 1
 ```
