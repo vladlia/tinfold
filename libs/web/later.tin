@@ -1,0 +1,265 @@
+// Bounded, fail-closed deferred-reply helpers for `std:http` `res_later` / `answer_with` (docs/WEB.md).
+//
+// Notes:
+// - Return `bool` means **ticket consumed**, not guaranteed delivery of the requested status
+//   (the HTTP layer substitutes 500 if `reply.finish` fails). Never retry after `true`.
+// - Inspect `http.later_head` and copy any request-derived header bytes into owned storage
+//   BEFORE calling `http.later_reply` or `answer_*` (avoids E0419).
+// - `http.use_after` headers do not survive into `answer_with`; pass CORS/custom headers in `extra`.
+import http "std:http"
+import proto "std:http/proto"
+import vec "std:vec"
+import headers "headers"
+
+const MAX_HEADERS: usize = 64;
+
+fun is_blank(s: &Slice[u8]) -> bool {
+    for b in s {
+        if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun is_forbidden_extra(name: &Slice[u8], forbid_location: bool) -> bool {
+    for bad in [
+        b"Content-Length",
+        b"Transfer-Encoding",
+        b"Connection",
+        b"Keep-Alive",
+        b"Proxy-Connection",
+        b"Host",
+        b"TE",
+        b"Trailer",
+        b"Upgrade",
+    ] {
+        if proto.eq_ignore_ascii_case(name, bad) {
+            return true;
+        }
+    }
+    if forbid_location && proto.eq_ignore_ascii_case(name, b"Location") {
+        return true;
+    }
+    return false;
+}
+
+fun is_unique_override(name: &Slice[u8]) -> bool {
+    for managed in [
+        b"Content-Type",
+        b"Cache-Control",
+        b"Content-Security-Policy",
+        b"X-Content-Type-Options",
+        b"X-Frame-Options",
+        b"Referrer-Policy",
+        b"Strict-Transport-Security",
+    ] {
+        if proto.eq_ignore_ascii_case(name, managed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun has_hdr(hdrs: &Slice[proto.Header], name: &Slice[u8]) -> bool {
+    for h in hdrs {
+        if proto.eq_ignore_ascii_case(h.name, name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun push_hdr(dst: &!Slice[proto.Header], count: &!usize, name: &Slice[u8], value: &Slice[u8]) -> bool {
+    if *count >= dst.len {
+        return false;
+    }
+    dst[*count] = proto.Header { name, value };
+    *count = *count + 1;
+    return true;
+}
+
+fun is_valid_header_name(s: &Slice[u8]) -> bool {
+    if s.len == 0 {
+        return false;
+    }
+    for b in s {
+        if !proto.is_tchar(b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun has_bad_header_bytes(s: &Slice[u8]) -> bool {
+    for b in s {
+        if b == 0 || b == b'\r' || b == b'\n' {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun validate_assembled(hdrs: &Slice[proto.Header]) -> bool {
+    for h in hdrs {
+        if !is_valid_header_name(h.name) || has_bad_header_bytes(h.value) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun copy_validated_extras(
+    dst: &!Slice[proto.Header],
+    count: &!usize,
+    extra: &Slice[proto.Header],
+    forbid_location: bool,
+) -> bool {
+    for h in extra {
+        if !is_valid_header_name(h.name) || has_bad_header_bytes(h.value) {
+            return false;
+        }
+        if is_forbidden_extra(h.name, forbid_location) {
+            return false;
+        }
+        if is_unique_override(h.name) {
+            if is_blank(h.value) || has_hdr(dst[0..*count], h.name) {
+                return false;
+            }
+        }
+        if !push_hdr(dst, count, h.name, h.value) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun is_redirect_status(status: proto.Status) -> bool {
+    return status is MovedPermanently | Found | SeeOther | TemporaryRedirect | PermanentRedirect;
+}
+
+// Clears any partially rendered deferred body and answers with 500 + `Cache-Control: no-store`
+// and `X-Content-Type-Options: nosniff`. Zero heap allocations; returns `true` if consumed.
+pub fun fail(h: &!http.Http, t: http.Ticket) -> bool {
+    out := http.later_reply(h, t) or {
+        return false;
+    };
+    vec.clear[u8](out);
+    return http.answer_with(
+        h,
+        t,
+        proto.Status.InternalServerError,
+        &Slice[proto.Header] {
+            proto.Header {
+                name = b"Cache-Control",
+                value = b"no-store",
+            },
+            proto.Header {
+                name = b"X-Content-Type-Options",
+                value = b"nosniff",
+            },
+        }
+    );
+}
+
+fun answer_typed(
+    h: &!http.Http,
+    t: http.Ticket,
+    status: proto.Status,
+    default_ct: &Slice[u8],
+    sec: &headers.SecurityHeaders,
+    extra: &Slice[proto.Header],
+) -> bool {
+    hdrs := [proto.Header; MAX_HEADERS] {
+        proto.Header { name = b"", value = b"" };
+        MAX_HEADERS
+    };
+    count: usize = 0;
+    if !copy_validated_extras(&!hdrs[..], &!count, extra, false) {
+        return fail(h, t);
+    }
+    if !has_hdr(hdrs[0..count], b"Content-Type") {
+        if !push_hdr(&!hdrs[..], &!count, b"Content-Type", default_ct) {
+            return fail(h, t);
+        }
+    }
+    if !headers.push_defaults_into(&!hdrs[..], &!count, sec) {
+        return fail(h, t);
+    }
+    if !has_hdr(hdrs[0..count], b"Cache-Control") {
+        if !push_hdr(&!hdrs[..], &!count, b"Cache-Control", b"no-store") {
+            return fail(h, t);
+        }
+    }
+    if !validate_assembled(hdrs[0..count]) {
+        return fail(h, t);
+    }
+    return http.answer_with(h, t, status, hdrs[0..count]);
+}
+
+// Answers a deferred HTML request using a stack-bounded 64-header array (zero heap allocs).
+// Applies `extra`, default `Content-Type: text/html; charset=utf-8` (if absent), `sec` defaults,
+// and `Cache-Control: no-store` fallback. Fails closed via `later.fail` on invalid/overflowing headers.
+pub fun answer_html(
+    h: &!http.Http,
+    t: http.Ticket,
+    status: proto.Status,
+    sec: &headers.SecurityHeaders,
+    extra: &Slice[proto.Header],
+) -> bool {
+    return answer_typed(h, t, status, b"text/html; charset=utf-8", sec, extra);
+}
+
+// Answers a deferred JSON request using the same stack-bounded, fail-closed 64-header assembly
+// with default `Content-Type: application/json; charset=utf-8` and `Cache-Control: no-store` fallback.
+pub fun answer_json(
+    h: &!http.Http,
+    t: http.Ticket,
+    status: proto.Status,
+    sec: &headers.SecurityHeaders,
+    extra: &Slice[proto.Header],
+) -> bool {
+    return answer_typed(h, t, status, b"application/json; charset=utf-8", sec, extra);
+}
+
+// Clears any partial deferred body and sends a 3xx redirect (`301`/`302`/`307`/`308`) with
+// `Location`, `extra`, `sec` defaults, and `Cache-Control: no-store` fallback.
+// Fails closed via `later.fail` on non-3xx status, blank `location`, or invalid/overflowing headers.
+pub fun answer_redirect(
+    h: &!http.Http,
+    t: http.Ticket,
+    status: proto.Status,
+    location: &Slice[u8],
+    sec: &headers.SecurityHeaders,
+    extra: &Slice[proto.Header],
+) -> bool {
+    if out := http.later_reply(h, t) {
+        vec.clear[u8](out);
+    }
+    if !is_redirect_status(status) || is_blank(location) || has_bad_header_bytes(location) {
+        return fail(h, t);
+    }
+    hdrs := [proto.Header; MAX_HEADERS] {
+        proto.Header { name = b"", value = b"" };
+        MAX_HEADERS
+    };
+    count: usize = 0;
+    if !push_hdr(&!hdrs[..], &!count, b"Location", location) {
+        return fail(h, t);
+    }
+    if !copy_validated_extras(&!hdrs[..], &!count, extra, true) {
+        return fail(h, t);
+    }
+    if !headers.push_defaults_into(&!hdrs[..], &!count, sec) {
+        return fail(h, t);
+    }
+    if !has_hdr(hdrs[0..count], b"Cache-Control") {
+        if !push_hdr(&!hdrs[..], &!count, b"Cache-Control", b"no-store") {
+            return fail(h, t);
+        }
+    }
+    if !validate_assembled(hdrs[0..count]) {
+        return fail(h, t);
+    }
+    return http.answer_with(h, t, status, hdrs[0..count]);
+}

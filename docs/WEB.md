@@ -28,23 +28,27 @@ HTTP serialization
 
 - **Shared state without capture sprawl:** `web.routes(&state, &cfg)` binds immutable `&S` and frozen `&AppConfig`. Route handlers, guards, and extractors are non-capturing `fun` pointers boxed once into `std:http.Router`'s single `fun<heap>` slot via `http.route_boxed`.
 - **Two route targets (no verb overloading):**
-  - `web.Routes[S]` (`web.routes`, `web.group`, `web.get`/`post`/`put`/`patch`/`delete`/`head`/`options`)
-  - `auth.AuthRoutes[S, Auth]` (`auth.group`, `auth.get`/`post`/...) — composes inside `web.group`, inheriting prefix and guards.
+  - `web.Routes[S]` (`web.routes`, `web.group`, `web.with_on_error`, `web.get`/`post`/`put`/`patch`/`delete`/`head`/`options`)
+  - `auth.AuthRoutes[S, Auth]` (`auth.group`, `auth.get`/`post`/...) — composes inside `web.group`, inheriting prefix, guards, and `on_error`.
+  - **`HEAD` fallback:** `std:http` automatically dispatches `HEAD` requests to `GET` routes (both immediate and `res_later` deferred replies) and suppresses the wire body after rendering (an explicit wildcard `HEAD` route still takes precedence over an exact `GET` route). No `get_head` helper is needed.
 - **Immutable `&web.Req[S]` + value `web.Res`:** Separates read-only request access (`raw`, `state`, `config`) from response writes (`raw: &!http.Response`, `err: &!ErrorMeta`).
-- **UTF-8 `&str` / `String<out>` for text, `&Slice[u8]` for binary:**
+- **UTF-8 `&str` / `String<out>` for text, `&Slice[u8]` for binary & pre-encoded buffers:**
   - Zero-copy UTF-8 extractors (`param_raw`, `query_raw`, `header`, `cookie`, `cookie_unique`, `bearer`, `client_ip`) validate UTF-8 once at the HTTP boundary (`400` on invalid UTF-8).
-  - Arena-backed decoded text (`param_decoded`, `query_decoded`, `query_req_decoded`, `form_decoded`) returns `String<out>`; `query_decoded_into` and `form_decoded_into` write into caller-owned buffers (avoiding arena retention for secrets).
+  - Arena-backed decoded text (`param_decoded`, `query_decoded`, `query_req_decoded`, `form_decoded`) returns `String<out>`; `query_decoded_into` and `form_decoded_into` write into caller-owned buffers (avoiding arena retention for secrets). For query/redirect component percent-encoding, use `std:url.encode` (component encoding only; validate redirect targets independently).
   - Typed JSON uses `web.body_scratch` + `web.decode_json[T]` (explicit positive `json.Limits`; `AllocFailed` → `500`, `LimitExceeded`/`NestingTooDeep` → `413`, syntax → `400`) and `web.ok_json[T]` streaming directly into `http.res_body` via `codec.to_json[T]`.
-- **Inline error metadata (`ErrorMeta`):** `web.fail`, `web.fail_code`, `web.fail_retry`, and `web.reject_meta` store UTF-8 `code` (≤32 B), `msg` (≤96 B), and `retry_after_sec` inline (zero heap allocs, no dangling borrows). `http.res_reset` clears headers, body, and `res_later` before `on_error`.
+  - Direct HTML, byte-slice, and static helpers: `web.html`/`ok_html`/`html_bytes`/`html_body` (zero intermediate page buffer), `web.raw_json_bytes`, `web.redirect_bytes` (`301`/`302`/`303`/`307`/`308`), `web.set_header_bytes`, `web.serve_file_under` (synchronous I/O over a trusted symlink-free tree; `false` on miss/unsafe path; `PayloadTooLarge` on size cap), and `web.later`.
+- **Inline error metadata (`ErrorMeta`):** `web.fail`, `web.fail_code`, `web.fail_retry`, and `web.reject_meta` store UTF-8 `code` (≤32 B), `msg` (≤96 B), and `retry_after_sec` inline (zero heap allocs, no dangling borrows). `http.res_reset` clears headers, body, and `res_later` before `on_error`. Use `web.with_on_error` to attach browser HTML/redirect error formatters to page subtrees while API routes keep JSON errors (`web.not_found` uses the group's `on_error` but remains router-global).
 - **Server lifecycle & event-loop apps:** `web.serve`, `web.serve_bound` (after `http.bind` + `http.local_port`), and `web.serve_with` (for `res_later` / `std:http/client` event-loop apps). Co-located background tasks use lexical `with workers` in `main` with a single `defer { thread.cancel(...); _ := thread.join_in(...); }`.
 
 ### 2. Built-In Middleware & Helpers
 
+- **`web:html`:** `html.escape_into` / `html.escape_bytes_into` (wraps `std:html.escape_text` with `AllocErr` rollback; safe for HTML text nodes and quoted attributes only), `html.script_json_into` (bulk-copy `<` → `\u003c`, U+2028/U+2029 escaping for `<script type="application/json">` with `AllocErr` rollback), `html.is_safe_href`, and startup pre-split `html.Template` (`compile` using unique comment markers such as `<!--SSR:TITLE-->`, `part_count`, `part -> ?&Slice[u8]`, `write_part`).
+- **`web:later`:** Stack-bounded (64-header, zero-heap-assembly) fail-closed deferred replies: `later.fail` (clears partial `later_reply` body + `500` + `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`), `later.answer_html`, `later.answer_json`, and `later.answer_redirect` (`301`/`302`/`303`/`307`/`308`). Rejects CR/LF/NUL, framing/hop-by-hop/duplicate headers, and blank overrides via `later.fail`; falls back to `Cache-Control: no-store` when neither `extra` nor `sec.cache_control` sets caching. Return `bool` means **ticket consumed** (never retry after `true`). Inspect `http.later_head` and copy request-derived bytes before calling `later_reply` / `answer_*`.
 - **`web:ratelimit`:** Sharded fixed-capacity token bucket (`32 B` buckets, `u64` monotonic ms, `refill_tokens`/`refill_window_ms` for exact sub-1/sec rates, `ratelimit.memory_bytes` startup accounting, expired-only eviction + per-shard overflow bucket, fail-closed on poisoned mutex). Includes `check_pair`/`guard_pair` (per-client + global without holding two locks) and `ratelimit.limit_owner` (`std:http` pre-body per-thread concurrency limit).
-- **`web:ip`:** `TrustedProxy` (`None`, `SingleHeader` rejecting duplicates, `RightmostXff`) and `client_ip_key` (leading zero-padded IPv4 + IPv4-mapped IPv6 `::ffff:a.b.c.d`, native IPv6 `/64` prefix).
+- **`web:ip`:** `TrustedProxy` (`None`, `SingleHeader` rejecting duplicates, `RightmostXff`) and `client_ip_key` (IPv4 and `::ffff:a.b.c.d` mapped to `[0, 0, 0xff, 0xff, a, b, c, d]`, native IPv6 `/64` prefix).
 - **`web:cors`:** Explicit `CorsConfig` (rejects `"*"` with `allow_credentials`), explicit `OPTIONS` `cors.preflight`, `cors.install_after` (skips preflights, preserves headers on formatted errors), and `cors.append_headers` for `http.answer_with`.
-- **`web:headers`:** `SecurityHeaders`, `headers.install_after` (uses `http.res_has_header` for set-if-absent `Content-Security-Policy` and `Cache-Control`), and `headers.append_defaults` for `http.answer_with`.
-- **Same-origin CSRF:** `web.is_same_origin` / `web.check_same_origin` allow missing `Origin` on `GET`/`HEAD` (rejecting present mismatch) and require exact `Origin == expected_origin` on mutations.
+- **`web:headers`:** `SecurityHeaders`, `headers.install_after` (set-if-absent for all 6 headers), `headers.append_defaults`, and bounded `headers.push_defaults_into`.
+- **Same-origin CSRF & cookie-only guard:** `web.is_same_origin` / `web.check_same_origin` allow missing `Origin` on `GET`/`HEAD` (rejecting present mismatch or duplicates) and require exact `Origin == expected_origin` on mutations. `web.check_no_authorization(req, meta)` rejects any present `Authorization` header with `403` (`web.group(&r, "/app", |v, m| web.check_no_authorization(v.raw, m))`).
 
 ## Key Files
 
@@ -57,7 +61,10 @@ HTTP serialization
 | `libs/web/ip.tin` | `TrustedProxy`, `ProxyConfig`, `client_ip`, `client_ip_key` |
 | `libs/web/ratelimit.tin` | Sharded fixed-memory `Limiter`, `check_pair`, `guard`, `memory_bytes`, `limit_owner` |
 | `libs/web/cors.tin` | `CorsConfig`, `preflight`, `install_after`, `append_headers` |
-| `libs/web/headers.tin` | `SecurityHeaders`, `install_after` (set-if-absent CSP/Cache-Control), `append_defaults` |
+| `libs/web/headers.tin` | `SecurityHeaders`, `install_after`, `append_defaults`, `push_defaults_into` |
+| `libs/web/html.tin` | `escape_into`, `script_json_into`, `is_safe_href`, startup pre-split `Template` |
+| `libs/web/later.tin` | Stack-bounded fail-closed deferred replies (`fail`, `answer_html`, `answer_redirect`) |
+| `libs/web/res.tin` | Sync HTML/JSON/redirect/static/header response helpers and `later` |
 | `std/http.tin`, `std/http/types.tin`, `std/http/router.tin` | `res_reset`, `res_has_header`, and `*_boxed` registration hooks |
 | `std/json/codec.tin`, `std/json/emit.tin` | `codec.to_json` writing directly to `&!VecBuffer[u8]` (no `StrBuf` shim) |
 
