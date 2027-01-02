@@ -25,6 +25,8 @@ static size_t refuse_quant_gpu(size_t op) {
   case 361: // add a layer
   case 371: // pool statistics
     return 1;
+  case 395: // add a glimmer layer
+    return 4;
   case 363: // decode a token
   case 365: // prefill a chunk
     return 5;

@@ -9,7 +9,7 @@ struct QParams {
       uint i [[thread_index_in_threadgroup]],                                  \
       uint l [[thread_index_in_simdgroup]]
 #define QW(N, T, B) device T *N [[buffer(B)]]
-#define S(slot) (a + (slot) * 65536 + g.y * 8192)
+#define S(slot) (a + (slot) * (p.prev == 6656 ? 131072u : 65536u) + g.y * 8192)
 inline float qs(float x) { return 1.f / (1.f + exp(-x)); }
 inline float qr(float v, uint n) {
   return rsqrt(simd_sum(v) / float(n) + 1e-6f);
@@ -204,14 +204,24 @@ kernel void q4_top(QARGS) {
 }
 kernel void q4_act(QARGS) {
   uint j = g.x * 128 + i;
-  if (p.prev == 5120) {
-    uint idx = g.y * 17408 + j;
-    float v = a[10 * 65536 + idx];
-    a[10 * 65536 + idx] = v * qs(v) * a[13 * 65536 + idx];
+  if (p.prev == 5120 || p.prev == 6656) {
+    uint ss = p.prev == 6656 ? 131072u : 65536u;
+    uint ffn = p.prev == 6656 ? 19968u : 17408u;
+    uint idx = g.y * ffn + j;
+    float v = a[10 * ss + idx];
+    a[10 * ss + idx] = v * qs(v) * a[13 * ss + idx];
   } else {
     float v = S(10)[j];
     S(10)[j] = v * qs(v) * S(11)[j];
   }
+}
+kernel void q4_act_f16(QARGS, device half *dst [[buffer(2)]]) {
+  uint j = g.x * 128 + i;
+  uint ss = p.prev == 6656 ? 131072u : 65536u;
+  uint ffn = p.prev == 6656 ? 19968u : 17408u;
+  uint idx = g.y * ffn + j;
+  float v = a[10 * ss + idx];
+  dst[idx] = half(v * qs(v) * a[13 * ss + idx]);
 }
 kernel void q4_reduce(QARGS) {
   uint j = g.x * 128 + i;
@@ -846,22 +856,23 @@ kernel void q4_tap(QARGS) {
 template <uint N>
 inline void q4_bf_rows(constant QParams &p, device float *a, uint3 g, uint i,
                        uint l, device ushort4 *w) {
-  uint live = N ? N : p.n;
+  uint live = min(N ? N : p.n, N ? N : 16u);
   uint row = g.x * 4 + i / 32;
-  float acc[N ? N : 8] = {};
+  float acc[N ? N : 16] = {};
+  uint ss = p.prev == 6656 ? 131072u : 65536u;
   uint stride = p.k > 8192 ? p.k : 8192;
-  uint base = p.k == 25600 ? 24 : p.x;
+  uint base = (p.k == 25600 || p.k == 33280) ? 24 : p.x;
   for (uint j = l; j < p.k / 4; j += 32) {
     float4 v = as_type<float4>(uint4(w[row * (p.k / 4) + j]) << 16);
     for (uint t = 0; t < live; t++) {
-      device float4 *x = (device float4 *)(a + base * 65536 + t * stride);
+      device float4 *x = (device float4 *)(a + base * ss + t * stride);
       acc[t] += dot(v, x[j]);
     }
   }
   for (uint t = 0; t < live; t++) {
     float v = simd_sum(acc[t]);
     if (!l)
-      a[p.y * 65536 + t * max(8192u, p.m) + row] = v;
+      a[p.y * ss + t * max(8192u, p.m) + row] = v;
   }
 }
 #define Q4_BF(name, N)                                                         \
@@ -878,20 +889,20 @@ Q4_BF(q4_bf7, 7)
 Q4_BF(q4_bf8, 8)
 #undef Q4_BF
 kernel void q4_dn(QARGS, QW(w, ushort, 2)) {
-  uint width = p.prev == 5120 ? 5120 : 2048;
+  uint width = p.prev == 6656 ? 6656u : (p.prev == 5120 ? 5120u : 2048u);
   float v = 0;
   for (uint j = l; j < width; j += 32)
     v += S(p.x)[j] * S(p.x)[j];
-  float inv = qr(v, width);
+  float inv = rsqrt(simd_sum(v) / float(width) + (p.prev == 6656 ? 1e-5f : 1e-6f));
   for (uint j = l; j < width; j += 32)
     S(p.y)[j] = S(p.x)[j] * inv * q_bf16(w[j]);
 }
 kernel void q4_dn_f16(QARGS, QW(w, ushort, 2), device half *dstHalf [[buffer(3)]]) {
-  uint width = p.prev == 5120 ? 5120 : 2048;
+  uint width = p.prev == 6656 ? 6656u : (p.prev == 5120 ? 5120u : 2048u);
   float v = 0;
   for (uint j = l; j < width; j += 32)
     v += S(p.x)[j] * S(p.x)[j];
-  float inv = qr(v, width);
+  float inv = rsqrt(simd_sum(v) / float(width) + (p.prev == 6656 ? 1e-5f : 1e-6f));
   for (uint j = l; j < width; j += 32) {
     float out = S(p.x)[j] * inv * q_bf16(w[j]);
     S(p.y)[j] = out;
@@ -900,22 +911,26 @@ kernel void q4_dn_f16(QARGS, QW(w, ushort, 2), device half *dstHalf [[buffer(3)]
 }
 inline float q4_dc_value(device float *a, device ushort *w, uint3 g, uint j,
                          uint width, uint mode) {
+  uint ss = width == 6656 ? 131072u : 65536u;
   uint offset = mode * 2 * width;
-  float u = q_bf16(w[offset + j]) + S(2)[offset / 16 + j / 16];
-  float v = q_bf16(w[offset + width + j]) + S(2)[offset / 16 + width / 16 + j / 16];
-  return u * S(1)[j] + (g.y ? v * S(1)[int(j) - 8192] : 0.f);
+  device float *s2 = a + 2 * ss + g.y * 8192;
+  device float *s1 = a + 1 * ss + g.y * 8192;
+  float u = q_bf16(w[offset + j]) + s2[offset / 16 + j / 16];
+  float v = q_bf16(w[offset + width + j]) + s2[offset / 16 + width / 16 + j / 16];
+  return u * s1[j] + (g.y ? v * s1[int(j) - 8192] : 0.f);
 }
 
 kernel void q4_dc_f16(QARGS, QW(w, ushort, 2), device half *dst [[buffer(3)]]) {
   uint j = g.x * 128 + i;
-  float y = q4_dc_value(a, w, g, j, 2048, 0);
+  uint width = p.prev == 6656 ? 6656u : (p.prev == 5120 ? 5120u : 2048u);
+  float y = q4_dc_value(a, w, g, j, width, 0);
   S(3)[j] = y;
-  dst[g.y * 2048 + j] = half(y);
+  dst[g.y * width + j] = half(y);
 }
 
 kernel void q4_dc(QARGS, QW(w, ushort, 2)) {
   uint j = g.x * 128 + i;
-  uint width = p.prev == 5120 ? 5120 : 2048;
+  uint width = p.prev == 6656 ? 6656u : (p.prev == 5120 ? 5120u : 2048u);
   float y = q4_dc_value(a, w, g, j, width, p.mode);
   if (p.mode)
     S(0)[j] += y;
@@ -924,7 +939,7 @@ kernel void q4_dc(QARGS, QW(w, ushort, 2)) {
 }
 kernel void q4_dr(QARGS, QW(wk, ushort, 2), QW(kv, float, 3),
                   QW(wq, ushort, 4)) {
-  uint heads = p.prev == 5120 ? 8 : 2;
+  uint heads = (p.prev == 5120 || p.prev == 6656) ? 8u : 2u;
   bool query = g.x >= heads;
   uint pos = p.pos + g.y;
   device float *x = query ? S(5) + (g.x - heads) * 128 : S(6) + g.x * 128;
@@ -932,10 +947,11 @@ kernel void q4_dr(QARGS, QW(wk, ushort, 2), QW(kv, float, 3),
   float sum = 0;
   for (uint j = l; j < 128; j += 32)
     sum += x[j] * x[j];
-  float inv = qr(sum, 128);
+  float inv = rsqrt(simd_sum(sum) / 128.f + (p.prev == 6656 ? 1e-5f : 1e-6f));
+  float theta = p.prev == 6656 ? 5e5f : 1e7f;
   device ushort *w = query ? wq : wk;
   for (uint j = l; j < 64; j += 32) {
-    float angle = float(pos) * pow(1e7f, -float(j) / 64.f);
+    float angle = float(pos) * pow(theta, -float(j) / 64.f);
     float u = x[j] * inv * q_bf16(w[j]),
           v = x[j + 64] * inv * q_bf16(w[j + 64]);
     dst[j] = u * cos(angle) - v * sin(angle);
@@ -949,7 +965,7 @@ kernel void q4_dr(QARGS, QW(wk, ushort, 2), QW(kv, float, 3),
 kernel void q4_da(QARGS, QW(kv, float, 2)) {
   device float *q = S(5) + g.x * 128;
   threadgroup float scores[2048];
-  bool dense = p.prev == 5120;
+  bool dense = (p.prev == 5120 || p.prev == 6656);
   uint last = p.pos + (dense ? p.n - 1 : g.y);
   uint stride = dense ? 2048 : 512;
   uint head = (g.x / (dense ? 4 : 8)) * 128;
@@ -992,7 +1008,34 @@ kernel void q4_da(QARGS, QW(kv, float, 2)) {
 kernel void q4_shortlist(QARGS) {
   if (!g.y)
     return;
-  device float *scores = a + 24 * 65536 + g.y * 248320;
+  uint ss = p.prev == 6656 ? 131072u : 65536u;
+  device float *scores = a + 24 * ss + g.y * 248320;
+  if (p.prev == 6656) {
+    float v[25];
+    for (uint j = 0; j < 25; j++) {
+      uint id = (j * 32 + l) * 256 + g.x;
+      v[j] = id < 202048u ? scores[id] : -INFINITY;
+    }
+    for (uint r = 0; r < 16; r++) {
+      float best = -INFINITY;
+      uint pick = 0;
+      for (uint j = 0; j < 25; j++)
+        if (v[j] > best) {
+          best = v[j];
+          pick = j;
+        }
+      float peak = simd_max(best);
+      uint index = simd_min(best == peak ? pick * 32 + l : 800u);
+      if (!l) {
+        S(17)[r * 256 + g.x] = peak;
+        S(17)[4096 + r * 256 + g.x] = float(index * 256 + g.x);
+      }
+      for (uint j = 0; j < 25; j++)
+        if (index == j * 32 + l)
+          v[j] = -INFINITY;
+    }
+    return;
+  }
   float v[12];
 #pragma unroll
   for (uint j = 0; j < 12; j++) {
@@ -1027,9 +1070,10 @@ kernel void q4_candidates(QARGS) {
     return;
   threadgroup float vals[8];
   threadgroup uint ids[8], winner;
-  device float *scores = a + 24 * 65536 + g.y * 248320;
+  uint ss = p.prev == 6656 ? 131072u : 65536u;
+  device float *scores = a + 24 * ss + g.y * 248320;
   bool sharded = p.prev >= 2048;
-  uint limit = sharded ? 96064 : 32768;
+  uint limit = p.prev == 6656 ? 202048u : (sharded ? 96064u : 32768u);
   uint rank = i;
   float best = -INFINITY;
   uint id = 0;
@@ -1061,7 +1105,7 @@ kernel void q4_candidates(QARGS) {
       uint pick = simd_min(l < 8 && v == peak ? ids[l] : limit);
       if (!i) {
         winner = pick;
-        S(18)[r] = float(pick < 95744 ? pick : 248000 + pick - 95744);
+        S(18)[r] = float(p.prev == 6656 ? pick : (pick < 95744 ? pick : 248000 + pick - 95744));
         S(18)[16 + r] = peak;
       }
     }
@@ -1385,8 +1429,117 @@ kernel void q4_pair(QARGS, QW(before, ushort, 2), QW(after, ushort, 3)) {
     }
     return;
   }
+  if (p.prev == 6656) {
+    // Provably optimal best-first 16-node tree planner for dense verification.
+    // Maximizes E[accepted] = sum_{u in Tree} P(path to u) by always adding
+    // the highest-probability valid child across all expanded nodes.
+    uint ss = 131072u;
+    uint n = min(p.n, 16u);
+    threadgroup uint nodeTok[16];
+    threadgroup uint nodePar[16];
+    threadgroup uint nodeDepth[16];
+    threadgroup float nodeProb[16];
+    threadgroup uint childTok[16][8];
+    threadgroup float childProb[16][8];
+    threadgroup uint childNext[16];
+    threadgroup uint childCnt[16];
+    if (!l) {
+      nodeTok[0] = last;
+      nodePar[0] = 0u;
+      nodeDepth[0] = 0u;
+      nodeProb[0] = 1.f;
+      for (uint u = 0u; u < 16u; ++u) {
+        childNext[u] = 0u;
+        childCnt[u] = 0u;
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float invT = 0.65f;
+    // Helper lambda-style expansion of node `expNode` (scores its children at depth+1).
+    uint expNode = 0u;
+    uint cnt = 1u;
+    while (true) {
+      uint d = nodeDepth[expNode];
+      uint t = d + 1u;
+      if (t < n) {
+        uint prevTok = nodeTok[expNode];
+        float pProb = nodeProb[expNode];
+        device float *candidates = a + 18u * ss + t * 8192u;
+        uint index = l & 15u;
+        uint cand = uint(candidates[index]);
+        float partial = 0.f;
+        for (uint j = l >> 4; j < 256u; j += 2u)
+          partial += q_bf16(after[cand * 256u + j]) *
+                     a[9u * ss + t * 8192u + j] *
+                     q_bf16(before[prevTok * 256u + j]);
+        float edge = partial + simd_shuffle_xor(partial, 16);
+        float v = l < 16u ? (candidates[16u + l] + edge) : -INFINITY;
+        float peak = simd_max(v);
+        float denom = simd_sum(exp((v - peak) * invT));
+        uint cid = l < 16u ? uint(candidates[l]) : 202048u;
+        float rem = v;
+        uint maxK = 8u;
+        uint kWritten = 0u;
+        for (uint rk = 0u; rk < maxK; ++rk) {
+          float sc = simd_max(rem);
+          uint rtok = simd_min(rem == sc ? cid : 202048u);
+          if (rtok >= 202048u) break;
+          if (rk == 0u || (peak - sc) < 6.0f) {
+            float rprob = pProb * exp((sc - peak) * invT) / denom;
+            if (!l) {
+              childTok[expNode][kWritten] = rtok;
+              childProb[expNode][kWritten] = rprob;
+            }
+            kWritten++;
+          }
+          if (cid == rtok) rem = -INFINITY;
+        }
+        if (!l) childCnt[expNode] = kWritten;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (cnt >= n) break;
+      // Pick the highest-probability unexpanded child across all nodes 0..cnt-1.
+      int bestU = -1;
+      float bestP = -1.f;
+      if (!l) {
+        for (uint u = 0u; u < cnt; ++u) {
+          uint ni = childNext[u];
+          if (ni < childCnt[u] && childProb[u][ni] > bestP) {
+            bestP = childProb[u][ni];
+            bestU = int(u);
+          }
+        }
+        if (bestU >= 0) {
+          uint u = uint(bestU);
+          uint ni = childNext[u]++;
+          nodeTok[cnt] = childTok[u][ni];
+          nodePar[cnt] = u;
+          nodeDepth[cnt] = nodeDepth[u] + 1u;
+          nodeProb[cnt] = childProb[u][ni];
+        }
+      }
+      bestU = simd_broadcast_first(bestU);
+      if (bestU < 0) break;
+      expNode = cnt;
+      cnt++;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!l) {
+      bool linear = true;
+      for (uint k = 1u; k < cnt; ++k) {
+        S(23)[8192u * k + 1u] = float(nodeTok[k]);
+        S(23)[8192u * k + 2u] = float(nodePar[k]);
+        if (nodePar[k] != k - 1u) linear = false;
+      }
+      S(23)[1] = float(cnt - 1u);
+      S(23)[2] = linear ? 0.f : 1.f;
+    }
+    return;
+  }
   // Dense verification already pays for a 16-row tile. Keep low-mass
   // alternatives when they fit beside the seven prediction positions.
+  uint vocab = p.prev == 6656 ? 202048u : 248320u;
+  uint maxTok = p.prev == 6656 ? 202048u : 248077u;
   float confidence = 1.f;
   uint length = 0;
   for (uint t = 1; t < p.n; t++) {
@@ -1400,23 +1553,23 @@ kernel void q4_pair(QARGS, QW(before, ushort, 2), QW(after, ushort, 3)) {
              q_bf16(before[last * 256 + j]);
     }
     float peak = simd_max(v);
-    last = simd_min(v == peak && l < 16 ? uint(candidates[l]) : 248320u);
-    last = min(248319u, last);
+    last = simd_min(v == peak && l < 16 ? uint(candidates[l]) : vocab);
+    last = min(vocab - 1u, last);
     confidence /= simd_sum(exp(v - peak));
-    float threshold = 0.001f;
+    float threshold = (t >= 8u) ? 0.05f : 0.005f;
     if (!l) S(23)[8192 * t + 2] = -1.f;
     if (confidence >= threshold) {
       length++;
-      uint id = l < 16 ? uint(candidates[l]) : 248320u;
+      uint id = l < 16 ? uint(candidates[l]) : vocab;
       // Score siblings conditioned on the same primary prefix. Break ties
       // by token ID, then exclude that token from the next reduction.
       float remaining = id == last ? -INFINITY : v;
       for (uint rank = 0; rank < 3; ++rank) {
         float score = simd_max(remaining);
-        uint token = simd_min(remaining == score ? id : 248320u);
+        uint token = simd_min(remaining == score ? id : vocab);
         float mass = confidence * exp(score - peak);
         if (!l) {
-          S(23)[8192 * t + 2 + rank] = token < 248077 && mass >= 0.002f ? float(token) : -1.f;
+          S(23)[8192 * t + 2 + rank] = token < maxTok && mass >= 0.002f ? float(token) : -1.f;
           S(23)[8192 * t + 2 + 3 + rank] = mass;
         }
         if (id == token) remaining = -INFINITY;

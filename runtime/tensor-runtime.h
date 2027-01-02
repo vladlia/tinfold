@@ -422,10 +422,12 @@ extern "C" size_t tf_tensor_product(const void *inputs, const void *output,
   if (d[6] == 358) return quant_delta_step(d, s, dst);
   if (d[6] == 359) { TF_POOL { return quant_out_ffn(d, s, dst); } }
 #if TF_METAL
-  if (d[6] >= 360 && d[6] <= 371) {
+  if ((d[6] >= 360 && d[6] <= 371) || d[6] == 394 || d[6] == 395) {
     TF_POOL {
       if (d[6] == 360) return quant_gpu_model_create(d, s);
       if (d[6] == 361) return quant_gpu_model_add_layer(d, s);
+      if (d[6] == 394) return quant_gpu_model_create_glimmer(d, s);
+      if (d[6] == 395) return quant_gpu_model_add_glimmer_layer(d, s);
       if (d[6] == 362) return quant_gpu_session_create(d);
       if (d[6] == 363) return quant_gpu_decode_token(d, dst);
       if (d[6] == 364) return quant_gpu_lifecycle(d);
@@ -440,7 +442,7 @@ extern "C" size_t tf_tensor_product(const void *inputs, const void *output,
     }
   }
 #else
-  if (d[6] >= 360 && d[6] <= 371) return refuse_quant_gpu(d[6]);
+  if ((d[6] >= 360 && d[6] <= 371) || d[6] == 394 || d[6] == 395) return refuse_quant_gpu(d[6]);
 #endif
   if (d[6] == 372) return quant_cache_environment(d[0], dst);
 #endif

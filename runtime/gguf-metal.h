@@ -249,11 +249,17 @@ static bool gg_rearrange_q8_soa32(QuantMatrix &q) {
     return true;
   }
 }
-// Short prefill tails share one weight tile across 32 tokens. Keep the
+// Short prefill tails share one weight tile across 32 or 64 tokens. Keep the
 // four-way K split of the 16-token verifier and leave the head alone.
 static bool gg_mpp_tail(const QuantMatrix &q, size_t n) {
-  return n > 16 && n < 64 && q.out_rows <= 32768 &&
+  return n > 16 && n <= 32 && q.out_rows <= 32768 &&
          q.segs.front().layout != WeightLayout::SoaQ8_32;
+}
+
+static bool gg_mpp_wide(const QuantMatrix &q, size_t n) {
+  return (n >= 64 && (n % 64) == 0) ||
+         (n > 32 && n < 64 && q.out_rows <= 32768 &&
+          q.segs.front().layout != WeightLayout::SoaQ8_32);
 }
 
 static id<MTLComputePipelineState> gg_mpp_pipeline(const QuantGpuModel &model,
@@ -264,9 +270,10 @@ static id<MTLComputePipelineState> gg_mpp_pipeline(const QuantGpuModel &model,
        t != 21 && t != 23) ||
       q.in_cols % 256 || q.out_rows % 32 || !n || n > 256 || q.segs.empty())
     return nil;
-  bool m64 = n >= 64 && (n % 64) == 0;
+  bool m64 = gg_mpp_wide(q, n);
   bool m32 = gg_mpp_tail(q, n);
-  size_t mask = m32 ? 31 : 15;
+  bool m8 = !m64 && !m32 && t == 12 && n <= 8 && (q.out_rows < 65536 || q.out_rows == 202048);
+  size_t mask = m64 ? 63 : (m32 ? 31 : (m8 ? 7 : 15));
   if (x.length < ((n + mask) & ~mask) * 2 * q.in_cols)
     return nil;
   if (q.segs.front().layout == WeightLayout::SoaQ8_32) {
@@ -274,28 +281,31 @@ static id<MTLComputePipelineState> gg_mpp_pipeline(const QuantGpuModel &model,
     static auto soa64 = load_pipeline(@"gg_mpp_m64_soa8");
     return m64 ? soa64 : soa16;
   }
-  bool head = !m64 && (t == 8 || t == 14) && q.out_rows > 32768;
+  bool head = !m64 && (t == 8 || t == 12 || t == 14) && q.out_rows > 32768;
   static id<MTLComputePipelineState> cache[4][31] = {};
   auto &pipes = cache[m32 ? 3 : m64 ? 2 : (head ? 1 : 0)];
   if (!pipes[t]) {
     const char *prefix =
-        m32 ? "m32_" : m64 ? "m64_" : (!head && (t == 8 || t == 14) ? "s" : "");
+        m32 ? "m32_" : m64 ? "m64_" : (head && t == 12 ? "h" : (!head && (t == 8 || t == 14) ? "s" : ""));
     pipes[t] = load_pipeline([NSString stringWithFormat:@"gg_mpp_%s%u", prefix, t]);
   }
   if (!pipes[t])
     return nil;
   auto pipe = pipes[t];
-  // Avoid rearranging the draft shortlist or vocabulary head.
-  bool dense = q.in_cols == 5120 || q.out_rows == 5120;
+  // Avoid rearranging the Qwen 248320 vocabulary head, which uses a partial shortlist.
+  bool dense = q.in_cols >= 5120 || q.out_rows >= 5120;
   bool denseK = (t == 12 || t == 14) && dense;
   bool denseIQ4 = (t == 23 || t == 20) && (dense || q.out_rows == 17408);
-  if (q.out_rows != 248320 && q.segs.front().mapped &&
-      (t == 13 || denseK || denseIQ4)) {
-    static id<MTLComputePipelineState> packed[3][31] = {};
-    auto &pp = packed[m32 ? 2 : m64 ? 1 : 0];
+  if ((q.out_rows < 65536 || (t == 12 && q.out_rows == 202048)) &&
+      q.segs.front().mapped && (t == 13 || denseK || denseIQ4)) {
+    static id<MTLComputePipelineState> packed[6][31] = {};
+    int pslot = m32 ? 2 : m64 ? 1 : (m8 ? (head ? 5 : 4) : (head && t == 12 ? 3 : 0));
+    auto &pp = packed[pslot];
     if (!pp[t])
-      pp[t] = load_pipeline(
-          [NSString stringWithFormat:@"gg_mpp_%s%u", m32 ? "m32_p" : m64 ? "m64_p" : "p", t]);
+      pp[t] = load_pipeline([NSString
+          stringWithFormat:@"gg_mpp_%s%u",
+                           m32 ? "m32_p" : m64 ? "m64_p" : (m8 ? (head ? "m8_ph" : "m8_p") : (head && t == 12 ? "ph" : "p")),
+                           t]);
     if (pp[t] && gg_rearrange(q, model))
       pipe = pp[t];
     else if (q.segs.front().rearranged)
@@ -307,9 +317,9 @@ static id<MTLComputePipelineState> gg_mpp_pipeline(const QuantGpuModel &model,
 static void gg_mpp_encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipe,
                           const QuantMatrix &q, size_t n, id<MTLBuffer> x,
                           id<MTLBuffer> y, size_t offset) {
-  bool m64 = n >= 64 && (n % 64) == 0;
+  bool m64 = gg_mpp_wide(q, n);
   bool m32 = gg_mpp_tail(q, n);
-  bool head = !m64 && (q.gg_type == 8 || q.gg_type == 14) && q.out_rows > 32768;
+  bool head = !m64 && (q.gg_type == 8 || q.gg_type == 12 || q.gg_type == 14) && q.out_rows > 32768;
   uint32_t shape[] = {uint32_t(q.in_cols), uint32_t(q.out_rows), uint32_t(n),
                       uint32_t(q.out_rows)};
   [enc setComputePipelineState:pipe];
@@ -321,7 +331,8 @@ static void gg_mpp_encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
   [enc setBuffer:y offset:offset atIndex:2];
   [enc setBytes:shape length:sizeof(shape) atIndex:3];
   size_t tile = (head || q.segs.front().layout == WeightLayout::SoaQ8_32) ? 128 : 32;
-  size_t rows = m64 ? 64 : m32 ? 32 : 16;
+  bool m8 = !m64 && !m32 && q.gg_type == 12 && n <= 8 && q.segs.front().rearranged;
+  size_t rows = m64 ? 64 : m32 ? 32 : (m8 ? 8 : 16);
   [enc dispatchThreadgroups:MTLSizeMake((q.out_rows + tile - 1) / tile,
                                         (n + rows - 1) / rows, 1)
       threadsPerThreadgroup:MTLSizeMake(tile == 32 && m64 ? 32 : 128, 1, 1)];

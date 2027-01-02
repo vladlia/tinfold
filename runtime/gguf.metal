@@ -565,7 +565,8 @@ inline void gg_draft_tiles(constant QParams &p, device float *a, device uint *w,
   uint stride = p.k / 8;
   uint base = row * stride;
   device half2 *scales = (device half2 *)(w + p.m * stride);
-  uint src = (p.k == 25600 ? 24 : p.x) * 65536;
+  uint ss = p.prev == 6656 ? 131072u : 65536u;
+  uint src = (p.x == 21 && p.k > 10240 ? 24 : p.x) * ss;
   float2 acc[N] = {};
   for (uint j = l; j < stride; j += 32) {
     uint u = w[base + j], v = w[base + j + stride];
@@ -588,7 +589,7 @@ inline void gg_draft_tiles(constant QParams &p, device float *a, device uint *w,
   for (uint r = 0; r < N; ++r) {
     float2 val = simd_sum(acc[r]);
     if (!l && r < p.n)
-      *(device float2 *)(a + p.y * 65536 + r * max(8192u, p.m) + row) = val;
+      *(device float2 *)(a + p.y * ss + r * max(8192u, p.m) + row) = val;
   }
 }
 
@@ -603,8 +604,10 @@ kernel void gg_draft(constant QParams &p [[buffer(0)]],
     return;
   if (p.n <= 4)
     gg_draft_tiles<4>(p, a, w, row, l);
-  else
+  else if (p.n <= 8)
     gg_draft_tiles<8>(p, a, w, row, l);
+  else
+    gg_draft_tiles<16>(p, a, w, row, l);
 }
 
 #include "gguf-mpp.metal"

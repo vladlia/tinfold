@@ -1,19 +1,35 @@
 // Temporary state for a dense DFlash2 verification block. Only the last
 // matching prefix becomes visible to a subsequent decode.
 struct GgVerify {
-  id<MTLBuffer> features = nil, scores = nil, rec = nil, conv = nil;
-  id<MTLComputePipelineState> capture = nil, commit = nil;
+  id<MTLBuffer> features = nil, scores = nil, best_ids = nil, rec = nil, conv = nil;
+  id<MTLComputePipelineState> capture = nil, commit = nil, argmax = nil;
   uint32_t heads = 0;
-  bool verify = false;
+  size_t cap_width = 5120, cap_vocab = 248320;
+  bool verify = false, is_glimmer = false;
   // The caller holds resident_lock until after this object is destroyed.
   // Charge features and logits before KV and scratch compete for space.
   size_t transient = 0;
   ~GgVerify() { owned.used -= transient; }
 
-  // Convert rank-major mask bytes to one nibble per depth. Walking
-  // set bits now visits siblings in physical order, including ties.
-  static bool branches(size_t mask, size_t n, uint32_t &tree) {
-    if (!n || n > 16 || mask > 0xffffffffu || (mask & 0x01010101u))
+  static inline size_t treeParent(uint64_t tree, size_t node) {
+    return node == 0 ? 0 : size_t((tree >> ((node - 1) * 4)) & 15ull);
+  }
+
+  // Convert rank-major mask bytes to one nibble per depth, or validate a
+  // 64-bit 16-node parent-array tree (bit 63 set, 4 bits per node 1..15).
+  static bool branches(size_t mask, size_t n, uint32_t &tree, uint32_t &tree_hi,
+                       bool allow_tree = false) {
+    if (!n || n > 16) return false;
+    if (mask & (1ull << 63)) {
+      if (!allow_tree) return false;
+      for (size_t k = 1; k < n; ++k)
+        if (treeParent(mask, k) >= k) return false;
+      tree = uint32_t(mask);
+      tree_hi = uint32_t(mask >> 32);
+      return true;
+    }
+    tree_hi = 0;
+    if (mask > 0xffffffffu || (mask & 0x01010101u))
       return false;
     size_t leaves = __builtin_popcount(mask);
     if (leaves >= n) return false;
@@ -31,12 +47,18 @@ struct GgVerify {
                size_t mode, Slice out) {
     if (!mode)
       return true;
-    if (mode > 2 || n > (mode == 2 ? 16 : 128) || m.width != 5120 ||
-        m.layers != 64 || m.dk != 128 || m.dv != 128 || m.vocab != 248320 ||
+    bool qwen_ok = m.width == 5120 && m.layers == 64 && m.dk == 128 && m.dv == 128 && m.vocab == 248320;
+    bool glim_ok = m.is_glimmer && m.width == 6656 && m.layers == 52 && m.vocab == 202048;
+    if (mode > 2 || n > (mode == 2 ? 16 : 128) || (!qwen_ok && !glim_ok) ||
         out.len < m.vocab + 5 * m.width * n)
       return false;
+    cap_width = m.width;
+    cap_vocab = m.vocab;
+    is_glimmer = glim_ok;
     static auto pipe = load_pipeline(@"gg_capture");
+    static auto amPipe = load_pipeline(@"gg_verify_argmax");
     capture = pipe;
+    argmax = amPipe;
     verify = mode == 2;
     auto alloc = [](size_t bytes) {
       return [device newBufferWithLength:bytes
@@ -52,6 +74,10 @@ struct GgVerify {
     if (!verify)
       return features && capture;
     scores = alloc(n * m.vocab * 4);
+    best_ids = alloc(std::max<size_t>(n, 16) * sizeof(uint32_t));
+    if (is_glimmer) {
+      return capture && features && scores && best_ids;
+    }
     static auto apply = load_pipeline(@"gg_commit_delta");
     commit = apply;
     heads = m.lin_layers * m.hv;
@@ -80,16 +106,36 @@ struct GgVerify {
     return capture && features && scores && rec && conv;
   }
 
+  void encodeArgmax(id<MTLComputeCommandEncoder> enc, size_t n) {
+    if (!verify || !argmax || !best_ids) return;
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    uint32_t meta[2] = {uint32_t(cap_vocab), uint32_t(is_glimmer ? 202048 : 248077)};
+    [enc setComputePipelineState:argmax];
+    [enc setBuffer:scores offset:0 atIndex:0];
+    [enc setBuffer:best_ids offset:0 atIndex:1];
+    [enc setBytes:meta length:sizeof(meta) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+
   void tap(id<MTLComputeCommandEncoder> enc, size_t layer, id<MTLBuffer> x,
            size_t n) {
-    if (!features || layer < 5 || (layer - 5) % 14)
-      return;
-    uint32_t index = (layer - 5) / 14;
+    if (!features) return;
+    uint32_t index = 0;
+    if (is_glimmer) {
+      if (layer < 1 || (layer - 1) % 12 != 0) return;
+      index = uint32_t((layer - 1) / 12);
+      if (index >= 5) return;
+    } else {
+      if (layer < 5 || (layer - 5) % 14) return;
+      index = uint32_t((layer - 5) / 14);
+    }
+    uint32_t meta[2] = {index, uint32_t(cap_width)};
     [enc setComputePipelineState:capture];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:features offset:0 atIndex:1];
-    [enc setBytes:&index length:4 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(40, n, 1)
+    [enc setBytes:meta length:sizeof(meta) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((cap_width + 127) / 128, n, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
   }
@@ -134,14 +180,14 @@ struct GgVerify {
       auto data = (char *)buf.contents;
       memcpy(data + depth * bytes, data + leaf * bytes, bytes);
     };
-    copy(rec, heads * 260 * sizeof(float));
-    copy(features, 25600 * sizeof(float));
+    if (rec) copy(rec, heads * 260 * sizeof(float));
+    copy(features, 5 * cap_width * sizeof(float));
   }
 
   // Most vocabulary blocks cannot improve the running maximum. Resolve
   // only contenders in index order to preserve the first ID on a tie.
-  static size_t bestToken(const float *row) {
-    constexpr size_t vocab = 248077, block = 256;
+  static size_t bestToken(const float *row, size_t vocab) {
+    constexpr size_t block = 256;
     size_t best = 0, i = 0;
     for (; i + block <= vocab; i += block) {
       auto peak = vdupq_n_f32(row[best]);
@@ -162,54 +208,95 @@ struct GgVerify {
   }
 
   bool finish(QuantGpuSession &s, KvAppend &txn, Slice input, Slice out,
-              size_t n, size_t branch) {
+              size_t n, uint32_t branch, uint32_t branch_hi = 0) {
     if (!features)
       return true;
     size_t keep = n;
     if (verify) {
       size_t physical = 0;
-      keep = n - __builtin_popcount(branch);
-      size_t leaf = keep;
-      for (size_t i = 0; i < keep; ++i) {
-        const auto row = (const float *)scores.contents + physical * 248320;
-        size_t id = bestToken(row);
-        out.data[i + 1] = float(id);
-        if (i + 1 == keep)
-          break;
-        physical = i + 1;
-        if (id == 248044 || id == 248046 || (id >= 248063 && id <= 248065)) {
-          keep = i + 1;
-          physical = i;
-          break;
+      size_t search_vocab = is_glimmer ? 202048 : 248077;
+      const uint32_t *gpu_best = (argmax && best_ids) ? (const uint32_t *)best_ids.contents : nullptr;
+      auto pickBest = [&](size_t rowIdx) -> size_t {
+        if (gpu_best) return size_t(gpu_best[rowIdx]);
+        return bestToken((const float *)scores.contents + rowIdx * cap_vocab, search_vocab);
+      };
+      if (branch_hi & 0x80000000u) {
+        uint64_t t64 = uint64_t(branch) | (uint64_t(branch_hi) << 32);
+        size_t path[16];
+        keep = 0;
+        size_t cur = 0;
+        while (keep < n) {
+          path[keep] = cur;
+          size_t id = pickBest(cur);
+          out.data[keep + 1] = float(id);
+          ++keep;
+          bool stop = is_glimmer
+              ? (id == 200001 || id == 200008)
+              : (id == 248044 || id == 248046 || (id >= 248063 && id <= 248065));
+          if (stop) break;
+          size_t next = n;
+          for (size_t c = cur + 1; c < n; ++c) {
+            if (treeParent(t64, c) == cur) {
+              size_t tok;
+              memcpy(&tok, input.data + c * 2, sizeof(tok));
+              if (tok == id) { next = c; break; }
+            }
+          }
+          if (next == n) break;
+          cur = next;
         }
-        unsigned siblings = siblingsAt(branch, physical);
-        for (unsigned j = 0; j < siblings; ++j) {
-          size_t alt;
-          memcpy(&alt, input.data + leaf * 2, sizeof(alt));
-          if (alt == id) {
-            selectLeaf(txn, leaf, physical);
-            physical = leaf;
-            keep = i + 2;
+        physical = path[keep - 1];
+        for (size_t k = 1; k < keep; ++k) {
+          if (path[k] != k) selectLeaf(txn, path[k], k);
+        }
+      } else {
+        keep = n - __builtin_popcount(branch);
+        size_t leaf = keep;
+        for (size_t i = 0; i < keep; ++i) {
+          size_t id = pickBest(physical);
+          out.data[i + 1] = float(id);
+          if (i + 1 == keep)
+            break;
+          physical = i + 1;
+          bool stop = is_glimmer
+              ? (id == 200001 || id == 200008)
+              : (id == 248044 || id == 248046 || (id >= 248063 && id <= 248065));
+          if (stop) {
+            keep = i + 1;
+            physical = i;
             break;
           }
-          ++leaf;
-        }
-        if (physical != i + 1) continue;
-        size_t proposed;
-        memcpy(&proposed, input.data + (i + 1) * 2, sizeof(proposed));
-        if (proposed != id) {
-          keep = i + 1;
-          physical = i;
-          break;
+          unsigned siblings = siblingsAt(branch, physical);
+          for (unsigned j = 0; j < siblings; ++j) {
+            size_t alt;
+            memcpy(&alt, input.data + leaf * 2, sizeof(alt));
+            if (alt == id) {
+              selectLeaf(txn, leaf, physical);
+              physical = leaf;
+              keep = i + 2;
+              break;
+            }
+            ++leaf;
+          }
+          if (physical != i + 1) continue;
+          size_t proposed;
+          memcpy(&proposed, input.data + (i + 1) * 2, sizeof(proposed));
+          if (proposed != id) {
+            keep = i + 1;
+            physical = i;
+            break;
+          }
         }
       }
       out.data[0] = float(keep);
-      if (!applyUpdates(s, keep))
-        return false;
-      if (keep < n) {
-        memcpy(s.conv_hist.contents,
-               (char *)conv.contents + physical * s.conv_hist.length,
-               s.conv_hist.length);
+      if (!is_glimmer) {
+        if (!applyUpdates(s, keep))
+          return false;
+        if (keep < n) {
+          memcpy(s.conv_hist.contents,
+                 (char *)conv.contents + physical * s.conv_hist.length,
+                 s.conv_hist.length);
+        }
       }
       txn.end = s.committed_pos + keep;
       while (txn.first + txn.count > (txn.end + 31) / 32 && txn.count) {
@@ -218,7 +305,7 @@ struct GgVerify {
         txn.pool.release(block);
       }
     }
-    memcpy(out.data + 248320, features.contents, keep * 25600 * 4);
+    memcpy(out.data + cap_vocab, features.contents, keep * 5 * cap_width * 4);
     return true;
   }
 };

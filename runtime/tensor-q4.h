@@ -229,6 +229,20 @@ struct Graph {
     }
   }
 
+  struct DraftGeom {
+    size_t width, kv_heads, ffn, vocab, max_tok, feat_stride, up_slot, planes, slot_stride, max_block;
+    bool dense;
+  };
+  DraftGeom draftGeom() const {
+    if (external == 6656) return {6656, 8, 19968, 202048, 202048, 33280, 13, 6, 131072, 16, true};
+    if (external == 5120) return {5120, 8, 17408, 248320, 248077, 25600, 13, 6, 65536, 8, true};
+    return {2048, 2, 6144, 248320, 248077, 10240, 11, 1, 65536, 8, false};
+  }
+  bool ensureDraftInput() {
+    if (!draftInput) draftInput = allocate(16 * std::max<size_t>(25600, 5 * external) * 2);
+    return draftInput != nil;
+  }
+
   size_t prefixSnapSize(size_t pos) const {
     size_t total = 0;
     for (const auto &st : target) {
@@ -236,9 +250,9 @@ struct Graph {
       else if (st.op == 17) total += (st.buffers[0] ? st.buffers[0].length : st.stateBytes) / 9ull;
       else if (st.op == 20) total += pos * 1024ull * (st.p.mode ? 2ull : 4ull);
     }
+    size_t heads = draftGeom().kv_heads;
     for (const auto &st : steps) {
       if (st.op == 28) {
-        size_t heads = external == 5120 ? 8 : 2;
         total += pos * heads * 256ull * 4ull;
       }
     }
@@ -264,7 +278,7 @@ struct Graph {
           j + 1 < steps.size() && steps[j + 1].op == 24 &&
           steps[j + 1].p.x == st.p.y && steps[j + 1].p.k == 2048) {
         if (!q4DnF16) q4DnF16 = load_pipeline(@"q4_dn_f16");
-        if (!draftInput) draftInput = allocate(16 * 25600 * 2);
+        if (!draftInput) draftInput = allocate(16 * std::max<size_t>(25600, 5 * external) * 2);
         if (q4DnF16 && draftInput) {
           syncDraft(0xFFFFFFFFu, (1u << st.p.y) | (1u << 25));
           st.p.branch = 0; st.p.n = unsigned(n); st.p.pos = unsigned(pos); st.p.prev = external;
@@ -280,7 +294,7 @@ struct Graph {
         }
       }
       if (external && st.op == 24) {
-        unsigned src = st.p.k == 25600 ? 24u : st.p.x;
+        unsigned src = (st.p.x == 21 && st.p.k > 10240) ? 24u : st.p.x;
         bool needStage = draftLastSrc != int(src) || draftLastK != st.p.k;
         syncDraft(needStage ? (1u << src) : (1u << 25),
                   (needStage ? (1u << 25) : 0u) | (1u << st.p.y));
@@ -299,10 +313,10 @@ struct Graph {
       bool tile = st.multi && n > 1;
       bool full = tile && wide && n > 4;
       auto pipe = full ? wide : (tile ? st.multi : st.pipe);
-      bool block = tile && exact.at[n];
+      bool block = tile && n < 9 && exact.at[n];
       if (block)
         pipe = exact.at[n];
-      else if (st.op == 24 && exactDraft.at[n])
+      else if (st.op == 24 && n < 9 && exactDraft.at[n])
         pipe = exactDraft.at[n];
       [enc setComputePipelineState:pipe];
       [enc setBytes:&st.p length:sizeof(Params) atIndex:0];
@@ -421,7 +435,7 @@ struct Graph {
     }
     for (const auto &st : steps) {
       if (st.op == 28) {
-        size_t heads = external == 5120 ? 8 : 2;
+        size_t heads = (external == 5120 || external == 6656) ? 8 : 2;
         size_t len = n * heads * 256ull * 4ull;
         if (len > st.buffers[1].length) {
           parent->releaseSnapMem(need);
@@ -519,7 +533,7 @@ struct Graph {
     }
     for (auto &st : steps) {
       if (st.op == 28) {
-        size_t heads = external == 5120 ? 8 : 2;
+        size_t heads = (external == 5120 || external == 6656) ? 8 : 2;
         size_t len = bestLen * heads * 256ull * 4ull;
         if (len > st.buffers[1].length || off + len > sn.data.size()) return 0;
         memcpy(st.buffers[1].contents, sn.data.data() + off, len);
@@ -601,7 +615,7 @@ struct Graph {
   id<MTLComputePipelineState> ggMppM8Soa8 = nil;
   id<MTLComputePipelineState> ggMppM8Soa8Qkvzab = nil;
   id<MTLComputePipelineState> ggMppM8Soa8Qkv = nil;
-  id<MTLComputePipelineState> ggDraftGuF16 = nil;
+  id<MTLComputePipelineState> ggDraftGuF16 = nil, ggDraftGuF16_16 = nil, q4ActF16 = nil;
   id<MTLComputePipelineState> ggMppM8Soa8Sk = nil;
   id<MTLComputePipelineState> ggMppM8Soa8SkLowF16 = nil;
   id<MTLComputePipelineState> ggMppM8Soa8GuSk = nil;
@@ -739,8 +753,14 @@ struct Graph {
       return 0;
     }
     if (bindingTarget && op >= 38 && op <= 41) return packedStep(d);
-    if (op == 36 && steps.empty() && !drafting && (k == 2048 || k == 5120)) {
+    if (op == 36 && steps.empty() && !drafting && (k == 2048 || k == 5120 || k == 6656)) {
       external = k;
+      const auto dg_init = draftGeom();
+      size_t need = (24 * dg_init.slot_stride + dg_init.max_block * 248320) * 4;
+      if (!work || work.length < need) {
+        work = allocate(need);
+        if (!work) return 1;
+      }
       return 0;
     }
     if (op == 35) {
@@ -762,34 +782,38 @@ struct Graph {
       proposal.push_back(copy);
       return 0;
     }
+    const auto dg = draftGeom();
     if (op >= sizeof(kernels) / sizeof(Kernel) || x >= 23 || y >= 23 ||
-        k > (external ? 25600 : 10240) || m > 248320)
+        k > (external ? dg.feat_stride : 10240) || m > 248320)
       return 1;
     auto spec = kernels[op];
     unsigned mode = 0, depth = 1;
     if (op == 23 && x >= 5)
       return 1;
-    if (external == 5120) {
-      if (op == 25) spec.bytes[0] = 10240;
+    if (dg.dense) {
+      if (op == 25) spec.bytes[0] = 2 * dg.width;
       if (op == 26 || op == 27) {
-        spec.bytes[0] = 40960;
-        spec.groups = 40;
+        spec.bytes[0] = 8 * dg.width;
+        spec.groups = dg.width / 128;
       }
       if (op == 28 || op == 29) {
-        spec.groups = op == 28 ? 8 : 40;
+        spec.groups = op == 28 ? dg.kv_heads : 40;
         spec.bytes[1] = 2048 * 2048 * 4;
       }
       if (op == 30) {
         spec.groups = 32;
         spec.bytes[0] = 2048 * 2048 * 4;
       }
-      if (op == 31) spec.groups = 136;
+      if (op == 31) spec.groups = dg.ffn / 128;
+      if (op == 33) {
+        spec.bytes[0] = dg.vocab * 512ull;
+        spec.bytes[1] = dg.vocab * 512ull;
+      }
     }
     if (op == 24) {
       if (!k || k % 128 || !m || m % 4 ||
-          (m > 8192 && !(external == 5120 && m == 17408 && (y == 10 || y == 13))) ||
-          (k > 8192 && !(x == 21 && k == 10240) &&
-           !(external == 5120 && ((x == 21 && k == 25600) || (x == 10 && k == 17408)))))
+          (m > 8192 && !(dg.dense && m == dg.ffn && (y == 10 || y == dg.up_slot))) ||
+          (k > 8192 && !(x == 21 && k == dg.feat_stride) && !(dg.dense && x == 10 && k == dg.ffn)))
         return 1;
       spec.bytes[0] = 2 * k * m;
       spec.groups = m / 4;
@@ -997,7 +1021,8 @@ struct Graph {
       if (!flushPendingPrefix()) return 1;
       return runPrefill(d, s, out);
     }
-    if (!n || n > 8 || pos > 2048 - n || prev > 8 || out.len < n ||
+    const auto dg_lim = draftGeom();
+    if (!n || n > dg_lim.max_block || pos > 2048 - n || prev > 8 || out.len < n ||
         d[3] > list.size())
       return 1;
     size_t branch = routed ? d[8] : 0;
@@ -1035,25 +1060,28 @@ struct Graph {
         pendingPrefix = {true, pos, n};
         return 0;
       }
+      const auto dg = draftGeom();
       if (s[1].len != n * 5 * external) return 1;
-      memcpy(a + (external == 5120 ? 24 : 21) * 65536, s[1].data, s[1].len * 4);
-      if (external == 2048 && !steps.empty()) {
+      if (pendingPrefix.active && !flushPendingPrefix()) return 1;
+      memcpy(a + (dg.dense ? 24 : 21) * dg.slot_stride, s[1].data, s[1].len * 4);
+      if (!steps.empty()) {
         pendingPrefix = {true, pos, n};
         return 0;
       }
     } else if (predict) {
+      const auto dg = draftGeom();
       if (s[1].len != n * external || !headIndex || headIndex >= list.size()) return 1;
       if (!writeDraftEmbeddings(s[1], n)) return 1;
       std::lock_guard<std::mutex> guard(resident_lock);
       auto it = quant_matrices.find(d[7]);
       if (it == quant_matrices.end() || !it->second.gg_type ||
-          it->second.in_cols != external || it->second.out_rows != 248320 ||
+          it->second.in_cols != external || it->second.out_rows != dg.vocab ||
           it->second.segs.empty() || !gg_ensure_metal(it->second)) return 1;
       // Retain the Metal segment only. Copying an owning QuantMatrix
       // would subtract the target head from the budget on every draw.
       lm.gg_type = it->second.gg_type;
       lm.in_cols = external;
-      lm.out_rows = 248320;
+      lm.out_rows = dg.vocab;
       lm.w_row_bytes = it->second.w_row_bytes;
       lm.segs.push_back(it->second.segs.front());
     }
@@ -1061,13 +1089,14 @@ struct Graph {
     if (!d[4] && !gather(s[1], n, a))
       return 6;
     const uint64_t gathered = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const auto dg_run = draftGeom();
     for (size_t j = 0; j < n; j++) {
       float token = s[0].data[j];
-      if (!(token >= 0 && token < 248320))
+      if (!(token >= 0 && token < dg_run.vocab))
         return 1;
-      a[23 * 65536 + 8192 * j] = token;
+      a[23 * dg_run.slot_stride + 8192 * j] = token;
     }
-    if (predict) a[23 * 65536 + 3] = calScale;
+    if (predict) a[23 * dg_run.slot_stride + 3] = calScale;
     bool compactDecode = routed;
     if (compactDecode && !decodeIndirect) {
       decodeIndirect = allocate(160);
@@ -1181,12 +1210,12 @@ struct Graph {
       // it can stage its output while the FP32 value is still in registers.
       bool conv = st.op == 26;
       unsigned dst = conv ? 3u : st.p.y;
-      if (predict && ((external == 2048 && conv) || st.op == 25) && useMpp && gg_mpp_available() &&
+      if (predict && (conv || st.op == 25) && useMpp && gg_mpp_available() &&
           j + 1 < list.size() - d[3] && list[j + 1].op == 24 &&
           list[j + 1].p.x == dst && list[j + 1].p.k == external) {
         auto &stage = conv ? q4DcF16 : q4DnF16;
         if (!stage) stage = load_pipeline(conv ? @"q4_dc_f16" : @"q4_dn_f16");
-        if (!draftInput) draftInput = allocate(16 * 25600 * 2);
+        if (!draftInput) draftInput = allocate(16 * std::max<size_t>(25600, 5 * external) * 2);
         if (stage && draftInput) {
           syncFor(kBitAll, (1u << dst) | halfBit);
           st.p.branch = branch; st.p.n = n; st.p.pos = pos; st.p.prev = external;
@@ -1203,8 +1232,8 @@ struct Graph {
       }
       // Dense FFN rows span three work slots. Stage eight input rows,
       // then put the fused activation in the unused tail of draftInput.
-      unsigned ffn = external == 5120 ? 17408 : 6144;
-      unsigned upSlot = external == 5120 ? 13 : 11;
+      unsigned ffn = unsigned(dg_run.ffn);
+      unsigned upSlot = unsigned(dg_run.up_slot);
       if (predict && st.op == 24 && st.isSoaDraft &&
           st.p.y == 10 && st.p.k == external && st.p.m == ffn &&
           j + 3 < list.size() - d[3] &&
@@ -1217,13 +1246,15 @@ struct Graph {
           draftLastSrc == int(st.p.x) && draftLastK == external && draftInput) {
         if (!ggDraftGuF16) ggDraftGuF16 = load_pipeline(@"gg_draft_matrix_m8_soa_gu_f16");
         static auto project8Soa = load_pipeline(@"gg_draft_matrix_m8_soa");
-        if (ggDraftGuF16 && project8Soa) {
+        auto guPipe = ggDraftGuF16;
+        auto dnPipe = project8Soa;
+        if (guPipe && dnPipe) {
           auto &stU = list[j + 1];
           auto &stDn = list[j + 3];
           syncFor(halfBit, halfBit2);
           uint32_t gshape[] = {unsigned(external), ffn, unsigned(n), 8192u};
-          size_t offset = 8 * external * sizeof(uint16_t);
-          [enc setComputePipelineState:ggDraftGuF16];
+          size_t offset = (n <= 8 ? 8 : 16) * external * sizeof(uint16_t);
+          [enc setComputePipelineState:guPipe];
           [enc setBuffer:st.buffers[0] offset:0 atIndex:0];
           [enc setBuffer:stU.buffers[0] offset:0 atIndex:1];
           [enc setBuffer:draftInput offset:0 atIndex:2];
@@ -1233,10 +1264,10 @@ struct Graph {
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           syncFor(halfBit2, 1u << stDn.p.y);
           uint32_t dshape[] = {ffn, stDn.p.m, unsigned(n), std::max(8192u, stDn.p.m)};
-          [enc setComputePipelineState:project8Soa];
+          [enc setComputePipelineState:dnPipe];
           [enc setBuffer:stDn.buffers[0] offset:0 atIndex:0];
           [enc setBuffer:draftInput offset:offset atIndex:1];
-          [enc setBuffer:work offset:size_t(stDn.p.y) * 65536 * 4 atIndex:2];
+          [enc setBuffer:work offset:size_t(stDn.p.y) * dg_run.slot_stride * 4 atIndex:2];
           [enc setBytes:dshape length:sizeof(dshape) atIndex:3];
           [enc dispatchThreadgroups:MTLSizeMake(stDn.p.m / 32, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1246,8 +1277,25 @@ struct Graph {
           continue;
         }
       }
+      if (predict && st.op == 31 && dg_run.dense && useMpp && gg_mpp_available() &&
+          j + 1 < list.size() - d[3] && list[j + 1].op == 24 &&
+          list[j + 1].p.x == 10 && list[j + 1].p.k == ffn && ensureDraftInput()) {
+        if (!q4ActF16) q4ActF16 = load_pipeline(@"q4_act_f16");
+        if (q4ActF16) {
+          syncFor((1u << 10) | (1u << upSlot), halfBit);
+          st.p.branch = branch; st.p.n = n; st.p.pos = pos; st.p.prev = external;
+          [enc setComputePipelineState:q4ActF16];
+          [enc setBytes:&st.p length:sizeof(Params) atIndex:0];
+          [enc setBuffer:draftInput offset:0 atIndex:2];
+          [enc dispatchThreadgroups:MTLSizeMake(st.groups, n, 1)
+              threadsPerThreadgroup:MTLSizeMake(st.threads, 1, 1)];
+          draftLastSrc = 10;
+          draftLastK = ffn;
+          continue;
+        }
+      }
       if (external && st.op == 24) {
-        unsigned src = st.p.k == 25600 ? 24u : st.p.x;
+        unsigned src = (st.p.x == 21 && st.p.k > 10240) ? 24u : st.p.x;
         bool needStage = draftLastSrc != int(src) || draftLastK != st.p.k;
         syncFor(needStage ? (1u << src) : halfBit,
                 (needStage ? halfBit : 0u) | (1u << st.p.y));
@@ -1901,10 +1949,10 @@ struct Graph {
       bool tile = st.multi && n > 1;
       bool full = tile && wide && n > 4;
       auto pipe = full ? wide : (tile ? st.multi : st.pipe);
-      bool block = tile && exact.at[n];
+      bool block = tile && n < 9 && exact.at[n];
       if (block)
         pipe = exact.at[n];
-      else if (st.op == 24 && exactDraft.at[n])
+      else if (st.op == 24 && n < 9 && exactDraft.at[n])
         pipe = exactDraft.at[n];
       [enc setComputePipelineState:pipe];
       [enc setBytes:&st.p length:sizeof(Params) atIndex:0];
@@ -1959,18 +2007,18 @@ struct Graph {
                 (unsigned long long)draftCnt, double(draftSumUs) / double(draftCnt));
     }
     for (size_t j = 0; j < n; j++)
-      out.data[j] = a[23 * 65536 + 8192 * j + 1];
+      out.data[j] = a[23 * dg_run.slot_stride + 8192 * j + 1];
     if (predict && out.len >= 2*n) {
       // Dense proposals include one ID plane and one probability plane
       // per sibling rank. Preserve the first two planes for older callers.
-      size_t planes = external == 5120 && out.len >= 7 * n ? 6 : 1;
-      out.data[n] = a[23 * 65536 + 2];
+      size_t planes = dg_run.dense && out.len >= 7 * n ? dg_run.planes : 1;
+      out.data[n] = a[23 * dg_run.slot_stride + 2];
       for (size_t i = 1; i < n; ++i) {
-        auto row = a + 23 * 65536 + i * 8192;
+        auto row = a + 23 * dg_run.slot_stride + i * 8192;
         for (size_t j = 0; j < planes; ++j)
           out.data[(j + 1) * n + i] = row[2 + j];
       }
-      lastPredRawMass = a[23 * 65536 + 4];
+      lastPredRawMass = a[23 * dg_run.slot_stride + 4];
     }
     if (routed) {
       size_t accRows[8] = {};
@@ -2035,7 +2083,8 @@ static size_t dense_cache(const size_t *d, const Slice *s) {
     graph = it->second;
   }
   std::lock_guard<std::mutex> lock(graph->lock);
-  if (graph->external != 5120 || !graph->ensureStateBuffers()) return 0;
+  if ((graph->external != 5120 && graph->external != 6656) || !graph->ensureStateBuffers()) return 0;
+  if (graph->pendingPrefix.active && !graph->flushPendingPrefix()) return 0;
   QuantDraftPrefix draft;
   draft.parent = d[8];
   size_t i = 0;
@@ -2074,7 +2123,14 @@ static size_t request(const size_t *d, Slice *s, Slice out) {
         graph->budget->process = d[1];
         graph->budget->metal = d[2];
       }
-      graph->work = graph->allocate((24 * 65536 + 8 * 248320) * 4);
+      size_t workBytes = (24 * 65536 + 8 * 248320) * 4;
+      if (d[0]) {
+        auto source = graphs.find(d[0]);
+        if (source == graphs.end()) return 0;
+        if (source->second->work && source->second->work.length > workBytes)
+          workBytes = source->second->work.length;
+      }
+      graph->work = graph->allocate(workBytes);
       if (!graph->work)
         return 0;
       if (d[0]) {
