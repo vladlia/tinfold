@@ -8,6 +8,7 @@ Run any example from the repository root with `tinfold run <path>` (or open the 
 
 ## Basics (`basics/`)
 
+- [`basics/dyn_stores.tin`](basics/dyn_stores.tin) — hexagonal dependency injection with `&dyn Trait`, `&!dyn Trait`, `with workers`, and `dyn<heap> Trait`
 - [`basics/ini.tin`](basics/ini.tin) — INI parser reading [`basics/server.ini`](basics/server.ini)
 - [`basics/kv_store.tin`](basics/kv_store.tin) — in-memory key-value log with arenas and `std:col` traits
 - [`basics/panic_recovery.tin`](basics/panic_recovery.tin) — isolated worker panic recovery
@@ -28,6 +29,7 @@ Run any example from the repository root with `tinfold run <path>` (or open the 
 ## Web Framework (`web/`)
 
 - [`web/app.tin`](web/app.tin) — canonical `libs/web` server with SSR HTML, typed JSON, security headers, request IDs, and `web:log`
+- [`web/hexagonal_di.tin`](web/hexagonal_di.tin) — hexagonal `libs/web` dependency injection with concrete `AppState` holding `dyn<heap>` stores
 
 ## Optionals & Niche Layout (`optional/`)
 
