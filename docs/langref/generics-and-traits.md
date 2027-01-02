@@ -53,6 +53,6 @@ fun main() {
 `Copy` is a compiler-derived bound usable on generic structs, functions, impls, and associated types (`T: Copy`). Unsatisfied bounds fail at monomorphization with `E0529`.
 
 <a id="container-iteration"></a>
-## Container Iteration (`Iterable`, `Iter`, and `col.refs`)
+## Container Iteration (`Iterable`, `Iter`, and `RefIterable`)
 
-Core traits `Drop`, `Iter`, `Iterable`, `Nullable`, and `NullableRef` are preloaded. `for x in expr` desugars through `Iterable.iter(&expr)` and `Iter.next(&!it)` (or iterates array elements directly). Use [`std.col.refs`](../../std/col.tin#sym:refs) to borrow elements from a container (including move-only elements) without copying.
+Core traits `Drop`, `Iter`, `Iterable`, `RefIterable`, `Nullable`, and `NullableRef` are preloaded. `Slice[T]` and `VecBuffer[T]` implement `Iterable` and `RefIterable` in `std:iter`; `ChunkedBuffer`, `Map`, `Set`, `Queue`, `RingBuf`, `DirEntries`, and `PathList` implement iteration directly in their defining modules without importing `std:col`. `for x in expr` borrows container places and desugars through `Iterable.iter(&expr)` and `Iter.next(&!it)` (also accepting arrays and non-text mutable slices). Use `RefIterable.refs(&container)` (or `RefIterable.refs(slice)` / `RefIterable.refs(arr[..])`, or [`std.col.refs`](../../std/col.tin#sym:refs)) to borrow elements—including move-only or large items—without copying. Text types (`&str`, `&!str`, `String`) are intentionally non-`Iterable` because UTF-8 has no single element unit; iterate with `str.chars`, `str.bytes`, `str.char_indices`, or `str.lines`.

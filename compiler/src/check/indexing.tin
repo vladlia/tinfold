@@ -130,39 +130,89 @@ fun index_target(c: &!Checker, target: TypedPlace, span: Span) -> TypedPlace ! F
     return diag.fail(c.pending, checkdiag.typed(c, DiagCode.IndexInvalid, span, target.ty));
 }
 
-fun field_index_target[L: Lowering](c: &!Checker, ix: IndexExpr) -> ?TypedPlace ! Fail {
+pub type IndexedValue struct {
+    val: TypedPlace;
+    via_shared: bool;
+}
+
+type IndexView struct {
+    view: TypedPlace;
+    shared: bool;
+    via_shared: bool;
+}
+
+fun field_index_target[L: Lowering](c: &!Checker, ix: IndexExpr) -> ?slicing.SharedPlaceView ! Fail {
     if operand_order.may_assign(c, ix.index) {
         return none;
     }
-    return slicing.try_shared_place_slice[L](c, ix.target, false);
+    return slicing.place_slice_info[L](c, ix.target, false);
 }
 
-pub fun lower_index_expr[L: Lowering](c: &!Checker, ix: IndexExpr, expected: ?TypeId) -> TypedPlace ! Fail {
-    pc := c.fn_inst_count;
-    shared := false;
-    view := TypedPlace {
-        place = MirPlace {
-            offset = 0,
-            width = 0,
-            is_ptr = false,
-        },
-        ty = mir.prim(TypeKind.Void),
-    };
+fun is_shared_non_buf_ref(c: &!Checker, ty: TypeId) -> bool {
+    return ty.kind == TypeKind.Ref && typeintern.ref_inner(c, ty).kind != TypeKind.Buffer;
+}
+
+fun resolve_index_view[L: Lowering](c: &!Checker, ix: IndexExpr) -> IndexView ! Fail {
     if named := named_target[L](c, ix.target, true)? {
-        view = named;
-    } else if field_view := field_index_target[L](c, ix)? {
-        shared = field_view.ty.kind == TypeKind.Ref && typeintern.ref_inner(c, field_view.ty).kind != TypeKind.Buffer;
-        view = index_target(c, field_view, ix.span)?;
-    } else {
-        target := Lowering.expression[L](c, ix.target, none)?;
-        largecopies.forget(c, ix.target);
-        shared = target.ty.kind == TypeKind.Ref && typeintern.ref_inner(c, target.ty).kind != TypeKind.Buffer;
-        view = index_target(c, target, ix.span)?;
-        view = constraints.indexed(c, ix.target, view);
+        via_shared := true;
+        if chunked.at[Expr](c.exprs, ix.target) is Expr.Var(vname) {
+            if checklookup.find_local(c, vname) is Some {
+                via_shared = false;
+            }
+        }
+        return IndexView {
+            view = named,
+            shared = false,
+            via_shared,
+        };
     }
+    if field_info := field_index_target[L](c, ix)? {
+        field_view := field_info.val;
+        return IndexView {
+            view = index_target(c, field_view, ix.span)?,
+            shared = is_shared_non_buf_ref(c, field_view.ty),
+            via_shared = field_info.via_shared,
+        };
+    }
+    tinfo := index_operand_target[L](c, ix.target)?;
+    target := tinfo.val;
+    largecopies.forget(c, ix.target);
+    via_shared := tinfo.via_shared || target.ty.kind is Ref | SliceU8 || slicing.probe_via_shared[L](c, ix.target);
+    view := index_target(c, target, ix.span)?;
+    if target.ty.kind == TypeKind.MutRef && typeintern.ref_inner(c, target.ty).kind == TypeKind.SliceU8 {
+        via_shared = true;
+    }
+    return IndexView {
+        view = constraints.indexed(c, ix.target, view),
+        shared = is_shared_non_buf_ref(c, target.ty),
+        via_shared,
+    };
+}
+
+fun index_operand_target[L: Lowering](c: &!Checker, id: usize) -> IndexedValue ! Fail {
+    match chunked.at[Expr](c.exprs, id) {
+        Index(inner) -> {
+            return lower_index_with_shared[L](c, inner, none);
+        }
+        Deref(u) -> {
+            return lower_deref_with_shared[L](c, u, none);
+        }
+        _ -> {}
+    }
+    val := Lowering.expression[L](c, id, none)?;
+    return IndexedValue {
+        val,
+        via_shared = false,
+    };
+}
+
+pub fun lower_index_with_shared[L: Lowering](c: &!Checker, ix: IndexExpr, expected: ?TypeId) -> IndexedValue ! Fail {
+    pc := c.fn_inst_count;
+    iv := resolve_index_view[L](c, ix)?;
+    view := iv.view;
     coerce.reject_text_index(c, view.ty, ix.span)?;
     elem_ty := c.slices[view.ty.id];
-    if shared {
+    if iv.shared {
         elem_ty = typeintern.weaken_type(c, elem_ty);
     }
     if ctype.is_move_only(c, elem_ty) {
@@ -189,7 +239,7 @@ pub fun lower_index_expr[L: Lowering](c: &!Checker, ix: IndexExpr, expected: ?Ty
             args_len = 0,
         }
     );
-    return coerce.wrap_if_needed(
+    wrapped := coerce.wrap_if_needed(
         c,
         TypedPlace {
             place = dst,
@@ -197,7 +247,16 @@ pub fun lower_index_expr[L: Lowering](c: &!Checker, ix: IndexExpr, expected: ?Ty
         },
         expected,
         ix.span
-    );
+    )?;
+    return IndexedValue {
+        val = wrapped,
+        via_shared = iv.via_shared,
+    };
+}
+
+pub fun lower_index_expr[L: Lowering](c: &!Checker, ix: IndexExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    res := lower_index_with_shared[L](c, ix, expected)?;
+    return res.val;
 }
 
 // What `for x in id` goes through when `id` is an array: `id[..]`.
@@ -375,8 +434,9 @@ pub fun lower_slice_expr[L: Lowering](c: &!Checker, sl: SliceExpr, expected: ?Ty
     );
 }
 
-pub fun lower_deref_expr[L: Lowering](c: &!Checker, u: UnaryExpr, expected: ?TypeId) -> TypedPlace ! Fail {
-    val := Lowering.expression[L](c, u.operand, none)?;
+pub fun lower_deref_with_shared[L: Lowering](c: &!Checker, u: UnaryExpr, expected: ?TypeId) -> IndexedValue ! Fail {
+    tinfo := index_operand_target[L](c, u.operand)?;
+    val := tinfo.val;
     if !typeintern.is_ref(val.ty) {
         return diag.fail(c.pending, checkdiag.typed(c, DiagCode.DerefInvalid, u.span, val.ty));
     }
@@ -390,7 +450,7 @@ pub fun lower_deref_expr[L: Lowering](c: &!Checker, u: UnaryExpr, expected: ?Typ
     dst := checkslots.alloc_slot(c, inner);
     c.cur_span = u.span;
     placeemit.emit_load_ptr(c, dst, val.place.offset, 0);
-    return coerce.wrap_if_needed(
+    wrapped := coerce.wrap_if_needed(
         c,
         TypedPlace {
             place = dst,
@@ -398,96 +458,14 @@ pub fun lower_deref_expr[L: Lowering](c: &!Checker, u: UnaryExpr, expected: ?Typ
         },
         expected,
         u.span
-    );
+    )?;
+    return IndexedValue {
+        val = wrapped,
+        via_shared = tinfo.via_shared || val.ty.kind == TypeKind.Ref,
+    };
 }
 
-pub fun ide_expr_span(c: &!Checker, expr_id: usize) -> ?Span {
-    match chunked.at[Expr](c.exprs, expr_id) {
-        Float(span) -> {
-            return span;
-        }
-        Bool(lit) -> {
-            return lit.span;
-        }
-        Int(span) -> {
-            return span;
-        }
-        Byte(span) -> {
-            return span;
-        }
-        Char(span) -> {
-            return span;
-        }
-        ByteString(span) -> {
-            return span;
-        }
-        RawString(span) -> {
-            return span;
-        }
-        String(span) -> {
-            return span;
-        }
-        LexemeLiteral(span) -> {
-            return span;
-        }
-        NoneVal(span) -> {
-            return span;
-        }
-        Var(span) -> {
-            return span;
-        }
-        Borrow(span) -> {
-            return span;
-        }
-        ArenaArg(span) -> {
-            return span;
-        }
-        BorrowMut(span) -> {
-            return span;
-        }
-        _ -> {
-            return composite_span(chunked.at[Expr](c.exprs, expr_id));
-        }
-    }
-}
-
-fun composite_span(expr: Expr) -> ?Span {
-    match expr {
-        PlaceBorrow(pb) -> {
-            return pb.span;
-        }
-        Call(cl) -> {
-            return cl.span;
-        }
-        QualCall(q) -> {
-            return q.span;
-        }
-        StructInit(si) -> {
-            return si.span;
-        }
-        ArrayLit(al) -> {
-            return al.span;
-        }
-        Field(f) -> {
-            return f.span;
-        }
-        Index(ix) -> {
-            return ix.span;
-        }
-        Slice(sl) -> {
-            return sl.span;
-        }
-        Binary(bin) -> {
-            return bin.span;
-        }
-        Cast(ca) -> {
-            return ca.span;
-        }
-        Proven(pe) -> {
-            return pe.span;
-        }
-        _ -> {
-            return none;
-        }
-    }
+pub fun lower_deref_expr[L: Lowering](c: &!Checker, u: UnaryExpr, expected: ?TypeId) -> TypedPlace ! Fail {
+    res := lower_deref_with_shared[L](c, u, expected)?;
+    return res.val;
 }
