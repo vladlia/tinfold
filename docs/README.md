@@ -7,6 +7,7 @@ A snapshot of the Tinfold language, compiler, runtime, standard library, and too
 ## Language
 
 - [Language](LANGUAGE.md) — syntax, types, visibility, traits, and collection contracts.
+- [Iteration](ITERATION.md) — preloaded `Iterable`/`RefIterable`, container iterators, and `for`-loop lowering.
 - [Memory and ownership](MEMORY.md) — arenas, `Drop`, storage proofs, and borrow checking.
 - [Strings and characters](STRINGS.md) — `char`, `&str` UTF-8 views, `String<s>`, and text-borrow rules.
 - [Unified enums](ENUMS.md) — declarations, matching, ownership, representation, and reflection.
@@ -36,6 +37,7 @@ A snapshot of the Tinfold language, compiler, runtime, standard library, and too
 
 - [Math (`std:math`)](MATH.md) — numeric traits, checked arithmetic, and generic math operations.
 - [JSON, bytes, and SHA-2](JSON.md) — streaming `std:json`, `std:bytes`, `std:sha256`, and `std:sha512`.
+- [Structured logging (`std:log` & `web:log`)](LOGGING.md) — zero-alloc-fast-path JSON-lines logger, panic reporter, and canonical HTTP request logging.
 - [Gzip and DEFLATE](GZIP.md) — pure-Tinfold `std:crc32`, `std:deflate`, and `std:gzip`.
 - [Async networking](NET.md) — event loop, nonblocking sockets, timers, and channels.
 - [HTTP/1.1 (`std:http`)](HTTP.md) — wire parser/serializer, router, workers, and panic isolation.

@@ -63,7 +63,7 @@ Tinfold has one loop keyword, `for`, in four forms:
 1. Half-open range: `for i in a..b { ... }`
 2. Inclusive overflow-free range: `for i in a..=b { ... }`
 3. Condition loop: `for cond { ... }` (including `for x is Pat { ... }`)
-4. Iterable / iterator / array loop: `for item in expr { ... }` (via `Iterable` / `Iter`; see [Generics and Traits](generics-and-traits.md#container-iteration))
+4. Iterable / iterator / array / mutable-slice loop: `for item in expr { ... }` (via `Iterable` / `Iter` without importing `std:col`; see [Generics and Traits](generics-and-traits.md#container-iteration))
 
 Both range forms evaluate their bounds once. You can change the counter inside the loop. Falling through the body or using `continue` advances the **current** value by one. An inclusive range stops before incrementing if that value is at or above the upper bound. A `break` exits without advancing.
 
