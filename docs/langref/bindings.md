@@ -29,12 +29,13 @@ fun main() {
 ```
 
 <a id="let-destructuring"></a>
-## Consuming Struct Destructuring (`let`)
+## Destructuring (`let`)
 
-`let Pair { first, second } = pair;` consumes an intact struct local inside its defining module, moving its fields out individually (required when implementing `Drop.drop` for a linear owner; see [Ownership and Drop](memory-and-scopes.md#ownership-and-drop)).
+`let (a, b) = expr;` unpacks a tuple into flat bindings in any module (with `_` holes for non-linear elements and a trailing comma for 1-tuples, `let (only,) = expr;`), and `let Pair { first, second } = expr;` unpacks a struct in its defining module without calling its outer destructor (required when implementing `Drop.drop` for a linear owner; see [Ownership and Drop](memory-and-scopes.md#ownership-and-drop)). Both forms accept any RHS expression and also work as `if` and `for` condition-list clauses (`if let (k, v) = opt, k != "" { ... }`).
 
 ```tin run name=let_destructure
 import io "std:io"
+import str "std:str"
 
 type Pair struct {
     first: usize;
@@ -42,15 +43,14 @@ type Pair struct {
 }
 
 fun main() {
-    p := Pair {
-        first = 4,
-        second = 9,
-    };
-    let Pair{first, second} = p;
-    io.printf("{}\n", [first + second])!;
+    let Pair{first, second} = Pair { first = 4, second = 9 };
+    let (a, _) = (first + second, 0u);
+    if let (k, v) = str.split_once("port=8080", "="), k == "port" {
+        io.printf("{} {}\n", [a, v])!;
+    }
 }
 ```
 
 ```output
-13
+13 8080
 ```

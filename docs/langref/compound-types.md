@@ -4,7 +4,7 @@
 <a id="tuples"></a>
 ## Tuples
 
-Tuples `(T1, T2, ...)` group heterogeneous values, indexed by `.0`, `.1`, and so on. They support mutation, borrows, structural `==`/`!=`, generic inference, and automatic element `Drop`.
+Tuples `(T1, T2, ...)` group heterogeneous values, indexed by `.0`, `.1`, and so on, and destructured with `let (a, b) = expr;` (with `_` holes for non-linear elements). They support mutation, borrows, structural `==`/`!=`, generic inference, and automatic element `Drop`.
 
 ```tin run name=tuples_demo
 import io "std:io"
@@ -14,13 +14,14 @@ fun swap(a: usize, b: usize) -> (usize, usize) {
 }
 
 fun main() {
-    p := swap(10, 20);
-    io.printf("{} {}\n", [p.0, p.1])!;
+    let (first, second) = swap(10, 20);
+    let (kept, _) = (first + second, 0u);
+    io.printf("{} {} {}\n", [first, second, kept])!;
 }
 ```
 
 ```output
-20 10
+20 10 30
 ```
 
 <a id="arrays-and-slices"></a>
