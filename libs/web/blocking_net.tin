@@ -56,10 +56,17 @@ fun same_ticket(a: http.Ticket, b: http.Ticket) -> bool {
         && a.conn.gen == b.conn.gen && a.request == b.request;
 }
 
-fun answer_503(h: &!http.Http, t: http.Ticket, retry_sec: u32) {
+fun answer_503(h: &!http.Http, ctx: &NetCtx, t: http.Ticket, retry_sec: u32) {
+    start_us := process.clock_us();
+    rid_copy := [u8; 64] { 0; 64 };
+    rid_src := http.later_req_id(h, t);
+    rid_len := rid_src.len;
+    if rid_len > 64 { rid_len = 64; }
+    for i in 0..rid_len { rid_copy[i] = rid_src[i]; }
     retry_buf := [u8; 16] { 0; 16 };
     rv := vec.with_cap[u8](16)<heap> or (_e) {
         _ok := http.answer(h, t, proto.Status.ServiceUnavailable, b"text/plain");
+        emit_access_log(ctx.opts, proto.Status.ServiceUnavailable, 0, start_us, rid_copy[0..rid_len], b"overloaded");
         return;
     };
     fmt.push_dec[u32](&!rv, retry_sec);
@@ -71,20 +78,37 @@ fun answer_503(h: &!http.Http, t: http.Ticket, retry_sec: u32) {
         proto.Header { name = b"Cache-Control", value = b"no-store" },
         proto.Header { name = b"Connection", value = b"close" },
     };
-    _out := http.answer_with_outcome(h, t, proto.Status.ServiceUnavailable, hdrs[0..3], true);
+    outcome := http.answer_with_outcome(h, t, proto.Status.ServiceUnavailable, hdrs[0..3], true);
+    if outcome.consumed {
+        emit_access_log(
+            ctx.opts, outcome.final_status, outcome.intended_body_bytes, start_us,
+            rid_copy[0..rid_len], b"overloaded",
+        );
+    }
 }
 
-fun emit_access_log(opts: &ServeOptions, status: proto.Status, body_bytes: usize, start_us: usize, rid: &Slice[u8]) {
+fun emit_access_log(
+    opts: &ServeOptions, status: proto.Status, body_bytes: usize, start_us: usize, rid: &Slice[u8], cause: &Slice[u8],
+) {
     lg := opts.logger or { return; };
     now_us := process.clock_us();
     dur: usize = if now_us >= start_us { now_us - start_us } else { 0 };
-    fields := [log.Field; 4] {
+    fields := [log.Field; 5] {
         log.u64("status", @cast(u64, proto.status_code(status))),
         log.u64("duration_us", @cast(u64, dur)),
         log.u64("response_body_bytes", @cast(u64, body_bytes)),
         log.bytes("req_id", rid),
+        log.bytes("cause", cause),
     };
-    count: usize = if rid.len > 0 { 4 } else { 3 };
+    count: usize = 3;
+    if rid.len > 0 {
+        fields[count] = log.bytes("req_id", rid);
+        count = count + 1;
+    }
+    if cause.len > 0 {
+        fields[count] = log.bytes("cause", cause);
+        count = count + 1;
+    }
     log.emit(lg, log.Level.Info, "http.blocking", fields[0..count]);
 }
 
@@ -123,15 +147,11 @@ fun deliver_slot(
         rid_len := rid_src.len;
         if rid_len > 64 { rid_len = 64; }
         for i in 0..rid_len { rid_copy[i] = rid_src[i]; }
-        if out_body := http.later_reply(h, ticket) {
-            vec.clear[u8](out_body);
-            vec.extend[u8](out_body, &res.body) or (_e) {
-                vec.clear[u8](out_body);
-                empty_hdrs := &Slice[proto.Header] {};
-                _out := http.answer_with_outcome(h, ticket, proto.Status.InternalServerError, empty_hdrs, true);
-                st.retire_slot(ctx.bridge, slot_id);
-                return;
-            };
+        if !http.set_later_reply_exact(h, ticket, &res.body) {
+            empty_hdrs := &Slice[proto.Header] {};
+            _out := http.answer_with_outcome(h, ticket, proto.Status.InternalServerError, empty_hdrs, true);
+            st.retire_slot(ctx.bridge, slot_id);
+            return;
         }
         hdrs := [proto.Header; 64] { proto.Header { name = b"", value = b"" }; 64 };
         hcount := res.headers.len;
@@ -146,8 +166,10 @@ fun deliver_slot(
         }
         outcome := http.answer_with_outcome(h, ticket, res.status, hdrs[0..hcount], res.close_requested);
         if outcome.consumed {
+            cause := (&res.diag.cause)[0..res.diag.cause_len];
             emit_access_log(
-                ctx.opts, outcome.final_status, outcome.intended_body_bytes, start_us, rid_copy[0..rid_len],
+                ctx.opts, outcome.final_status, outcome.intended_body_bytes, start_us,
+                rid_copy[0..rid_len], cause,
             );
         }
     }
@@ -182,18 +204,18 @@ fun admit_later(
     }
     snap_sz := http.later_snapshot_size(h, l.ticket) or { return false; };
     slot_id := st.pop_free_slot(ctx.bridge) or {
-        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        answer_503(h, ctx, l.ticket, ctx.cfg.overload_retry_sec);
         return false;
     };
     if !st.try_reserve_bytes(ctx.bridge, snap_sz) {
         st.push_free_slot(ctx.bridge, slot_id);
-        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        answer_503(h, ctx, l.ticket, ctx.cfg.overload_retry_sec);
         return false;
     }
     raw_buf := vec.with_cap[u8](snap_sz)<heap> or (_e) {
         st.release_bytes(ctx.bridge, snap_sz);
         st.push_free_slot(ctx.bridge, slot_id);
-        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        answer_503(h, ctx, l.ticket, ctx.cfg.overload_retry_sec);
         return false;
     };
     snap := http.snapshot_later(h, l.ticket, &!raw_buf) or {
@@ -211,7 +233,7 @@ fun admit_later(
     if !st.store_admitted(&ctx.bridge.slots[slot_id], net_idx, l.tag, l.ticket, start_us, jreq) {
         st.release_bytes(ctx.bridge, snap_sz);
         st.push_free_slot(ctx.bridge, slot_id);
-        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        answer_503(h, ctx, l.ticket, ctx.cfg.overload_retry_sec);
         return false;
     }
     if l.ticket.conn.slot < active_jobs.len {
@@ -223,22 +245,28 @@ fun admit_later(
     if returned := chan.send(tx, slot_id) {
         if l.ticket.conn.slot < active_jobs.len { active_jobs[l.ticket.conn.slot] = none; }
         st.retire_slot(ctx.bridge, returned);
-        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        answer_503(h, ctx, l.ticket, ctx.cfg.overload_retry_sec);
         return false;
     }
     return true;
 }
 
-fun handle_gone(ctx: &NetCtx, t: http.Ticket, active_jobs: &!VecBuffer[?ActiveJob]) {
+fun handle_gone(h: &http.Http, ctx: &NetCtx, t: http.Ticket, active_jobs: &!VecBuffer[?ActiveJob]) {
     if t.conn.slot >= active_jobs.len { return; }
     if aj := active_jobs[t.conn.slot] {
         if same_ticket(aj.ticket, t) {
             slot := &ctx.bridge.slots[aj.slot_id];
             atomic.store[bool](&slot.cancelled, true);
             active_jobs[t.conn.slot] = none;
+            st_code := http.gone_status(h, t);
+            body_bytes: usize = if st_code == proto.Status.RequestTimeout {
+                0
+            } else {
+                proto.status_reason(st_code).len
+            };
             emit_access_log(
-                ctx.opts, proto.Status.RequestTimeout, 0, aj.start_us,
-                (&aj.req_id)[0..aj.req_id_len],
+                ctx.opts, st_code, body_bytes, aj.start_us,
+                (&aj.req_id)[0..aj.req_id_len], b"",
             );
         }
     }
@@ -311,7 +339,7 @@ pub fun net_thread_main(seat: net.Seat[http.Site[NetCtx]]) -> usize {
                     }
                 }
                 http.Event.Gone(t) -> {
-                    handle_gone(ctx, t, &!active_jobs);
+                    handle_gone(&h, ctx, t, &!active_jobs);
                 }
                 http.Event.Own(nev) -> {
                     handle_own_event(

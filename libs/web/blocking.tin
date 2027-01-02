@@ -24,10 +24,15 @@ pub type ServeOptions = bnet.ServeOptions;
 pub fun default_config() -> PoolConfig { return st.default_config(); }
 pub fun default_options() -> ServeOptions { return bnet.default_options(); }
 
+type DispatchOutcome struct {
+    web_err: ?web.WebErr;
+    formatter_failed: bool;
+}
+
 type BlockingRoute[S] struct {
     pat: pat.ParsedPattern;
     router_route_id: usize;
-    dispatch: fun<heap>(&http.Request, &!http.Response, &Atomic[bool]) -> ?web.WebErr;
+    dispatch: fun<heap>(&http.Request, &!http.Response, &Atomic[bool]) -> DispatchOutcome;
 }
 
 // Registry of blocking routes sharing a single bounded worker pool.
@@ -83,16 +88,18 @@ pub fun route[S](
         }
     ) or (_e) { return http.HttpErr.OutOfMemory; };
     worker_fn := closure.heap(
-        |raw_req: &http.Request, raw_res: &!http.Response, cancel: &Atomic[bool]| -> ?web.WebErr {
+        |raw_req: &http.Request, raw_res: &!http.Response, cancel: &Atomic[bool]| -> DispatchOutcome {
             req := web.Req[S] { raw = raw_req, state, config = cfg, cancel };
             em := errs.empty_meta();
             res := web.Res { raw = raw_res, err = &!em };
             handler(&req, res) or (err) {
                 errs.prepare_web_error(raw_res, err, &em);
-                on_error(raw_req, raw_res, err, em) or (_he) { return err; };
-                return err;
+                on_error(raw_req, raw_res, err, em) or (_he) {
+                    return DispatchOutcome { web_err = err, formatter_failed = true };
+                };
+                return DispatchOutcome { web_err = err, formatter_failed = false };
             };
-            return none;
+            return DispatchOutcome { web_err = none, formatter_failed = false };
         }
     ) or (_e) { return http.HttpErr.OutOfMemory; };
     rid := http.route_blocking_boxed(router, method, &full, stub)?;
@@ -142,22 +149,26 @@ pub fun auth_route[S, Auth](
         }
     ) or (_e) { return http.HttpErr.OutOfMemory; };
     worker_fn := closure.heap(
-        |raw_req: &http.Request, raw_res: &!http.Response, cancel: &Atomic[bool]| -> ?web.WebErr {
+        |raw_req: &http.Request, raw_res: &!http.Response, cancel: &Atomic[bool]| -> DispatchOutcome {
             req := web.Req[S] { raw = raw_req, state, config = cfg, cancel };
             em := errs.empty_meta();
             principal := extract(&req, &!em) or (err) {
                 errs.prepare_web_error(raw_res, err, &em);
-                on_error(raw_req, raw_res, err, em) or (_he) { return err; };
-                return err;
+                on_error(raw_req, raw_res, err, em) or (_he) {
+                    return DispatchOutcome { web_err = err, formatter_failed = true };
+                };
+                return DispatchOutcome { web_err = err, formatter_failed = false };
             };
             em2 := errs.empty_meta();
             res := web.Res { raw = raw_res, err = &!em2 };
             handler(&req, res, &principal) or (err) {
                 errs.prepare_web_error(raw_res, err, &em2);
-                on_error(raw_req, raw_res, err, em2) or (_he) { return err; };
-                return err;
+                on_error(raw_req, raw_res, err, em2) or (_he) {
+                    return DispatchOutcome { web_err = err, formatter_failed = true };
+                };
+                return DispatchOutcome { web_err = err, formatter_failed = false };
             };
-            return none;
+            return DispatchOutcome { web_err = none, formatter_failed = false };
         }
     ) or (_e) { return http.HttpErr.OutOfMemory; };
     rid := http.route_blocking_boxed(router, method, &full, stub)?;
@@ -257,7 +268,7 @@ fun apply_post_headers(raw_req: &http.Request, raw_res: &!http.Response, opts: &
             tmp := vec.with_cap[proto.Header](8)<cors_tmp> or (_e) { return false; };
             web_cors.append_headers(&!tmp, origin, cors_cfg) or (_e) { return false; };
             for i in 0..tmp.len {
-                if !http.res_has_header(raw_res, tmp[i].name) {
+                if proto.eq_ignore_ascii_case(tmp[i].name, b"Vary") || !http.res_has_header(raw_res, tmp[i].name) {
                     http.res_header(raw_res, tmp[i].name, tmp[i].value) or (_e) { return false; };
                 }
             }
@@ -267,11 +278,11 @@ fun apply_post_headers(raw_req: &http.Request, raw_res: &!http.Response, opts: &
 }
 
 fun call_dispatch(
-    f: &fun(&http.Request, &!http.Response, &Atomic[bool]) -> ?web.WebErr,
+    f: &fun(&http.Request, &!http.Response, &Atomic[bool]) -> DispatchOutcome,
     raw_req: &http.Request,
     raw_res: &!http.Response,
     cancel: &Atomic[bool],
-) -> ?web.WebErr {
+) -> DispatchOutcome {
     return f(raw_req, raw_res, cancel);
 }
 
@@ -301,8 +312,13 @@ fun run_handler_into_reply[S](
     raw_res := ht.make_response(proto.Status.Ok, out);
     if req_id.len > 0 { http.res_set_request_id(&!raw_res, req_id); }
     diag := st.empty_diag();
-    if werr := call_dispatch(&rt.dispatch, raw_req, &!raw_res, cancel) {
-        diag.web_err = werr;
+    dout := call_dispatch(&rt.dispatch, raw_req, &!raw_res, cancel);
+    diag.web_err = dout.web_err;
+    if dout.formatter_failed {
+        return HandlerResult {
+            status = proto.Status.InternalServerError, close_req = true, hcount = 0, diag,
+            fail_code = 1, failed_kind = http.FinishKind.HandlerErr,
+        };
     }
     if _tag := raw_res.later {
         return HandlerResult {
@@ -383,16 +399,10 @@ fun execute_job_inner[S](arg: RunJobArg[S]) -> st.JobResponse {
     }
 }
 
-fun empty_site() -> PanicSite {
-    return PanicSite { file = b"", line = 0, column = 0 };
-}
+fun empty_site() -> PanicSite { return PanicSite { file = b"", line = 0, column = 0 }; }
 
 fun exec_isolated[S](
-    cfg: &PoolConfig,
-    opts: &ServeOptions,
-    rt: &BlockingRoute[S],
-    req: st.JobRequest,
-    cancel: &Atomic[bool],
+    cfg: &PoolConfig, opts: &ServeOptions, rt: &BlockingRoute[S], req: st.JobRequest, cancel: &Atomic[bool],
 ) -> st.JobResponse {
     site := empty_site();
     return worker.run[RunJobArg[S], st.JobResponse](
@@ -424,21 +434,13 @@ fun worker_main[S](ctx: WorkerCtx[S]) -> usize {
     return 0;
 }
 
-// --- Recursive worker startup & serve lifecycle ---
 fun run_serve_opt(s: http.Server, router: &http.Router, nc: &bnet.NetCtx) -> ?http.HttpErr {
-    http.serve_with[bnet.NetCtx](s, router, nc, bnet.net_thread_main) or (err) {
-        return err;
-    };
+    http.serve_with[bnet.NetCtx](s, router, nc, bnet.net_thread_main) or (err) { return err; };
     return none;
 }
 
 fun spawn_and_serve[S](
-    rem: usize,
-    g: &!Workers,
-    ctx: WorkerCtx[S],
-    nc: &bnet.NetCtx,
-    router: &http.Router,
-    srv: ?http.Server,
+    rem: usize, g: &!Workers, ctx: WorkerCtx[S], nc: &bnet.NetCtx, router: &http.Router, srv: ?http.Server,
 ) -> ?http.HttpErr {
     if rem == 0 {
         s := srv or { return http.HttpErr.InternalError; };
