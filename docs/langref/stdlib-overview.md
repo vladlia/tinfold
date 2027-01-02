@@ -29,7 +29,7 @@ Standard library modules live under `std/` and are imported with `import name "s
 | Module | Purpose | Source |
 | --- | --- | --- |
 | `std:str` / `std:char` / `std:utf8` | UTF-8 validation, `String<s>`, `char` conversions | [`std/str.tin`](../../std/str.tin) |
-| `std:bytes` / `std:strbuf` / `std:fmt` | Byte helpers, constant-time equality, infallible `StrBuf`, `{}` formatting | [`std/fmt.tin`](../../std/fmt.tin) |
+| `std:bytes` / `std:str` / `std:fmt` | Byte helpers, constant-time equality, UTF-8 `String`, `{}` formatting | [`std/fmt.tin`](../../std/fmt.tin) |
 | `std:num` | Checked/wrapping arithmetic, bit ops, float bit casts, integer parsing | [`std/num.tin`](../../std/num.tin) |
 | `std:io` / `std:fs` / `std:dir` / `std:file` | Console output, files, directory traversal, temp dirs | [`std/fs.tin`](../../std/fs.tin) |
 | `std:env` / `std:process` / `std:time` | CLI args, environment, child processes, clocks & UTC dates | [`std/process.tin`](../../std/process.tin) |

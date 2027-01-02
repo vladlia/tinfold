@@ -7,9 +7,9 @@ fun decode(raw: &Slice[u8], words: &!Slice[u16]) {
 }
 
 fun duration(ns: usize) {
-    line := strbuf.new();
-    strbuf.push_dec[usize](&!line,ns);
-    io.println(strbuf.as_slice(&line))!;
+    line := vec.new[u8]();
+    fmt.push_dec[usize](&!line,ns);
+    io.println(&line)!;
 }
 
 fun lookup(m: usize, k: usize, n: usize) {

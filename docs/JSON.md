@@ -36,7 +36,7 @@ Low-level RFC 8259 streaming primitives operating directly on the caller's mutab
   - Decode straight into `T` without building a `JsonDoc`. Strings are unescaped in place in `buf` and returned as `&Slice[u8]` views.
 - `decode_into[T](dst: &!T, buf: &!Slice[u8]) -> void ! JsonErr` and `decode_into_with[T](dst: &!T, buf: &!Slice[u8], limits: json.Limits) -> void ! JsonErr`:
   - Decode directly into a caller-initialized `dst`, preserving the arena backing of any `VecBuffer` or `Map` fields inside `dst` (so containers holding `&Slice[u8]` views into `buf` live in the caller's arena, never the heap). Existing container contents are cleared and omitted optional fields are reset to `none` so a destination can be safely reused across messages.
-- `to_json[T](val: &T, out: &!StrBuf) -> void ! AllocErr`:
+- `to_json[T](val: &T, out: &!VecBuffer[u8]) -> void ! AllocErr`:
   - Encodes `bool`, all signed/unsigned integers (exact 64-bit), `f32`/`f64` (shortest round-tripping decimal via `std:json/float` using binary32/binary64 boundaries), `&Slice[u8]`, `&str`, `json.Raw`, `?T` (omitted when `none` in struct fields; `null` at top level), `VecBuffer[T]`, `&Slice[T]`, `Map[K, V]` (for `&Slice[u8]`, `&str`, and integer keys), structs (including non-Copy fields via `@field_ref`), and enums (fieldless and payload, including non-Copy payloads).
   - Unsupported types fail compilation with `E0724` (`type cannot be written as JSON` / `type cannot be read from JSON`) instead of writing `null`. Structs with more than 256 fields also fail compilation with `E0724`.
 - Extension traits: `JsonEncode`, `JsonDecode`, `JsonRead`, `JsonReadInto`, and `JsonDefault` on `std:json/codec`.

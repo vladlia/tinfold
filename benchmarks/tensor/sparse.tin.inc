@@ -6,7 +6,7 @@ import io "std:io"
 import proc "std:process"
 import env "std:env"
 import num "std:num"
-import strbuf "std:strbuf"
+import fmt "std:fmt"
 // IMPORTS
 
 fun dimension(i: usize) -> usize {
@@ -16,9 +16,9 @@ fun dimension(i: usize) -> usize {
 
 fun report(times: [usize;17]) {
     for i in 0..17 {
-        line := strbuf.new();
-        strbuf.push_dec[usize](&!line,times[i]);
-        io.println(strbuf.as_slice(&line))!;
+        line := vec.new[u8]();
+        fmt.push_dec[usize](&!line,times[i]);
+        io.println(&line)!;
     }
 }
 

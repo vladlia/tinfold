@@ -10,17 +10,18 @@ src = Path("build/tensor_exp.tin")
 src.write_text("""
 import n "ml:tensor/normalize"
 import s "std:simd"
+import fmt "std:fmt"
 import io "std:io"
-import strbuf "std:strbuf"
+import vec "std:vec"
 
 fun main() {
     for i in 0..197633 {
         x:=@cast(f32,i)/1024.0-104.0;
         y:=n.exp(x);
         with arena scratch {
-            text:=strbuf.new();
-            strbuf.push_dec[u32](&!text,s.to_bits(s.splat(y))[0]);
-            io.println(strbuf.as_slice(&text))!;
+            text:=vec.new[u8]();
+            fmt.push_dec[u32](&!text,s.to_bits(s.splat(y))[0]);
+            io.println(&text)!;
         }
     }
 }

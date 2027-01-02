@@ -1,0 +1,318 @@
+// Trusted proxy client IP extraction and IPv4/IPv6 `/64` key normalization (docs/WEB.md).
+import http "std:http"
+import proto "std:http/proto"
+import num "std:num"
+import str "std:str"
+
+// How client IP headers are trusted at the deployment boundary.
+pub type TrustedProxy enum[u8] {
+    None = 0;
+    SingleHeader = 1;
+    RightmostXff = 2;
+}
+
+// Proxy forwarding configuration. `SingleHeader` and `RightmostXff` require a trusted reverse proxy.
+pub type ProxyConfig struct {
+    mode: TrustedProxy;
+    header: &Slice[u8];
+    trusted_hops: usize;
+}
+
+// Default proxy configuration: ignores all forwarding headers.
+pub fun default_proxy() -> ProxyConfig {
+    return ProxyConfig {
+        mode = TrustedProxy.None,
+        header = b"",
+        trusted_hops = 0,
+    };
+}
+
+// Builds a `SingleHeader` proxy config from a UTF-8 header name (e.g. `"do-connecting-ip"`).
+pub fun single_header_proxy(header_name: &str) -> ProxyConfig {
+    return ProxyConfig {
+        mode = TrustedProxy.SingleHeader,
+        header = str.as_bytes(header_name),
+        trusted_hops = 1,
+    };
+}
+
+fun trim_ows(s: &Slice[u8]) -> &Slice[u8] {
+    lo: usize = 0;
+    for lo < s.len && (s[lo] == b' ' || s[lo] == b'\t') {
+        lo = lo + 1;
+    }
+    hi := s.len;
+    for hi > lo && (s[hi - 1] == b' ' || s[hi - 1] == b'\t') {
+        hi = hi - 1;
+    }
+    return s[lo..hi];
+}
+
+// Returns the unique value of `name` across all headers, or `none` if absent or duplicated.
+fun find_unique_header(headers: &Slice[proto.Header], name: &Slice[u8]) -> ?&Slice[u8] {
+    found: ?&Slice[u8] = none;
+    for h in headers {
+        if !proto.eq_ignore_ascii_case(h.name, name) {
+            continue;
+        }
+        if _prev := found {
+            return none;
+        }
+        found = trim_ows(h.value);
+    }
+    return found;
+}
+
+// Extracts the rightmost untrusted hop from X-Forwarded-For headers (skipping `trusted_hops - 1`
+// rightmost proxy entries, so `trusted_hops == 1` picks the rightmost entry).
+fun rightmost_xff(headers: &Slice[proto.Header], trusted_hops: usize) -> ?&Slice[u8] {
+    if trusted_hops == 0 {
+        return none;
+    }
+    remaining := trusted_hops;
+    hi_hdr := headers.len;
+    for hi_hdr > 0 {
+        hi_hdr = hi_hdr - 1;
+        h := headers[hi_hdr];
+        if !proto.eq_ignore_ascii_case(h.name, b"X-Forwarded-For") {
+            continue;
+        }
+        val := h.value;
+        end := val.len;
+        for true {
+            start := end;
+            for start > 0 && val[start - 1] != b',' {
+                start = start - 1;
+            }
+            part := trim_ows(val[start..end]);
+            if part.len > 0 {
+                if remaining == 1 {
+                    return part;
+                }
+                remaining = remaining - 1;
+            }
+            if start == 0 {
+                break;
+            }
+            end = start - 1;
+        }
+    }
+    return none;
+}
+
+// Resolves the client IP string according to `proxy`. Returns `none` under `TrustedProxy.None`,
+// when a `SingleHeader` appears more than once, or if the value is not valid UTF-8.
+pub fun client_ip(req: &http.Request, proxy: &ProxyConfig) -> ?&str {
+    raw: ?&Slice[u8] = none;
+    match proxy.mode {
+        TrustedProxy.None -> {
+            return none;
+        }
+        TrustedProxy.SingleHeader -> {
+            if proxy.header.len == 0 {
+                return none;
+            }
+            raw = find_unique_header(req.headers, proxy.header);
+        }
+        TrustedProxy.RightmostXff -> {
+            raw = rightmost_xff(req.headers, proxy.trusted_hops);
+        }
+    }
+    bytes_val := raw?;
+    if bytes_val.len == 0 {
+        return none;
+    }
+    return str.from_utf8(bytes_val) or (_e) {
+        return none;
+    };
+}
+
+// Parses dotted-decimal IPv4 (`a.b.c.d`) into 4 bytes.
+fun parse_ipv4(s: &Slice[u8]) -> ?[
+    u8;
+    4
+] {
+    out := [u8; 4] { 0, 0, 0, 0 };
+    pos: usize = 0;
+    for idx in 0..4 {
+        start := pos;
+        for pos < s.len && s[pos] != b'.' {
+            pos = pos + 1;
+        }
+        seg := s[start..pos];
+        if seg.len == 0 || seg.len > 3 {
+            return none;
+        }
+        if seg.len > 1 && seg[0] == b'0' {
+            return none;
+        }
+        val := num.parse_uint[u32](seg, 10)?;
+        if val > 255 {
+            return none;
+        }
+        out[idx] = @cast(u8, val);
+        if idx < 3 {
+            if pos >= s.len || s[pos] != b'.' {
+                return none;
+            }
+            pos = pos + 1;
+        }
+    }
+    if pos != s.len {
+        return none;
+    }
+    return out;
+}
+
+fun parse_hex_group(seg: &Slice[u8]) -> ?u16 {
+    if seg.len == 0 || seg.len > 4 {
+        return none;
+    }
+    val := num.parse_uint[u32](seg, 16)?;
+    if val > 0xffff {
+        return none;
+    }
+    return @cast(u16, val);
+}
+
+fun push_v6_word(buf: &![u16; 8], len: &!usize, word: u16) -> bool {
+    if *len >= 8 {
+        return false;
+    }
+    buf[*len] = word;
+    *len = *len + 1;
+    return true;
+}
+
+fun push_v6_v4(seg: &Slice[u8], buf: &![u16; 8], len: &!usize) -> bool {
+    v4 := parse_ipv4(seg) or {
+        return false;
+    };
+    hi := (@cast(u16, v4[0]) << 8) | @cast(u16, v4[1]);
+    lo := (@cast(u16, v4[2]) << 8) | @cast(u16, v4[3]);
+    return push_v6_word(buf, len, hi) && push_v6_word(buf, len, lo);
+}
+
+fun assemble_ipv6(head: &[u16; 8], head_len: usize, tail: &[u16; 8], tail_len: usize, has_compress: bool) -> ?[u8; 16] {
+    if !has_compress && head_len != 8 {
+        return none;
+    }
+    if has_compress && head_len + tail_len >= 8 {
+        return none;
+    }
+    words := [u16; 8] { 0; 8 };
+    for i in 0..head_len {
+        words[i] = head[i];
+    }
+    tail_start := 8 - tail_len;
+    for i in 0..tail_len {
+        words[tail_start + i] = tail[i];
+    }
+    out := [u8; 16] { 0; 16 };
+    for i in 0..8 {
+        out[i * 2] = @cast(u8, words[i] >> 8);
+        out[i * 2 + 1] = @cast(u8, words[i] & 0xff);
+    }
+    return out;
+}
+
+// Parses IPv6 (with optional `::` compression and optional trailing IPv4) into 16 bytes.
+fun parse_ipv6(s: &Slice[u8]) -> ?[u8; 16] {
+    if s.len < 2 {
+        return none;
+    }
+    head := [u16; 8] { 0; 8 };
+    tail := [u16; 8] { 0; 8 };
+    head_len: usize = 0;
+    tail_len: usize = 0;
+    has_compress := false;
+    pos: usize = 0;
+    if s[0] == b':' {
+        if s[1] != b':' {
+            return none;
+        }
+        has_compress = true;
+        pos = 2;
+    }
+    for pos < s.len {
+        start := pos;
+        has_dot := false;
+        for pos < s.len && s[pos] != b':' {
+            has_dot = has_dot || s[pos] == b'.';
+            pos = pos + 1;
+        }
+        seg := s[start..pos];
+        if has_dot {
+            if pos != s.len {
+                return none;
+            }
+            ok := if !has_compress {
+                push_v6_v4(seg, &!head, &!head_len)
+            } else {
+                push_v6_v4(seg, &!tail, &!tail_len)
+            };
+            if !ok {
+                return none;
+            }
+            break;
+        }
+        grp := parse_hex_group(seg)?;
+        ok := if !has_compress {
+            push_v6_word(&!head, &!head_len, grp)
+        } else {
+            push_v6_word(&!tail, &!tail_len, grp)
+        };
+        if !ok {
+            return none;
+        }
+        if pos >= s.len {
+            break;
+        }
+        pos = pos + 1;
+        if pos >= s.len {
+            return none;
+        }
+        if s[pos] == b':' {
+            if has_compress {
+                return none;
+            }
+            has_compress = true;
+            pos = pos + 1;
+        }
+    }
+    return assemble_ipv6(&head, head_len, &tail, tail_len, has_compress);
+}
+
+// Normalizes IPv4 to leading zero-padded `[0, 0, 0, 0, a, b, c, d]`, IPv4-mapped IPv6
+// (`::ffff:a.b.c.d`) to the same IPv4 key, and native IPv6 to its `/64` network prefix.
+pub fun normalize_ip_key(ip: &str) -> ?[
+    u8;
+    8
+] {
+    raw := str.as_bytes(ip);
+    if v4 := parse_ipv4(raw) {
+        return [u8; 8] { 0, 0, 0, 0, v4[0], v4[1], v4[2], v4[3] };
+    }
+    v6 := parse_ipv6(raw)?;
+    // Check IPv4-mapped IPv6 `::ffff:a.b.c.d`
+    is_v4_mapped := true;
+    for i in 0..10 {
+        if v6[i] != 0 {
+            is_v4_mapped = false;
+            break;
+        }
+    }
+    if is_v4_mapped && v6[10] == 0xff && v6[11] == 0xff {
+        return [u8; 8] { 0, 0, 0, 0, v6[12], v6[13], v6[14], v6[15] };
+    }
+    return [u8; 8] { v6[0], v6[1], v6[2], v6[3], v6[4], v6[5], v6[6], v6[7] };
+}
+
+// Resolves and normalizes the client IP into an 8-byte rate-limit key.
+pub fun client_ip_key(req: &http.Request, proxy: &ProxyConfig) -> ?[
+    u8;
+    8
+] {
+    ip := client_ip(req, proxy)?;
+    return normalize_ip_key(ip);
+}

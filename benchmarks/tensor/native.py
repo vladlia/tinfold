@@ -37,9 +37,9 @@ fun main() {
     start := proc.clock_ms();
     set_policy(&policy);
     elapsed := proc.clock_ms() - start;
-    line := strbuf.new();
-    strbuf.push_dec[usize](&!line, elapsed);
-    io.println(strbuf.as_slice(&line))!;
+    line := vec.new[u8]();
+    fmt.push_dec[usize](&!line, elapsed);
+    io.println(&line)!;
 """)
     if label == "before":
         pair = "r.matmul_pair(&a, &b, &b, &!tmp, &!out)!;"

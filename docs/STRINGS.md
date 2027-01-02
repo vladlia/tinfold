@@ -82,9 +82,8 @@ This specification introduces first-class UTF-8 string and Unicode scalar charac
     pub fun as_mut_str<owner, s>(s: &!<owner>String<s>) -> &!<owner>str  // Stage 3
     ```
     Using explicit `str.as_str(&s)` keeps the compiler independent of a nominal library struct and avoids ambiguity in generic inference and `any` boxing. Automatic coercion may be considered later once its rules for generics and `any` are specified separately.
-- **Relationship to `StrBuf`:**
-  - **`StrBuf` is NOT aliased to `String`.** Existing `std/strbuf.tin` exposes `push_byte`, `push_repeat`, and a public `buf` field that allow arbitrary non-UTF-8 bytes and ignore allocation errors.
-  - `StrBuf` remains a byte builder during migration. Callers building binary/path bytes move to `VecBuffer[u8]` (or keep `StrBuf` explicitly as a byte builder); validated text callers migrate to `str.String`. `StrBuf` is retired only after auditing all call sites.
+- **Relationship to `VecBuffer[u8]`:**
+  - `String` is for validated UTF-8 text (`std:str`), while `VecBuffer[u8]` (`std:vec` + `std:fmt`) is for raw binary/wire/path byte buffers. The legacy `StrBuf` wrapper (`std/strbuf.tin`) has been removed.
 
 ---
 
