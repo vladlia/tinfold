@@ -520,6 +520,8 @@ These codes cover [closures](LANGUAGE.md#closures). Rows marked planned belong t
 | E0536 | ``monomorphization recursion limit exceeded for `{a}` `` | recursive generic call | none | `types/polymorphic_recursion` |
 | E0537 | ``cannot dereference `{type}` `` | the `*` operator | none | `types/deref_invalid` |
 | E0538 | ``result error type `{type}` must be an `error` type`` | error type | none | `types/result_error_not_error`, `types/result_error_alias`, `types/result_error_generic`, `types/result_error_fun_type` |
+| E0538 | ``error variant payload type `{type}` is not allowed in an `error` type`` | variant name | error payloads must be acyclic, borrow-free (except `<static>` slices), and copyable | `types/error_payload_borrow`, `types/error_payload_callable`, `types/error_payload_linear` |
+| E0538 | ``cannot implement `Drop` for `error` type `{type}` `` | error type | error types use synthesized cleanup and cannot define a custom `Drop` | `types/error_drop_forbidden` |
 | E0540 | `` `inspect.{name}` needs a pointer-like value, found `{type}` `` | the argument | planned with [`std:inspect`](LANGUAGE.md#inspecting-values-stdinspect); `pointer-like types are borrows, VecBuffer and function values` | planned |
 | E0541 | ``empty range pattern `{range}` `` | primary: the range | none | `types/empty_range_pattern` |
 | E0542 | ``alternatives must bind the same names with the same types`` | primary: the binding | none | `types/is_binding_in_or` |
