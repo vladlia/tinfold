@@ -1,0 +1,215 @@
+// Canonical `libs/web` hexagonal dependency injection using `dyn<heap> Trait`.
+// Handlers and `web.Routes[AppState]` stay completely concrete (zero store type
+// parameters), while `build_state` swaps production and in-memory fake stores.
+// Usage: hexagonal_di [port] [max_requests] [fake|prod]
+import atomic "std:atomic"
+import bytes "std:bytes"
+import dyn "std:dyn"
+import env "std:env"
+import http "std:http"
+import log "std:log"
+import num "std:num"
+import str "std:str"
+import web "web:web"
+
+// --- Ports ---
+
+type OrderStore trait {
+    fun lookup_cents(s: &Self, order_id: usize) -> usize;
+    fun order_count(s: &Self) -> usize;
+}
+
+type CatalogStore trait {
+    fun unit_price_cents(s: &Self, sku: usize) -> usize;
+}
+
+// --- Adapters ---
+
+type ProdOrderStore struct {
+    multiplier: usize;
+    served: Atomic[usize];
+}
+
+impl OrderStore for ProdOrderStore {
+    fun lookup_cents(s: &Self, order_id: usize) -> usize {
+        _n := atomic.add(&s.served, 1);
+        return order_id * s.multiplier;
+    }
+    fun order_count(s: &Self) -> usize {
+        return atomic.load(&s.served);
+    }
+}
+
+type ProdCatalogStore struct {
+    base_cents: usize;
+}
+
+impl CatalogStore for ProdCatalogStore {
+    fun unit_price_cents(s: &Self, sku: usize) -> usize {
+        return s.base_cents + sku * 250;
+    }
+}
+
+type FakeOrderStore struct {
+    fixed_cents: usize;
+}
+
+impl OrderStore for FakeOrderStore {
+    fun lookup_cents(s: &Self, _order_id: usize) -> usize {
+        return s.fixed_cents;
+    }
+    fun order_count(s: &Self) -> usize {
+        _s := s;
+        return 1;
+    }
+}
+
+type FakeCatalogStore struct {}
+
+impl CatalogStore for FakeCatalogStore {
+    fun unit_price_cents(s: &Self, sku: usize) -> usize {
+        _s := s;
+        return sku * 100;
+    }
+}
+
+// --- Concrete Application State (no generics!) ---
+
+type AppState struct {
+    orders: dyn<heap> OrderStore;
+    catalog: dyn<heap> CatalogStore;
+}
+
+type OrderReply struct {
+    id: usize;
+    total_cents: usize;
+    served: usize;
+}
+
+type PriceReply struct {
+    sku: usize;
+    price_cents: usize;
+}
+
+fun build_state(use_fake: bool) -> AppState ! AllocErr {
+    if use_fake {
+        return AppState {
+            orders = dyn.heap[OrderStore](FakeOrderStore { fixed_cents = 999 })?,
+            catalog = dyn.heap[CatalogStore](FakeCatalogStore {})?,
+        };
+    }
+    return AppState {
+        orders = dyn.heap[OrderStore](ProdOrderStore {
+            multiplier = 500,
+            served = atomic.new[usize](0),
+        })?,
+        catalog = dyn.heap[CatalogStore](ProdCatalogStore { base_cents = 1000 })?,
+    };
+}
+
+// --- Concrete HTTP Handlers ---
+
+fun handle_order(v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    raw_id := web.param_raw(v.raw, "id")?;
+    id := num.parse_uint[usize](str.as_bytes(raw_id), 10) or {
+        return web.fail(res, web.WebErr.BadRequest, "invalid order id");
+    };
+    reply := OrderReply {
+        id,
+        total_cents = OrderStore.lookup_cents(&v.state.orders, id),
+        served = OrderStore.order_count(&v.state.orders),
+    };
+    web.ok_json[OrderReply](res, &reply)?;
+}
+
+fun handle_price(v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    raw_sku := web.param_raw(v.raw, "sku")?;
+    sku := num.parse_uint[usize](str.as_bytes(raw_sku), 10) or {
+        return web.fail(res, web.WebErr.BadRequest, "invalid sku");
+    };
+    reply := PriceReply {
+        sku,
+        price_cents = CatalogStore.unit_price_cents(&v.state.catalog, sku),
+    };
+    web.ok_json[PriceReply](res, &reply)?;
+}
+
+fun build_router(r: &web.Routes[AppState]) -> http.Router ! http.HttpErr {
+    router := http.router_new();
+    web.get[AppState](&!router, r, "/api/orders/:id", handle_order)?;
+    web.get[AppState](&!router, r, "/api/catalog/:sku", handle_price)?;
+    return router;
+}
+
+fun arg_usize(index: usize, fallback: usize) -> usize {
+    if env.arg_count() <= index {
+        return fallback;
+    }
+    raw := env.arg(index) or (_e) {
+        return fallback;
+    };
+    return num.parse_uint[usize](&raw, 10) or {
+        return fallback;
+    };
+}
+
+fun wants_fake() -> bool {
+    if env.arg_count() <= 2 {
+        return false;
+    }
+    raw := env.arg(2) or (_e) {
+        return false;
+    };
+    return bytes.same[u8](&raw, b"fake");
+}
+
+fun main() {
+    port := arg_usize(0, 8081);
+    max_requests := arg_usize(1, 0);
+    use_fake := wants_fake();
+
+    root_lg := log.from_env();
+    lg := log.scoped(&root_lg, "hexagonal_di");
+
+    state := build_state(use_fake) or (_e) {
+        log.error(&lg, "state init failed", []);
+        env.exit(1);
+        return;
+    };
+    wcfg := web.default_config();
+    r := web.routes[AppState](&state, &wcfg) or (_e) {
+        log.error(&lg, "routes init failed", []);
+        env.exit(1);
+        return;
+    };
+    router := build_router(&r) or (_e) {
+        log.error(&lg, "router init failed", []);
+        env.exit(1);
+        return;
+    };
+    cfg := http.default_config();
+    cfg.port = port;
+    cfg.max_requests = max_requests;
+    if max_requests > 0 {
+        cfg.max_keepalive_requests = 1;
+    }
+    srv := http.bind(cfg) or (_e) {
+        log.error(&lg, "bind failed", [log.uint("port", port)]);
+        env.exit(1);
+        return;
+    };
+    log.info(
+        &lg,
+        "listening",
+        [
+            log.str("addr", "127.0.0.1"),
+            log.uint("port", http.local_port(&srv)),
+            log.bool("fake", use_fake),
+        ]
+    );
+    web.serve_bound(&router, srv) or (_e) {
+        log.error(&lg, "serve failed", []);
+        env.exit(1);
+        return;
+    };
+}

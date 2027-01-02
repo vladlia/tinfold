@@ -10,6 +10,7 @@ import borrowlifetime "borrow/lifetimes"
 import borrowstores "borrow/stores"
 import borrowreturn "borrow/returns"
 import captures "borrow/captures"
+import bd_dyn "borrow/dyn"
 
 fun fn_returns_thread_arena(f: &!BorrowFn, fidx: usize) -> bool {
     if fidx >= f.program.funs.len {
@@ -445,25 +446,23 @@ fun is_callable_work_arg(f: &!BorrowFn, call: MirInst, i: usize, work_mask: usiz
 fun check_call_escapes(f: &!BorrowFn, point: BorrowPoint, proven_mask: usize, text: &!VecBuffer[u8]) -> void ! Fail {
     check_aliased_mut_args(f, point, text)?;
     call := point.inst;
-    if call.op == MirOp.CallIndirect {
-        check_sends := any_addr_taken_sends(f);
-        shared_mask := indirect_spawn_arg_mask(f, call, f.summaries.spawn_shared_args);
-        cc_mask := indirect_spawn_arg_mask(f, call, f.summaries.spawn_concurrent_args);
-        // Argument 0 is the callable object, which its body can't name, so it
-        // never escapes. What it captured can: `captures` checks that. The last
-        // argument is the result's allocation scope.
-        for i in 1..(call.args_len - 1) {
+    if call.op is CallIndirect | CallDyn {
+        sh := indirect_spawn_arg_mask(f, call, f.summaries.spawn_shared_args);
+        cc := indirect_spawn_arg_mask(f, call, f.summaries.spawn_concurrent_args);
+        m := bd_dyn.call_masks(f.program, f.summaries, call, any_addr_taken_sends(f), sh, cc);
+        for i in m.start..(call.args_len - 1) {
             slot := borrowcontext.arg_slot(f, call, i);
-            borrowreturn.check_out_escape(f, point, slot)?;
-            borrowreturn.check_escape(f, point, slot, DiagCode.BorrowEscape, true)?;
-            if check_sends {
-                check_sendable_slot(f, point, slot)?;
+            if i >= 1 {
+                borrowreturn.check_out_escape(f, point, slot)?;
+                borrowreturn.check_escape(f, point, slot, DiagCode.BorrowEscape, true)?;
             }
-            if i < 64 && ((shared_mask >> i) & 1) != 0 {
+            if bd_dyn.arg_sent(m, i) { check_sendable_slot(f, point, slot)?; }
+            if i < 64 && ((m.shared >> i) & 1) != 0 {
                 check_shared_spawn_slot(f, point, slot, call_param_is_mut(f, call, i), text)?;
             }
         }
-        check_concurrent_spawn_args(f, point, call, cc_mask, 1, call.args_len - 1, text)?;
+        bd_dyn.check_stores(f, point, proven_mask)?;
+        check_concurrent_spawn_args(f, point, call, m.cc, m.start, call.args_len - 1, text)?;
         return;
     }
     callee := f.program.funs[call.callee];
@@ -523,6 +522,33 @@ fun check_call_escapes(f: &!BorrowFn, point: BorrowPoint, proven_mask: usize, te
     )?;
 }
 
+fun check_send_escapes(f: &!BorrowFn, point: BorrowPoint) -> void ! Fail {
+    inst := point.inst;
+    match inst.op {
+        ThreadSpawn -> {
+            if inst.args_start > 0 {
+                check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.lhs_off))?;
+            }
+            check_thread_work(f, point, inst.rhs_off, inst.args_len)?;
+        }
+        ThreadSpawnIn -> {
+            check_thread_work(f, point, inst.rhs_off, inst.args_len)?;
+            if inst.args_start > 0 && work_sends_arg(f, inst.rhs_off) {
+                check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.lhs_off))?;
+            }
+        }
+        ChanSend -> {
+            if inst.args_start > 0 {
+                check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.rhs_off))?;
+            }
+        }
+        DynHeap -> {
+            check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.lhs_off))?;
+        }
+        _ -> {}
+    }
+}
+
 pub fun check_escapes(f: &!BorrowFn, proof: ?ReturnProof, text: &!VecBuffer[u8]) -> void ! Fail {
     proven_mask: usize = 0;
     if tagged := proof {
@@ -536,11 +562,7 @@ pub fun check_escapes(f: &!BorrowFn, proof: ?ReturnProof, text: &!VecBuffer[u8])
         }
         at := f.function.insts_start + pc;
         inst := mir.unpack(f.program.insts[at]);
-        point := BorrowPoint {
-            pc,
-            span = f.program.spans[at],
-            inst,
-        };
+        point := BorrowPoint { pc, span = f.program.spans[at], inst };
         captures.check(f, point, proven_mask)?;
         match inst.op {
             BorrowReturn -> {
@@ -551,70 +573,28 @@ pub fun check_escapes(f: &!BorrowFn, proof: ?ReturnProof, text: &!VecBuffer[u8])
                     borrowreturn.check_escape(f, point, slot, DiagCode.BorrowReturn, false)?;
                 }
             }
-            ArenaCopy -> {
-                borrowstores.check_arena_slice_copy(f, point, inst, proven_mask)?;
-            }
-            ArenaBox -> {
-                borrowstores.check_arena_box_store(f, point, inst, proven_mask)?;
-            }
+            ArenaCopy -> { borrowstores.check_arena_slice_copy(f, point, inst, proven_mask)?; }
+            ArenaBox -> { borrowstores.check_arena_box_store(f, point, inst, proven_mask)?; }
             HeapPush -> {
-                borrowstores.check_store(
-                    f,
-                    point,
-                    borrowcontext.point_slot(f, inst.lhs_off),
-                    borrowcontext.point_slot(f, inst.rhs_off),
-                    proven_mask
-                )?;
+                dst := borrowcontext.point_slot(f, inst.lhs_off);
+                borrowstores.check_store(f, point, dst, borrowcontext.point_slot(f, inst.rhs_off), proven_mask)?;
             }
             HeapExtend -> {
                 if inst.imm != mir.copy_without_borrows() {
-                    borrowstores.check_extend_store(
-                        f,
-                        point,
-                        borrowcontext.point_slot(f, inst.lhs_off),
-                        borrowcontext.point_slot(f, inst.rhs_off),
-                        proven_mask
-                    )?;
+                    dst := borrowcontext.point_slot(f, inst.lhs_off);
+                    borrowstores.check_extend_store(f, point, dst, borrowcontext.point_slot(f, inst.rhs_off), proven_mask)?;
                 }
             }
             SliceStore -> {
-                borrowstores.check_store(
-                    f,
-                    point,
-                    borrowcontext.point_slot(f, inst.lhs_off),
-                    borrowcontext.point_slot(f, inst.callee),
-                    proven_mask
-                )?;
+                dst := borrowcontext.point_slot(f, inst.lhs_off);
+                borrowstores.check_store(f, point, dst, borrowcontext.point_slot(f, inst.callee), proven_mask)?;
             }
             StorePtr -> {
-                borrowstores.check_store(
-                    f,
-                    point,
-                    borrowcontext.point_slot(f, inst.dst_off),
-                    borrowcontext.point_slot(f, inst.lhs_off),
-                    proven_mask
-                )?;
+                dst := borrowcontext.point_slot(f, inst.dst_off);
+                borrowstores.check_store(f, point, dst, borrowcontext.point_slot(f, inst.lhs_off), proven_mask)?;
             }
-            Call | CallIndirect -> {
-                check_call_escapes(f, point, proven_mask, text)?;
-            }
-            ThreadSpawn -> {
-                if inst.args_start > 0 {
-                    check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.lhs_off))?;
-                }
-                check_thread_work(f, point, inst.rhs_off, inst.args_len)?;
-            }
-            ThreadSpawnIn -> {
-                check_thread_work(f, point, inst.rhs_off, inst.args_len)?;
-                if inst.args_start > 0 && work_sends_arg(f, inst.rhs_off) {
-                    check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.lhs_off))?;
-                }
-            }
-            ChanSend -> {
-                if inst.args_start > 0 {
-                    check_sendable_slot(f, point, borrowcontext.point_slot(f, inst.rhs_off))?;
-                }
-            }
+            Call | CallIndirect | CallDyn -> { check_call_escapes(f, point, proven_mask, text)?; }
+            ThreadSpawn | ThreadSpawnIn | ChanSend | DynHeap -> { check_send_escapes(f, point)?; }
             _ -> {}
         }
     }

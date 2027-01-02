@@ -1,0 +1,176 @@
+// Canonical hexagonal dependency injection with `dyn Trait`:
+//   1. Zero-allocation `&dyn Trait` and `&!dyn Trait` for borrowed injection
+//      (including read-only sharing across `with workers` threads).
+//   2. Owned `dyn<heap> Trait` via `std:dyn` for factory-built, self-contained
+//      application state with zero generics on handlers.
+import dyn "std:dyn"
+import io "std:io"
+import thread "std:thread"
+import vec "std:vec"
+
+// --- Ports (object-safe traits) ---
+
+type OrderStore trait {
+    fun count(s: &Self) -> usize;
+    fun total_cents(s: &Self, id: usize) -> usize;
+    fun record(s: &!Self, cents: usize);
+}
+
+type CatalogStore trait {
+    fun price_cents(s: &Self, sku: usize) -> usize;
+}
+
+// --- Production-style concrete adapters ---
+
+type LedgerOrderStore struct {
+    entries: VecBuffer[usize]<heap>;
+}
+
+impl OrderStore for LedgerOrderStore {
+    fun count(s: &Self) -> usize {
+        return s.entries.len;
+    }
+    fun total_cents(s: &Self, id: usize) -> usize {
+        if id < s.entries.len {
+            return s.entries[id];
+        }
+        return 0;
+    }
+    fun record(s: &!Self, cents: usize) {
+        vec.push(&!s.entries, cents) or (_e) { return; };
+    }
+}
+
+type FixedCatalog struct {
+    base_cents: usize;
+}
+
+impl CatalogStore for FixedCatalog {
+    fun price_cents(s: &Self, sku: usize) -> usize {
+        return s.base_cents + sku * 250;
+    }
+}
+
+// --- In-memory test fakes ---
+
+type FakeOrderStore struct {
+    fixed_total: usize;
+    recorded: usize;
+}
+
+impl OrderStore for FakeOrderStore {
+    fun count(s: &Self) -> usize {
+        return s.recorded;
+    }
+    fun total_cents(s: &Self, _id: usize) -> usize {
+        return s.fixed_total;
+    }
+    fun record(s: &!Self, cents: usize) {
+        s.fixed_total = cents;
+        s.recorded += 1;
+    }
+}
+
+type FakeCatalog struct {}
+
+impl CatalogStore for FakeCatalog {
+    fun price_cents(s: &Self, sku: usize) -> usize {
+        _s := s;
+        return sku * 100;
+    }
+}
+
+// --- Concrete handlers (no store type parameters) ---
+
+fun seed_sample_orders(orders: &!dyn OrderStore, catalog: &dyn CatalogStore) {
+    OrderStore.record(orders, CatalogStore.price_cents(catalog, 1));
+    OrderStore.record(orders, CatalogStore.price_cents(catalog, 2));
+}
+
+fun order_summary(orders: &dyn OrderStore, catalog: &dyn CatalogStore, sku: usize) -> usize {
+    return OrderStore.total_cents(orders, 0) + CatalogStore.price_cents(catalog, sku);
+}
+
+// --- Pattern 1: Zero-allocation borrowed injection + `with workers` ---
+
+type BorrowedApp struct {
+    orders: &dyn OrderStore;
+    catalog: &dyn CatalogStore;
+}
+
+fun worker_sku1(app: &BorrowedApp) -> usize {
+    return order_summary(app.orders, app.catalog, 1);
+}
+
+fun worker_sku3(app: &BorrowedApp) -> usize {
+    return order_summary(app.orders, app.catalog, 3);
+}
+
+fun run_borrowed_example() -> usize {
+    ledger := LedgerOrderStore { entries = vec.new[usize]()<heap> };
+    catalog := FixedCatalog { base_cents = 500 };
+
+    // Mutable `&!dyn OrderStore` for setup, then shared `&dyn` across workers.
+    seed_sample_orders(&!ledger, &catalog);
+
+    a: usize = 0;
+    b: usize = 0;
+    {
+        app := BorrowedApp {
+            orders = &ledger,
+            catalog = &catalog,
+        };
+        with workers pool {
+            t1 := thread.spawn_in(&!pool, &app, worker_sku1)!;
+            t2 := thread.spawn_in(&!pool, &app, worker_sku3)!;
+            a = thread.join_in(t1)!;
+            b = thread.join_in(t2)!;
+        }
+    }
+    return a + b;
+}
+
+// --- Pattern 2: Factory-built owned `dyn<heap>` state ---
+
+type AppState struct {
+    orders: dyn<heap> OrderStore;
+    catalog: dyn<heap> CatalogStore;
+}
+
+fun build_app_state(use_fake: bool) -> AppState ! AllocErr {
+    if use_fake {
+        return AppState {
+            orders = dyn.heap[OrderStore](FakeOrderStore { fixed_total = 0, recorded = 0 })?,
+            catalog = dyn.heap[CatalogStore](FakeCatalog {})?,
+        };
+    }
+    return AppState {
+        orders = dyn.heap[OrderStore](LedgerOrderStore { entries = vec.new[usize]()<heap> })?,
+        catalog = dyn.heap[CatalogStore](FixedCatalog { base_cents = 1000 })?,
+    };
+}
+
+fun run_owned_example(use_fake: bool) -> usize ! AllocErr {
+    st := build_app_state(use_fake)?;
+    // Borrowing `&st.catalog` and `&!st.orders` coerces directly to `&dyn` / `&!dyn`.
+    p1 := CatalogStore.price_cents(&st.catalog, 1);
+    p2 := CatalogStore.price_cents(&st.catalog, 2);
+    OrderStore.record(&!st.orders, p1);
+    OrderStore.record(&!st.orders, p2);
+    return order_summary(&st.orders, &st.catalog, 2);
+}
+
+fun main() {
+    borrowed_total := run_borrowed_example();
+    prod_total := run_owned_example(false)!;
+    fake_total := run_owned_example(true)!;
+
+    // Expected:
+    //   borrowed: ledger[0] = 750; sku 1 = 750 (1500), sku 3 = 1250 (2000) -> 3500
+    //   prod:     ledger[0] = 1250; sku 2 = 1500 -> 2750
+    //   fake:     last recorded = 200; sku 2 = 200 -> 400
+    if borrowed_total != 3500 || prod_total != 2750 || fake_total != 400 {
+        @panic("dyn stores example mismatch");
+    }
+    io.println("dyn_stores ok")!;
+}

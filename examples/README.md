@@ -8,6 +8,7 @@ Run any example from the repository root with `tinfold run <path>` (or open the 
 
 ## Basics (`basics/`)
 
+- [`basics/dyn_stores.tin`](basics/dyn_stores.tin) — hexagonal dependency injection with `&dyn Trait`, `&!dyn Trait`, `with workers`, and `dyn<heap> Trait`
 - [`basics/error_payloads.tin`](basics/error_payloads.tin) — payload `error` types across persistence, domain, and HTTP edge boundaries
 - [`basics/ini.tin`](basics/ini.tin) — INI parser reading [`basics/server.ini`](basics/server.ini)
 - [`basics/kv_store.tin`](basics/kv_store.tin) — in-memory key-value log with arenas and `std:col` traits
@@ -30,6 +31,7 @@ Run any example from the repository root with `tinfold run <path>` (or open the 
 
 - [`web/app.tin`](web/app.tin) — canonical `libs/web` server with SSR HTML, typed JSON, security headers, request IDs, and `web:log`
 - [`web/blocking_workers.tin`](web/blocking_workers.tin) — hybrid event-loop + fixed-slot `web:blocking` worker pool with worker-side auth and co-located background workers
+- [`web/hexagonal_di.tin`](web/hexagonal_di.tin) — hexagonal `libs/web` dependency injection with concrete `AppState` holding `dyn<heap>` stores
 
 ## Optionals & Niche Layout (`optional/`)
 
