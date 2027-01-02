@@ -16,14 +16,22 @@ pub type FinishKind enum {
     Screened;
 }
 
-// The path borrows the request input only for the duration of the callback.
+// All slice fields borrow request/reply storage only for the duration of the observer call.
 pub type FinishInfo struct {
     method: wire.Method;
     path: &Slice[u8];
+    query: &Slice[u8];
+    route: &Slice[u8];
+    headers: &Slice[wire.Header];
     status: u16;
+    response_body_bytes: usize;
     duration_us: u64;
     kind: FinishKind;
     err: ?HttpErr;
+    panic_code: ?Panic;
+    panic_site: PanicSite;
+    req_id: &Slice[u8];
+    app_note: &Slice[u8];
 }
 
 // Where a panic in a hook is reported: nowhere in particular.
@@ -53,13 +61,27 @@ fun invoke_finish(arg: FinishArg) -> bool {
     return true;
 }
 
+// Intended wire body byte count for an immediate reply.
+pub fun body_bytes_for(head_only: bool, status: wire.Status, body_len: usize) -> usize {
+    if head_only || status is NoContent | NotModified {
+        return 0;
+    }
+    return body_len;
+}
+
 pub fun observe(
     hooks: &Slice[fun<heap>(&FinishInfo) -> void],
     head: &wire.RequestHead,
+    headers: &Slice[wire.Header],
+    route: &Slice[u8],
+    out: &ht.Reply,
     start: usize,
     status: u16,
+    response_body_bytes: usize,
     kind: FinishKind,
-    err: ?HttpErr
+    err: ?HttpErr,
+    panic_code: ?Panic,
+    panic_site: PanicSite,
 ) {
     if hooks.len == 0 {
         return;
@@ -67,10 +89,18 @@ pub fun observe(
     info := FinishInfo {
         method = head.method,
         path = head.path,
+        query = head.query,
+        route,
+        headers,
         status,
+        response_body_bytes,
         duration_us = @cast(u64, process.clock_us() - start),
         kind,
         err,
+        panic_code,
+        panic_site,
+        req_id = ht.reply_req_id(out),
+        app_note = ht.reply_app_note(out),
     };
     for i in 0..hooks.len {
         site := empty_site();
@@ -125,37 +155,74 @@ pub type Answer enum {
 pub type FinalReply struct {
     keep: bool;
     status: u16;
+    response_body_bytes: usize;
     kind: FinishKind;
     err: ?HttpErr;
+    panic_code: ?Panic;
+    route_idx: ?usize;
 }
 
-pub fun ready(keep: bool, status: u16, kind: FinishKind, err: ?HttpErr) -> Answer {
+pub fun ready(
+    keep: bool,
+    status: u16,
+    response_body_bytes: usize,
+    kind: FinishKind,
+    err: ?HttpErr,
+    route_idx: ?usize,
+) -> Answer {
     return Answer.Ready(
         FinalReply {
             keep,
             status,
+            response_body_bytes,
             kind,
             err,
+            panic_code = none,
+            route_idx,
         }
     );
 }
 
-pub fun fail(out: &!ht.Reply, shape: reply.Shape, kind: FinishKind) -> Answer {
+pub fun fail(out: &!ht.Reply, shape: reply.Shape, kind: FinishKind, route_idx: ?usize) -> Answer {
     shape.keep = false;
     reply.build_status(out, shape, wire.Status.InternalServerError);
-    return ready(false, 500, kind, none);
+    body_bytes := body_bytes_for(shape.head_only, wire.Status.InternalServerError, out.body.len);
+    return ready(false, 500, body_bytes, kind, none, route_idx);
 }
 
-pub fun from_response(res: &!ht.Response, failure: ?HttpErr, shape: reply.Shape) -> Answer {
+pub fun fail_panic(out: &!ht.Reply, shape: reply.Shape, code: Panic, route_idx: ?usize) -> Answer {
+    shape.keep = false;
+    reply.build_status(out, shape, wire.Status.InternalServerError);
+    body_bytes := body_bytes_for(shape.head_only, wire.Status.InternalServerError, out.body.len);
+    return Answer.Ready(
+        FinalReply {
+            keep = false,
+            status = 500,
+            response_body_bytes = body_bytes,
+            kind = FinishKind.Panicked,
+            err = none,
+            panic_code = code,
+            route_idx,
+        }
+    );
+}
+
+pub fun from_response(res: &!ht.Response, failure: ?HttpErr, shape: reply.Shape, route_idx: ?usize) -> Answer {
     out := res.out;
     if err := failure {
         if err == HttpErr.UnsupportedVersion {
             reply.build_bad_version(out, shape.head_only);
-            return ready(false, 505, FinishKind.HandlerErr, err);
+            b505: usize = if shape.head_only {
+                0
+            } else {
+                26
+            };
+            return ready(false, 505, b505, FinishKind.HandlerErr, err, route_idx);
         }
         status := http_err_status(err);
         reply.build_status(out, shape, status);
-        return ready(shape.keep, wire.status_code(status), FinishKind.HandlerErr, err);
+        body_bytes := body_bytes_for(shape.head_only, status, out.body.len);
+        return ready(shape.keep, wire.status_code(status), body_bytes, FinishKind.HandlerErr, err, route_idx);
     }
     if tag := res.later {
         return Answer.Later(tag);
@@ -163,19 +230,23 @@ pub fun from_response(res: &!ht.Response, failure: ?HttpErr, shape: reply.Shape)
     connection := !res.has_connection || (!shape.keep && !res.close_requested);
     shape.keep = shape.keep && !res.close_requested;
     if !reply.finish(out, shape, res.status, connection) {
-        return fail(out, shape, FinishKind.ReplyBuildErr);
+        return fail(out, shape, FinishKind.ReplyBuildErr, route_idx);
     }
-    return ready(shape.keep, wire.status_code(res.status), FinishKind.Completed, none);
+    body_bytes := body_bytes_for(shape.head_only, res.status, out.body.len);
+    return ready(shape.keep, wire.status_code(res.status), body_bytes, FinishKind.Completed, none, route_idx);
 }
 
 // A light request cannot wait for a later response or a second write.
 pub fun complete(
     hooks: &Slice[fun<heap>(&FinishInfo) -> void],
     head: &wire.RequestHead,
+    headers: &Slice[wire.Header],
+    route: &Slice[u8],
     out: &!ht.Reply,
     start: usize,
     light: bool,
-    answer: Answer
+    answer: Answer,
+    panic_site: PanicSite,
 ) -> Outcome {
     if light && (answer is Later || out.rest_at != out.body.len) {
         shape := reply.Shape {
@@ -183,11 +254,24 @@ pub fun complete(
             keep = false,
             head_only = head.method == wire.Method.Head,
         };
-        answer = fail(out, shape, FinishKind.Screened);
+        answer = fail(out, shape, FinishKind.Screened, none);
     }
     match answer {
         Ready(result) -> {
-            observe(hooks, head, start, result.status, result.kind, result.err);
+            observe(
+                hooks,
+                head,
+                headers,
+                route,
+                out,
+                start,
+                result.status,
+                result.response_body_bytes,
+                result.kind,
+                result.err,
+                result.panic_code,
+                panic_site,
+            );
             return Outcome.Ready(result.keep);
         }
         Later(tag) -> {

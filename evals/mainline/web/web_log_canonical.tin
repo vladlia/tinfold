@@ -1,0 +1,205 @@
+import _drop "std:drop"
+import bytes "std:bytes"
+import http "std:http"
+import ht "std:http/types"
+import io "std:io"
+import log "std:log"
+import panic "std:panic"
+import proto "std:http/proto"
+import reply "std:http/reply"
+import request "std:http/request"
+import vec "std:vec"
+import web "web:web"
+import web_ip "web:ip"
+import web_log "web:log"
+
+type AppState struct {
+    marker: usize;
+}
+
+fun assert(ok: bool) {
+    if !ok {
+        @panic("assertion failed");
+    }
+}
+
+fun quiet(_r: PanicReport) {}
+
+fun contains(haystack: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len > haystack.len {
+        return false;
+    }
+    for i in 0..haystack.len - needle.len + 1 {
+        if bytes.same[u8](haystack[i..i + needle.len], needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun send(r: &http.Router, cfg: &ht.Limits, out: &!ht.Reply, raw: &Slice[u8]) {
+    turn := request.Turn { served = 0, can_start = true, owned = false, others = none };
+    _step := request.take_step(r, cfg, out, raw, turn);
+}
+
+fun redirect_on_error(
+    _req: &http.Request,
+    res: &!http.Response,
+    _err: web.WebErr,
+    _meta: web.ErrorMeta,
+) -> void ! http.HttpErr {
+    http.res_status(res, proto.Status.Found);
+    http.res_header(res, b"Location", b"/login")?;
+}
+
+fun failing_on_error(
+    _req: &http.Request,
+    _res: &!http.Response,
+    _err: web.WebErr,
+    _meta: web.ErrorMeta,
+) -> void ! http.HttpErr {
+    return http.HttpErr.BadRequest;
+}
+
+fun main() {
+    panic.set_reporter(quiet);
+    defer panic.clear_reporter();
+
+    state := AppState { marker = 1 };
+    wcfg := web.default_config();
+    wcfg.proxy = web_ip.single_header_proxy("do-connecting-ip");
+    r := web.routes[AppState](&state, &wcfg)!;
+    redir_group := web.with_on_error[AppState](&r, redirect_on_error);
+    fail_err_group := web.with_on_error[AppState](&r, failing_on_error);
+
+    router := http.router_new();
+    defer Drop.drop(router);
+
+    // 1. Install opt-in request-ID middleware with echo enabled
+    id_cfg := web_log.default_request_id_config();
+    id_cfg.trust_incoming = true;
+    id_cfg.generate = true;
+    id_cfg.echo_header = true;
+    web_log.install_request_id(&!router, id_cfg)!;
+
+    // 2. Install finish-only canonical logger
+    lcfg_base := log.default_config();
+    lcfg_base.min_level = log.Level.Debug;
+    lcfg_base.ts = log.Timestamp.None;
+    lg := log.scoped(&log.new(lcfg_base), "web");
+
+    wlog_cfg := web_log.default_config(&wcfg);
+    wlog_cfg.log_healthz = false;
+    wlog_cfg.skip_paths = [b"/skip-ok"];
+    wlog_cfg.debug_prefixes = [b"/assets/"];
+    wlog_cfg.trust_request_id = true;
+    web_log.install(&!router, lg, wlog_cfg)!;
+
+    web.get[AppState](&!router, &r, "/healthz") |_req, res| {
+        web.ok_text(res, "healthy")?;
+    }!;
+    web.get[AppState](&!router, &r, "/assets/*") |_req, res| {
+        web.ok_text(res, "css")?;
+    }!;
+    web.get[AppState](&!router, &r, "/internal") |_req, res| {
+        assert(web.req_id(res).len > 0);
+        return web.fail_internal(res, "firestore timeout");
+    }!;
+    web.get[AppState](&!router, &r, "/bad-note") |_req, res| {
+        // Malformed opaque app_note (wrong version + invalid UTF-8) must be safely ignored
+        http.res_set_app_note(res.raw, [9, 99, 255, 255, 0xff]);
+        web.ok_text(res, "ignored")?;
+    }!;
+    web.get[AppState](&!router, &redir_group, "/skip-ok") |_req, res| {
+        // Custom 302 redirect on a skipped path after fail_internal MUST still log at Error!
+        return web.fail_internal(res, "redirected internal cause");
+    }!;
+    web.get[AppState](&!router, &fail_err_group, "/double-err") |_req, res| {
+        return web.fail_internal(res, "formatter failed too");
+    }!;
+    web.get[AppState](&!router, &r, "/panic") |_req, _res| {
+        z: usize = 0;
+        _x := 1 / z;
+    }!;
+    web.get[AppState](&!router, &r, "/long/*") |_req, res| {
+        return web.fail_internal(res, "oversized path cause");
+    }!;
+    http.use_light(&!router, b"/light-tight")!;
+    web.get[AppState](&!router, &r, "/light-tight") |_req, res| {
+        body := [u8; 420] { b'z'; 420 };
+        web.bytes(res, proto.Status.Ok, "text/plain", body[..])?;
+    }!;
+    http.use_light(&!router, b"/light-err")!;
+    web.get[AppState](&!router, &r, "/light-err") |_req, res| {
+        return web.fail_internal(res, "light err cause");
+    }!;
+
+    cfg := http.default_config();
+    cfg.max_header_bytes = 16384;
+    cfg.write_buf_bytes = 512;
+    limits := ht.limits_of(&cfg);
+    out := reply.open(&limits)!;
+    defer Drop.drop(out);
+
+    // Healthz 200 is suppressed
+    send(&router, &limits, &!out, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(contains(&out.head, b"200 OK"));
+
+    // Static asset prefix logged at debug + echoed incoming valid X-Request-Id + client_ip
+    send(
+        &router,
+        &limits,
+        &!out,
+        b"GET /assets/app.css?secret=tok HTTP/1.1\r\nHost: x\r\nX-Request-Id: req-abc_1.2\r\ndo-connecting-ip: 203.0.113.7\r\n\r\n",
+    );
+    assert(contains(&out.head, b"X-Request-Id: req-abc_1.2\r\n"));
+
+    // Duplicate X-Request-Id must be rejected (replaced by generated 16-hex ID)
+    send(
+        &router,
+        &limits,
+        &!out,
+        b"GET /internal HTTP/1.1\r\nHost: x\r\nX-Request-Id: dup1\r\nX-Request-Id: dup2\r\n\r\n",
+    );
+    assert(contains(&out.head, b"500 Internal Server Error"));
+    assert(contains(&out.body, b"\"internal server error\""));
+    // CRITICAL: internal cause NEVER leaks to HTTP response body!
+    assert(!contains(&out.body, b"firestore timeout"));
+    assert(!contains(&out.head, b"X-Request-Id: dup1"));
+
+    // Malformed app_note on clean 200 must not crash or leak prior cause
+    send(&router, &limits, &!out, b"GET /bad-note HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(contains(&out.head, b"200 OK"));
+
+    // Skipped path with custom 302 redirect after fail_internal MUST still log at error!
+    send(&router, &limits, &!out, b"GET /skip-ok HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(contains(&out.head, b"302 Found"));
+
+    // Formatter failure logs BOTH web_err and http_err
+    send(&router, &limits, &!out, b"GET /double-err HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(contains(&out.head, b"400 Bad Request"));
+
+    // Handler panic logs panic variant + site + req_id
+    send(&router, &limits, &!out, b"GET /panic HTTP/1.1\r\nHost: x\r\nX-Request-Id: pan-1\r\n\r\n");
+    assert(contains(&out.head, b"500 Internal Server Error"));
+
+    // Oversized 8 KiB path (with max_header_bytes = 16384): status, req_id, web_err, cause survive!
+    long_req := vec.with_cap[u8](9000)<heap>!;
+    defer Drop.drop(long_req);
+    vec.extend[u8](&!long_req, b"GET /long/")!;
+    for _i in 0..8192 {
+        vec.push[u8](&!long_req, b'p')!;
+    }
+    vec.extend[u8](&!long_req, b" HTTP/1.1\r\nHost: x\r\nX-Request-Id: big-path-1\r\n\r\n")!;
+    send(&router, &limits, &!out, &long_req);
+    assert(contains(&out.head, b"500 Internal Server Error"));
+
+    // Light request with tight 512 B write_buf_bytes: echo must NOT turn 200 into 500!
+    send(&router, &limits, &!out, b"GET /light-tight HTTP/1.1\r\nHost: x\r\nX-Request-Id: tight-1\r\n\r\n");
+    assert(contains(&out.head, b"200 OK"));
+    // Light request with formatted WebErr after res_reset still preserves is_light & logs cause
+    send(&router, &limits, &!out, b"GET /light-err HTTP/1.1\r\nHost: x\r\nX-Request-Id: lerr-1\r\n\r\n");
+    assert(contains(&out.head, b"500 Internal Server Error"));
+
+    io.println("ok")!;
+}

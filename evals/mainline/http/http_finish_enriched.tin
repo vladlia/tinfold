@@ -1,0 +1,189 @@
+import _drop "std:drop"
+import bytes "std:bytes"
+import closure "std:closure"
+import http "std:http"
+import ht "std:http/types"
+import io "std:io"
+import panic "std:panic"
+import proto "std:http/proto"
+import reply "std:http/reply"
+import request "std:http/request"
+
+type Obs struct {
+    seen_count: usize;
+    last_status: u16;
+    last_body_bytes: usize;
+    last_route_len: usize;
+    last_req_id_len: usize;
+    last_note_len: usize;
+    last_panic_div0: bool;
+    last_panic_line: usize;
+    last_hdrs_len: usize;
+}
+
+fun assert(ok: bool) {
+    if !ok {
+        @panic("assertion failed");
+    }
+}
+
+fun quiet(_r: PanicReport) {}
+
+fun send(r: &http.Router, cfg: &ht.Limits, out: &!ht.Reply, raw: &Slice[u8]) {
+    turn := request.Turn { served = 0, can_start = true, owned = false, others = none };
+    _step := request.take_step(r, cfg, out, raw, turn);
+}
+
+fun main() {
+    panic.set_reporter(quiet);
+    defer panic.clear_reporter();
+
+    r := http.router_new();
+    defer Drop.drop(r);
+
+    // Test use_before_boxed capturing state + overlap-safe req_id & shorter overwrite
+    tag_bytes := b"req-long-identifier-12345";
+    before_box := closure.heap(
+        |req: &http.Request, res: &!http.Response| -> bool ! http.HttpErr {
+            http.res_set_request_id(res, tag_bytes);
+            // Overlap-safe subslice of existing req_id + shorter overwrite
+            cur := http.res_request_id(res);
+            http.res_set_request_id(res, cur[4..12]);
+            if bytes.same[u8](req.path, b"/short") {
+                http.res_status(res, proto.Status.NoContent);
+                return false;
+            }
+            return true;
+        }
+    )!;
+    http.use_before_boxed(&!r, before_box)!;
+
+    http.get(&!r, b"/items/:id") |_req, res| {
+        http.res_set_app_note(res, b"long-app-note-payload");
+        http.res_set_app_note(res, b"short");
+        http.res_text(res, b"hello")?;
+    }!;
+    http.get(&!r, b"/files/*") |_req, res| {
+        http.res_text(res, b"asset")?;
+    }!;
+    http.get(&!r, b"/short") |_req, res| {
+        http.res_text(res, b"unreachable")?;
+    }!;
+    http.get(&!r, b"/nocontent") |_req, res| {
+        http.res_status(res, proto.Status.NoContent);
+    }!;
+    http.get(&!r, b"/notmod") |_req, res| {
+        http.res_status(res, proto.Status.NotModified);
+    }!;
+    http.get(&!r, b"/badver") |_req, _res| {
+        return http.HttpErr.UnsupportedVersion;
+    }!;
+    http.get(&!r, b"/boom") |_req, _res| {
+        z: usize = 0;
+        _x := 1 / z;
+    }!;
+    http.get(&!r, b"/clean") |_req, res| {
+        http.res_text(res, b"ok")?;
+    }!;
+    http.use_light(&!r, b"/light-ok")!;
+    http.get(&!r, b"/light-ok") |_req, res| {
+        // 400 B body + 41 B Content-Type + ~62 B framing = 503 B <= 512 B,
+        // while adding 32 B X-Request-Id would push over 512 B!
+        body := [u8; 400] { b'a'; 400 };
+        http.res_text(res, body[..])?;
+        assert(!http.res_can_fit_header(res, b"X-Request-Id", b"0123456789abcdef"));
+    }!;
+
+    obs := Obs {
+        seen_count = 0,
+        last_status = 0,
+        last_body_bytes = 999,
+        last_route_len = 999,
+        last_req_id_len = 999,
+        last_note_len = 999,
+        last_panic_div0 = false,
+        last_panic_line = 0,
+        last_hdrs_len = 0,
+    };
+    obs_ref := &!obs;
+
+    fin_box := closure.heap(
+        |info: &http.FinishInfo| -> void {
+            obs_ref.seen_count = obs_ref.seen_count + 1;
+            obs_ref.last_status = info.status;
+            obs_ref.last_body_bytes = info.response_body_bytes;
+            obs_ref.last_route_len = info.route.len;
+            obs_ref.last_req_id_len = info.req_id.len;
+            obs_ref.last_note_len = info.app_note.len;
+            obs_ref.last_hdrs_len = info.headers.len;
+            obs_ref.last_panic_div0 = info.panic_code == Panic.DivZero;
+            obs_ref.last_panic_line = info.panic_site.line;
+            if info.status == 200 && bytes.same[u8](info.path, b"/items/42") {
+                assert(bytes.same[u8](info.route, b"/items/:id"));
+                assert(bytes.same[u8](info.query, b"a=1"));
+                assert(bytes.same[u8](info.req_id, b"long-ide"));
+                assert(bytes.same[u8](info.app_note, b"short"));
+            }
+            if bytes.same[u8](info.path, b"/files/a/b.js") {
+                assert(bytes.same[u8](info.route, b"/files/*"));
+            }
+            if bytes.same[u8](info.path, b"/short") {
+                assert(bytes.same[u8](info.route, b"/short"));
+            }
+        }
+    )!;
+    http.use_finish_boxed(&!r, fin_box)!;
+
+    cfg := http.default_config();
+    cfg.write_buf_bytes = 512;
+    limits := ht.limits_of(&cfg);
+    out := reply.open(&limits)!;
+    defer Drop.drop(out);
+
+    // 1. Parameterized GET + query + overlap req_id + shorter app_note
+    send(&r, &limits, &!out, b"GET /items/42?a=1 HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 200 && obs.last_body_bytes == 5 && obs.last_hdrs_len == 1);
+
+    // 2. Clean request immediately after must NOT inherit previous app_note!
+    send(&r, &limits, &!out, b"GET /clean HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 200 && obs.last_note_len == 0 && obs.last_req_id_len == 8);
+
+    // 3. HEAD fallback to GET: route = "/items/:id", response_body_bytes = 0
+    send(&r, &limits, &!out, b"HEAD /items/42 HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 200 && obs.last_body_bytes == 0 && obs.last_route_len == 10);
+
+    // 4. Wildcard route
+    send(&r, &limits, &!out, b"GET /files/a/b.js HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 200 && obs.last_body_bytes == 5);
+
+    // 5. Before short-circuit on matched route: route preserved, 204 body = 0
+    send(&r, &limits, &!out, b"GET /short HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 204 && obs.last_body_bytes == 0);
+
+    // 6. 204, 304, 505 body bytes
+    send(&r, &limits, &!out, b"GET /nocontent HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 204 && obs.last_body_bytes == 0);
+    send(&r, &limits, &!out, b"GET /notmod HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 304 && obs.last_body_bytes == 0);
+    send(&r, &limits, &!out, b"GET /badver HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 505 && obs.last_body_bytes == 26);
+    send(&r, &limits, &!out, b"HEAD /badver HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 505 && obs.last_body_bytes == 0);
+
+    // 7. 405 & 404 -> empty route
+    send(&r, &limits, &!out, b"POST /clean HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 405 && obs.last_route_len == 0);
+    send(&r, &limits, &!out, b"GET /missing HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 404 && obs.last_route_len == 0);
+
+    // 8. Panic preserves req_id, route, panic_code, and panic_site
+    send(&r, &limits, &!out, b"GET /boom HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 500 && obs.last_panic_div0 && obs.last_panic_line > 0 && obs.last_req_id_len == 8 && obs.last_route_len == 5);
+
+    // 9. Light request boundary (400 B body in 512 B write_buf_bytes) succeeds with 200
+    send(&r, &limits, &!out, b"GET /light-ok HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert(obs.last_status == 200 && obs.last_body_bytes == 400);
+
+    assert(obs.seen_count == 13);
+    io.println("ok")!;
+}

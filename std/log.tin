@@ -1,0 +1,367 @@
+// Minimal zero-allocation structured JSON-lines logger (docs/LOGGING.md).
+import _drop "std:drop"
+import bytes_mod "std:bytes"
+import env "std:env"
+import lw "std:log/writer"
+import panic "std:panic"
+import str_mod "std:str"
+import stream "std:stream"
+import time "std:time"
+import vec "std:vec"
+
+// Minimum destination buffer size accepted by `format_line` and `format_panic_line`.
+pub const MIN_LINE_BYTES: usize = 128;
+
+// Stack fast-path buffer size (zero allocations; matches Linux `PIPE_BUF`).
+pub const STACK_LINE_BYTES: usize = 4096;
+
+// Maximum formatted JSON line length (including trailing `\n`; matches Docker/CRI 16 KiB split limit).
+pub const MAX_LINE_BYTES: usize = 16384;
+
+// Maximum escaped output bytes allocated to `"scope"` content.
+pub const MAX_SCOPE_BYTES: usize = 64;
+
+const PANIC_LINE_BYTES: usize = 2048;
+const PANIC_DIAG_MAX_BYTES: usize = 256;
+
+// Severity levels in ascending order. `Off` disables all output and is never emitted.
+pub type Level enum[u8] {
+    Debug = 0;
+    Info = 1;
+    Warn = 2;
+    Error = 3;
+    Off = 4;
+}
+
+// Timestamp encoding for the `"ts"` envelope field.
+pub type Timestamp enum[u8] {
+    Rfc3339Ms = 0;
+    UnixMs = 1;
+    None = 2;
+}
+
+// Standard-stream sink (avoids dangling raw-fd hazards).
+pub type Sink enum[u8] {
+    Stderr = 0;
+    Stdout = 1;
+}
+
+// Programmatic logger configuration (symmetric with `LOG_LEVEL`).
+pub type Config struct {
+    min_level: Level;
+    ts: Timestamp;
+    sink: Sink;
+}
+
+// Immutable, `Copy`, borrow-safe logger handle.
+// `scope` is stored as `&Slice[u8]` (not `&str`) so capturing `Logger` in router hooks avoids `E0484`.
+pub type Logger struct {
+    min_level: Level;
+    ts: Timestamp;
+    sink: Sink;
+    scope: &Slice[u8];
+}
+
+// Typed structured field value (zero-allocation borrows and scalars).
+pub type Value enum {
+    Str: &str;
+    Bytes: &Slice[u8];
+    BytesTrunc { data: &Slice[u8]; max_bytes: usize; }
+    Int: i64;
+    Uint: u64;
+    Float: f64;
+    Bool: bool;
+}
+
+// Structured key-value log field.
+pub type Field struct {
+    key: &str;
+    val: Value;
+}
+
+// Default config: `Level.Info`, `Timestamp.Rfc3339Ms`, `Sink.Stderr`.
+pub fun default_config() -> Config {
+    return Config { min_level = Level.Info, ts = Timestamp.Rfc3339Ms, sink = Sink.Stderr };
+}
+
+fun eq_ascii_ci(a: &Slice[u8], b: &Slice[u8]) -> bool {
+    if a.len != b.len { return false; }
+    for i in 0..a.len {
+        ca := a[i];
+        if ca >= b'A' && ca <= b'Z' { ca = ca + 32; }
+        if ca != b[i] { return false; }
+    }
+    return true;
+}
+
+// Parses `"debug" | "info" | "warn" | "warning" | "error" | "off"` (ASCII case-insensitive,
+// trimming leading/trailing ASCII space, tab, CR, and LF). Returns `none` on unrecognized input.
+pub fun parse_level(raw: &Slice[u8]) -> ?Level {
+    lo: usize = 0;
+    hi := raw.len;
+    for lo < hi && (raw[lo] is b' ' | b'\t' | b'\r' | b'\n') { lo = lo + 1; }
+    for hi > lo && (raw[hi - 1] is b' ' | b'\t' | b'\r' | b'\n') { hi = hi - 1; }
+    s := raw[lo..hi];
+    if eq_ascii_ci(s, b"debug") { return Level.Debug; }
+    if eq_ascii_ci(s, b"info") { return Level.Info; }
+    if eq_ascii_ci(s, b"warn") || eq_ascii_ci(s, b"warning") { return Level.Warn; }
+    if eq_ascii_ci(s, b"error") { return Level.Error; }
+    if eq_ascii_ci(s, b"off") { return Level.Off; }
+    return none;
+}
+
+// Creates a logger from programmatic `cfg`.
+pub fun new(cfg: Config) -> Logger {
+    return Logger { min_level = cfg.min_level, ts = cfg.ts, sink = cfg.sink, scope = b"" };
+}
+
+// Creates a default logger (`Info`, `Rfc3339Ms`, `Stderr`).
+pub fun default() -> Logger { return new(default_config()); }
+
+// Starts from `base` and overrides `min_level` only if `LOG_LEVEL` is present and valid.
+pub fun from_env_with(base: Config) -> Logger {
+    cfg := base;
+    got := env.get(b"LOG_LEVEL") or (_e) { return new(cfg); };
+    if val := got {
+        defer Drop.drop(val);
+        if lvl := parse_level(&val) { cfg.min_level = lvl; }
+    }
+    return new(cfg);
+}
+
+// Reads `LOG_LEVEL` via `std:env.get(b"LOG_LEVEL")`, falling back to `Level.Info`.
+pub fun from_env() -> Logger { return from_env_with(default_config()); }
+
+// Returns a copy of `lg` tagged with flat `scope` (must outlive the returned `Logger`).
+pub fun scoped(lg: &Logger, scope: &str) -> Logger {
+    return Logger { min_level = lg.min_level, ts = lg.ts, sink = lg.sink, scope = str_mod.as_bytes(scope) };
+}
+
+// Fast inline check so callers can skip field preparation when filtered.
+@inline
+pub fun enabled(lg: &Logger, level: Level) -> bool {
+    return level != Level.Off && lg.min_level != Level.Off && level >= lg.min_level;
+}
+
+@inline pub fun str(key: &str, val: &str) -> Field { return Field { key, val = Value.Str(val) }; }
+@inline pub fun bytes(key: &str, val: &Slice[u8]) -> Field { return Field { key, val = Value.Bytes(val) }; }
+@inline pub fun bytes_trunc(key: &str, val: &Slice[u8], max_bytes: usize) -> Field {
+    return Field { key, val = Value.BytesTrunc { data = val, max_bytes } };
+}
+@inline pub fun int(key: &str, val: i64) -> Field { return Field { key, val = Value.Int(val) }; }
+@inline pub fun uint(key: &str, val: usize) -> Field { return Field { key, val = Value.Uint(@cast(u64, val)) }; }
+@inline pub fun u64(key: &str, val: u64) -> Field { return Field { key, val = Value.Uint(val) }; }
+@inline pub fun float(key: &str, val: f64) -> Field { return Field { key, val = Value.Float(val) }; }
+@inline pub fun bool(key: &str, val: bool) -> Field { return Field { key, val = Value.Bool(val) }; }
+
+fun level_name(level: Level) -> &<static>Slice[u8] {
+    match level {
+        Level.Debug -> { return b"debug"; }
+        Level.Info -> { return b"info"; }
+        Level.Warn -> { return b"warn"; }
+        Level.Error -> { return b"error"; }
+        Level.Off -> { return b"off"; }
+    }
+}
+
+fun is_reserved_key(k: &Slice[u8]) -> bool {
+    if k.len == 2 { return bytes_mod.same[u8](k, b"ts"); }
+    if k.len == 3 { return bytes_mod.same[u8](k, b"msg"); }
+    if k.len == 5 { return bytes_mod.same[u8](k, b"level") || bytes_mod.same[u8](k, b"scope"); }
+    if k.len == 10 { return bytes_mod.same[u8](k, b"_truncated"); }
+    return false;
+}
+
+fun write_str_field(w: &!lw.Writer, mark: usize, data: &Slice[u8], ellipsis: bool) -> bool {
+    if 2 > w.limit - w.len {
+        w.len = mark;
+        w.truncated = true;
+        w.overflowed = true;
+        return false;
+    }
+    if !lw.write_str_val(w, data, ellipsis, w.cap) {
+        w.truncated = true;
+        w.overflowed = true;
+        return false;
+    }
+    return true;
+}
+
+fun write_scalar_field(w: &!lw.Writer, mark: usize, ok: bool) -> bool {
+    if !ok {
+        w.len = mark;
+        w.truncated = true;
+        w.overflowed = true;
+        return false;
+    }
+    return true;
+}
+
+fun write_field(w: &!lw.Writer, f: Field) -> bool {
+    kb := str_mod.as_bytes(f.key);
+    if is_reserved_key(kb) { return true; }
+    mark := w.len;
+    if !lw.write_key_member(w, kb) {
+        w.len = mark;
+        w.truncated = true;
+        w.overflowed = true;
+        return false;
+    }
+    match f.val {
+        Value.Str(s) -> { return write_str_field(w, mark, str_mod.as_bytes(s), false); }
+        Value.Bytes(b) -> { return write_str_field(w, mark, b, false); }
+        Value.BytesTrunc { data, max_bytes } -> {
+            cut := lw.trunc_cut(data, max_bytes);
+            return write_str_field(w, mark, data[0..cut], data.len > cut);
+        }
+        Value.Int(v) -> { return write_scalar_field(w, mark, lw.write_i64_val(w, v)); }
+        Value.Uint(v) -> { return write_scalar_field(w, mark, lw.write_u64_val(w, v)); }
+        Value.Float(v) -> { return write_scalar_field(w, mark, lw.write_f64_val(w, v)); }
+        Value.Bool(v) -> {
+            return write_scalar_field(w, mark, lw.put_bytes(w, if v { b"true" } else { b"false" }));
+        }
+    }
+}
+
+type FormatResult struct {
+    len: usize;
+    overflowed: bool;
+}
+
+fun format_line_into(
+    dst: &!Slice[u8], level: Level, ts: Timestamp, now_ms: usize, scope: &Slice[u8], msg: &str, fields: &Slice[Field],
+) -> FormatResult {
+    w := lw.make_writer(dst, MAX_LINE_BYTES);
+    _o := lw.put_byte(&!w, b'{');
+    lw.write_ts(&!w, @cast(u8, ts), now_ms);
+    _l0 := lw.put_bytes(&!w, b"\"level\":\"");
+    _l1 := lw.put_bytes(&!w, level_name(level));
+    _l2 := lw.put_byte(&!w, b'"');
+    if scope.len > 0 {
+        avail_scope := w.limit - w.len - 11 - 9;
+        max_scope := if avail_scope < MAX_SCOPE_BYTES { avail_scope } else { MAX_SCOPE_BYTES };
+        _s0 := lw.put_bytes(&!w, b",\"scope\":");
+        if !lw.write_str_val(&!w, scope, false, max_scope) { w.truncated = true; }
+    }
+    _m0 := lw.put_bytes(&!w, b",\"msg\":");
+    if !lw.write_str_val(&!w, str_mod.as_bytes(msg), false, w.cap) {
+        w.truncated = true;
+        w.overflowed = true;
+        return FormatResult { len = lw.finish_line(&!w), overflowed = true };
+    }
+    for i in 0..fields.len {
+        if !write_field(&!w, fields[i]) { break; }
+    }
+    return FormatResult { len = lw.finish_line(&!w), overflowed = w.overflowed };
+}
+
+// Pure, zero-I/O, zero-allocation JSON-line formatter into caller-owned `dst`.
+// Returns `none` if `dst.len < MIN_LINE_BYTES` or `level == Level.Off`.
+// Writes one valid RFC 8259 JSON line ending in `\n` into at most `min(dst.len, MAX_LINE_BYTES)` bytes.
+pub fun format_line(
+    dst: &!Slice[u8], level: Level, ts: Timestamp, now_ms: usize, scope: &Slice[u8], msg: &str, fields: &Slice[Field],
+) -> ?usize {
+    if dst.len < MIN_LINE_BYTES || level == Level.Off { return none; }
+    res := format_line_into(dst, level, ts, now_ms, scope, msg, fields);
+    return res.len;
+}
+
+fun sink_fd(sink: Sink) -> usize { return if sink == Sink.Stdout { 1 } else { 2 }; }
+
+// Cold 16 KiB local-arena spill path for lines that overflow the 4 KiB stack fast path.
+// Reclaims all spill memory before returning; falls back to `fallback` on OOM.
+@cold
+fun try_emit_spill(
+    fd: usize, level: Level, ts: Timestamp, now_ms: usize, scope: &Slice[u8], msg: &str, fields: &Slice[Field],
+    fallback: &Slice[u8],
+) -> void ! IoErr {
+    with arena log_spill(MAX_LINE_BYTES) {
+        spill := vec.raw_bytes(MAX_LINE_BYTES) or (_e) { return stream.write(fd, fallback); };
+        res := format_line_into(&!spill[..], level, ts, now_ms, scope, msg, fields);
+        return stream.write(fd, spill[0..res.len]);
+    }
+}
+
+// Fallible emitter via `std:stream.write`.
+// Uses a 4 KiB zero-allocation stack fast path, spilling into a local 16 KiB arena only on overflow.
+pub fun try_emit(lg: &Logger, level: Level, msg: &str, fields: &Slice[Field]) -> void ! IoErr {
+    if !enabled(lg, level) { return; }
+    now_ms: usize = if lg.ts == Timestamp.None { 0 } else { time.unix_now_ms() };
+    buf := [u8; STACK_LINE_BYTES] { 0; STACK_LINE_BYTES };
+    res := format_line_into(&!buf[..], level, lg.ts, now_ms, lg.scope, msg, fields);
+    let FormatResult{len, overflowed} = res;
+    fd := sink_fd(lg.sink);
+    if !overflowed { return stream.write(fd, buf[0..len]); }
+    return try_emit_spill(fd, level, lg.ts, now_ms, lg.scope, msg, fields, buf[0..len]);
+}
+
+// Fire-and-forget emitter (never panics; ignores write failures).
+pub fun emit(lg: &Logger, level: Level, msg: &str, fields: &Slice[Field]) {
+    try_emit(lg, level, msg, fields) or (_e) { return; };
+}
+
+pub fun debug(lg: &Logger, msg: &str, fields: &Slice[Field]) { emit(lg, Level.Debug, msg, fields); }
+pub fun info(lg: &Logger, msg: &str, fields: &Slice[Field]) { emit(lg, Level.Info, msg, fields); }
+pub fun warn(lg: &Logger, msg: &str, fields: &Slice[Field]) { emit(lg, Level.Warn, msg, fields); }
+pub fun error(lg: &Logger, msg: &str, fields: &Slice[Field]) { emit(lg, Level.Error, msg, fields); }
+
+// Stable variant name of `code` for structured logging.
+pub fun panic_name(code: panic.Panic) -> &<static>Slice[u8] { return lw.panic_name(code); }
+
+// --- Optional JSON panic reporter (`std:panic.set_reporter(log.panic_reporter)`) ---
+fun put_lit_key(w: &!lw.Writer, mark: usize, key_colon: &Slice[u8]) -> bool {
+    if !lw.put_bytes(w, key_colon) {
+        w.len = mark;
+        w.truncated = true;
+        return false;
+    }
+    return true;
+}
+
+// Formats a `PanicReport` into a caller-owned buffer (at least `MIN_LINE_BYTES`, capped at 2048 B).
+// Exposed for zero-I/O testing and custom panic sinks.
+pub fun format_panic_line(dst: &!Slice[u8], now_ms: usize, rep: panic.PanicReport) -> ?usize {
+    if dst.len < MIN_LINE_BYTES { return none; }
+    w := lw.make_writer(dst, PANIC_LINE_BYTES);
+    _o := lw.put_byte(&!w, b'{');
+    lw.write_ts(&!w, 0, now_ms);
+    _hdr := lw.put_bytes(&!w, b"\"level\":\"error\",\"msg\":\"panic\",\"panic\":\"");
+    _pn := lw.put_bytes(&!w, lw.panic_name(rep.code));
+    _pq := lw.put_byte(&!w, b'"');
+    mark := w.len;
+    if !put_lit_key(&!w, mark, b",\"file\":") || !write_str_field(&!w, mark, rep.site.file, false) {
+        return lw.finish_line(&!w);
+    }
+    mark = w.len;
+    if !put_lit_key(&!w, mark, b",\"line\":")
+        || !write_scalar_field(&!w, mark, lw.write_u64_val(&!w, @cast(u64, rep.site.line)))
+    {
+        return lw.finish_line(&!w);
+    }
+    mark = w.len;
+    if !put_lit_key(&!w, mark, b",\"col\":")
+        || !write_scalar_field(&!w, mark, lw.write_u64_val(&!w, @cast(u64, rep.site.column)))
+    {
+        return lw.finish_line(&!w);
+    }
+    diag := lw.first_line(rep.text);
+    if diag.len > 0 {
+        mark = w.len;
+        cut := lw.trunc_cut(diag, PANIC_DIAG_MAX_BYTES);
+        if !put_lit_key(&!w, mark, b",\"diagnostic\":")
+            || !write_str_field(&!w, mark, diag[0..cut], diag.len > cut)
+        {
+            return lw.finish_line(&!w);
+        }
+    }
+    lw.append_trace_frames(&!w, rep.frames);
+    return lw.finish_line(&!w);
+}
+
+// Drop-in JSON panic reporter for `std:panic.set_reporter(log.panic_reporter)`.
+// Uses a 2048-byte stack buffer with zero heap/arena allocations.
+pub fun panic_reporter(rep: panic.PanicReport) {
+    buf := [u8; PANIC_LINE_BYTES] { 0; PANIC_LINE_BYTES };
+    n := format_panic_line(&!buf[..], time.unix_now_ms(), rep) or { return; };
+    stream.write(2, buf[0..n]) or (_e) { return; };
+}
