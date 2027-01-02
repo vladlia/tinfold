@@ -856,22 +856,23 @@ kernel void q4_tap(QARGS) {
 template <uint N>
 inline void q4_bf_rows(constant QParams &p, device float *a, uint3 g, uint i,
                        uint l, device ushort4 *w) {
-  uint live = N ? N : p.n;
+  uint live = min(N ? N : p.n, N ? N : 16u);
   uint row = g.x * 4 + i / 32;
-  float acc[N ? N : 8] = {};
+  float acc[N ? N : 16] = {};
+  uint ss = p.prev == 6656 ? 131072u : 65536u;
   uint stride = p.k > 8192 ? p.k : 8192;
   uint base = (p.k == 25600 || p.k == 33280) ? 24 : p.x;
   for (uint j = l; j < p.k / 4; j += 32) {
     float4 v = as_type<float4>(uint4(w[row * (p.k / 4) + j]) << 16);
     for (uint t = 0; t < live; t++) {
-      device float4 *x = (device float4 *)(a + base * 65536 + t * stride);
+      device float4 *x = (device float4 *)(a + base * ss + t * stride);
       acc[t] += dot(v, x[j]);
     }
   }
   for (uint t = 0; t < live; t++) {
     float v = simd_sum(acc[t]);
     if (!l)
-      a[p.y * 65536 + t * max(8192u, p.m) + row] = v;
+      a[p.y * ss + t * max(8192u, p.m) + row] = v;
   }
 }
 #define Q4_BF(name, N)                                                         \
