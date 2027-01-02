@@ -1,6 +1,6 @@
 # Dynamic Trait Dispatch (`dyn Trait`)
 
-**Status:** agreed (design locked; ready for Stage 1 implementation)  
+**Status:** agreed (design locked; ready for Stage 1 implementation)
 **Related:** [Language — Traits](LANGUAGE.md#traits) · [Closures](DECISIONS.md#10-closures) · [Memory and ownership](MEMORY.md) · [Web framework](WEB.md) · [Multithreading](MULTITHREADING.md) · [LLVM lowering](COMPILER.md#4-calls-and-functions) · [Design decisions](DECISIONS.md#13-what-every-solution-optimizes-for)
 
 ## 1. Problem
