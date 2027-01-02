@@ -105,6 +105,20 @@
     (identifier) @type))
 (let_unpack_statement
   type: (identifier) @type)
+(if_statement
+  type: (identifier) @type)
+(if_expression
+  type: (identifier) @type)
+(for_statement
+  type: (identifier) @type)
+(comptime_if_statement
+  type: (identifier) @type)
+(comptime_if_expression
+  type: (identifier) @type)
+(comptime_if_match_arm
+  type: (identifier) @type)
+(comptime_if_field_initializer
+  type: (identifier) @type)
 (impl_declaration
   trait: (name_path
     (identifier) @type))
