@@ -1,3 +1,4 @@
+import error_payloads "check/error_payloads"
 import indexfact "check/index_fact"
 import paniccatch "check/panic_catch"
 import checkprobe "check/probe"
@@ -125,6 +126,12 @@ impl Lowering for Lowerer {
     fun prepare(c: &!Checker, value: TypedPlace, span: Span, guarded: bool) -> ?DropCleanup ! Fail {
         return prepare_drop(c, value, span, guarded);
     }
+    fun prepare_init(c: &!Checker, v: TypedPlace, span: Span, guarded: bool, live: bool) -> ?DropCleanup ! Fail {
+        return prepare_drop_init(c, v, span, guarded, live);
+    }
+    fun register_drop_at(c: &!Checker, binding: usize) -> void ! Fail { return register_drop(c, binding); }
+    fun register_cleanup_drop(c: &!Checker, cleanup: DropCleanup) -> void ! Fail { return register_defer(c, Deferred.Drop(cleanup)); }
+    fun run_defers_to(c: &!Checker, base: usize) -> void ! Fail { return run_defers(c, base); }
     fun stage_pending(c: &!Checker, value: TypedPlace, span: Span) -> TypedPlace ! Fail {
         if !ctype.is_linear(c, value.ty) { return value; }
         tmp := checkslots.alloc_slot(c, value.ty);
@@ -958,11 +965,12 @@ fun resolve_path_type(
 fun resolve_result_type(c: &!Checker, ok_ref: TypeRef, err_ref: TypeRef, allow_void: bool, allow_mut_out: bool) -> TypeId ! Fail {
     ok := resolve_typed_result_ctx(c, ok_ref, allow_void, allow_mut_out)?;
     err := resolve_value_type(c, err_ref)?;
-    if err.kind != TypeKind.Error {
+    if !error_payloads.is_error_type(c, err) {
         return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ResultErrorNotError, asttype.name(err_ref), err));
     }
     coerce.forbid_scope_type(c, ok, asttype.name(ok_ref))?;
     coerce.forbid_scope_type(c, err, asttype.name(err_ref))?;
+    ensure_layout(c, err)?;
     return typeintern.intern_result(c, ok, err);
 }
 
@@ -1095,27 +1103,17 @@ fun declared_sig(c: &!Checker, f: &FunDecl) -> FunSig ! Fail {
 
 fun register_types(c: &!Checker) -> void ! Fail {
     for i in 0..c.enum_decls.len {
-        checkslots.grow_push[EnumDef](c, c.enum_defs, enums.empty_def(c.enum_decls[i].name, i, 0, 0));
+        def := enums.empty_def(c.enum_decls[i].name, i, 0, 0);
+        def.is_error = c.enum_decls[i].is_error;
+        checkslots.grow_push[EnumDef](c, c.enum_defs, def);
     }
     for i in 0..c.error_decls.len {
         ed := c.error_decls[i];
-        checkslots.grow_push[ErrorDef](
-            c,
-            c.error_defs,
-            ErrorDef {
-                name = ed.name,
-                variants_start = ed.variants_start,
-                variants_len = ed.variants_len,
-            }
-        );
+        checkslots.grow_push[ErrorDef](c, c.error_defs, ErrorDef {
+            name = ed.name, variants_start = ed.variants_start, variants_len = ed.variants_len,
+        });
         for j in 0..ed.variants_len {
-            checklookup.add_sym(
-                c,
-                SymKind.ErrorVariant,
-                c.t.errors.len + i,
-                c.error_variants[ed.variants_start + j],
-                j
-            )?;
+            checklookup.add_sym(c, SymKind.ErrorVariant, c.t.errors.len + i, c.error_variants[ed.variants_start + j], j)?;
         }
     }
     for i in 0..c.struct_decls.len {
@@ -1304,11 +1302,13 @@ fun inline_payload(c: &!Checker, decl: usize, owner: EnumDef) -> TypeId ! Fail {
 
 fun lay_out_payload_enum(c: &!Checker, i: usize, ud: EnumDecl) -> void ! Fail {
     udef := c.enum_defs[i];
+    udef.is_error = ud.is_error;
     repr := c.enum_defs[udef.decl].repr;
     if repr.kind == TypeKind.Enum {
         registration.register_enum[Lowerer](c, repr.id)?;
     }
     udef.repr = repr;
+    c.enum_defs[i] = udef;
     checkslots.grow_push[QueryEntry](
         c,
         c.query_stack,
@@ -1340,6 +1340,10 @@ fun lay_out_payload_enum(c: &!Checker, i: usize, ud: EnumDecl) -> void ! Fail {
         }
         coerce.forbid_scope_type(c, pty, vd.name)?;
         ensure_layout(c, pty)?;
+        if ud.is_error {
+            error_payloads.validate_payload[Lowerer](c, i, vd, pty)?;
+            if error_payloads.is_single_heap_pin(c, vd) { pty = scoped_fields.pin_heap[Lowerer](c, pty)?; }
+        }
         max_align = num.max[usize](max_align, typeintern.type_align(c, pty));
         max_size = num.max[usize](max_size, typeintern.type_width(c, pty));
         if ctype.is_linear(c, pty) {
@@ -1361,13 +1365,8 @@ fun lay_out_payload_enum(c: &!Checker, i: usize, ud: EnumDecl) -> void ! Fail {
     udef.is_linear = linear;
     udef.is_move_only = move_only;
     c.enum_defs[i] = udef;
-    if _drop := find_drop_impl(
-        c,
-        TypeId {
-            kind = TypeKind.PayloadEnum,
-            id = i,
-        }
-    ) {
+    if _drop := find_drop_impl(c, TypeId { kind = TypeKind.PayloadEnum, id = i }) {
+        if ud.is_error { return error_payloads.forbid_error_drop(c, ud.name, i); }
         udef.is_linear = true;
         udef.is_move_only = true;
         c.enum_defs[i] = udef;
@@ -5009,7 +5008,7 @@ fun lower_try_expr(c: &!Checker, u: UnaryExpr, expected: ?TypeId) -> TypedPlace 
         }
         _cp := checkslots.emit_inst(c, cp);
     }
-    emit_fn_return(c, ret_place, u.span)?;
+    emit_fn_return_with(c, ret_place, u.span, true)?;
     br.imm = c.fn_inst_count;
     checkemit.patch_inst(c, br_ok, br);
     if rdef.ok.kind == TypeKind.Void {
@@ -5111,6 +5110,8 @@ fun lower_or_block(c: &!Checker, ob: OrBlockExpr, expected: ?TypeId) -> TypedPla
             );
             checklookup.push_local(c, avail.live_slot(ob.binding, rdef.err, err_place));
             operators.record_binding_local(c, ob.binding, rdef.err);
+        } else {
+            error_payloads.drop_linear_err[Lowerer](c, rdef.err, val.place.offset + rdef.payload_offset, ob.span)?;
         }
         c.returned = false;
         lower_fallback(c, ob, saved_locals)?;
@@ -6015,6 +6016,9 @@ fun lower_enum_tag(c: &!Checker, call: CallExpr, expected: ?TypeId) -> TypedPlac
     repr := mir.prim(TypeKind.Void);
     match ty.kind {
         Enum | PayloadEnum -> {
+            if error_payloads.is_error_type(c, ty) {
+                return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"an enum or reference to an enum", value.ty));
+            }
             repr = c.enum_defs[ty.id].repr;
         }
         _ -> {
@@ -6025,15 +6029,7 @@ fun lower_enum_tag(c: &!Checker, call: CallExpr, expected: ?TypeId) -> TypedPlac
     if indirect {
         placeemit.emit_load_ptr(c, dst, value.place.offset, 0);
     } else {
-        placeemit.emit_copy(
-            c,
-            dst.offset,
-            MirPlace {
-                offset = value.place.offset,
-                width = dst.width,
-                is_ptr = false,
-            }
-        );
+        placeemit.emit_copy(c, dst.offset, MirPlace { offset = value.place.offset, width = dst.width, is_ptr = false });
     }
     return coerce.wrap_if_needed(
         c,
@@ -8347,6 +8343,10 @@ fun run_result_defers(c: &!Checker, pending: DropCleanup) -> void ! Fail {
 // re-emitting them) and jumps into the normal-return defer ladder, or returns
 // directly when no defer is pending.
 fun emit_fn_return(c: &!Checker, val: MirPlace, exit: Span) -> void ! Fail {
+    return emit_fn_return_with(c, val, exit, false);
+}
+
+fun emit_fn_return_with(c: &!Checker, val: MirPlace, exit: Span, known_err: bool) -> void ! Fail {
     ownership.check_manual_return(c, exit)?;
     c.cur_span = exit;
     if val.width > 0 {
@@ -8357,21 +8357,7 @@ fun emit_fn_return(c: &!Checker, val: MirPlace, exit: Span) -> void ! Fail {
     }
     if c.defer_count == c.fn_defer_base {
         ownership.check_consumed(c, 0, exit)?;
-        _idx := checkslots.emit_inst(
-            c,
-            MirInst {
-                op = MirOp.Return,
-                bin_op = BinOp.Add,
-                dst_off = 0,
-                dst_width = val.width,
-                lhs_off = val.offset,
-                rhs_off = 0,
-                imm = 0,
-                callee = 0,
-                args_start = 0,
-                args_len = 0,
-            }
-        );
+        _idx := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Return, 0, val.width, val.offset));
         return;
     }
     c.no_emit = true;
@@ -8381,18 +8367,21 @@ fun emit_fn_return(c: &!Checker, val: MirPlace, exit: Span) -> void ! Fail {
     };
     c.no_emit = false;
     c.cur_span = exit;
-    if pending := prepare_drop(
-        c,
-        TypedPlace {
-            place = val,
-            ty = c.ret_ty,
-        },
-        exit,
-        false
-    )? {
+    if pending := prepare_drop(c, TypedPlace { place = val, ty = c.ret_ty }, exit, false)? {
         run_result_defers(c, pending)?;
         _ret := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Return, 0, val.width, val.offset));
         return;
+    }
+    if c.ret_ty.kind == TypeKind.Result && ctype.is_linear(c, c.result_defs[c.ret_ty.id].err) {
+        if known_err || identity.get(c, val.offset, identity.error_result_key()) == 1 {
+            err_tp := error_payloads.err_payload_place(c, val, c.result_defs[c.ret_ty.id]);
+            if pending := prepare_drop(c, err_tp, exit, false)? {
+                run_result_defers(c, pending)?;
+                _ret := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Return, 0, val.width, val.offset));
+                return;
+            }
+        }
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.StagedNeedsDrop, exit, c.ret_ty));
     }
     if val.width > 0 {
         placeemit.emit_copy(c, c.fn_ret_slot.offset, val);

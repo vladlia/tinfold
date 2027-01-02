@@ -307,7 +307,11 @@ module.exports = grammar({
 
     error_body: ($) => seq('error', '{', repeat($.error_variant), '}'),
 
-    error_variant: ($) => seq(field('name', $._ident), ';'),
+    error_variant: ($) =>
+      choice(
+        seq(field('name', $._ident), '{', repeat1($.field_declaration), '}', optional(';')),
+        seq(field('name', $._ident), optional(seq(':', field('payload', $._type))), ';'),
+      ),
 
     trait_body: ($) =>
       seq(
