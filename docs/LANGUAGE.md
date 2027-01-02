@@ -485,7 +485,7 @@ A non-generic top-level function name is a non-capturing function value. Use the
 
 ### Closures
 
-**Partly implemented** in the Tinfold compiler and the seed: literals and captures, the trailing form, the three function types and their conversions, calls through locals, fields and indexes, `closure.heap`, `&fun` callbacks in `std` (sorting, `col.fold`, `col.each`, the map `*_by` lookups, every `drop_with`, `chan.free_with` and `recovery.discard_pending`), and checks E0473–E0476, E0478, E0418, E0420 and E0539. Planned: precise effect summaries, result tags and the remaining checks, closures for `worker.run`, `thread.spawn`, `thread.spawn_in`, `map.new_with` and `set.new_with`, `std:inspect`, and inlining. [Decision](DECISIONS.md#10-closures)
+**Partly implemented** in the Tinfold compiler and the seed: literals and captures, the trailing form, the three function types and their conversions, calls through locals, fields and indexes, `closure.heap`, `&fun` callbacks in `std` (sorting, `col.fold`, `col.each`, the map `*_by` lookups, every `drop_with`, `chan.free_with`, `recovery.discard_pending`, `worker.run`, and `thread.spawn_in` / `spawn_in_with_stack` / `spawn_in_pending`), and checks E0473–E0476, E0478, E0418, E0420 and E0539. Planned: remaining precise effect summaries, result tags and the remaining checks, `std:inspect`, and per-literal specialization/inlining. [Decision](DECISIONS.md#10-closures)
 
 A closure is a function value that captures values from where it's created. There are three function types, and a parameter's type says which values it accepts:
 
@@ -527,7 +527,7 @@ for i in 0..3 {
 }
 ```
 
-**Inference.** Parameter and result types may be left out only when the literal is passed or assigned where a function type is expected (E0539). In a generic call, the other arguments are typed first, so with `zero: usize = 0;`, `col.fold(&v, zero, |acc, x| acc + x)` fixes `A` from `init`. An untyped integer literal doesn't fix a type parameter (E0524). The literal's parameters come from the instantiated parameter type, and its body fixes any type parameter that appears only in the result, such as `R` in `thread.spawn`. The expected type reaches a literal through parentheses, `?` and `or`.
+**Inference.** Parameter and result types may be left out only when the literal is passed or assigned where a function type is expected (E0539). In a generic call, the other arguments are typed first, so with `zero: usize = 0;`, `col.fold(&v, zero, |acc, x| acc + x)` fixes `A` from `init`. An untyped integer literal doesn't fix a type parameter (E0524). The literal's parameters come from the instantiated parameter type, and its body fixes any type parameter that appears only in the result, such as `R` in `thread.spawn_in`. The expected type reaches a literal through parentheses, `?` and `or`.
 
 **Function types in a result.** `->` takes the longest result it can, including `! E`. In `fun make() -> fun<heap>(usize) -> usize ! AllocErr`, the `! AllocErr` belongs to the closure's result. Parentheses group a type, so when `make` itself is fallible, write `fun make() -> (fun<heap>(usize) -> usize) ! AllocErr`.
 
@@ -564,9 +564,8 @@ total := col.fold(&v, zero) |acc, x| { return acc + x; };
 **Inlining.** When a closure literal is passed to a closure parameter of an `@inline` function, the compiler inlines the function and the closure body. It also specializes, once per literal, any functions the callee forwards that parameter to unchanged. So `col.each(&v) |x| { ... }` costs the same as a `for` loop, and `sort.sort` with a literal makes no indirect calls. Whether `@inline` is present never changes whether a program compiles.
 
 **Standard library.**
-- **`&fun` (called during the call):** `sort.sort`, `stable_sort`, `sort_range`, `col.fold`, `col.each`, the map `*_by` lookups, every `drop_with`, `chan.free_with`, `recovery.discard_pending`, `worker.run`, `thread.spawn_in`. A scoped thread borrows its closure until it's joined.
-- **`&fun` (stored, copied with `closure.heap`):** `thread.spawn`, which maps a failed copy to `ThreadErr.SpawnFailed`; `map.new_with` and `set.new_with`, which return `! AllocErr`. `thread.spawn` keeps its `arg` parameter, which is still how move-only data reaches a thread.
-- **Plain functions:** `map.new`, `map.with_cap`, `set.new`, `set.with_cap` (infallible), `mem.set_hook` and `panic.set_reporter`.
+- **`&fun` (called during the call or scoped lifetime):** `sort.sort`, `stable_sort`, `sort_range`, `col.fold`, `col.each`, the map `*_by` lookups, every `drop_with`, `chan.free_with`, `recovery.discard_pending`, `worker.run`, `thread.spawn_in`, `thread.spawn_in_with_stack`, and `thread.spawn_in_pending`. `thread.spawn_in` keeps its `arg` parameter for transferring move-only owners and copies the callable object into the worker; a scoped thread borrows its closure's captures until joined.
+- **Plain functions:** `mem.set_hook` and `panic.set_reporter`. (`map.new`, `map.with_cap`, `set.new`, and `set.with_cap` specialize statically via `Hash` and `Eq`.)
 
 ### Inspecting values: `std:inspect`
 
