@@ -220,7 +220,7 @@ Every formatted line is a **single valid RFC 8259 JSON object terminated by `\n`
    - All keys are JSON-escaped.
 
 3. **Exact envelope arithmetic & transactional overflow (`MIN_LINE_BYTES = 128`).**
-   - `format_line` caps its working slice to `cap = min(dst.len, MAX_LINE_BYTES)` and reserves `RESERVE = 22` bytes at the end for `,"_truncated":true}\n` (20 bytes + 2 bytes margin). All bounds checks use `needed <= remaining` (never `len + needed <= limit`, avoiding integer overflow).
+   - `format_line` caps its working slice to `cap = min(dst.len, MAX_LINE_BYTES)`, allowing complete untruncated lines to use up to `cap - 2` bytes (`}\n`, so every complete line `<= 4096 B` stays on the zero-alloc stack path) while tracking the last safe unit/field boundary within `cap - 20` (`,"_truncated":true}\n` = 20 bytes) so any overflow rewinds cleanly without leaving dangling keys or partial UTF-8/escapes. All bounds checks use `needed <= remaining` (never `len + needed <= limit`, avoiding integer overflow).
    - **Exact worst-case fixed envelope budget:**
 
      | Fragment | Max bytes |
@@ -229,10 +229,10 @@ Every formatted line is a **single valid RFC 8259 JSON object terminated by `\n`
      | `,"level":"error"` | 16 |
      | `,"scope":""` (punctuation only, when non-empty) | 11 |
      | `,"msg":""` (punctuation only) | 9 |
-     | Tail reserve (`,"_truncated":true}\n` = 20 B) | 22 |
-     | **Total fixed overhead** | **90** |
+     | Tail reserve (`,"_truncated":true}\n`) | 20 |
+     | **Total fixed overhead** | **88** |
 
-   - At `MIN_LINE_BYTES = 128`, this leaves at least `128 - 90 = 38` bytes for escaped `scope` content even with an RFC 3339 timestamp.
+   - At `MIN_LINE_BYTES = 128`, this leaves at least `128 - 88 = 40` bytes (39 bytes before `,"msg":"` plus closing `"`) for escaped `scope` content even with an RFC 3339 timestamp.
    - **Scope budget:** When `scope` is non-empty, its escaped content is bounded to `min(MAX_SCOPE_BYTES, cap - RESERVE - w.len - 11 - 9)` output bytes (reserving its own 11-byte punctuation and the 9-byte `,"msg":""` skeleton). If `scope` is clipped to fit that budget, the formatter sets `w.truncated = true` and **continues** formatting `msg` and subsequent fields normally (it does not abort the line on scope clipping).
    - **Message & transactional caller-field rules:**
      1. `msg` is emitted into `,"msg":"..."` using the bounded string streamer below (clipping cleanly on a UTF-8/escape boundary and setting `w.truncated = true` if `msg` fills the line).

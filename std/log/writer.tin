@@ -8,8 +8,9 @@ import stack "std:stack"
 import time "std:time"
 import utf8 "std:utf8"
 
-// Tail reserve for `,"_truncated":true}\n` (20 bytes + 2 bytes margin).
-pub const TAIL_RESERVE: usize = 22;
+// Exact tail reserves: `,"_truncated":true}\n` (20 bytes) and `}\n` (2 bytes).
+pub const TAIL_RESERVE: usize = 20;
+pub const CLOSE_RESERVE: usize = 2;
 
 // Stack-backed bounded JSON-line writer.
 pub type Writer struct {
@@ -17,21 +18,20 @@ pub type Writer struct {
     len: usize;
     cap: usize;
     limit: usize;
+    trunc_limit: usize;
     truncated: bool;
     overflowed: bool;
 }
 
-pub fun make_writer(dst: &!Slice[u8], max_cap: usize) -> Writer {
-    cap := if dst.len < max_cap {
-        dst.len
-    } else {
-        max_cap
-    };
+pub fun make_writer(dst: &!Slice[u8], max_cap: usize, exact_fit: bool) -> Writer {
+    cap := if dst.len < max_cap { dst.len } else { max_cap };
+    trunc_limit := cap - TAIL_RESERVE;
     return Writer {
         buf = dst,
         len = 0,
         cap,
-        limit = cap - TAIL_RESERVE,
+        limit = if exact_fit { cap - CLOSE_RESERVE } else { trunc_limit },
+        trunc_limit,
         truncated = false,
         overflowed = false,
     };
@@ -228,8 +228,11 @@ fun stream_non_ascii(w: &!Writer, src: &Slice[u8], pos: usize, avail: usize) -> 
 }
 
 // Streams JSON-escaped lossy UTF-8 content (without quotes) bounded to `max_out` output bytes
-// and preserving `tail_need` bytes inside `w.limit`. Returns `true` if `src` fit completely.
-pub fun stream_json_content(w: &!Writer, src: &Slice[u8], max_out: usize, tail_need: usize) -> bool {
+// and preserving `tail_need` bytes inside `w.limit`. Updates `safe_end` to the furthest valid
+// unit boundary that still leaves `tail_need` bytes within `w.trunc_limit`.
+pub fun stream_json_content(
+    w: &!Writer, src: &Slice[u8], max_out: usize, tail_need: usize, safe_end: &!usize,
+) -> bool {
     pos: usize = 0;
     out_used: usize = 0;
     for pos < src.len {
@@ -238,19 +241,17 @@ pub fun stream_json_content(w: &!Writer, src: &Slice[u8], max_out: usize, tail_n
         }
         avail_rem := w.limit - w.len - tail_need;
         avail_out := max_out - out_used;
-        avail := if avail_rem < avail_out {
-            avail_rem
-        } else {
-            avail_out
-        };
-        scan_lim := if src.len - pos <= avail {
-            src.len
-        } else {
-            pos + avail
-        };
+        avail := if avail_rem < avail_out { avail_rem } else { avail_out };
+        scan_lim := if src.len - pos <= avail { src.len } else { pos + avail };
         next := json.scan_plain_ascii(src, pos, scan_lim);
         if next > pos {
+            prev := w.len;
             _ok := put_bytes(w, src[pos..next]);
+            if w.len + tail_need <= w.trunc_limit {
+                *safe_end = w.len;
+            } else if prev + tail_need <= w.trunc_limit {
+                *safe_end = w.trunc_limit - tail_need;
+            }
             out_used = out_used + (next - pos);
             pos = next;
             if pos >= src.len {
@@ -261,11 +262,7 @@ pub fun stream_json_content(w: &!Writer, src: &Slice[u8], max_out: usize, tail_n
             }
             avail_rem = w.limit - w.len - tail_need;
             avail_out = max_out - out_used;
-            avail = if avail_rem < avail_out {
-                avail_rem
-            } else {
-                avail_out
-            };
+            avail = if avail_rem < avail_out { avail_rem } else { avail_out };
         }
         b := src[pos];
         if b < 0x80 {
@@ -273,12 +270,18 @@ pub fun stream_json_content(w: &!Writer, src: &Slice[u8], max_out: usize, tail_n
             if wrote == 0 {
                 return false;
             }
+            if w.len + tail_need <= w.trunc_limit {
+                *safe_end = w.len;
+            }
             out_used = out_used + wrote;
             pos = pos + 1;
         } else {
             step := stream_non_ascii(w, src, pos, avail);
             if step.1 == 0 {
                 return false;
+            }
+            if w.len + tail_need <= w.trunc_limit {
+                *safe_end = w.len;
             }
             pos = pos + step.0;
             out_used = out_used + step.1;
@@ -311,20 +314,36 @@ pub fun trunc_cut(data: &Slice[u8], max_bytes: usize) -> usize {
 }
 
 // Writes `"<escaped>"` (with optional trailing `...`). Caller guarantees `2 <= w.limit - w.len`.
-pub fun write_str_val(w: &!Writer, src: &Slice[u8], add_ellipsis: bool, max_out: usize) -> bool {
+// On overflow, if the opening quote fit within `w.trunc_limit - 1`, rewinds to `*safe_end` and
+// closes `"` so truncation fits within `w.trunc_limit`; otherwise leaves `*safe_end = 0`.
+pub fun write_str_val(
+    w: &!Writer, src: &Slice[u8], add_ellipsis: bool, max_out: usize, safe_end: &!usize,
+) -> bool {
     _q0 := put_byte(w, b'"');
     start_len := w.len;
-    ok := stream_json_content(w, src, max_out, 1);
+    can_trunc_here := start_len + 1 <= w.trunc_limit;
+    *safe_end = if can_trunc_here { start_len } else { 0 };
+    ok := stream_json_content(w, src, max_out, 1, safe_end);
     if ok && add_ellipsis {
         used := w.len - start_len;
         if 4 <= w.limit - w.len && max_out - used >= 3 {
             _el := put_bytes(w, b"...");
+            if w.len + 1 <= w.trunc_limit {
+                *safe_end = w.len;
+            }
         } else {
             ok = false;
         }
     }
+    if !ok {
+        if can_trunc_here {
+            w.len = *safe_end;
+            _qt := put_byte(w, b'"');
+        }
+        return false;
+    }
     _q1 := put_byte(w, b'"');
-    return ok;
+    return true;
 }
 
 // Transactionally writes `,"<escaped_key>":`. Never truncates a key.
@@ -333,7 +352,8 @@ pub fun write_key_member(w: &!Writer, key: &Slice[u8]) -> bool {
         return false;
     }
     _cm := put_bytes(w, b",\"");
-    if !stream_json_content(w, key, w.cap, 2) {
+    dummy: usize = 0;
+    if !stream_json_content(w, key, w.cap, 2, &!dummy) {
         return false;
     }
     return put_bytes(w, b"\":");
@@ -350,6 +370,7 @@ pub fun append_trace_frames(w: &!Writer, frames: &Slice[stack.Frame]) {
     }
     _tr := put_bytes(w, b",\"trace\":\"");
     scratch := [u8; 64] { 0; 64 };
+    dummy: usize = 0;
     for i in 0..frames.len {
         f := frames[i];
         if i > 0 {
@@ -359,7 +380,7 @@ pub fun append_trace_frames(w: &!Writer, frames: &Slice[stack.Frame]) {
             }
             _sep := put_bytes(w, b"; ");
         }
-        if !stream_json_content(w, f.function, w.cap, 1) {
+        if !stream_json_content(w, f.function, w.cap, 1, &!dummy) {
             w.truncated = true;
             break;
         }
@@ -368,7 +389,7 @@ pub fun append_trace_frames(w: &!Writer, frames: &Slice[stack.Frame]) {
             break;
         }
         _at := put_byte(w, b'@');
-        if !stream_json_content(w, f.file, w.cap, 1) {
+        if !stream_json_content(w, f.file, w.cap, 1, &!dummy) {
             w.truncated = true;
             break;
         }
