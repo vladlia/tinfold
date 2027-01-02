@@ -54,24 +54,25 @@ HTTP serialization
 
 | File | Role |
 | --- | --- |
-| `libs/web/web.tin` | `Routes[S]`, `routes`, `group`, HTTP verbs, `use_first`/`use_owner`/`not_found`, `serve*`, forwarded helpers |
-| `libs/web/auth.tin` | `AuthRoutes[S, Auth]`, `auth.group`, authenticated HTTP verbs |
-| `libs/web/ctx.tin` | `AppConfig`, `Req[S]`, `Res`, request extractors, JSON/form/multipart, response writers |
-| `libs/web/error.tin` | `WebErr`, `ErrorMeta`, `status_for`, `default_on_error` |
+| `libs/web/web.tin` | `Routes[S]`, `routes`, `group`, `with_on_error`, HTTP verbs, `use_first`/`use_owner`/`not_found`, `serve*`, forwarded helpers |
+| `libs/web/auth.tin` | `AuthRoutes[S, Auth]`, `auth.group`, `auth.with_on_error`, authenticated HTTP verbs |
+| `libs/web/ctx.tin` | `AppConfig`, `Req[S]`, `Res`, request extractors, JSON/form/multipart, CSRF & `check_no_authorization` |
+| `libs/web/error.tin` | `WebErr` (incl. `Gone`, `UnsupportedMediaType`, `UpgradeRequired`), `ErrorMeta`, `status_for`, `default_on_error` |
 | `libs/web/ip.tin` | `TrustedProxy`, `ProxyConfig`, `client_ip`, `client_ip_key` |
 | `libs/web/ratelimit.tin` | Sharded fixed-memory `Limiter`, `check_pair`, `guard`, `memory_bytes`, `limit_owner` |
 | `libs/web/cors.tin` | `CorsConfig`, `preflight`, `install_after`, `append_headers` |
 | `libs/web/headers.tin` | `SecurityHeaders`, `install_after`, `append_defaults`, `push_defaults_into` |
-| `libs/web/html.tin` | `escape_into`, `script_json_into`, `is_safe_href`, startup pre-split `Template` |
-| `libs/web/later.tin` | Stack-bounded fail-closed deferred replies (`fail`, `answer_html`, `answer_redirect`) |
+| `libs/web/html.tin` | `escape_into`, `escape_bytes_into`, `script_json_into`, `is_safe_href`, startup pre-split `Template` |
+| `libs/web/later.tin` | Stack-bounded fail-closed deferred replies (`fail`, `answer_html`, `answer_json`, `answer_redirect`) |
 | `libs/web/res.tin` | Sync HTML/JSON/redirect/static/header response helpers and `later` |
-| `std/http.tin`, `std/http/types.tin`, `std/http/router.tin` | `res_reset`, `res_has_header`, and `*_boxed` registration hooks |
+| `std/http.tin`, `std/http/{types,router,proto,status}.tin` | `res_reset`, `res_has_header`, `*_boxed` hooks, `SeeOther = 303`, `UnsupportedMediaType = 415` |
 | `std/json/codec.tin`, `std/json/emit.tin` | `codec.to_json` writing directly to `&!VecBuffer[u8]` (no `StrBuf` shim) |
 
 ## Gotchas / Limits
 
-- **Fixed bounds:** `MAX_GUARDS = 4`, `MAX_PREFIX_BYTES = 128`, `MAX_CODE_BYTES = 32`, `MAX_MSG_BYTES = 96`, `ratelimit.MAX_BURST = 4_000_000`.
-- **Deferred replies (`http.answer_with`):** `std:http` does not run `http.use_after` on `answer_with`; call `headers.append_defaults` and `cors.append_headers` when building deferred reply headers.
+- **Fixed bounds:** `MAX_GUARDS = 4`, `MAX_PREFIX_BYTES = 128`, `MAX_CODE_BYTES = 32`, `MAX_MSG_BYTES = 96`, `ratelimit.MAX_BURST = 4_000_000`, `ratelimit.MAX_WINDOW_MS = 2_592_000_000` (30 days), `later.MAX_HEADERS = 64`.
+- **Deferred replies (`http.answer_with`):** `std:http` does not run `http.use_after` on `answer_with`; use `web:later` (`answer_html`/`answer_json`/`answer_redirect`/`fail`) or call `headers.append_defaults` + `cors.append_headers`. Use per-call client timeouts when enforcing SSR deadlines on quiet event loops.
+- **Sync vs deferred `Cache-Control`:** `web:later` falls back to `Cache-Control: no-store` when neither `extra` nor `sec.cache_control` sets caching; synchronous `web.html*` relies on `headers.install_after` or explicit `web.no_store(res)` (`http.res_reset` still clears partial `web.html_body` output on `WebErr`).
 - **`http.limit_owner` is per network thread:** With `workers = N`, one owner may hold up to `N * most` in-flight requests server-wide.
 - **`ProxyConfig` trust boundary:** `SingleHeader` and `RightmostXff` require a trusted reverse proxy (since `http.Request` does not carry peer socket IP).
 - **Phase 2 (deferred):** A bounded `res_later` blocking worker pool for CPU/FFI workloads is deferred pending a standalone concurrency prototype (admission at `Event.Later`, legal SPSC wakeup lifetimes, and an explicit shutdown timer for `Phase.Waiting`).
