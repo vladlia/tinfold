@@ -313,10 +313,10 @@ struct Graph {
       bool tile = st.multi && n > 1;
       bool full = tile && wide && n > 4;
       auto pipe = full ? wide : (tile ? st.multi : st.pipe);
-      bool block = tile && exact.at[n];
+      bool block = tile && n < 9 && exact.at[n];
       if (block)
         pipe = exact.at[n];
-      else if (st.op == 24 && exactDraft.at[n])
+      else if (st.op == 24 && n < 9 && exactDraft.at[n])
         pipe = exactDraft.at[n];
       [enc setComputePipelineState:pipe];
       [enc setBytes:&st.p length:sizeof(Params) atIndex:0];
@@ -1949,10 +1949,10 @@ struct Graph {
       bool tile = st.multi && n > 1;
       bool full = tile && wide && n > 4;
       auto pipe = full ? wide : (tile ? st.multi : st.pipe);
-      bool block = tile && exact.at[n];
+      bool block = tile && n < 9 && exact.at[n];
       if (block)
         pipe = exact.at[n];
-      else if (st.op == 24 && exactDraft.at[n])
+      else if (st.op == 24 && n < 9 && exactDraft.at[n])
         pipe = exactDraft.at[n];
       [enc setComputePipelineState:pipe];
       [enc setBytes:&st.p length:sizeof(Params) atIndex:0];

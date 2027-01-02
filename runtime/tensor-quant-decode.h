@@ -1071,7 +1071,6 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
   size_t model_h = d[0], sess_h = d[1], count = d[2], pos = d[3], write_logits = d[4];
   if (count == 0) return 1;
   uint32_t branch = 0, branch_hi = 0;
-  if (d[5] == 2 && !GgVerify::branches(d[7], count, branch, branch_hi)) return 1;
   if (count > 256 || s_in[0].len < count * 2) return 1;
   std::unique_lock<std::mutex> lock(resident_lock);
   std::vector<float> staged;
@@ -1079,6 +1078,7 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
   {
     auto session = quant_gpu_sessions.find(sess_h);
     if (!quant_gpu_models.count(model_h) || session == quant_gpu_sessions.end() || session->second.model_h != model_h) return 1;
+    if (d[5] == 2 && !GgVerify::branches(d[7], count, branch, branch_hi, quant_gpu_models.at(model_h).is_glimmer)) return 1;
     if (!quant_gpu_models.at(model_h).scratch.pre_cap && !owned_can_add(1)) return 4;
   }
   if (auto rc = stage_gpu_rows(lock, model_h, s_in[0].data, count, staged)) return rc;

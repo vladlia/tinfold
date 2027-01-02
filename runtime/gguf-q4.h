@@ -301,6 +301,8 @@ int draftHead(id<MTLComputeCommandEncoder> enc, const QuantMatrix &lm,
   int mr = draftMatrixHead(enc, lm, n, concurrent);
   if (mr)
     return mr;
+  if (lm.out_rows != 248320 || seg.rearranged)
+    return 0;
   auto &pipe = ggPipes[lm.gg_type];
   if (!pipe)
     pipe =

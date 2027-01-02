@@ -17,9 +17,11 @@ struct GgVerify {
 
   // Convert rank-major mask bytes to one nibble per depth, or validate a
   // 64-bit 16-node parent-array tree (bit 63 set, 4 bits per node 1..15).
-  static bool branches(size_t mask, size_t n, uint32_t &tree, uint32_t &tree_hi) {
+  static bool branches(size_t mask, size_t n, uint32_t &tree, uint32_t &tree_hi,
+                       bool allow_tree = false) {
     if (!n || n > 16) return false;
     if (mask & (1ull << 63)) {
+      if (!allow_tree) return false;
       for (size_t k = 1; k < n; ++k)
         if (treeParent(mask, k) >= k) return false;
       tree = uint32_t(mask);

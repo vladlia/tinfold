@@ -2037,20 +2037,29 @@ kernel void quant_gqa_attend_batch(
     for (uint i = 0u; i < 8u; ++i) {
       uint r = q0 + sg_q + i;
       uint eff_pos = (tree_mode && r < 16u) ? (d.pos + uint(rdepth[r])) : (d.pos + r);
-      uint q_min = (d.sliding_window > 0u && eff_pos + 1u > d.sliding_window)
-                       ? (eff_pos + 1u - d.sliding_window)
-                       : 0u;
       bool valid;
       if (tree_mode) {
+        uint q_min = (d.sliding_window > 0u && eff_pos + 1u > d.sliding_window)
+                         ? (eff_pos + 1u - d.sliding_window)
+                         : 0u;
         valid = (r < d.m) && (t_lane >= q_min) &&
                 (t_lane < d.pos || (t_lane < d.pos + d.m && ((anc[r] >> (t_lane - d.pos)) & 1u) != 0u));
       } else {
-        valid = (r < d.m) && (t_lane >= q_min) && (t_lane <= d.pos + r);
         uint primary = d.m - popcount(d.branch);
         if (d.branch && r >= primary && r < d.m) {
           uint remaining = d.branch;
           for (uint j = primary; j < r; ++j) remaining &= remaining-1;
-          valid = (t_lane >= q_min) && (t_lane < d.pos + ctz(remaining) / 4 || t_lane == d.pos + r);
+          uint sib_depth = ctz(remaining) / 4;
+          eff_pos = d.pos + sib_depth;
+          uint q_min = (d.sliding_window > 0u && eff_pos + 1u > d.sliding_window)
+                           ? (eff_pos + 1u - d.sliding_window)
+                           : 0u;
+          valid = (t_lane >= q_min) && (t_lane < d.pos + sib_depth || t_lane == d.pos + r);
+        } else {
+          uint q_min = (d.sliding_window > 0u && eff_pos + 1u > d.sliding_window)
+                           ? (eff_pos + 1u - d.sliding_window)
+                           : 0u;
+          valid = (r < d.m) && (t_lane >= q_min) && (t_lane <= d.pos + r);
         }
       }
       float sc = valid ? (S_buf[(sg_q + i) * 32u + lane] * d.scale) : -INFINITY;
@@ -2263,30 +2272,43 @@ kernel void quant_gqa_attend_batch_bf16_16x128(
     for (uint i = 0u; i < 8u; ++i) {
       uint r = sg_q + i;
       uint eff_pos = (tree_mode && r < 16u) ? (d.pos + uint(rdepth[r])) : (d.pos + r);
-      uint q_min = (d.sliding_window > 0u && eff_pos + 1u > d.sliding_window)
-                       ? (eff_pos + 1u - d.sliding_window)
-                       : 0u;
       bool valid;
       if (tree_mode) {
+        uint q_min = (d.sliding_window > 0u && eff_pos + 1u > d.sliding_window)
+                         ? (eff_pos + 1u - d.sliding_window)
+                         : 0u;
         valid = (r < d.m) && (t_lane >= q_min) &&
                 (t_lane < d.pos || (t_lane < d.pos + d.m && ((anc[r] >> (t_lane - d.pos)) & 1u) != 0u));
       } else {
-        valid = (r < d.m) && (t_lane >= q_min) && (t_lane <= d.pos + r);
         uint primary = d.m - popcount(d.branch);
         if (d.branch && r >= primary && r < d.m) {
           uint remaining = d.branch;
           for (uint j = primary; j < r; ++j) remaining &= remaining - 1;
-          valid = (t_lane >= q_min) && (t_lane < d.pos + ctz(remaining) / 4 || t_lane == d.pos + r);
+          uint sib_depth = ctz(remaining) / 4;
+          eff_pos = d.pos + sib_depth;
+          uint q_min = (d.sliding_window > 0u && eff_pos + 1u > d.sliding_window)
+                           ? (eff_pos + 1u - d.sliding_window)
+                           : 0u;
+          valid = (t_lane >= q_min) && (t_lane < d.pos + sib_depth || t_lane == d.pos + r);
+        } else {
+          uint q_min = (d.sliding_window > 0u && eff_pos + 1u > d.sliding_window)
+                           ? (eff_pos + 1u - d.sliding_window)
+                           : 0u;
+          valid = (r < d.m) && (t_lane >= q_min) && (t_lane <= d.pos + r);
         }
       }
       float sc = valid ? (S_buf[(sg_q + i) * 32u + lane] * d.scale) : -INFINITY;
       float rmax = simd_max(sc);
-      float m_new = max(m_val[i], rmax);
-      float a = exp(m_val[i] - m_new);
-      float p = valid ? exp(sc - m_new) : 0.0f;
-      float rsum = simd_sum(p);
-      l_val[i] = fma(l_val[i], a, rsum);
-      m_val[i] = m_new;
+      float a = 1.0f;
+      float p = 0.0f;
+      if (rmax > -INFINITY) {
+        float m_new = max(m_val[i], rmax);
+        a = (m_val[i] > -INFINITY) ? exp(m_val[i] - m_new) : 0.0f;
+        p = valid ? exp(sc - m_new) : 0.0f;
+        float rsum = simd_sum(p);
+        l_val[i] = fma(l_val[i], a, rsum);
+        m_val[i] = m_new;
+      }
       alpha[i] = a;
       P_buf[(sg_q + i) * PS + lane] = half(p);
     }
@@ -2343,8 +2365,8 @@ kernel void quant_gqa_attend_batch_bf16_16x128(
       uint dim = c * 32u + lane;
       float g = proj[out_base + dim];
       float out_v = (o_reg[c][i] * inv_l) * (1.0f / (1.0f + exp(-g)));
+      attn_out[out_base + dim] = out_v;
       if (d.gate_contiguous & 2u) staged[out_base + dim] = half(out_v);
-      else attn_out[out_base + dim] = out_v;
     }
   }
 }
@@ -2484,6 +2506,7 @@ kernel void quant_post_norm_res_rmsnorm_stage(
   float inv_next = sg_sums[0];
   for (uint i = tid; i < d.width; i += 256u) {
     float nv = x[base + i] * inv_next * next_gain[i];
+    norm_out[base + i] = nv;
     staged[base + i] = half(nv);
   }
 }
