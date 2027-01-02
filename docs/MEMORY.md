@@ -100,7 +100,7 @@ let Pair{left, _} = pair;
 let Pair{right: _, left: first} = pair;
 ```
 
-Use a flat, exhaustive `let` pattern to unpack a tuple (in any module) or a nominal struct (in its defining module) from any owned expression. Nested patterns and `..` rest patterns are not supported.
+Use a flat, exhaustive `let` pattern to unpack a tuple (in any module) or a nominal struct (in its defining module) from any owned expression. Nested patterns and `..` rest patterns are not supported. Both forms also work as `if` and `for` condition-list clauses (`if let (k, v) = opt_pair, k != "" { ... }`), where an optional RHS unwraps or branches to `else` and a non-optional RHS acts as a plain binding clause.
 
 - **Evaluation and ownership.** The RHS expression is evaluated before any pattern bindings enter scope. A `Copy` local on the RHS is copied and remains usable; a move-only or linear local is moved (requiring an intact whole value and invalidating conflicting loans). Destructuring a struct consumes the value without calling its outer destructor.
 - **Tuple patterns.** `let (a, b) = expr;` requires a tuple of matching arity (1-tuples require a trailing comma: `let (a,) = expr;`). Each position is an identifier or `_`.

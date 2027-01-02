@@ -8,6 +8,7 @@ Run any example from the repository root with `tinfold run <path>` (or open the 
 
 ## Basics (`basics/`)
 
+- [`basics/error_payloads.tin`](basics/error_payloads.tin) — payload `error` types across persistence, domain, and HTTP edge boundaries
 - [`basics/ini.tin`](basics/ini.tin) — INI parser reading [`basics/server.ini`](basics/server.ini)
 - [`basics/kv_store.tin`](basics/kv_store.tin) — in-memory key-value log with arenas and `std:col` traits
 - [`basics/panic_recovery.tin`](basics/panic_recovery.tin) — isolated worker panic recovery
