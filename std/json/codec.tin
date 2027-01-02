@@ -420,10 +420,8 @@ fun write_field[F](
     return to_json[F](fp, out);
 }
 
-fun encode_struct[T](val: &T, out: &!VecBuffer[u8]) -> void ! AllocErr {
+fun encode_struct_fields[T](val: &T, wrote: &!bool, out: &!VecBuffer[u8]) -> void ! AllocErr {
     _ok := comptime jmeta.validate_struct[T]();
-    emit.put_byte(out, b'{')?;
-    wrote := false;
     comptime for f in @fields[T]() {
         comptime if (comptime jmeta.field_flags[T](f.name)) & jmeta.FLAG_SKIP == 0 {
             fp := @field_ref(val, f);
@@ -431,18 +429,117 @@ fun encode_struct[T](val: &T, out: &!VecBuffer[u8]) -> void ! AllocErr {
             prefix := comptime jmeta.wire_field_prefix[T](f.name);
             comptime if meta.type_info[f.Type]().kind == meta.TypeKind.Optional {
                 if !opt_is_none(fp) {
-                    write_field[f.Type](wire_name, prefix, fp, &!wrote, out)?;
+                    write_field[f.Type](wire_name, prefix, fp, wrote, out)?;
                 }
             } else {
-                write_field[f.Type](wire_name, prefix, fp, &!wrote, out)?;
+                write_field[f.Type](wire_name, prefix, fp, wrote, out)?;
             }
         }
     }
+}
+
+fun encode_struct[T](val: &T, out: &!VecBuffer[u8]) -> void ! AllocErr {
+    emit.put_byte(out, b'{')?;
+    wrote := false;
+    encode_struct_fields[T](val, &!wrote, out)?;
     return emit.put_byte(out, b'}');
+}
+
+fun check_internal_payload_fields[P](tag: &Slice[u8]) {
+    comptime for f in @fields[P]() {
+        comptime if (comptime jmeta.field_flags[P](f.name)) & jmeta.FLAG_SKIP == 0 {
+            if bytes.same[u8](jmeta.wire_field_name[P](f.name), tag) {
+                meta.error("EnumTag.Internal tag collides with payload struct field");
+            }
+        }
+    }
+}
+
+fun validate_internal_enum[T]() -> bool {
+    tag := jmeta.enum_tag_field[T]();
+    comptime for v in @variants[T]() {
+        comptime if v.has_payload {
+            comptime if meta.type_info[v.Payload]().kind != meta.TypeKind.Struct
+                || meta.implements[v.Payload, JsonEncode]()
+                || meta.implements[v.Payload, JsonRead]() {
+                meta.error("EnumTag.Internal requires reflective struct payloads without custom JsonEncode/JsonRead");
+            } else {
+                check_internal_payload_fields[v.Payload](tag);
+            }
+        }
+    }
+    return true;
+}
+
+fun encode_enum_adjacent[T](val: &T, out: &!VecBuffer[u8]) -> void ! AllocErr {
+    tag := comptime jmeta.enum_tag_field[T]();
+    content := comptime jmeta.enum_content_field[T]();
+    match val {
+        comptime for v in @variants[T]() {
+            comptime if v.has_payload {
+                @variant(v)(p) -> {
+                    wire := comptime jmeta.wire_variant_name[T](v.name);
+                    emit.put_byte(out, b'{')?;
+                    emit.write_json_str(out, tag)?;
+                    emit.put_byte(out, b':')?;
+                    emit.write_json_str(out, wire)?;
+                    emit.put_byte(out, b',')?;
+                    emit.write_json_str(out, content)?;
+                    emit.put_byte(out, b':')?;
+                    to_json[v.Payload](p, out)?;
+                    emit.put_byte(out, b'}')?;
+                }
+            } else {
+                @variant(v) -> {
+                    wire := comptime jmeta.wire_variant_name[T](v.name);
+                    emit.put_byte(out, b'{')?;
+                    emit.write_json_str(out, tag)?;
+                    emit.put_byte(out, b':')?;
+                    emit.write_json_str(out, wire)?;
+                    emit.put_byte(out, b'}')?;
+                }
+            }
+        }
+    }
+}
+
+fun encode_enum_internal[T](val: &T, out: &!VecBuffer[u8]) -> void ! AllocErr {
+    _ok := comptime validate_internal_enum[T]();
+    tag := comptime jmeta.enum_tag_field[T]();
+    match val {
+        comptime for v in @variants[T]() {
+            comptime if v.has_payload {
+                @variant(v)(p) -> {
+                    wire := comptime jmeta.wire_variant_name[T](v.name);
+                    emit.put_byte(out, b'{')?;
+                    emit.write_json_str(out, tag)?;
+                    emit.put_byte(out, b':')?;
+                    emit.write_json_str(out, wire)?;
+                    wrote := true;
+                    encode_struct_fields[v.Payload](p, &!wrote, out)?;
+                    emit.put_byte(out, b'}')?;
+                }
+            } else {
+                @variant(v) -> {
+                    wire := comptime jmeta.wire_variant_name[T](v.name);
+                    emit.put_byte(out, b'{')?;
+                    emit.write_json_str(out, tag)?;
+                    emit.put_byte(out, b':')?;
+                    emit.write_json_str(out, wire)?;
+                    emit.put_byte(out, b'}')?;
+                }
+            }
+        }
+    }
 }
 
 fun encode_enum[T](val: &T, out: &!VecBuffer[u8]) -> void ! AllocErr {
     _ok := comptime jmeta.validate_enum[T]();
+    comptime if jmeta.enum_tag_kind[T]() == jmeta.TAG_ADJACENT {
+        return encode_enum_adjacent[T](val, out);
+    } else comptime if jmeta.enum_tag_kind[T]() == jmeta.TAG_INTERNAL {
+        return encode_enum_internal[T](val, out);
+    }
     match val {
         comptime for v in @variants[T]() {
             comptime if v.has_payload {
@@ -714,8 +811,180 @@ fun decode_struct_into[T](dst: &!T, buf: &!Slice[u8], st: &!reader.ReadState) ->
     }
 }
 
+type TaggedScan struct {
+    tag_pos: ?usize;
+    content_pos: ?usize;
+    items: usize;
+}
+
+fun scan_tagged_object(
+    buf: &Slice[u8],
+    st: &!reader.ReadState,
+    tag_name: &Slice[u8],
+    content_name: &Slice[u8],
+    want_content: bool,
+    deny_unk: bool
+) -> TaggedScan ! JsonErr {
+    tag_pos: ?usize = none;
+    content_pos: ?usize = none;
+    count: usize = 0;
+    for true {
+        kpos := jskip.next_object_key_ro(buf, st, &!count)? or {
+            break;
+        };
+        is_tag := jskip.string_equals_ro(buf, st, tag_name)?;
+        is_content := false;
+        if !is_tag && want_content {
+            st.pos = kpos;
+            is_content = jskip.string_equals_ro(buf, st, content_name)?;
+        }
+        jskip.expect_colon_ro(buf, st)?;
+        reader.skip_ws(buf, st);
+        vpos := st.pos;
+        if is_tag {
+            if _dup := tag_pos {
+                return JsonErr.InvalidToken;
+            }
+            tag_pos = vpos;
+        } else if is_content {
+            if _dup := content_pos {
+                return JsonErr.InvalidToken;
+            }
+            content_pos = vpos;
+        } else if deny_unk && want_content {
+            return JsonErr.UnknownField;
+        }
+        jskip.skip_value(buf, st)?;
+    }
+    return TaggedScan { tag_pos, content_pos, items = count };
+}
+
+fun tag_matches_ro(buf: &Slice[u8], limits: json.Limits, tag_pos: usize, wire: &Slice[u8]) -> bool ! JsonErr {
+    ts := reader.ReadState { pos = tag_pos, depth = 0, limits };
+    return jskip.string_equals_ro(buf, &!ts, wire);
+}
+
+fun decode_enum_adjacent[T](buf: &!Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
+    tag_name := comptime jmeta.enum_tag_field[T]();
+    content_name := comptime jmeta.enum_content_field[T]();
+    reader.begin_object(buf[..], st)?;
+    inner_depth := st.depth;
+    scan := scan_tagged_object(buf[..], st, tag_name, content_name, true, comptime jmeta.deny_unknown[T]())?;
+    tpos := scan.tag_pos or {
+        return JsonErr.MissingField;
+    };
+    comptime for v in @variants[T]() {
+        wire := comptime jmeta.wire_variant_name[T](v.name);
+        if tag_matches_ro(buf[..], st.limits, tpos, wire)? {
+            comptime if v.has_payload {
+                cpos := scan.content_pos or {
+                    return JsonErr.MissingField;
+                };
+                cs := reader.ReadState { pos = cpos, depth = inner_depth, limits = st.limits };
+                payload := decode_val[v.Payload](buf, &!cs)?;
+                return @variant(T, v)(payload);
+            } else {
+                if _unexpected := scan.content_pos {
+                    return JsonErr.InvalidToken;
+                }
+                return @variant(T, v);
+            }
+        }
+    }
+    return JsonErr.InvalidToken;
+}
+
+fun decode_struct_skip_tag[T](
+    dst: &!T,
+    buf: &!Slice[u8],
+    st: &!reader.ReadState,
+    tag_name: &Slice[u8]
+) -> void ! JsonErr {
+    _ok := comptime jmeta.validate_struct[T]();
+    seen := [u64; _] { 0; 4 };
+    count: usize = 0;
+    'fields: for true {
+        key := reader.next_object_key(buf, st, &!count)? or {
+            break;
+        };
+        if bytes.same[u8](key, tag_name) {
+            jskip.skip_value(buf[..], st)?;
+            continue 'fields;
+        }
+        comptime for i,
+        f in @fields[T]() {
+            comptime if i >= 256 {
+                _r := comptime reject_too_many_fields[T]();
+            }
+            comptime if (comptime jmeta.field_flags[T](f.name)) & jmeta.FLAG_SKIP == 0 {
+                wire_name := comptime jmeta.wire_field_name[T](f.name);
+                if bytes.same[u8](key, wire_name) {
+                    decode_field_val[f.Type](@field_mut(dst, f), buf, st)?;
+                    mark_seen(&!seen, i);
+                    continue 'fields;
+                }
+            }
+        }
+        comptime if jmeta.deny_unknown[T]() {
+            return JsonErr.UnknownField;
+        }
+        jskip.skip_value(buf[..], st)?;
+    }
+    comptime for i,
+    f in @fields[T]() {
+        comptime if (comptime jmeta.field_flags[T](f.name)) & jmeta.FLAG_SKIP == 0 {
+            if !is_seen(&seen, i) {
+                comptime if meta.type_info[f.Type]().kind == meta.TypeKind.Optional {
+                    *@field_mut(dst, f) = none;
+                } else comptime if (comptime jmeta.field_flags[T](f.name)) & jmeta.FLAG_DEFAULT != 0 {
+                    *@field_mut(dst, f) = default_val[f.Type]()?;
+                } else {
+                    return JsonErr.MissingField;
+                }
+            }
+        }
+    }
+}
+
+fun decode_enum_internal[T](buf: &!Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
+    _ok := comptime validate_internal_enum[T]();
+    tag_name := comptime jmeta.enum_tag_field[T]();
+    reader.begin_object(buf[..], st)?;
+    obj_start := st.pos;
+    obj_depth := st.depth;
+    scan := scan_tagged_object(buf[..], st, tag_name, b"", false, false)?;
+    tpos := scan.tag_pos or {
+        return JsonErr.MissingField;
+    };
+    comptime for v in @variants[T]() {
+        wire := comptime jmeta.wire_variant_name[T](v.name);
+        if tag_matches_ro(buf[..], st.limits, tpos, wire)? {
+            comptime if v.has_payload {
+                st.pos = obj_start;
+                st.depth = obj_depth;
+                payload: v.Payload = default_val[v.Payload]()?;
+                decode_struct_skip_tag[v.Payload](&!payload, buf, st, tag_name)?;
+                return @variant(T, v)(payload);
+            } else {
+                comptime if jmeta.deny_unknown[T]() {
+                    if scan.items > 1 {
+                        return JsonErr.UnknownField;
+                    }
+                }
+                return @variant(T, v);
+            }
+        }
+    }
+    return JsonErr.InvalidToken;
+}
+
 fun decode_enum_stream[T](buf: &!Slice[u8], st: &!reader.ReadState) -> T ! JsonErr {
     _ok := comptime jmeta.validate_enum[T]();
+    comptime if jmeta.enum_tag_kind[T]() == jmeta.TAG_ADJACENT {
+        return decode_enum_adjacent[T](buf, st);
+    } else comptime if jmeta.enum_tag_kind[T]() == jmeta.TAG_INTERNAL {
+        return decode_enum_internal[T](buf, st);
+    }
     b := reader.peek(buf[..], st)?;
     if b == b'"' {
         s := reader.read_string(buf, st)?;
