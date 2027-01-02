@@ -1,0 +1,328 @@
+// Non-generic network-thread bridge for `web:blocking` (docs/BLOCKING-WEB-WORKERS.md).
+// Compiled once regardless of application state type `S`, keeping binary size small.
+import atomic "std:atomic"
+import chan "std:chan"
+import fmt "std:fmt"
+import http "std:http"
+import log "std:log"
+import mem "std:mem"
+import mutex "std:mutex"
+import net "std:net/loop"
+import num "std:num"
+import process "std:process"
+import proto "std:http/proto"
+import vec "std:vec"
+import st "blocking_state"
+import web_cors "cors"
+import web_headers "headers"
+
+// Post-handler policy applied inside blocking workers and terminal access logging on completion.
+pub type ServeOptions struct {
+    sec: ?&web_headers.SecurityHeaders;
+    cors: ?&web_cors.CorsConfig;
+    logger: ?&log.Logger;
+    req_id_header: &Slice[u8];
+}
+
+pub fun default_options() -> ServeOptions {
+    return ServeOptions {
+        sec = none,
+        cors = none,
+        logger = none,
+        req_id_header = b"",
+    };
+}
+
+// Non-generic context shared with `std:http` network threads via `http.serve_with`.
+pub type NetCtx struct {
+    bridge: &st.Bridge;
+    cfg: &st.PoolConfig;
+    route_ids: &VecBuffer[usize];
+    opts: &ServeOptions;
+}
+
+type ActiveJob struct {
+    ticket: http.Ticket;
+    slot_id: usize;
+    route_idx: usize;
+    method: proto.Method;
+    start_us: usize;
+    req_id: [u8; 64];
+    req_id_len: usize;
+}
+
+fun same_ticket(a: http.Ticket, b: http.Ticket) -> bool {
+    return a.loop_id == b.loop_id && a.conn.slot == b.conn.slot
+        && a.conn.gen == b.conn.gen && a.request == b.request;
+}
+
+fun answer_503(h: &!http.Http, t: http.Ticket, retry_sec: u32) {
+    retry_buf := [u8; 16] { 0; 16 };
+    rv := vec.with_cap[u8](16)<heap> or (_e) {
+        _ok := http.answer(h, t, proto.Status.ServiceUnavailable, b"text/plain");
+        return;
+    };
+    fmt.push_dec[u32](&!rv, retry_sec);
+    n := rv.len;
+    if n > 16 { n = 16; }
+    for i in 0..n { retry_buf[i] = rv[i]; }
+    hdrs := [proto.Header; 3] {
+        proto.Header { name = b"Retry-After", value = retry_buf[0..n] },
+        proto.Header { name = b"Cache-Control", value = b"no-store" },
+        proto.Header { name = b"Connection", value = b"close" },
+    };
+    _out := http.answer_with_outcome(h, t, proto.Status.ServiceUnavailable, hdrs[0..3], true);
+}
+
+fun emit_access_log(opts: &ServeOptions, status: proto.Status, body_bytes: usize, start_us: usize, rid: &Slice[u8]) {
+    lg := opts.logger or { return; };
+    now_us := process.clock_us();
+    dur: usize = if now_us >= start_us { now_us - start_us } else { 0 };
+    fields := [log.Field; 4] {
+        log.u64("status", @cast(u64, proto.status_code(status))),
+        log.u64("duration_us", @cast(u64, dur)),
+        log.u64("response_body_bytes", @cast(u64, body_bytes)),
+        log.bytes("req_id", rid),
+    };
+    count: usize = if rid.len > 0 { 4 } else { 3 };
+    log.emit(lg, log.Level.Info, "http.blocking", fields[0..count]);
+}
+
+fun deliver_slot(
+    h: &!http.Http,
+    ctx: &NetCtx,
+    slot_id: usize,
+    active_jobs: &!VecBuffer[?ActiveJob],
+) {
+    slot := &ctx.bridge.slots[slot_id];
+    ticket := st.empty_ticket();
+    start_us: usize = 0;
+    res := st.empty_res();
+    if true {
+        g := mutex.lock[st.JobData](&slot.data) or (_e) {
+            st.retire_slot(ctx.bridge, slot_id);
+            return;
+        };
+        defer mutex.unlock[st.JobData](g);
+        d := mutex.value[st.JobData](&!g);
+        ticket = d.ticket;
+        start_us = d.start_us;
+        res = mem.replace[st.JobResponse](&!d.res, st.empty_res());
+    }
+    // B1 invariant: detach ActiveJob BEFORE retiring slot_id back to FreeList.
+    if ticket.conn.slot < active_jobs.len {
+        if aj := active_jobs[ticket.conn.slot] {
+            if aj.slot_id == slot_id {
+                active_jobs[ticket.conn.slot] = none;
+            }
+        }
+    }
+    if !res.cancelled_early && http.is_waiting(h, ticket) {
+        rid_copy := [u8; 64] { 0; 64 };
+        rid_src := http.later_req_id(h, ticket);
+        rid_len := rid_src.len;
+        if rid_len > 64 { rid_len = 64; }
+        for i in 0..rid_len { rid_copy[i] = rid_src[i]; }
+        if out_body := http.later_reply(h, ticket) {
+            vec.clear[u8](out_body);
+            vec.extend[u8](out_body, &res.body) or (_e) {
+                vec.clear[u8](out_body);
+                empty_hdrs := &Slice[proto.Header] {};
+                _out := http.answer_with_outcome(h, ticket, proto.Status.InternalServerError, empty_hdrs, true);
+                st.retire_slot(ctx.bridge, slot_id);
+                return;
+            };
+        }
+        hdrs := [proto.Header; 64] { proto.Header { name = b"", value = b"" }; 64 };
+        hcount := res.headers.len;
+        if hcount > 64 { hcount = 64; }
+        ab: &Slice[u8] = &res.headers_arena;
+        for i in 0..hcount {
+            oh := res.headers[i];
+            hdrs[i] = proto.Header {
+                name = ab[oh.name_off..(oh.name_off + oh.name_len)],
+                value = ab[oh.val_off..(oh.val_off + oh.val_len)],
+            };
+        }
+        outcome := http.answer_with_outcome(h, ticket, res.status, hdrs[0..hcount], res.close_requested);
+        if outcome.consumed {
+            emit_access_log(
+                ctx.opts, outcome.final_status, outcome.intended_body_bytes, start_us, rid_copy[0..rid_len],
+            );
+        }
+    }
+    st.retire_slot(ctx.bridge, slot_id);
+}
+
+fun arm_recovery(h: &!http.Http, poll_ms: usize, timer_slot: &!?net.Timer) {
+    if *timer_slot != none { return; }
+    now_ms := process.clock_ms();
+    tmr := net.start_timer(http.own_loop(h), now_ms + poll_ms) or (_e) { return; };
+    *timer_slot = tmr;
+}
+
+fun admit_later(
+    h: &!http.Http,
+    ctx: &NetCtx,
+    net_idx: usize,
+    l: http.LaterRequest,
+    tx: &Sender[usize],
+    active_jobs: &!VecBuffer[?ActiveJob],
+) -> bool {
+    if !l.is_blocking || l.tag >= ctx.route_ids.len {
+        _ok := http.answer(h, l.ticket, proto.Status.InternalServerError, b"text/plain");
+        return false;
+    }
+    expected_rid := ctx.route_ids[l.tag];
+    rid_ok := false;
+    if rid := l.route_id { rid_ok = (rid == expected_rid); }
+    if !rid_ok {
+        _ok := http.answer(h, l.ticket, proto.Status.InternalServerError, b"text/plain");
+        return false;
+    }
+    snap_sz := http.later_snapshot_size(h, l.ticket) or { return false; };
+    slot_id := st.pop_free_slot(ctx.bridge) or {
+        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        return false;
+    };
+    if !st.try_reserve_bytes(ctx.bridge, snap_sz) {
+        st.push_free_slot(ctx.bridge, slot_id);
+        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        return false;
+    }
+    raw_buf := vec.with_cap[u8](snap_sz)<heap> or (_e) {
+        st.release_bytes(ctx.bridge, snap_sz);
+        st.push_free_slot(ctx.bridge, slot_id);
+        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        return false;
+    };
+    snap := http.snapshot_later(h, l.ticket, &!raw_buf) or {
+        st.release_bytes(ctx.bridge, snap_sz);
+        st.push_free_slot(ctx.bridge, slot_id);
+        return false;
+    };
+    start_us := process.clock_us();
+    jreq := st.JobRequest {
+        raw_bytes = raw_buf, head_len = snap.head_len, body_offset = snap.body_offset,
+        body_len = snap.body_len, keep_alive = snap.keep_alive, head_only = snap.head_only,
+        method = snap.method, version = snap.version, req_id = snap.req_id,
+        req_id_len = snap.req_id_len, reserved_bytes = snap_sz,
+    };
+    if !st.store_admitted(&ctx.bridge.slots[slot_id], net_idx, l.tag, l.ticket, start_us, jreq) {
+        st.release_bytes(ctx.bridge, snap_sz);
+        st.push_free_slot(ctx.bridge, slot_id);
+        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        return false;
+    }
+    if l.ticket.conn.slot < active_jobs.len {
+        active_jobs[l.ticket.conn.slot] = ActiveJob {
+            ticket = l.ticket, slot_id, route_idx = l.tag, method = snap.method,
+            start_us, req_id = snap.req_id, req_id_len = snap.req_id_len,
+        };
+    }
+    if returned := chan.send(tx, slot_id) {
+        if l.ticket.conn.slot < active_jobs.len { active_jobs[l.ticket.conn.slot] = none; }
+        st.retire_slot(ctx.bridge, returned);
+        answer_503(h, l.ticket, ctx.cfg.overload_retry_sec);
+        return false;
+    }
+    return true;
+}
+
+fun handle_gone(ctx: &NetCtx, t: http.Ticket, active_jobs: &!VecBuffer[?ActiveJob]) {
+    if t.conn.slot >= active_jobs.len { return; }
+    if aj := active_jobs[t.conn.slot] {
+        if same_ticket(aj.ticket, t) {
+            slot := &ctx.bridge.slots[aj.slot_id];
+            atomic.store[bool](&slot.cancelled, true);
+            active_jobs[t.conn.slot] = none;
+            emit_access_log(
+                ctx.opts, proto.Status.RequestTimeout, 0, aj.start_us,
+                (&aj.req_id)[0..aj.req_id_len],
+            );
+        }
+    }
+}
+
+fun handle_own_event(
+    h: &!http.Http,
+    ctx: &NetCtx,
+    net_idx: usize,
+    nconn: net.Conn,
+    nev: net.Event,
+    drain_buf: &!VecBuffer[usize],
+    active_jobs: &!VecBuffer[?ActiveJob],
+    owned_outstanding: &!usize,
+    recovery_timer: &!?net.Timer,
+) {
+    should_drain := false;
+    match nev {
+        net.Event.Received(r) -> {
+            if r.conn.slot == nconn.slot && r.conn.gen == nconn.gen {
+                net.drain_notifier_bytes(http.own_loop(h), nconn, r);
+                should_drain = true;
+            }
+        }
+        net.Event.Expired(_e) -> {
+            *recovery_timer = none;
+            should_drain = true;
+        }
+        _ -> {}
+    }
+    if !should_drain { return; }
+    st.drain_inbox_ids(ctx.bridge, net_idx, drain_buf);
+    for i in 0..drain_buf.len {
+        deliver_slot(h, ctx, drain_buf[i], active_jobs);
+        if *owned_outstanding > 0 { *owned_outstanding = *owned_outstanding - 1; }
+    }
+    vec.clear[usize](drain_buf);
+    if *owned_outstanding > 0 {
+        arm_recovery(h, ctx.cfg.recovery_poll_ms, recovery_timer);
+    }
+}
+
+pub fun net_thread_main(seat: net.Seat[http.Site[NetCtx]]) -> usize {
+    site := http.site[NetCtx](&seat);
+    ctx := site.app;
+    net_idx := atomic.add(&ctx.bridge.next_net_idx, 1);
+    if net_idx >= ctx.bridge.net_workers { return 1; }
+    rx := st.take_receiver(ctx.bridge, net_idx) or { return 1; };
+    h := http.join[NetCtx](seat) or (_e) { return 1; };
+    defer http.close_thread(h);
+    nconn := net.adopt_notifier(http.own_loop(&!h), rx) or (_e) { return 1; };
+    total_slots := num.checked_add[usize](site.limits.connections, site.limits.own_connections) or { return 1; };
+    active_jobs := vec.with_cap[?ActiveJob](total_slots)<heap> or (_e) { return 1; };
+    for _i in 0..total_slots { push_within_cap(&!active_jobs, none); }
+    drain_buf := vec.with_cap[usize](ctx.bridge.cap)<heap> or (_e) { return 1; };
+    tx := chan.sender(&ctx.bridge.job_chan);
+    defer chan.release_sender(tx);
+    owned_outstanding: usize = 0;
+    recovery_timer: ?net.Timer = none;
+
+    for !http.is_done(&h) {
+        http.wait(&!h) or (_e) { return 1; };
+        for true {
+            ev := http.next(&!h, site.router) or { break; };
+            match ev {
+                http.Event.Later(l) -> {
+                    if admit_later(&!h, ctx, net_idx, l, &tx, &!active_jobs) {
+                        owned_outstanding = owned_outstanding + 1;
+                        arm_recovery(&!h, ctx.cfg.recovery_poll_ms, &!recovery_timer);
+                    }
+                }
+                http.Event.Gone(t) -> {
+                    handle_gone(ctx, t, &!active_jobs);
+                }
+                http.Event.Own(nev) -> {
+                    handle_own_event(
+                        &!h, ctx, net_idx, nconn, nev, &!drain_buf, &!active_jobs,
+                        &!owned_outstanding, &!recovery_timer,
+                    );
+                }
+                http.Event.Stop -> {}
+            }
+        }
+    }
+    net.abort(http.own_loop(&!h), nconn);
+    return 0;
+}

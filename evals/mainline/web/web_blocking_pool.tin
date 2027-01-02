@@ -1,0 +1,246 @@
+// Phase 3-4 end-to-end & adversarial eval for `web:blocking` (docs/BLOCKING-WEB-WORKERS.md):
+// - Sync /healthz alongside blocking JSON/param routes, worker-side auth, SecurityHeaders, X-Request-Id
+// - Panic isolation inside blocking worker (500 + worker survival)
+// - web.later inside blocking handler rejected (500 fail-closed)
+// - Direct-buffer over-allocation via web.html_body compacted cleanly before publication
+// - Waiting timeout -> 504 Gateway Timeout + cancellation observed
+// - Invalid config (workers = 0) rejected before startup
+import atomic "std:atomic"
+import bytes "std:bytes"
+import fmt "std:fmt"
+import http "std:http"
+import io "std:io"
+import net "std:net"
+import panic "std:panic"
+import process "std:process"
+import proto "std:http/proto"
+import str "std:str"
+import thread "std:thread"
+import vec "std:vec"
+import auth "web:auth"
+import blocking "web:blocking"
+import web_headers "web:headers"
+import web "web:web"
+
+type AppState struct {
+    db_hits: Atomic[usize];
+    cancel_seen: Atomic[usize];
+}
+
+type Principal struct {
+    user: &str;
+}
+
+type OrderReq struct {
+    item: &Slice[u8];
+}
+
+type OrderReply struct {
+    id: &str;
+    item: &Slice[u8];
+    hits: usize;
+}
+
+fun quiet_panic(_r: PanicReport) {}
+
+fun handle_health(_v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    web.ok_text(res, "ok")?;
+}
+
+fun handle_order(v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    id := web.param_raw(v.raw, "id")?;
+    scratch := web.body_scratch(v.raw, 4096)?;
+    body := web.decode_json[OrderReq](&!scratch, v.config.json_limits)?;
+    n := atomic.add(&v.state.db_hits, 1) + 1;
+    reply := OrderReply { id, item = body.item, hits = n };
+    web.ok_json[OrderReply](res, &reply)?;
+}
+
+fun extract_principal(v: &web.Req[AppState], meta: &!web.ErrorMeta) -> Principal ! web.WebErr {
+    tok := web.bearer(v.raw) or (_e) {
+        return web.reject_meta(meta, web.WebErr.Unauthorized, "unauth", "missing token", 0);
+    };
+    if !bytes.same[u8](str.as_bytes(tok), b"secret-tok") {
+        return web.reject_meta(meta, web.WebErr.Unauthorized, "unauth", "bad token", 0);
+    }
+    return Principal { user = "alice" };
+}
+
+fun handle_me(_v: &web.Req[AppState], res: web.Res, p: &Principal) -> void ! web.WebErr {
+    web.ok_text(res, p.user)?;
+}
+
+fun handle_panic(_v: &web.Req[AppState], _res: web.Res) -> void ! web.WebErr {
+    @panic("boom in blocking worker");
+}
+
+fun handle_bad_later(_v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    web.later(res, 99);
+}
+
+fun handle_overalloc(_v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    out := web.html_body(res, proto.Status.Ok)?;
+    // Reserve > max_reply_bytes (64 KiB in this test) then write 12 bytes: must compact cleanly!
+    vec.reserve[u8](out, 128 * 1024) or (_e) { return web.WebErr.Internal; };
+    vec.extend[u8](out, b"<h1>ok!</h1>") or (_e) { return web.WebErr.Internal; };
+}
+
+fun handle_slow(v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    // Poll cancellation past waiting_ms (80 ms).
+    deadline := process.clock_ms() + 400;
+    for process.clock_ms() < deadline {
+        if web.is_cancelled(v) {
+            _n := atomic.add(&v.state.cancel_seen, 1);
+            return web.fail(res, web.WebErr.ServiceUnavailable, "cancelled");
+        }
+    }
+    web.ok_text(res, "too-late")?;
+}
+
+fun send_raw(port: usize, raw: &Slice[u8]) -> VecBuffer[u8] {
+    out := vec.with_cap[u8](1024)<heap> or (_e) { return vec.new[u8]()<heap>; };
+    c := net.connect(b"127.0.0.1", port) or (_e) { return out; };
+    defer net.close_stream(c);
+    net.write_all(&c, raw) or (_e) { return out; };
+    for true {
+        n := net.read(&c, &!out) or (_e) { break; };
+        if n == 0 { break; }
+    }
+    return out;
+}
+
+fun has_prefix(hay: &Slice[u8], pre: &Slice[u8]) -> bool {
+    if hay.len < pre.len { return false; }
+    for i in 0..pre.len { if hay[i] != pre[i] { return false; } }
+    return true;
+}
+
+fun contains_bytes(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len == 0 || hay.len < needle.len { return false; }
+    for i in 0..(hay.len - needle.len + 1) {
+        ok := true;
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { ok = false; break; }
+        }
+        if ok { return true; }
+    }
+    return false;
+}
+
+fun put_line(label: &Slice[u8], n: usize) {
+    out := vec.with_cap[u8](64)<heap> or (_e) { return; };
+    vec.extend[u8](&!out, label) or (_e) { return; };
+    fmt.push_dec[usize](&!out, n);
+    vec.push[u8](&!out, b'\n') or (_e) { return; };
+    io.write_stdout(&out) or (_e) { return; };
+}
+
+fun test_invalid_cfg(router: &http.Router, state: &AppState, wcfg: &web.AppConfig, opts: &blocking.ServeOptions) -> usize {
+    bad_cfg := blocking.default_config();
+    bad_cfg.workers = 0;
+    bad_pool := blocking.new[AppState](bad_cfg);
+    scfg := http.default_config();
+    scfg.port = 0;
+    srv := http.bind(scfg) or (_e) { return 0; };
+    blocking.serve[AppState](router, srv, &bad_pool, state, wcfg, opts) or (_e) {
+        return 1;
+    };
+    return 0;
+}
+
+fun main() {
+    panic.set_reporter(quiet_panic);
+    defer panic.clear_reporter();
+
+    state := AppState { db_hits = atomic.new[usize](0), cancel_seen = atomic.new[usize](0) };
+    wcfg := web.default_config();
+    root := web.routes[AppState](&state, &wcfg)!;
+    authed := auth.group[AppState, Principal](&root, "/auth", extract_principal)!;
+
+    pcfg := blocking.default_config();
+    pcfg.workers = 2;
+    pcfg.max_outstanding = 4;
+    pcfg.max_reply_bytes = 64 * 1024;
+    pcfg.waiting_ms = 80;
+    pcfg.recovery_poll_ms = 20;
+    pool := blocking.new[AppState](pcfg);
+
+    router := http.router_new();
+    http.use_before(&!router) |_req, res| {
+        http.res_set_request_id(res, b"trace-99");
+        return true;
+    }!;
+
+    web.get[AppState](&!router, &root, "/healthz", handle_health)!;
+    blocking.post[AppState](&!router, &!pool, &root, "/orders/:id", handle_order)!;
+    blocking.auth_get[AppState, Principal](&!router, &!pool, &authed, "/me", handle_me)!;
+    blocking.get[AppState](&!router, &!pool, &root, "/panic", handle_panic)!;
+    blocking.get[AppState](&!router, &!pool, &root, "/bad_later", handle_bad_later)!;
+    blocking.get[AppState](&!router, &!pool, &root, "/overalloc", handle_overalloc)!;
+    blocking.get[AppState](&!router, &!pool, &root, "/slow", handle_slow)!;
+
+    sec := web_headers.default_security();
+    opts := blocking.default_options();
+    opts.sec = &sec;
+    opts.req_id_header = b"X-Request-Id";
+
+    bad_cfg_rejected := test_invalid_cfg(&router, &state, &wcfg, &opts);
+
+    scfg := http.default_config();
+    scfg.port = 0;
+    scfg.workers = 1;
+    scfg.max_requests = 8;
+    srv := http.bind(scfg)!;
+    port := http.local_port(&srv);
+
+    bits: usize = 0;
+    with workers g {
+        h := thread.spawn_in[usize, usize](&!g, port, |p: usize| -> usize {
+            r1 := send_raw(p, b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            b1: usize = if has_prefix(&r1, b"HTTP/1.1 200 OK") && contains_bytes(&r1, b"ok") { 1 } else { 0 };
+
+            r2 := send_raw(
+                p,
+                b"POST /orders/42 HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"item\":\"book\"}",
+            );
+            b2: usize = if has_prefix(&r2, b"HTTP/1.1 200 OK")
+                && contains_bytes(&r2, b"\"id\":\"42\"")
+                && contains_bytes(&r2, b"\"item\":\"book\"")
+                && contains_bytes(&r2, b"X-Request-Id: trace-99")
+                && contains_bytes(&r2, b"X-Content-Type-Options: nosniff") { 1 } else { 0 };
+
+            r3 := send_raw(p, b"GET /auth/me HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            b3: usize = if has_prefix(&r3, b"HTTP/1.1 401 Unauthorized") { 1 } else { 0 };
+
+            r4 := send_raw(p, b"GET /auth/me HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n");
+            b4: usize = if has_prefix(&r4, b"HTTP/1.1 200 OK") && contains_bytes(&r4, b"alice") { 1 } else { 0 };
+
+            r5 := send_raw(p, b"GET /panic HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            b5: usize = if has_prefix(&r5, b"HTTP/1.1 500 Internal Server Error") { 1 } else { 0 };
+
+            r6 := send_raw(p, b"GET /bad_later HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            b6: usize = if has_prefix(&r6, b"HTTP/1.1 500 Internal Server Error") { 1 } else { 0 };
+
+            r7 := send_raw(p, b"GET /overalloc HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            b7: usize = if has_prefix(&r7, b"HTTP/1.1 200 OK") && contains_bytes(&r7, b"<h1>ok!</h1>") { 1 } else { 0 };
+
+            r8 := send_raw(p, b"GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            b8: usize = if has_prefix(&r8, b"HTTP/1.1 504 Gateway Timeout") { 1 } else { 0 };
+
+            return (b1 << 7) | (b2 << 6) | (b3 << 5) | (b4 << 4) | (b5 << 3) | (b6 << 2) | (b7 << 1) | b8;
+        })!;
+        blocking.serve[AppState](&router, srv, &pool, &state, &wcfg, &opts)!;
+        bits = thread.join_in(h)!;
+    }
+
+    put_line(b"bad_cfg_rejected=", bad_cfg_rejected);
+    put_line(b"health=", (bits >> 7) & 1);
+    put_line(b"order_json=", (bits >> 6) & 1);
+    put_line(b"auth_401=", (bits >> 5) & 1);
+    put_line(b"auth_200=", (bits >> 4) & 1);
+    put_line(b"panic_500=", (bits >> 3) & 1);
+    put_line(b"bad_later_500=", (bits >> 2) & 1);
+    put_line(b"overalloc_200=", (bits >> 1) & 1);
+    put_line(b"slow_504=", bits & 1);
+    put_line(b"cancel_seen=", atomic.load[usize](&state.cancel_seen));
+}

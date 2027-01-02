@@ -1,0 +1,492 @@
+// Bounded blocking worker-pool bridge for `libs/web` over `std:http` + `std:net/loop`
+// (docs/BLOCKING-WEB-WORKERS.md).
+import atomic "std:atomic"
+import chan "std:chan"
+import closure "std:closure"
+import http "std:http"
+import pat "std:http/pattern"
+import proto "std:http/proto"
+import ht "std:http/types"
+import thread "std:thread"
+import vec "std:vec"
+import worker "std:worker"
+import auth "auth"
+import bnet "blocking_net"
+import st "blocking_state"
+import web_cors "cors"
+import errs "error"
+import web_headers "headers"
+import web "web"
+
+pub type PoolConfig = st.PoolConfig;
+pub type ServeOptions = bnet.ServeOptions;
+
+pub fun default_config() -> PoolConfig { return st.default_config(); }
+pub fun default_options() -> ServeOptions { return bnet.default_options(); }
+
+type BlockingRoute[S] struct {
+    pat: pat.ParsedPattern;
+    router_route_id: usize;
+    dispatch: fun<heap>(&http.Request, &!http.Response, &Atomic[bool]) -> ?web.WebErr;
+}
+
+// Registry of blocking routes sharing a single bounded worker pool.
+pub type BlockingPool[S] struct {
+    cfg: PoolConfig;
+    routes: VecBuffer[BlockingRoute[S]];
+    route_ids: VecBuffer[usize];
+}
+
+pub fun new[S](cfg: PoolConfig) -> BlockingPool[S] {
+    return BlockingPool[S] {
+        cfg,
+        routes = vec.new[BlockingRoute[S]]()<heap>,
+        route_ids = vec.new[usize]()<heap>,
+    };
+}
+
+// Registers a blocking route with the exact same handler signature as `web.route`.
+// Fast `r.guards` execute on the network thread; the handler and `on_error` run on a worker.
+pub fun route[S](
+    router: &!http.Router,
+    pool: &!BlockingPool[S],
+    r: &web.Routes[S],
+    method: proto.Method,
+    path: &str,
+    handler: fun(&web.Req[S], web.Res) -> void ! web.WebErr,
+) -> void ! http.HttpErr {
+    full := vec.with_cap[u8](r.prefix_len + path.len + 1) or (_e) { return http.HttpErr.OutOfMemory; };
+    web.join_route_path(r.prefix_buf[0..r.prefix_len], path, &!full)?;
+    parsed := pat.parse_pattern(&full) or (err) {
+        if err == pat.PatternErr.InvalidPattern { return http.HttpErr.InvalidPattern; }
+        return http.HttpErr.OutOfMemory;
+    };
+    pool_idx := pool.routes.len;
+    state := r.state;
+    cfg := r.config;
+    guards := r.guards;
+    gcount := r.guard_count;
+    on_error := r.on_error;
+    stub := closure.heap(
+        |raw_req: &http.Request, raw_res: &!http.Response| -> void ! http.HttpErr {
+            req := web.Req[S] { raw = raw_req, state, config = cfg, cancel = none };
+            for i in 0..gcount {
+                if g := guards[i] {
+                    gm := errs.empty_meta();
+                    g(&req, &!gm) or (err) {
+                        errs.prepare_web_error(raw_res, err, &gm);
+                        return on_error(raw_req, raw_res, err, gm);
+                    };
+                }
+            }
+            http.res_later_blocking(raw_res, pool_idx);
+        }
+    ) or (_e) { return http.HttpErr.OutOfMemory; };
+    worker_fn := closure.heap(
+        |raw_req: &http.Request, raw_res: &!http.Response, cancel: &Atomic[bool]| -> ?web.WebErr {
+            req := web.Req[S] { raw = raw_req, state, config = cfg, cancel };
+            em := errs.empty_meta();
+            res := web.Res { raw = raw_res, err = &!em };
+            handler(&req, res) or (err) {
+                errs.prepare_web_error(raw_res, err, &em);
+                on_error(raw_req, raw_res, err, em) or (_he) { return err; };
+                return err;
+            };
+            return none;
+        }
+    ) or (_e) { return http.HttpErr.OutOfMemory; };
+    rid := http.route_blocking_boxed(router, method, &full, stub)?;
+    vec.push[BlockingRoute[S]](
+        &!pool.routes,
+        BlockingRoute[S] { pat = parsed, router_route_id = rid, dispatch = worker_fn },
+    ) or (_e) { return http.HttpErr.OutOfMemory; };
+    vec.push[usize](&!pool.route_ids, rid) or (_e) { return http.HttpErr.OutOfMemory; };
+}
+
+// Registers an authenticated blocking route. `r.guards` run on ingress; `r.extract` and `handler`
+// run on the blocking worker (supporting DB-backed session authentication).
+pub fun auth_route[S, Auth](
+    router: &!http.Router,
+    pool: &!BlockingPool[S],
+    r: &auth.AuthRoutes[S, Auth],
+    method: proto.Method,
+    path: &str,
+    handler: fun(&web.Req[S], web.Res, &Auth) -> void ! web.WebErr,
+) -> void ! http.HttpErr {
+    full := vec.with_cap[u8](r.prefix_len + path.len + 1) or (_e) { return http.HttpErr.OutOfMemory; };
+    web.join_route_path(r.prefix_buf[0..r.prefix_len], path, &!full)?;
+    parsed := pat.parse_pattern(&full) or (err) {
+        if err == pat.PatternErr.InvalidPattern { return http.HttpErr.InvalidPattern; }
+        return http.HttpErr.OutOfMemory;
+    };
+    pool_idx := pool.routes.len;
+    state := r.state;
+    cfg := r.config;
+    guards := r.guards;
+    gcount := r.guard_count;
+    extract := r.extract;
+    on_error := r.on_error;
+    stub := closure.heap(
+        |raw_req: &http.Request, raw_res: &!http.Response| -> void ! http.HttpErr {
+            req := web.Req[S] { raw = raw_req, state, config = cfg, cancel = none };
+            for i in 0..gcount {
+                if g := guards[i] {
+                    gm := errs.empty_meta();
+                    g(&req, &!gm) or (err) {
+                        errs.prepare_web_error(raw_res, err, &gm);
+                        return on_error(raw_req, raw_res, err, gm);
+                    };
+                }
+            }
+            http.res_later_blocking(raw_res, pool_idx);
+        }
+    ) or (_e) { return http.HttpErr.OutOfMemory; };
+    worker_fn := closure.heap(
+        |raw_req: &http.Request, raw_res: &!http.Response, cancel: &Atomic[bool]| -> ?web.WebErr {
+            req := web.Req[S] { raw = raw_req, state, config = cfg, cancel };
+            em := errs.empty_meta();
+            principal := extract(&req, &!em) or (err) {
+                errs.prepare_web_error(raw_res, err, &em);
+                on_error(raw_req, raw_res, err, em) or (_he) { return err; };
+                return err;
+            };
+            em2 := errs.empty_meta();
+            res := web.Res { raw = raw_res, err = &!em2 };
+            handler(&req, res, &principal) or (err) {
+                errs.prepare_web_error(raw_res, err, &em2);
+                on_error(raw_req, raw_res, err, em2) or (_he) { return err; };
+                return err;
+            };
+            return none;
+        }
+    ) or (_e) { return http.HttpErr.OutOfMemory; };
+    rid := http.route_blocking_boxed(router, method, &full, stub)?;
+    vec.push[BlockingRoute[S]](
+        &!pool.routes,
+        BlockingRoute[S] { pat = parsed, router_route_id = rid, dispatch = worker_fn },
+    ) or (_e) { return http.HttpErr.OutOfMemory; };
+    vec.push[usize](&!pool.route_ids, rid) or (_e) { return http.HttpErr.OutOfMemory; };
+}
+
+pub fun get[S](
+    r: &!http.Router, p: &!BlockingPool[S], g: &web.Routes[S], path: &str,
+    h: fun(&web.Req[S], web.Res) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return route[S](r, p, g, proto.Method.Get, path, h); }
+pub fun head[S](
+    r: &!http.Router, p: &!BlockingPool[S], g: &web.Routes[S], path: &str,
+    h: fun(&web.Req[S], web.Res) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return route[S](r, p, g, proto.Method.Head, path, h); }
+pub fun post[S](
+    r: &!http.Router, p: &!BlockingPool[S], g: &web.Routes[S], path: &str,
+    h: fun(&web.Req[S], web.Res) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return route[S](r, p, g, proto.Method.Post, path, h); }
+pub fun put[S](
+    r: &!http.Router, p: &!BlockingPool[S], g: &web.Routes[S], path: &str,
+    h: fun(&web.Req[S], web.Res) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return route[S](r, p, g, proto.Method.Put, path, h); }
+pub fun patch[S](
+    r: &!http.Router, p: &!BlockingPool[S], g: &web.Routes[S], path: &str,
+    h: fun(&web.Req[S], web.Res) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return route[S](r, p, g, proto.Method.Patch, path, h); }
+pub fun delete[S](
+    r: &!http.Router, p: &!BlockingPool[S], g: &web.Routes[S], path: &str,
+    h: fun(&web.Req[S], web.Res) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return route[S](r, p, g, proto.Method.Delete, path, h); }
+pub fun auth_get[S, A](
+    r: &!http.Router, p: &!BlockingPool[S], g: &auth.AuthRoutes[S, A], path: &str,
+    h: fun(&web.Req[S], web.Res, &A) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return auth_route[S, A](r, p, g, proto.Method.Get, path, h); }
+pub fun auth_post[S, A](
+    r: &!http.Router, p: &!BlockingPool[S], g: &auth.AuthRoutes[S, A], path: &str,
+    h: fun(&web.Req[S], web.Res, &A) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return auth_route[S, A](r, p, g, proto.Method.Post, path, h); }
+pub fun auth_put[S, A](
+    r: &!http.Router, p: &!BlockingPool[S], g: &auth.AuthRoutes[S, A], path: &str,
+    h: fun(&web.Req[S], web.Res, &A) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return auth_route[S, A](r, p, g, proto.Method.Put, path, h); }
+pub fun auth_patch[S, A](
+    r: &!http.Router, p: &!BlockingPool[S], g: &auth.AuthRoutes[S, A], path: &str,
+    h: fun(&web.Req[S], web.Res, &A) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return auth_route[S, A](r, p, g, proto.Method.Patch, path, h); }
+pub fun auth_delete[S, A](
+    r: &!http.Router, p: &!BlockingPool[S], g: &auth.AuthRoutes[S, A], path: &str,
+    h: fun(&web.Req[S], web.Res, &A) -> void ! web.WebErr,
+) -> void ! http.HttpErr { return auth_route[S, A](r, p, g, proto.Method.Delete, path, h); }
+
+// --- Worker execution (checkout-run-restore inside std:worker.run) ---
+type WorkerCtx[S] struct {
+    bridge: &st.Bridge;
+    pool: &BlockingPool[S];
+    state: &S;
+    app_cfg: &web.AppConfig;
+    opts: &ServeOptions;
+}
+
+type RunJobArg[S] struct {
+    cfg: &PoolConfig;
+    opts: &ServeOptions;
+    rt: &BlockingRoute[S];
+    req: st.JobRequest;
+    cancel: &Atomic[bool];
+}
+
+fun opt_origin(raw_req: &http.Request) -> ?&str {
+    return web.header(raw_req, "Origin") or (_e) { return none; };
+}
+
+fun apply_post_headers(raw_req: &http.Request, raw_res: &!http.Response, opts: &ServeOptions) -> bool {
+    if opts.req_id_header.len > 0 {
+        rid := http.res_request_id(raw_res);
+        if rid.len > 0 && !http.res_has_header(raw_res, opts.req_id_header) {
+            http.res_header(raw_res, opts.req_id_header, rid) or (_e) { return false; };
+        }
+    }
+    if sec := opts.sec {
+        arr := [proto.Header; 8] { proto.Header { name = b"", value = b"" }; 8 };
+        count: usize = 0;
+        if !web_headers.push_defaults_into(&!arr[..], &!count, sec) { return false; }
+        for i in 0..count {
+            if !http.res_has_header(raw_res, arr[i].name) {
+                http.res_header(raw_res, arr[i].name, arr[i].value) or (_e) { return false; };
+            }
+        }
+    }
+    if cors_cfg := opts.cors {
+        with arena cors_tmp(512) {
+            origin := opt_origin(raw_req);
+            tmp := vec.with_cap[proto.Header](8)<cors_tmp> or (_e) { return false; };
+            web_cors.append_headers(&!tmp, origin, cors_cfg) or (_e) { return false; };
+            for i in 0..tmp.len {
+                if !http.res_has_header(raw_res, tmp[i].name) {
+                    http.res_header(raw_res, tmp[i].name, tmp[i].value) or (_e) { return false; };
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fun call_dispatch(
+    f: &fun(&http.Request, &!http.Response, &Atomic[bool]) -> ?web.WebErr,
+    raw_req: &http.Request,
+    raw_res: &!http.Response,
+    cancel: &Atomic[bool],
+) -> ?web.WebErr {
+    return f(raw_req, raw_res, cancel);
+}
+
+type HandlerResult struct {
+    status: proto.Status;
+    close_req: bool;
+    hcount: usize;
+    diag: st.JobDiag;
+    fail_code: u8;
+    failed_kind: http.FinishKind;
+}
+
+fun fail_cause_for(code: u8) -> &<static>Slice[u8] {
+    if code == 1 { return b"on_error failed"; }
+    if code == 2 { return b"res_later unsupported in blocking handler"; }
+    return b"post header limit";
+}
+
+fun run_handler_into_reply[S](
+    opts: &ServeOptions,
+    rt: &BlockingRoute[S],
+    raw_req: &http.Request,
+    out: &!ht.Reply,
+    req_id: &Slice[u8],
+    cancel: &Atomic[bool],
+) -> HandlerResult {
+    raw_res := ht.make_response(proto.Status.Ok, out);
+    if req_id.len > 0 { http.res_set_request_id(&!raw_res, req_id); }
+    diag := st.empty_diag();
+    if werr := call_dispatch(&rt.dispatch, raw_req, &!raw_res, cancel) {
+        diag.web_err = werr;
+    }
+    if _tag := raw_res.later {
+        return HandlerResult {
+            status = proto.Status.InternalServerError, close_req = true, hcount = 0, diag,
+            fail_code = 2, failed_kind = http.FinishKind.HandlerErr,
+        };
+    }
+    if !apply_post_headers(raw_req, &!raw_res, opts) {
+        return HandlerResult {
+            status = proto.Status.InternalServerError, close_req = true, hcount = 0, diag,
+            fail_code = 3, failed_kind = http.FinishKind.ReplyBuildErr,
+        };
+    }
+    return HandlerResult {
+        status = raw_res.status, close_req = raw_res.close_requested, hcount = raw_res.header_count,
+        diag, fail_code = 0, failed_kind = http.FinishKind.Completed,
+    };
+}
+
+fun build_job_response(out: &ht.Reply, hr: HandlerResult, cfg: &PoolConfig) -> st.JobResponse {
+    if hr.fail_code != 0 {
+        return st.fail_closed_res(hr.failed_kind, none, empty_site(), fail_cause_for(hr.fail_code));
+    }
+    hdrs_arena := vec.with_cap[u8](out.headers.len)<heap> or (_e) {
+        return st.fail_closed_res(http.FinishKind.ReplyBuildErr, none, empty_site(), b"hdr arena oom");
+    };
+    hdrs_list := vec.with_cap[st.OwnedHeader](hr.hcount)<heap> or (_e) {
+        return st.fail_closed_res(http.FinishKind.ReplyBuildErr, none, empty_site(), b"hdr list oom");
+    };
+    if !st.extract_reply_headers(&out.headers, cfg.max_reply_header_bytes, &!hdrs_arena, &!hdrs_list) {
+        return st.fail_closed_res(http.FinishKind.ReplyBuildErr, none, empty_site(), b"header bytes exceeded");
+    }
+    if out.body.len > cfg.max_reply_bytes {
+        return st.fail_closed_res(http.FinishKind.ReplyBuildErr, none, empty_site(), b"reply bytes exceeded");
+    }
+    body_out := vec.with_cap[u8](out.body.len)<heap> or (_e) {
+        return st.fail_closed_res(http.FinishKind.ReplyBuildErr, none, empty_site(), b"reply body oom");
+    };
+    vec.extend[u8](&!body_out, &out.body) or (_e) {
+        return st.fail_closed_res(http.FinishKind.ReplyBuildErr, none, empty_site(), b"reply body oom");
+    };
+    return st.JobResponse {
+        status = hr.status, headers_arena = hdrs_arena, headers = hdrs_list, body = body_out,
+        close_requested = hr.close_req, cancelled_early = false, diag = hr.diag,
+    };
+}
+
+fun execute_job_inner[S](arg: RunJobArg[S]) -> st.JobResponse {
+    let RunJobArg{cfg, opts, rt, req, cancel} = arg;
+    defer st.wipe_req(&!req);
+    if atomic.load[bool](cancel) {
+        r := st.empty_res();
+        r.cancelled_early = true;
+        return r;
+    }
+    with arena job_arena(cfg.req_arena_bytes, cfg.req_arena_limit) {
+        hdr_space := pat.empty_headers();
+        head_slice := (&req.raw_bytes)[0..req.head_len];
+        parsed := proto.parse_request_head_expect(head_slice, req.head_len + 1, &!hdr_space[..]) or (_e) {
+            return st.fail_closed_res(http.FinishKind.ReplyBuildErr, none, empty_site(), b"head reparse failed");
+        };
+        head := parsed.head;
+        params := pat.empty_params();
+        pcount := pat.extract_pattern_params(&rt.pat, head.path, &!params);
+        body_slice := (&req.raw_bytes)[req.body_offset..(req.body_offset + req.body_len)];
+        raw_req := pat.make_req(&head, hdr_space[0..head.header_count], body_slice, params[0..pcount], req.keep_alive);
+        out := ht.new_reply(
+            vec.new[u8]()<heap>,
+            vec.with_cap[u8](512)<heap> or (_e) {
+                return st.fail_closed_res(http.FinishKind.ReplyBuildErr, none, empty_site(), b"reply oom");
+            },
+            vec.new[u8]()<heap>,
+            cfg.max_reply_header_bytes + 160,
+            cfg.max_reply_bytes,
+        );
+        hr := run_handler_into_reply[S](opts, rt, &raw_req, &!out, (&req.req_id)[0..req.req_id_len], cancel);
+        return build_job_response(&out, hr, cfg);
+    }
+}
+
+fun empty_site() -> PanicSite {
+    return PanicSite { file = b"", line = 0, column = 0 };
+}
+
+fun exec_isolated[S](
+    cfg: &PoolConfig,
+    opts: &ServeOptions,
+    rt: &BlockingRoute[S],
+    req: st.JobRequest,
+    cancel: &Atomic[bool],
+) -> st.JobResponse {
+    site := empty_site();
+    return worker.run[RunJobArg[S], st.JobResponse](
+        RunJobArg[S] { cfg, opts, rt, req, cancel },
+        &!site,
+        |a: RunJobArg[S]| -> st.JobResponse { return execute_job_inner[S](a); },
+    ) or (p) {
+        return st.fail_closed_res(http.FinishKind.Panicked, p, site, b"blocking handler panicked");
+    };
+}
+
+fun worker_main[S](ctx: WorkerCtx[S]) -> usize {
+    rx := chan.receiver(&ctx.bridge.job_chan);
+    defer chan.release_receiver(rx);
+    cfg := &ctx.pool.cfg;
+    opts := ctx.opts;
+    routes: &Slice[BlockingRoute[S]] = &ctx.pool.routes;
+    for true {
+        slot_id := chan.recv(&rx) or { break; };
+        slot := &ctx.bridge.slots[slot_id];
+        net_idx: usize = 0;
+        route_idx: usize = 0;
+        req := st.checkout_req(slot, &!net_idx, &!route_idx) or { continue; };
+        reserved := req.reserved_bytes;
+        res := exec_isolated[S](cfg, opts, &routes[route_idx], req, &slot.cancelled);
+        st.publish_res(slot, reserved, res);
+        st.push_inbox(ctx.bridge, net_idx, slot_id);
+    }
+    return 0;
+}
+
+// --- Recursive worker startup & serve lifecycle ---
+fun run_serve_opt(s: http.Server, router: &http.Router, nc: &bnet.NetCtx) -> ?http.HttpErr {
+    http.serve_with[bnet.NetCtx](s, router, nc, bnet.net_thread_main) or (err) {
+        return err;
+    };
+    return none;
+}
+
+fun spawn_and_serve[S](
+    rem: usize,
+    g: &!Workers,
+    ctx: WorkerCtx[S],
+    nc: &bnet.NetCtx,
+    router: &http.Router,
+    srv: ?http.Server,
+) -> ?http.HttpErr {
+    if rem == 0 {
+        s := srv or { return http.HttpErr.InternalError; };
+        serve_res := run_serve_opt(s, router, nc);
+        chan.close(&ctx.bridge.job_chan);
+        return serve_res;
+    }
+    h := thread.spawn_in_with_stack[WorkerCtx[S], usize](
+        g, ctx, ctx.pool.cfg.stack_bytes, |w: WorkerCtx[S]| -> usize { return worker_main[S](w); },
+    ) or (_e) {
+        chan.close(&ctx.bridge.job_chan);
+        return http.HttpErr.ThreadSpawnFailed;
+    };
+    sub_err := spawn_and_serve[S](rem - 1, g, ctx, nc, router, srv);
+    _w := thread.join_in(h) or (_p) {
+        if err := sub_err { return err; }
+        return http.HttpErr.InternalError;
+    };
+    return sub_err;
+}
+
+// Serves `router` with `srv`, spawning `pool.cfg.workers` blocking OS workers and bridging
+// `std:http` network loops through fixed-slot `Bridge` transport.
+pub fun serve[S](
+    router: &http.Router,
+    srv: http.Server,
+    pool: &BlockingPool[S],
+    state: &S,
+    app_cfg: &web.AppConfig,
+    opts: &ServeOptions,
+) -> void ! http.HttpErr {
+    s := srv;
+    if s.config.own_connections == 0 { s.config.own_connections = 1; }
+    s.config.waiting_ms = pool.cfg.waiting_ms;
+    s.config.shutdown_ms = pool.cfg.shutdown_ms;
+    limits := ht.limits_of(&s.config);
+    st.validate_config(&pool.cfg, limits.write_buf_bytes)?;
+    net_workers: usize = if s.config.workers == 0 { 1 } else { s.config.workers };
+    bridge := st.build_bridge(&pool.cfg, net_workers)?;
+    serve_err: ?http.HttpErr = none;
+    if true {
+        ctx := WorkerCtx[S] { bridge = &bridge, pool, state, app_cfg, opts };
+        nc := bnet.NetCtx { bridge = &bridge, cfg = &pool.cfg, route_ids = &pool.route_ids, opts };
+        with workers wpool {
+            defer chan.close(&bridge.job_chan);
+            serve_err = spawn_and_serve[S](pool.cfg.workers, &!wpool, ctx, &nc, router, s);
+        }
+    }
+    st.free_bridge(bridge);
+    if err := serve_err { return err; }
+}
