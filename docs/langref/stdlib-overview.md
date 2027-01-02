@@ -34,6 +34,7 @@ Standard library modules live under `std/` and are imported with `import name "s
 | `std:bytes` / `std:str` / `std:fmt` | Byte helpers, constant-time equality, UTF-8 `String`, `{}` formatting | [`std/fmt.tin`](../../std/fmt.tin) |
 | `std:num` | Checked/wrapping arithmetic, bit ops, float bit casts, integer parsing | [`std/num.tin`](../../std/num.tin) |
 | `std:io` / `std:fs` / `std:dir` / `std:file` | Console output, files, iterable `DirEntries`/`PathList` traversal, temp dirs | [`std/fs.tin`](../../std/fs.tin) |
+| `std:log` | Structured JSON-lines `Logger`, `Field`, `format_line`, `panic_reporter` | [`std/log.tin`](../../std/log.tin) |
 | `std:env` / `std:process` / `std:time` | CLI args, environment, child processes, clocks & UTC dates | [`std/process.tin`](../../std/process.tin) |
 | `std:json` / `std:http` / `std:net` | Streaming JSON, HTTP/1.1 server & client, async event loop | [`std/json.tin`](../../std/json.tin) |
 | `std:sha256` / `std:sha512` / `std:random` / `std:mem` | Hashing, OS randomness, `mem.wipe`, allocation hooks | [`std/sha256.tin`](../../std/sha256.tin#sym:hash) |

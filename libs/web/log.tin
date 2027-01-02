@@ -1,0 +1,389 @@
+// Canonical wide-event HTTP access/error logging and opt-in request-ID middleware (`web:log`, docs/LOGGING.md).
+import bytes "std:bytes"
+import closure "std:closure"
+import intfmt "std:fmt/int"
+import http "std:http"
+import proto "std:http/proto"
+import log "std:log"
+import rand "std:random"
+import str "std:str"
+import errs "error"
+import ip "ip"
+import web "web"
+
+const MAX_LOG_FILE_BYTES: usize = 128;
+
+const MAX_LOG_ROUTE_BYTES: usize = 128;
+
+const MAX_LOG_IP_BYTES: usize = 64;
+
+const MAX_LOG_PATH_BYTES: usize = 256;
+
+const MAX_LOG_QUERY_BYTES: usize = 256;
+
+// Configuration for finish-only canonical HTTP logging (`web_log.install`).
+// All borrowed slices (`proxy.header`, `skip_paths`, `debug_prefixes`, and their elements)
+// must outlive the installed `http.Router`.
+pub type Config struct {
+    proxy: ip.ProxyConfig;
+    slow_ms: u64;
+    log_healthz: bool;
+    skip_paths: &Slice[&Slice[u8]];
+    debug_prefixes: &Slice[&Slice[u8]];
+    trust_request_id: bool;
+    include_query: bool;
+}
+
+// Defaults: inherits `wcfg.proxy`, `slow_ms = 1000`, `log_healthz = false`,
+// empty `skip_paths`/`debug_prefixes`, `trust_request_id = false`, `include_query = false`.
+pub fun default_config(wcfg: &web.AppConfig) -> Config {
+    return Config {
+        proxy = wcfg.proxy,
+        slow_ms = 1000,
+        log_healthz = false,
+        skip_paths = &Slice[&Slice[u8]] {},
+        debug_prefixes = &Slice[&Slice[u8]] {},
+        trust_request_id = false,
+        include_query = false,
+    };
+}
+
+// Configuration for opt-in request-ID correlation middleware (`web_log.install_request_id`).
+pub type RequestIdConfig struct {
+    trust_incoming: bool;
+    generate: bool;
+    echo_header: bool;
+}
+
+// Defaults: `trust_incoming = false`, `generate = true`, `echo_header = false`.
+pub fun default_request_id_config() -> RequestIdConfig {
+    return RequestIdConfig {
+        trust_incoming = false,
+        generate = true,
+        echo_header = false,
+    };
+}
+
+fun is_valid_req_id(raw: &Slice[u8]) -> bool {
+    if raw.len == 0 || raw.len > http.MAX_REQ_ID_BYTES {
+        return false;
+    }
+    for i in 0..raw.len {
+        b := raw[i];
+        is_alpha := (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
+        ok := is_alpha || (b >= b'0' && b <= b'9') || b is b'.' | b'_' | b'-';
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns the unique validated incoming `X-Request-Id` header value, or `none` if absent/duplicate/invalid.
+pub fun valid_incoming_request_id(headers: &Slice[proto.Header]) -> ?&Slice[u8] {
+    val := ip.find_unique_header(headers, b"X-Request-Id")?;
+    if !is_valid_req_id(val) {
+        return none;
+    }
+    return val;
+}
+
+fun generate_req_id(dst: &![u8; 16]) -> bool {
+    raw := [u8; 8] { 0; 8 };
+    rand.fill(&!raw[..]) or (_e) {
+        return false;
+    };
+    for i in 0..8 {
+        b := raw[i];
+        dst[i * 2] = intfmt.hex_digit(@cast(usize, b >> 4));
+        dst[i * 2 + 1] = intfmt.hex_digit(@cast(usize, b & 0x0f));
+    }
+    return true;
+}
+
+// Startup-only registration of opt-in request-ID correlation (`use_before_boxed`, plus
+// `use_after_boxed` if `cfg.echo_header`). If registration returns `OutOfMemory`, callers
+// must discard the router. When `cfg.echo_header` is true, register this last among
+// response-mutating `use_after` hooks (after `web_headers` and `web_cors`).
+pub fun install_request_id(router: &!http.Router, cfg: RequestIdConfig) -> void ! http.HttpErr {
+    if !cfg.trust_incoming && !cfg.generate && !cfg.echo_header {
+        return;
+    }
+    if cfg.trust_incoming || cfg.generate {
+        before_box := closure.heap(
+            |req: &http.Request, res: &!http.Response| -> bool ! http.HttpErr {
+                if cfg.trust_incoming {
+                    if incoming := valid_incoming_request_id(req.headers) {
+                        http.res_set_request_id(res, incoming);
+                        return true;
+                    }
+                }
+                if cfg.generate {
+                    gen := [u8; 16] { 0; 16 };
+                    if generate_req_id(&!gen) {
+                        http.res_set_request_id(res, gen[..]);
+                    }
+                }
+                return true;
+            }
+        ) or (_e) {
+            return http.HttpErr.OutOfMemory;
+        };
+        http.use_before_boxed(router, before_box)?;
+    }
+    if cfg.echo_header {
+        after_box := closure.heap(
+            |_req: &http.Request, res: &!http.Response| -> void ! http.HttpErr {
+                id := http.res_request_id(res);
+                if id.len == 0 || http.res_has_header(res, b"X-Request-Id") {
+                    return;
+                }
+                if !http.res_can_fit_header(res, b"X-Request-Id", id) {
+                    return;
+                }
+                http.res_header(res, b"X-Request-Id", id) or (_e) {
+                    return;
+                };
+            }
+        ) or (_e) {
+            return http.HttpErr.OutOfMemory;
+        };
+        http.use_after_boxed(router, after_box)?;
+    }
+}
+
+type DecodedAppNote struct {
+    err: errs.WebErr;
+    code: &Slice[u8];
+    cause: &Slice[u8];
+}
+
+// Defensively decodes `info.app_note`, ignoring malformed or non-web payloads.
+fun decode_app_note(note: &Slice[u8]) -> ?DecodedAppNote {
+    if note.len < 4 || note[0] != 1 {
+        return none;
+    }
+    err := errs.err_from_u8(note[1])?;
+    clen := @cast(usize, note[2]);
+    ulen := @cast(usize, note[3]);
+    if clen > errs.MAX_CODE_BYTES || ulen > errs.MAX_CAUSE_BYTES {
+        return none;
+    }
+    if note.len != 4 + clen + ulen {
+        return none;
+    }
+    return DecodedAppNote {
+        err,
+        code = note[4..4 + clen],
+        cause = note[4 + clen..4 + clen + ulen],
+    };
+}
+
+fun kind_name(kind: http.FinishKind) -> &<static>str {
+    match kind {
+        http.FinishKind.Completed -> {
+            return "completed";
+        }
+        http.FinishKind.HandlerErr -> {
+            return "handler_err";
+        }
+        http.FinishKind.Panicked -> {
+            return "panicked";
+        }
+        http.FinishKind.ReplyBuildErr -> {
+            return "reply_build_err";
+        }
+        http.FinishKind.Screened -> {
+            return "screened";
+        }
+    }
+}
+
+fun http_err_name(err: http.HttpErr) -> &<static>str {
+    match err {
+        http.HttpErr.BindFailed -> {
+            return "BindFailed";
+        }
+        http.HttpErr.AcceptFailed -> {
+            return "AcceptFailed";
+        }
+        http.HttpErr.ReadFailed -> {
+            return "ReadFailed";
+        }
+        http.HttpErr.WriteFailed -> {
+            return "WriteFailed";
+        }
+        http.HttpErr.ThreadSpawnFailed -> {
+            return "ThreadSpawnFailed";
+        }
+        http.HttpErr.OutOfMemory -> {
+            return "OutOfMemory";
+        }
+        http.HttpErr.InvalidPattern -> {
+            return "InvalidPattern";
+        }
+        http.HttpErr.DuplicateRoute -> {
+            return "DuplicateRoute";
+        }
+        http.HttpErr.BadRequest -> {
+            return "BadRequest";
+        }
+        http.HttpErr.HeadersTooLarge -> {
+            return "HeadersTooLarge";
+        }
+        http.HttpErr.PayloadTooLarge -> {
+            return "PayloadTooLarge";
+        }
+        http.HttpErr.MethodNotAllowed -> {
+            return "MethodNotAllowed";
+        }
+        http.HttpErr.NotFound -> {
+            return "NotFound";
+        }
+        http.HttpErr.UnsupportedVersion -> {
+            return "UnsupportedVersion";
+        }
+        http.HttpErr.NotImplemented -> {
+            return "NotImplemented";
+        }
+        http.HttpErr.InternalError -> {
+            return "InternalError";
+        }
+    }
+}
+
+fun path_in_list(path: &Slice[u8], list: &Slice[&Slice[u8]]) -> bool {
+    for i in 0..list.len {
+        if bytes.same[u8](path, list[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun path_has_prefix(path: &Slice[u8], prefixes: &Slice[&Slice[u8]]) -> bool {
+    for i in 0..prefixes.len {
+        if bytes.starts_with[u8](path, prefixes[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun is_server_web_err(err: errs.WebErr) -> bool {
+    return err is Internal | BadGateway | ServiceUnavailable;
+}
+
+fun classify_level(info: &http.FinishInfo, cfg: &Config, note: ?DecodedAppNote, slow: bool) -> ?log.Level {
+    if info.status >= 500 || (info.kind is Panicked | HandlerErr | ReplyBuildErr) {
+        return log.Level.Error;
+    }
+    if n := note {
+        if is_server_web_err(n.err) {
+            return log.Level.Error;
+        }
+        return log.Level.Warn;
+    }
+    if info.status >= 400 || slow {
+        return log.Level.Warn;
+    }
+    if (!cfg.log_healthz && bytes.same[u8](info.path, b"/healthz")) || path_in_list(info.path, cfg.skip_paths) {
+        return none;
+    }
+    if path_has_prefix(info.path, cfg.debug_prefixes) {
+        return log.Level.Debug;
+    }
+    return log.Level.Info;
+}
+
+fun push_field(fields: &![log.Field; 20], count: &!usize, f: log.Field) {
+    if *count < 20 {
+        fields[*count] = f;
+        *count = *count + 1;
+    }
+}
+
+fun resolve_log_req_id(info: &http.FinishInfo, trust_incoming: bool) -> &Slice[u8] {
+    if info.req_id.len > 0 {
+        return info.req_id;
+    }
+    if trust_incoming {
+        if incoming := valid_incoming_request_id(info.headers) {
+            return incoming;
+        }
+    }
+    return b"";
+}
+
+fun log_finish_event(lg: &log.Logger, cfg: &Config, info: &http.FinishInfo) {
+    note := decode_app_note(info.app_note);
+    slow := cfg.slow_ms > 0 && (info.duration_us / 1000) >= cfg.slow_ms;
+    level := classify_level(info, cfg, note, slow) or {
+        return;
+    };
+    if !log.enabled(lg, level) {
+        return;
+    }
+    empty := log.bool("", false);
+    fields := [log.Field; 20] { empty; 20 };
+    n: usize = 0;
+    // Priority 1: core outcome, timing, and method
+    push_field(&!fields, &!n, log.u64("status", @cast(u64, info.status)));
+    push_field(&!fields, &!n, log.u64("duration_us", info.duration_us));
+    push_field(&!fields, &!n, log.uint("response_body_bytes", info.response_body_bytes));
+    push_field(&!fields, &!n, log.bytes("method", proto.method_name(info.method)));
+    if info.kind != http.FinishKind.Completed {
+        push_field(&!fields, &!n, log.str("kind", kind_name(info.kind)));
+    }
+    if slow {
+        push_field(&!fields, &!n, log.bool("slow", true));
+    }
+    // Priority 2: correlation ID and error/panic diagnostics
+    rid := resolve_log_req_id(info, cfg.trust_request_id);
+    if rid.len > 0 {
+        push_field(&!fields, &!n, log.bytes("req_id", rid));
+    }
+    if dec := note {
+        push_field(&!fields, &!n, log.bytes("web_err", errs.err_name(dec.err)));
+        if dec.code.len > 0 {
+            push_field(&!fields, &!n, log.bytes("code", dec.code));
+        }
+        if dec.cause.len > 0 {
+            push_field(&!fields, &!n, log.bytes("cause", dec.cause));
+        }
+    }
+    if herr := info.err {
+        push_field(&!fields, &!n, log.str("http_err", http_err_name(herr)));
+    }
+    if pcode := info.panic_code {
+        push_field(&!fields, &!n, log.bytes("panic", log.panic_name(pcode)));
+        push_field(&!fields, &!n, log.bytes_trunc("file", info.panic_site.file, MAX_LOG_FILE_BYTES));
+        push_field(&!fields, &!n, log.uint("line", info.panic_site.line));
+        push_field(&!fields, &!n, log.uint("col", info.panic_site.column));
+    }
+    // Priority 3: individually capped request identity strings
+    if info.route.len > 0 {
+        push_field(&!fields, &!n, log.bytes_trunc("route", info.route, MAX_LOG_ROUTE_BYTES));
+    }
+    if cip := ip.client_ip_from_headers(info.headers, &cfg.proxy) {
+        push_field(&!fields, &!n, log.bytes_trunc("client_ip", str.as_bytes(cip), MAX_LOG_IP_BYTES));
+    }
+    push_field(&!fields, &!n, log.bytes_trunc("path", info.path, MAX_LOG_PATH_BYTES));
+    if cfg.include_query && info.query.len > 0 {
+        push_field(&!fields, &!n, log.bytes_trunc("query", info.query, MAX_LOG_QUERY_BYTES));
+    }
+    log.emit(lg, level, "http.request", fields[0..n]);
+}
+
+// Installs ONE finish-only canonical HTTP access/error logging hook (`use_finish_boxed`).
+// Preserves `std:http`'s `answer_directly` fast path when no `use_before`/`use_after` hooks exist.
+pub fun install(router: &!http.Router, lg: log.Logger, cfg: Config) -> void ! http.HttpErr {
+    boxed := closure.heap(
+        |info: &http.FinishInfo| -> void {
+            log_finish_event(&lg, &cfg, info);
+        }
+    ) or (_e) {
+        return http.HttpErr.OutOfMemory;
+    };
+    return http.use_finish_boxed(router, boxed);
+}
