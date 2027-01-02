@@ -1,0 +1,489 @@
+// Resolution of `for x in expr` targets (Iterable, arrays, mutable slices, direct Iter).
+import addresses "check/addresses"
+import avail "check/availability"
+import callvalues "check/callvalues"
+import checkcache "check/cache"
+import checkdiag "check/diagnostics"
+import checklookup "check/lookup"
+import checkslots "check/slots"
+import coerce "check/coerce"
+import ctype "check/properties"
+import diag "diagnostics/diagnostic"
+import field_place "check/field_place"
+import ide_rec "ide/record"
+import indexing "check/indexing"
+import _lowering "check/lowering"
+import mir "mir"
+import namespaces "check/namespaces"
+import ownership "check/ownership"
+import sharedvalues "check/shared_values"
+import slicing "check/slicing"
+import trait_ast "syntax/traits"
+import typeintern "check/intern"
+import chunked "std:chunked"
+
+pub type IterState struct {
+    place: MirPlace;
+    ty: TypeId;
+    is_ptr: bool;
+}
+
+pub type ForHooks trait {
+    fun isolate(c: &!Checker, value: TypedPlace, span: Span) -> TypedPlace ! Fail;
+    fun guard(c: &!Checker, value: TypedPlace, span: Span) -> void ! Fail;
+    fun mark_field_move(c: &!Checker, f: FieldExpr) -> void ! Fail;
+}
+
+type IterTraits struct {
+    iterable: ?usize;
+    iter: ?usize;
+}
+
+type PlaceTarget struct {
+    pa: PlaceAddr;
+    eff: TypeId;
+}
+
+pub fun place_protocol_arg(c: &!Checker, pa: PlaceAddr) -> MirPlace {
+    return MirPlace {
+        offset = addresses.place_ptr(c, pa, false, mir.addr_reads_value()),
+        width = 8,
+        is_ptr = true,
+    };
+}
+
+pub fun not_iterable(c: &!Checker, iterable: ?usize, span: Span, ty: TypeId) -> Diagnostic {
+    if tidx := iterable {
+        return checkdiag.trait_bound_err(c, span, c.traits.trait_decls[tidx].name, ty);
+    }
+    return diag.named(DiagCode.UnknownType, span);
+}
+
+fun find_impl[L: Lowering](c: &!Checker, trait_idx: usize, target_ty: TypeId) -> ?ImplMatch {
+    if c.cache.impl_indexed {
+        cur := checkcache.trait_head(c.cache, trait_idx);
+        for cur != 0 {
+            i := cur - 1;
+            previous := c.current_mod;
+            c.current_mod = c.traits.impl_decls[i].module_id;
+            matched := Lowering.match_impl[L](c, i, target_ty);
+            c.current_mod = previous;
+            if im := matched {
+                return im;
+            }
+            cur = c.cache.trait_impl_next[i];
+        }
+        return none;
+    }
+    impls := c.traits.impl_decls;
+    for i in 0..impls.len {
+        decl := &impls[i];
+        id := checklookup.find_trait_at(c, decl.module_id, checkslots.span_text(c, decl.trait_name)) or {
+            continue;
+        };
+        if id != trait_idx {
+            continue;
+        }
+        previous := c.current_mod;
+        c.current_mod = decl.module_id;
+        matched := Lowering.match_impl[L](c, i, target_ty);
+        c.current_mod = previous;
+        if im := matched {
+            return im;
+        }
+    }
+    return none;
+}
+
+fun call_iterable_iter[L: Lowering + ForHooks](
+    c: &!Checker,
+    tidx: usize,
+    target_ty: TypeId,
+    ref_place: MirPlace,
+    span: Span
+) -> ?IterState ! Fail {
+    im := find_impl[L](c, tidx, target_ty) or {
+        return none;
+    };
+    foff := trait_ast.find_impl_fun(c.source, c.traits, c.traits.impl_decls[im.impl_idx], c.t.names.iter_fn) or {
+        return none;
+    };
+    sig_idx := Lowering.impl_method[L](c, im, foff, target_ty)?;
+    it := callvalues.emit_protocol_call(c, sig_idx, ref_place, span)?;
+    ForHooks.guard[L](c, it, span)?;
+    return IterState {
+        place = it.place,
+        ty = it.ty,
+        is_ptr = false,
+    };
+}
+
+fun normalize_slice(c: &!Checker, orig_ty: TypeId, via_shared: bool) -> ?TypeId {
+    if ctype.is_any_text(c, orig_ty) {
+        return none;
+    }
+    if !(orig_ty.kind is SliceU8 | MutSlice) {
+        return none;
+    }
+    elem := c.slices[orig_ty.id];
+    if via_shared {
+        elem = typeintern.weaken_type(c, elem);
+    }
+    return typeintern.intern_slice(c, elem);
+}
+
+fun is_local_or_const(c: &!Checker, name: Span) -> bool {
+    if checklookup.find_local(c, name) is Some {
+        return true;
+    }
+    return checklookup.find_const(c, checkslots.span_text(c, name)) is Some;
+}
+
+fun is_place_expr(c: &!Checker, expr_id: usize) -> bool {
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Var(name) -> {
+            return is_local_or_const(c, name);
+        }
+        Field(f) -> {
+            if path := namespaces.unshadowed_path(c, expr_id) {
+                if checklookup.find_const(c, checkslots.span_text(c, path)) is Some {
+                    return true;
+                }
+            }
+            if chunked.at[Expr](c.exprs, f.target) is Expr.Var(tname) {
+                return is_local_or_const(c, tname);
+            }
+            return true;
+        }
+        Index | Deref -> {
+            return true;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun lower_place_var[L: Lowering](c: &!Checker, name: Span) -> PlaceAddr ! Fail {
+    idx := checklookup.find_local(c, name) or {
+        if place := sharedvalues.constant[L](c, name, name)? {
+            return place;
+        }
+        return diag.fail(c.pending, diag.named(DiagCode.UnknownName, name));
+    };
+    slot := c.locals[idx];
+    if _ide := c.ide {
+        ide_rec.record_ref_to_span(c, name, slot.name);
+    }
+    avail.check_initialized(c, &slot, name)?;
+    return PlaceAddr {
+        in_frame = true,
+        off = slot.place.offset,
+        ty = slot.ty,
+        projection = none,
+        via_shared = false,
+    };
+}
+
+fun lower_place_temp[L: Lowering + ForHooks](c: &!Checker, expr_id: usize) -> PlaceAddr ! Fail {
+    span := coerce.expr_span(c, expr_id);
+    value := Lowering.expression[L](c, expr_id, none)?;
+    if !typeintern.is_ref(value.ty) && ctype.is_move_only(c, value.ty) {
+        isolated := ForHooks.isolate[L](c, value, span)?;
+        return sharedvalues.in_frame(isolated);
+    }
+    return sharedvalues.in_local(c, value, span);
+}
+
+fun lower_place_addr[L: Lowering + ForHooks](c: &!Checker, expr_id: usize) -> PlaceAddr ! Fail {
+    match chunked.at[Expr](c.exprs, expr_id) {
+        Var(name) -> {
+            return lower_place_var[L](c, name);
+        }
+        Field(f) -> {
+            if path := namespaces.unshadowed_path(c, expr_id) {
+                if place := sharedvalues.constant[L](c, path, f.span)? {
+                    return place;
+                }
+            }
+            return field_place.field_of_place(c, f, lower_place_addr[L](c, f.target)?);
+        }
+        Index(ix) -> {
+            base := lower_place_addr[L](c, ix.target)?;
+            return addresses.index_place_at[L](c, base, IndexOperand.Expr(ix.index), ix.span);
+        }
+        Deref(u) -> {
+            val := Lowering.expression[L](c, u.operand, none)?;
+            if !typeintern.is_ref(val.ty) {
+                return diag.fail(c.pending, checkdiag.typed(c, DiagCode.DerefInvalid, u.span, val.ty));
+            }
+            return PlaceAddr {
+                in_frame = false,
+                off = val.place.offset,
+                ty = typeintern.ref_inner(c, val.ty),
+                projection = none,
+                via_shared = val.ty.kind == TypeKind.Ref,
+            };
+        }
+        _ -> {
+            return lower_place_temp[L](c, expr_id);
+        }
+    }
+}
+
+fun place_array_slice(c: &!Checker, pa: PlaceAddr, eff_ty: TypeId) -> ?PlaceAddr {
+    shared := pa.via_shared;
+    arr_ty := eff_ty;
+    in_frame := pa.in_frame;
+    off := pa.off;
+    if typeintern.is_ref(eff_ty) {
+        if eff_ty.kind == TypeKind.Ref {
+            shared = true;
+        }
+        arr_ty = typeintern.ref_inner(c, eff_ty);
+        if arr_ty.kind != TypeKind.Array {
+            return none;
+        }
+        off = addresses.place_load_ptr(c, pa);
+        in_frame = false;
+    } else if arr_ty.kind != TypeKind.Array {
+        return none;
+    }
+    adef := c.array_defs[arr_ty.id];
+    sl := MirPlace {
+        offset = 0,
+        width = 0,
+        is_ptr = false,
+    };
+    if in_frame {
+        sl = addresses.emit_array_slice(c, off, adef, false);
+    } else {
+        sl = addresses.emit_array_ptr_slice(c, off, adef, false);
+    }
+    elem := adef.elem;
+    if shared {
+        elem = typeintern.weaken_type(c, adef.elem);
+    }
+    return PlaceAddr {
+        in_frame = true,
+        off = sl.offset,
+        ty = typeintern.intern_slice(c, elem),
+        projection = none,
+        via_shared = false,
+    };
+}
+
+fun consume_move_only_place[L: ForHooks](c: &!Checker, stmt: ForIterStmt, pa: PlaceAddr) -> TypedPlace ! Fail {
+    match chunked.at[Expr](c.exprs, stmt.expr) {
+        Var(vname) -> {
+            if idx := checklookup.find_local(c, vname) {
+                ownership.mark_moved(c, idx, vname);
+            }
+        }
+        Field(f) -> {
+            ForHooks.mark_field_move[L](c, f)?;
+        }
+        Index(ix) -> {
+            return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ElemMove, ix.span, pa.ty));
+        }
+        Deref(u) -> {
+            if pa.via_shared {
+                return diag.fail(c.pending, diag.named(DiagCode.MoveOutOfSharedRef, u.span));
+            }
+            return diag.fail(c.pending, diag.named(DiagCode.MoveOutOfRef, u.span));
+        }
+        _ -> {}
+    }
+    loaded := TypedPlace {
+        place = MirPlace {
+            offset = pa.off,
+            width = typeintern.type_width(c, pa.ty),
+            is_ptr = checkslots.is_ptr_type(pa.ty),
+        },
+        ty = pa.ty,
+    };
+    if !pa.in_frame {
+        loaded = slicing.value_at(c, pa);
+    }
+    return ForHooks.isolate[L](c, loaded, stmt.span);
+}
+
+fun place_iterable[L: Lowering + ForHooks](c: &!Checker, ti: usize, pt: PlaceTarget, span: Span) -> ?IterState ! Fail {
+    pa := pt.pa;
+    eff_ty := pt.eff;
+    if arr_pa := place_array_slice(c, pa, eff_ty) {
+        return call_iterable_iter[L](c, ti, arr_pa.ty, place_protocol_arg(c, arr_pa), span);
+    }
+    if norm_sl := normalize_slice(c, pa.ty, pa.via_shared) {
+        sl_pa := PlaceAddr {
+            in_frame = pa.in_frame,
+            off = pa.off,
+            ty = norm_sl,
+            projection = pa.projection,
+            via_shared = pa.via_shared,
+        };
+        return call_iterable_iter[L](c, ti, norm_sl, place_protocol_arg(c, sl_pa), span);
+    }
+    if typeintern.is_ref(eff_ty) {
+        inner := typeintern.ref_inner(c, eff_ty);
+        if ctype.is_any_text(c, inner) {
+            return none;
+        }
+        ptr := MirPlace {
+            offset = addresses.place_load_ptr(c, pa),
+            width = 8,
+            is_ptr = true,
+        };
+        if norm_sl := normalize_slice(c, inner, pa.via_shared || eff_ty.kind == TypeKind.Ref) {
+            return call_iterable_iter[L](c, ti, norm_sl, ptr, span);
+        }
+        return call_iterable_iter[L](c, ti, inner, ptr, span);
+    }
+    if ctype.is_any_text(c, eff_ty) {
+        return none;
+    }
+    return call_iterable_iter[L](c, ti, eff_ty, place_protocol_arg(c, pa), span);
+}
+
+fun try_place_direct_iter[L: Lowering + ForHooks](
+    c: &!Checker,
+    tidx: usize,
+    stmt: ForIterStmt,
+    pa: PlaceAddr,
+    eff_ty: TypeId
+) -> ?IterState ! Fail {
+    if eff_ty.kind == TypeKind.MutRef {
+        inner := typeintern.ref_inner(c, eff_ty);
+        if _im := find_impl[L](c, tidx, inner) {
+            return IterState {
+                place = MirPlace {
+                    offset = addresses.place_load_ptr(c, pa),
+                    width = 8,
+                    is_ptr = true,
+                },
+                ty = inner,
+                is_ptr = true,
+            };
+        }
+        return none;
+    }
+    if eff_ty.kind == TypeKind.Ref {
+        return none;
+    }
+    _im := find_impl[L](c, tidx, pa.ty) or {
+        return none;
+    };
+    if ctype.is_move_only(c, pa.ty) {
+        isolated := consume_move_only_place[L](c, stmt, pa)?;
+        return IterState {
+            place = isolated.place,
+            ty = pa.ty,
+            is_ptr = false,
+        };
+    }
+    if pa.in_frame {
+        return IterState {
+            place = MirPlace {
+                offset = pa.off,
+                width = typeintern.type_width(c, pa.ty),
+                is_ptr = checkslots.is_ptr_type(pa.ty),
+            },
+            ty = pa.ty,
+            is_ptr = false,
+        };
+    }
+    loaded := slicing.value_at(c, pa);
+    return IterState {
+        place = loaded.place,
+        ty = pa.ty,
+        is_ptr = false,
+    };
+}
+
+fun resolve_place[L: Lowering + ForHooks](c: &!Checker, stmt: ForIterStmt, tr: IterTraits) -> IterState ! Fail {
+    pa := lower_place_addr[L](c, stmt.expr)?;
+    if chunked.at[Expr](c.exprs, stmt.expr) is Expr.Var(vname) {
+        if lidx := checklookup.find_local(c, vname) {
+            slot := c.locals[lidx];
+            avail.check_whole_value(c, &slot, vname)?;
+        }
+    }
+    eff_ty := pa.ty;
+    if pa.via_shared {
+        eff_ty = typeintern.weaken_type(c, pa.ty);
+    }
+    pt := PlaceTarget {
+        pa,
+        eff = eff_ty,
+    };
+    if tidx := tr.iterable {
+        if st := place_iterable[L](c, tidx, pt, stmt.span)? {
+            return st;
+        }
+    }
+    if tidx := tr.iter {
+        if st := try_place_direct_iter[L](c, tidx, stmt, pa, eff_ty)? {
+            return st;
+        }
+    }
+    diag_ty := eff_ty;
+    if arr_pa := place_array_slice(c, pa, eff_ty) {
+        diag_ty = arr_pa.ty;
+    } else if norm_sl := normalize_slice(c, pa.ty, pa.via_shared) {
+        diag_ty = norm_sl;
+    } else if typeintern.is_ref(eff_ty) {
+        diag_ty = typeintern.ref_inner(c, eff_ty);
+    }
+    return diag.fail(c.pending, not_iterable(c, tr.iterable, stmt.span, diag_ty));
+}
+
+fun resolve_value[L: Lowering + ForHooks](c: &!Checker, stmt: ForIterStmt, tr: IterTraits) -> IterState ! Fail {
+    expr_span := coerce.expr_span(c, stmt.expr);
+    raw := indexing.lower_iterated[L](c, stmt.expr)?;
+    val := ForHooks.isolate[L](c, raw, expr_span)?;
+    target := val.ty;
+    if norm_sl := normalize_slice(c, val.ty, false) {
+        target = norm_sl;
+    } else if typeintern.is_ref(target) {
+        target = typeintern.ref_inner(c, target);
+    }
+    if tidx := tr.iterable {
+        arg := val.place;
+        if !typeintern.is_ref(val.ty) {
+            val_pa := PlaceAddr {
+                in_frame = true,
+                off = val.place.offset,
+                ty = target,
+                projection = none,
+                via_shared = false,
+            };
+            arg = place_protocol_arg(c, val_pa);
+        }
+        if st := call_iterable_iter[L](c, tidx, target, arg, stmt.span)? {
+            return st;
+        }
+    }
+    if tidx := tr.iter {
+        if val.ty.kind != TypeKind.Ref {
+            if _im := find_impl[L](c, tidx, target) {
+                return IterState {
+                    place = val.place,
+                    ty = target,
+                    is_ptr = val.ty.kind == TypeKind.MutRef,
+                };
+            }
+        }
+    }
+    return diag.fail(c.pending, not_iterable(c, tr.iterable, stmt.span, target));
+}
+
+pub fun resolve[L: Lowering + ForHooks](c: &!Checker, stmt: ForIterStmt) -> IterState ! Fail {
+    tr := IterTraits {
+        iterable = ownership.standard_iterable_trait(c),
+        iter = ownership.standard_iter_trait(c),
+    };
+    if is_place_expr(c, stmt.expr) {
+        return resolve_place[L](c, stmt, tr);
+    }
+    return resolve_value[L](c, stmt, tr);
+}
