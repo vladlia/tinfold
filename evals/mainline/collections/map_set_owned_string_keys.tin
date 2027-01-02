@@ -1,0 +1,218 @@
+// Canonical owned-key Map and Set usage + counting-destructor / unwind verification.
+import _cmp "std:cmp"
+import _drop "std:drop"
+import fmt "std:fmt"
+import hash "std:hash"
+import io "std:io"
+import map "std:map"
+import panic "std:panic"
+import set "std:set"
+import str "std:str"
+import vec "std:vec"
+import worker "std:worker"
+
+type DropLog struct {
+    keys_dropped: usize;
+    vals_dropped: usize;
+    panic_on_hash: usize;
+}
+
+type OwnedKey struct {
+    id: usize;
+    log: &!DropLog;
+}
+
+impl Drop for OwnedKey {
+    fun drop(self: Self) {
+        let OwnedKey{id: _, log} = self;
+        log.keys_dropped = log.keys_dropped + 1;
+    }
+}
+
+impl Hash for OwnedKey {
+    fun hash(v: &Self) -> usize {
+        if v.log.panic_on_hash != 0 && v.id == v.log.panic_on_hash {
+            @panic("rehash key hash panic");
+        }
+        return hash.mix(v.id);
+    }
+}
+
+impl Eq for OwnedKey {
+    fun eq(a: &Self, b: &Self) -> bool {
+        return a.id == b.id;
+    }
+}
+
+type OwnedVal struct {
+    n: usize;
+    drops: &!usize;
+}
+
+impl Drop for OwnedVal {
+    fun drop(self: Self) {
+        let OwnedVal{n: _, drops} = self;
+        *drops = *drops + 1;
+    }
+}
+
+fun test_string_map_and_set() -> usize ! AllocErr {
+    // 1. Long-lived mutable Map[String, i32] with zero-allocation &str lookups
+    scores := map.new[String, i32]()<heap>;
+    _a := map.insert(&!scores, str.from("alice")<heap>?, 10)?;
+    _b := map.insert(&!scores, str.from("bob")<heap>?, 20)?;
+    // Overwrite duplicate key (incoming String key is dropped automatically)
+    prev := map.insert(&!scores, str.from("alice")<heap>?, 30)?;
+    if prev != 10 {
+        @panic("expected previous value 10");
+    }
+    if map.get_str(&scores, "alice") != 30 {
+        @panic("expected alice=30");
+    }
+    if slot := map.get_mut_str(&!scores, "bob") {
+        *slot = *slot + 5;
+    }
+    if map.get_str(&scores, "bob") != 25 {
+        @panic("expected bob=25");
+    }
+    // Insert 40 more keys to force multiple rehashes
+    for i in 0..40 {
+        k := str.new()<heap>;
+        str.push(&!k, "k_")?;
+        buf := vec.new[u8]()<heap>;
+        fmt.push_dec[usize](&!buf, i);
+        s := str.from_utf8(buf[..])!;
+        str.push(&!k, s)?;
+        _x := map.insert(&!scores, k, @cast(i32, i))?;
+    }
+    if !map.contains_str(&scores, "k_39") {
+        @panic("missing k_39 after rehash");
+    }
+    removed := map.remove_str(&!scores, "bob");
+    if removed != 25 || map.contains_str(&scores, "bob") {
+        @panic("remove_str failed");
+    }
+    // RefIterable over Map[String, i32]
+    count: usize = 0;
+    for _e in RefIterable.refs(&scores) {
+        count = count + 1;
+    }
+    if count != 41 {
+        @panic("unexpected ref-iter count");
+    }
+    map.clear(&!scores);
+    if map.len(&scores) != 0 {
+        @panic("clear failed");
+    }
+
+    // 2. Set[String] with zero-allocation &str lookup/removal
+    seen := set.new[String]()<heap>;
+    _s1 := set.insert(&!seen, str.from("red")<heap>?)?;
+    _s2 := set.insert(&!seen, str.from("blue")<heap>?)?;
+    dup := set.insert(&!seen, str.from("red")<heap>?)?;
+    if dup {
+        @panic("duplicate set insert should return false");
+    }
+    if !set.contains_str(&seen, "red") || !set.remove_str(&!seen, "red") || set.contains_str(&seen, "red") {
+        @panic("set str ops failed");
+    }
+
+    // 3. Map[VecBuffer[u8], usize] with zero-allocation &Slice[u8] lookup
+    bmap := map.new[VecBuffer[u8], usize]()<heap>;
+    bk := vec.from[u8](b"tok")<heap>?;
+    _x := map.insert(&!bmap, bk, 99)?;
+    if map.get_bytes(&bmap, b"tok") != 99 {
+        @panic("get_bytes failed");
+    }
+    if map.remove_bytes(&!bmap, b"tok") != 99 {
+        @panic("remove_bytes failed");
+    }
+    return count;
+}
+
+fun test_counting_destructors() {
+    log := DropLog { keys_dropped = 0, vals_dropped = 0, panic_on_hash = 0 };
+
+    // A. Key-only linear Map[OwnedKey, usize]: insert, replace, remove, clear, drop
+    {
+        m := map.new[OwnedKey, usize]()<heap>;
+        for i in 1..25 {
+            _x := map.insert(&!m, OwnedKey { id = i, log = &!log }, i * 10)!;
+        }
+        // Replace existing key: incoming key drops immediately
+        _r1 := map.insert(&!m, OwnedKey { id = 1, log = &!log }, 999)!;
+        probe := OwnedKey { id = 2, log = &!log };
+        _r2 := map.remove_k(&!m, &probe);
+        // Clear drops remaining 23 keys
+        map.clear(&!m);
+        _r3 := map.insert(&!m, OwnedKey { id = 100, log = &!log }, 1)!;
+        // Scope exit drops 1 remaining key + probe
+    }
+    // Total keys created: 24 + 1 (dup) + 1 (probe) + 1 (after clear) = 27
+    if log.keys_dropped != 27 {
+        @panic("key-only map drop count mismatch");
+    }
+
+    // B. Both key and value linear Map[OwnedKey, OwnedVal]
+    log.keys_dropped = 0;
+    val_drops: usize = 0;
+    {
+        m := map.new[OwnedKey, OwnedVal]()<heap>;
+        for i in 1..15 {
+            _x := map.insert(&!m, OwnedKey { id = i, log = &!log }, OwnedVal { n = i, drops = &!val_drops })!;
+        }
+        // Replace key 5 (drops incoming key + old value)
+        _old := map.insert(&!m, OwnedKey { id = 5, log = &!log }, OwnedVal { n = 50, drops = &!val_drops })!;
+        map.clear(&!m);
+    }
+    if log.keys_dropped != 15 || val_drops != 15 {
+        @panic("both-linear map drop count mismatch");
+    }
+
+    // C. Owned-key Set[OwnedKey]: insert, duplicate, rehash, remove, clear, drop
+    log.keys_dropped = 0;
+    {
+        s := set.new[OwnedKey]()<heap>;
+        for i in 1..20 {
+            _x := set.insert(&!s, OwnedKey { id = i, log = &!log })!;
+        }
+        _s3 := set.insert(&!s, OwnedKey { id = 3, log = &!log })!;
+        probe := OwnedKey { id = 4, log = &!log };
+        _s4 := set.remove_k(&!s, &probe);
+        set.clear(&!s);
+        _s5 := set.insert(&!s, OwnedKey { id = 77, log = &!log })!;
+    }
+    // 19 + 1 (dup) + 1 (probe) + 1 (after clear) = 22
+    if log.keys_dropped != 22 {
+        @panic("owned-key set drop count mismatch");
+    }
+
+    // D. Panic during K.hash in rehash: every key and value must drop exactly once
+    log.keys_dropped = 0;
+    val_drops = 0;
+    site := panic.PanicSite { file = b"", line = 0, column = 0 };
+    vd := &!val_drops;
+    _res := worker.run[&!DropLog, usize](&!log, &!site, |l| {
+        m := map.with_cap[OwnedKey, OwnedVal](4)<heap>!;
+        for i in 1..=6 {
+            _x := map.insert(&!m, OwnedKey { id = i, log = l }, OwnedVal { n = i, drops = vd })!;
+        }
+        // Next insert triggers rehash; key 3 panics during rehash K.hash
+        l.panic_on_hash = 3;
+        _x := map.insert(&!m, OwnedKey { id = 7, log = l }, OwnedVal { n = 7, drops = vd })!;
+        return 0;
+    }) or 0;
+    if log.keys_dropped != 7 || val_drops != 7 {
+        @panic("rehash panic drop count mismatch");
+    }
+}
+
+fun main() {
+    n := test_string_map_and_set()!;
+    test_counting_destructors();
+    out := vec.new[u8]()<heap>;
+    fmt.push_slice[u8](&!out, b"owned_keys ok count=");
+    fmt.push_dec[usize](&!out, n);
+    fmt.push_byte(&!out, b'\n');
+    io.write_stdout(out[..])!;
+}

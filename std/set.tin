@@ -4,7 +4,9 @@ enable @internals
 // Flat hash set with 8-slot SWAR probing and static Hash and Eq dispatch.
 import _cmp "std:cmp"
 import _drop "std:drop"
-import _hash "std:hash"
+import bytes "std:bytes"
+import hash "std:hash"
+import str "std:str"
 import bufs "std:buf"
 import _iter "std:iter"
 import mapindex "std:map_index"
@@ -24,7 +26,7 @@ pub type SetEntry[K] struct {
 }
 
 // An unordered set of distinct keys. Create it with `new` or `with_cap`.
-pub type Set[K: Copy + Hash + Eq]<s> struct {
+pub type Set[K: Hash + Eq]<s> struct {
     // Flat slot storage (`len == slots.len * 8`, `cap >= len`). Only slots whose
     // control byte has bit 7 == 0 (or `0xff` during rehash) are initialized.
     entries: VecBuffer[SetEntry[K]]<s>;
@@ -49,7 +51,7 @@ type SetDropState[K] struct {
 // Creates an empty set bound to the caller's scope (or the scope selected at the call).
 // Allocates no memory until the first insert.
 @inline
-pub fun new[K: Copy + Hash + Eq]() -> Set[K]<out> {
+pub fun new[K: Hash + Eq]() -> Set[K]<out> {
     return Set[K] {
         entries = vec.new[SetEntry[K]]()<out>,
         slots = vec.new[usize]()<out>,
@@ -60,7 +62,7 @@ pub fun new[K: Copy + Hash + Eq]() -> Set[K]<out> {
 
 // Creates an empty set with initial capacity for `cap` elements.
 @internal
-pub fun with_cap[K: Copy + Hash + Eq](cap: usize) -> Set[K]<out> ! AllocErr {
+pub fun with_cap[K: Hash + Eq](cap: usize) -> Set[K]<out> ! AllocErr {
     groups := mapindex.groups_for(cap)?;
     num_slots := groups << 3;
     slots := vec.with_cap[usize](groups)<out>?;
@@ -97,7 +99,7 @@ fun destroy_entries[K](state: &!SetDropState[K], consume: &fun(SetEntry[K])) {
 }
 
 // Frees the set and passes each entry to `consume`, in no particular order.
-pub fun drop_with[K: Copy + Hash + Eq](s: Set[K], consume: &fun(SetEntry[K])) {
+pub fun drop_with[K: Hash + Eq](s: Set[K], consume: &fun(SetEntry[K])) {
     let Set{entries, slots, live: _, growth_left: _} = s;
     defer free_entries(entries);
     state := SetDropState[K] {
@@ -109,29 +111,88 @@ pub fun drop_with[K: Copy + Hash + Eq](s: Set[K], consume: &fun(SetEntry[K])) {
     destroy_entries[K](&!state, consume);
 }
 
-impl[K: Copy + Hash + Eq] Drop for Set[K] {
+@internal
+fun drop_remaining[K](state: &!SetDropState[K]) {
+    data := state.entries;
+    slots := state.slots;
+    for state.remaining > 0 {
+        index := state.remaining - 1;
+        state.remaining = index;
+        ctrl := mapindex.get_lane(slots[index >> 3], index & 7);
+        if mapindex.is_initialized(ctrl) {
+            entry := @slot_take(&!data[index]);
+            let SetEntry{key: _key} = entry;
+        }
+    }
+}
+
+fun drop_entries[K](entries: VecBuffer[SetEntry[K]], slots: &Slice[usize]) {
+    defer free_entries(entries);
+    state := SetDropState[K] {
+        entries = &!entries,
+        slots,
+        remaining = slots.len << 3,
+    };
+    defer drop_remaining(&!state);
+    drop_remaining[K](&!state);
+}
+
+impl[K: DropSafe + Hash + Eq] Drop for Set[K] {
     fun drop(self: Self) {
-        let Set{entries, slots: _slots, live: _, growth_left: _} = self;
+        let Set{entries, slots, live: _, growth_left: _} = self;
+        if K.is_linear {
+            drop_entries(entries, &slots);
+            return;
+        }
         free_entries(entries);
     }
 }
 
 // How many keys the set has.
 @inline
-pub fun len[K: Copy + Hash + Eq](s: &Set[K]) -> usize {
+pub fun len[K: Hash + Eq](s: &Set[K]) -> usize {
     return s.live;
 }
 
 // Whether the set has no keys.
 @inline
-pub fun is_empty[K: Copy + Hash + Eq](s: &Set[K]) -> bool {
+pub fun is_empty[K: Hash + Eq](s: &Set[K]) -> bool {
     return s.live == 0;
 }
 
-// Removes all keys in O(groups), retaining allocated capacity.
-pub fun clear[K: Copy + Hash + Eq](s: &!Set[K]) {
+@internal
+fun clear_linear[K: DropSafe + Hash + Eq](s: &!Set[K], groups: usize) {
+    slots := &!s.slots;
+    data := &!s.entries;
+    total := groups << 3;
+    for i in 0..total {
+        g := i >> 3;
+        lane := i & 7;
+        word := slots[g];
+        ctrl := mapindex.get_lane(word, lane);
+        if mapindex.is_initialized(ctrl) {
+            slots[g] = mapindex.set_lane(word, lane, 0x80);
+            if s.live > 0 {
+                s.live = s.live - 1;
+            }
+            entry := @slot_take(&!data[i]);
+            let SetEntry{key: _key} = entry;
+        } else if ctrl != 0x80 {
+            slots[g] = mapindex.set_lane(word, lane, 0x80);
+        }
+    }
+    s.growth_left = mapindex.max_load(groups);
+    s.live = 0;
+}
+
+// Removes all keys, retaining allocated capacity. O(groups) for Copy keys.
+pub fun clear[K: DropSafe + Hash + Eq](s: &!Set[K]) {
     groups := (&s.slots).len;
     if groups > 0 {
+        if K.is_linear {
+            clear_linear[K](s, groups);
+            return;
+        }
         mapindex.fill_empty(&!s.slots, groups);
         s.growth_left = mapindex.max_load(groups);
     }
@@ -140,7 +201,7 @@ pub fun clear[K: Copy + Hash + Eq](s: &!Set[K]) {
 
 @internal
 @inline
-fun probe_find[K: Copy + Hash + Eq](set: &Set[K], key: K, h: usize) -> SetProbe {
+fun probe_find[K: Hash + Eq](set: &Set[K], key: &K, h: usize) -> SetProbe {
     s := &set.slots;
     data := &set.entries;
     slots_len := s.len;
@@ -165,7 +226,7 @@ fun probe_find[K: Copy + Hash + Eq](set: &Set[K], key: K, h: usize) -> SetProbe 
             for matches != 0 {
                 lane := mapindex.lowest_lane(matches) & 7;
                 entry := &group[lane];
-                if K.eq(&entry.key, &key) {
+                if K.eq(&entry.key, key) {
                     return SetProbe {
                         found = true,
                         index = (g_idx << 3) | lane,
@@ -198,12 +259,12 @@ pub fun contains[K: Copy + Hash + Eq](set: &Set[K], key: K) -> bool {
     if set.live == 0 {
         return false;
     }
-    return probe_find[K](set, key, K.hash(&key)).found;
+    return probe_find[K](set, &key, K.hash(&key)).found;
 }
 
 @internal
 @inline
-fun place_at[K: Copy + Hash + Eq](set: &!Set[K], idx: usize, h: usize, key: K, reused_deleted: bool) {
+fun place_at[K: Hash + Eq](set: &!Set[K], idx: usize, h: usize, key: K, reused_deleted: bool) {
     s := &!set.slots;
     data := &!set.entries;
     g := idx >> 3;
@@ -229,7 +290,7 @@ type SlowSetReloc struct {
 
 @cold
 @internal
-fun relocate_chain[K: Copy + Hash + Eq](set: &!Set[K], start_idx: usize, start_h: usize, start_tag: usize) {
+fun relocate_chain[K: Hash + Eq](set: &!Set[K], start_idx: usize, start_h: usize, start_tag: usize) {
     s := &!set.slots;
     data := &!set.entries;
     h := start_h;
@@ -260,7 +321,7 @@ fun relocate_chain[K: Copy + Hash + Eq](set: &!Set[K], start_idx: usize, start_h
 
 @cold
 @internal
-fun rehash[K: Copy + Hash + Eq](set: &!Set[K], new_groups: usize) {
+fun rehash[K: Hash + Eq](set: &!Set[K], new_groups: usize) {
     s := &!set.slots;
     data := &!set.entries;
     old_groups := s.len;
@@ -433,7 +494,7 @@ comptime if @has_feature("nested_field_assignment") {
 
 @cold
 @internal
-fun prepare_grow[K: Copy + Hash + Eq](set: &!Set[K]) -> void ! AllocErr {
+fun prepare_grow[K: Hash + Eq](set: &!Set[K]) -> void ! AllocErr {
     s_ref := &set.slots;
     old_groups := s_ref.len;
     if old_groups == 0 {
@@ -462,7 +523,7 @@ fun prepare_grow[K: Copy + Hash + Eq](set: &!Set[K]) -> void ! AllocErr {
     grow_entries[K](es, new_slots)?;
     @buf_truncate_slots(es, new_slots);
     comptime if @has_feature("nested_field_assignment") {
-        comptime if meta.size_of[SetEntry[K]]() <= 64 {
+        comptime if meta.implements[K, Copy]() && meta.size_of[SetEntry[K]]() <= 64 {
             rehash_double_copy[K](set, new_groups);
             return;
         }
@@ -472,7 +533,8 @@ fun prepare_grow[K: Copy + Hash + Eq](set: &!Set[K]) -> void ! AllocErr {
 
 @cold
 @internal
-fun grow_and_insert[K: Copy + Hash + Eq](set: &!Set[K], key: K, h: usize) -> bool ! AllocErr {
+fun grow_and_insert[K: Hash + Eq](set: &!Set[K], key: K, h: usize) -> bool ! AllocErr {
+    @require_drop(key);
     prepare_grow[K](set)?;
     idx := mapindex.find_insert_slot(&!set.slots, h);
     place_at[K](set, idx, h, key, false);
@@ -481,7 +543,8 @@ fun grow_and_insert[K: Copy + Hash + Eq](set: &!Set[K], key: K, h: usize) -> boo
 
 @cold
 @internal
-fun insert_probe_slow[K: Copy + Hash + Eq](set: &!Set[K], key: K, h: usize, w0: usize, g0: usize) -> bool ! AllocErr {
+fun insert_probe_slow[K: Hash + Eq](set: &!Set[K], key: K, h: usize, w0: usize, g0: usize) -> bool ! AllocErr {
+    @require_drop(key);
     s := &!set.slots;
     data := &!set.entries;
     slots_len := s.len;
@@ -547,7 +610,8 @@ fun insert_probe_slow[K: Copy + Hash + Eq](set: &!Set[K], key: K, h: usize, w0: 
 // Inserts `key`; returns true if it was newly added.
 @internal
 @inline
-pub fun insert[K: Copy + Hash + Eq]<s>(set: &!Set[K]<s>, key: K) -> bool ! AllocErr {
+pub fun insert[K: Hash + Eq]<s>(set: &!Set[K]<s>, key: K) -> bool ! AllocErr {
+    @require_drop(key);
     h := K.hash(&key);
     s := &!set.slots;
     data := &!set.entries;
@@ -607,7 +671,7 @@ pub fun remove[K: Copy + Hash + Eq]<s>(set: &!Set[K]<s>, key: K) -> bool {
     if set.live == 0 {
         return false;
     }
-    p := probe_find[K](set, key, K.hash(&key));
+    p := probe_find[K](set, &key, K.hash(&key));
     if !p.found {
         return false;
     }
@@ -629,14 +693,14 @@ pub fun remove[K: Copy + Hash + Eq]<s>(set: &!Set[K]<s>, key: K) -> bool {
 
 // The end of the positions for `entry_at`. Some positions below it have no key.
 @inline
-pub fun entry_end[K: Copy + Hash + Eq](set: &Set[K]) -> usize {
+pub fun entry_end[K: Hash + Eq](set: &Set[K]) -> usize {
     s := &set.slots;
     return s.len << 3;
 }
 
 // First occupied slot index at or after `start`, or `none` if none remain.
 @inline
-pub fun next_entry_index[K: Copy + Hash + Eq](set: &Set[K], start: usize) -> ?usize {
+pub fun next_entry_index[K: Hash + Eq](set: &Set[K], start: usize) -> ?usize {
     return mapindex.next_occupied(&set.slots, start);
 }
 
@@ -660,7 +724,7 @@ pub fun entry_at[K: Copy + Hash + Eq](set: &Set[K], i: usize) -> ?K {
 // Borrows the key at position `i`, if there is one (unordered).
 @internal
 @inline
-pub fun entry_ref_at[K: Copy + Hash + Eq]<owner>(set: &<owner>Set[K], i: usize) -> ?&<owner>K {
+pub fun entry_ref_at[K: Hash + Eq]<owner>(set: &<owner>Set[K], i: usize) -> ?&<owner>K {
     s := &set.slots;
     if i >= (s.len << 3) {
         return none;
@@ -675,13 +739,13 @@ pub fun entry_ref_at[K: Copy + Hash + Eq]<owner>(set: &<owner>Set[K], i: usize) 
 }
 
 // How many entry slots are allocated.
-pub fun entry_capacity[K: Copy + Hash + Eq](set: &Set[K]) -> usize {
+pub fun entry_capacity[K: Hash + Eq](set: &Set[K]) -> usize {
     backing: &VecBuffer[SetEntry[K]] = &set.entries;
     return backing.cap;
 }
 
 // How many slots the table has. At most seven of eight are used before it grows.
-pub fun slot_count[K: Copy + Hash + Eq](set: &Set[K]) -> usize {
+pub fun slot_count[K: Hash + Eq](set: &Set[K]) -> usize {
     backing := &set.slots;
     return backing.len << 3;
 }
@@ -693,7 +757,7 @@ pub type SetIter[K: Copy + Hash + Eq] struct {
 }
 
 // Yields references to a set's keys, in no particular order.
-pub type SetRefIter[K: Copy + Hash + Eq] struct {
+pub type SetRefIter[K: Hash + Eq] struct {
     set: &Set[K];
     idx: usize;
 }
@@ -721,7 +785,7 @@ impl[K: Copy + Hash + Eq] Iterable for Set[K] {
     }
 }
 
-impl[K: Copy + Hash + Eq] Iter for SetRefIter[K] {
+impl[K: Hash + Eq] Iter for SetRefIter[K] {
     type Item = &K;
     @inline
     fun next(it: &!Self) -> ?&K {
@@ -732,7 +796,7 @@ impl[K: Copy + Hash + Eq] Iter for SetRefIter[K] {
     }
 }
 
-impl[K: Copy + Hash + Eq] RefIterable for Set[K] {
+impl[K: Hash + Eq] RefIterable for Set[K] {
     type RefIter = SetRefIter[K];
     @inline
     fun refs(c: &Self) -> SetRefIter[K] {
@@ -741,4 +805,137 @@ impl[K: Copy + Hash + Eq] RefIterable for Set[K] {
             idx = 0,
         };
     }
+}
+
+// Whether the set has `key` by reference (works for move-only keys).
+@inline
+pub fun contains_k[K: Hash + Eq](set: &Set[K], key: &K) -> bool {
+    if set.live == 0 {
+        return false;
+    }
+    return probe_find[K](set, key, K.hash(key)).found;
+}
+
+@internal
+fun take_at[K: Hash + Eq](set: &!Set[K], idx: usize) -> SetEntry[K] {
+    s := &!set.slots;
+    data := &!set.entries;
+    g := idx >> 3;
+    lane := idx & 7;
+    word := s[g];
+    if mapindex.match_empty(word) != 0 {
+        s[g] = mapindex.set_lane(word, lane, 0x80);
+        set.growth_left = set.growth_left + 1;
+    } else {
+        s[g] = mapindex.set_lane(word, lane, 0xfe);
+    }
+    set.live = set.live - 1;
+    return @slot_take(&!data[idx]);
+}
+
+// Removes `key` by reference, dropping the stored key.
+pub fun remove_k[K: DropSafe + Hash + Eq]<s>(set: &!Set[K]<s>, key: &K) -> bool {
+    if set.live == 0 {
+        return false;
+    }
+    p := probe_find[K](set, key, K.hash(key));
+    if !p.found {
+        return false;
+    }
+    entry := take_at[K](set, p.index);
+    let SetEntry{key: _old} = entry;
+    return true;
+}
+
+@internal
+@inline
+fun probe_by_hit[K: Hash + Eq, Q](set: &Set[K], h: usize, query: Q, eq: &fun(&K, Q) -> bool) -> SetProbe {
+    s := &set.slots;
+    data := &set.entries;
+    slots_len := s.len;
+    if slots_len == 0 || (data.len >> 3) < slots_len {
+        return SetProbe { found = false, index = 0, reused_deleted = false };
+    }
+    mask := slots_len - 1;
+    tag := mapindex.h2(h);
+    splat := mapindex.splat_tag(tag);
+    g := mask & h;
+    step: usize = 0;
+    for true {
+        g_idx := mask & g;
+        word := s[g_idx];
+        matches := mapindex.match_h2_simd(word, splat);
+        if matches != 0 {
+            group := data[g_idx << 3..][..8];
+            for matches != 0 {
+                lane := mapindex.lowest_lane(matches) & 7;
+                entry := &group[lane];
+                if eq(&entry.key, query) {
+                    return SetProbe { found = true, index = (g_idx << 3) | lane, reused_deleted = false };
+                }
+                matches = matches & (matches - 1);
+            }
+        }
+        if mapindex.match_empty(word) != 0 {
+            return SetProbe { found = false, index = 0, reused_deleted = false };
+        }
+        step = step + 1;
+        g = mapindex.next_group(g, step, mask);
+    }
+    return SetProbe { found = false, index = 0, reused_deleted = false };
+}
+
+// Whether the set has a key matching `query`.
+@inline
+pub fun contains_by[K: Hash + Eq, Q](set: &Set[K], h: usize, query: Q, eq: &fun(&K, Q) -> bool) -> bool {
+    if set.live == 0 {
+        return false;
+    }
+    return probe_by_hit[K, Q](set, h, query, eq).found;
+}
+
+// Removes and returns the key matching `query`.
+pub fun take_by[K: Hash + Eq, Q]<s>(set: &!Set[K]<s>, h: usize, query: Q, eq: &fun(&K, Q) -> bool) -> ?SetEntry[K] {
+    if set.live == 0 {
+        return none;
+    }
+    p := probe_by_hit[K, Q](set, h, query, eq);
+    if !p.found {
+        return none;
+    }
+    return take_at[K](set, p.index);
+}
+
+fun eq_string_str(k: &String, q: &str) -> bool {
+    return str.as_str(k) == q;
+}
+
+fun eq_vec_bytes(k: &VecBuffer[u8], q: &Slice[u8]) -> bool {
+    return bytes.same[u8](k[..], q);
+}
+
+@inline
+pub fun contains_str(set: &Set[String], key: &str) -> bool {
+    return contains_by[String, &str](set, hash.bytes(str.as_bytes(key)), key, eq_string_str);
+}
+
+pub fun remove_str<s>(set: &!Set[String]<s>, key: &str) -> bool {
+    entry := take_by[String, &str](set, hash.bytes(str.as_bytes(key)), key, eq_string_str) or {
+        return false;
+    };
+    let SetEntry{key: _old} = entry;
+    return true;
+}
+
+@inline
+pub fun contains_bytes(set: &Set[VecBuffer[u8]], key: &Slice[u8]) -> bool {
+    return contains_by[VecBuffer[u8], &Slice[u8]](set, hash.bytes(key), key, eq_vec_bytes);
+}
+
+pub fun remove_bytes<s>(set: &!Set[VecBuffer[u8]]<s>, key: &Slice[u8]) -> bool {
+    entry := take_by[VecBuffer[u8], &Slice[u8]](set, hash.bytes(key), key, eq_vec_bytes) or {
+        return false;
+    };
+    let SetEntry{key: _old} = entry;
+    return true;
 }
