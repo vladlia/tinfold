@@ -126,7 +126,7 @@ inline void gg_mpp_tile(device const uchar *w, device half *x, device float *y,
     // Q6 has separate low and high planes. Expanding two groups at a time
     // increases register pressure on the vocabulary and output projections.
     // Decode four K-block groups together so they share a scale word.
-    constexpr bool four = Packed && M == 16 && (T == 12 || T == 13);
+    constexpr bool four = Packed && (M == 16 || M == 8) && (T == 12 || T == 13);
 #pragma clang loop unroll_count(M == 64 || T == 14 ? 1 : four ? 4 : 2)
     for (uint j = 0; j < 8; j++) {
       auto second =
@@ -289,16 +289,26 @@ inline void gg_mpp_tile(device const uchar *w, device half *x, device float *y,
                   << 4;
           }
         }
+        if constexpr (T == 12) {
+          half hScale = half(scale);
+          half hNegBias = half(-bias);
 #pragma unroll
-        for (uint k = 0; k < 4; k++) {
-          b[4 * z + k] =
-              half((T == 20 ? float(gg_levels[lo[k]]) : float(short(lo[k]))) *
-                       scale -
-                   bias);
-          second[4 * z + k] =
-              half((T == 20 ? float(gg_levels[hi[k]]) : float(short(hi[k]))) *
-                       (T == 14 ? upperScale : scale) -
-                   bias);
+          for (uint k = 0; k < 4; k++) {
+            b[4 * z + k] = fma(half(lo[k]), hScale, hNegBias);
+            second[4 * z + k] = fma(half(hi[k]), hScale, hNegBias);
+          }
+        } else {
+#pragma unroll
+          for (uint k = 0; k < 4; k++) {
+            b[4 * z + k] =
+                half((T == 20 ? float(gg_levels[lo[k]]) : float(short(lo[k]))) *
+                         scale -
+                     bias);
+            second[4 * z + k] =
+                half((T == 20 ? float(gg_levels[hi[k]]) : float(short(hi[k]))) *
+                         (T == 14 ? upperScale : scale) -
+                     bias);
+          }
         }
       }
 #pragma unroll
@@ -311,6 +321,29 @@ inline void gg_mpp_tile(device const uchar *w, device half *x, device float *y,
       }
     }
   }
+  }
+  if constexpr (Split && M == 8) {
+    auto dst = tensor(partial + 256u * sg, extents<int, 32, 8>(),
+                      array<int, 2>{1, 32});
+    acc.store(dst);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = sg; i < 8u && baseRow + i < n; i += 4u) {
+      uint j = i * 32u + l;
+      y[(baseRow + i) * pitchOut + row + l] =
+          partial[j] + partial[256u + j] + partial[512u + j] + partial[768u + j];
+    }
+    return;
+  }
+  if constexpr (!Split && M == 8) {
+    if (row < shapeY) {
+      auto dst = tensor(partial + 256u * sg, extents<int, 32, 8>(),
+                        array<int, 2>{1, 32});
+      acc.store(dst);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = 0u; i < 8u && baseRow + i < n; ++i)
+        y[(baseRow + i) * pitchOut + row + l] = partial[256u * sg + i * 32u + l];
+    }
+    return;
   }
   if constexpr (Split && M == 32) {
     // Store in row order so the last group can mask incomplete tiles.
@@ -333,9 +366,18 @@ inline void gg_mpp_tile(device const uchar *w, device half *x, device float *y,
   }
   if constexpr (M > 16) {
     if (row < shapeY) {
-      auto dst = tensor(y + baseRow * pitchOut + row, extents<int, 32, M>(),
-                        array<int, 2>{1, int(pitchOut)});
-      acc.store(dst);
+      if (baseRow + M <= n) {
+        auto dst = tensor(y + baseRow * pitchOut + row, extents<int, 32, M>(),
+                          array<int, 2>{1, int(pitchOut)});
+        acc.store(dst);
+      } else {
+        auto dst = tensor(partial, extents<int, 32, M>(),
+                          array<int, 2>{1, 32});
+        acc.store(dst);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < M && baseRow + i < n; ++i)
+          y[(baseRow + i) * pitchOut + row + l] = partial[i * 32u + l];
+      }
     }
     return;
   }
@@ -1303,6 +1345,279 @@ kernel void gg_draft_head_shortlist_soa8(device const uchar *w [[buffer(0)]],
   }
 }
 
+// Fused packed Q4_K draft lm_head + 256-shard top-16 shortlist for M<=15.
+// Eliminates writing/reading 12.1 MiB of FP32 logits and the q4_shortlist pass.
+kernel void gg_draft_head_shortlist_ph12(device const uchar *w [[buffer(0)]],
+                                         device half *x [[buffer(1)]],
+                                         device float *a [[buffer(2)]],
+                                         constant uint4 &shape [[buffer(3)]],
+                                         uint tg [[threadgroup_position_in_grid]],
+                                         uint l [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint cols = shape.x;
+  uint totalTiles = shape.y >> 5;
+  uint n = shape.z;
+  uint slotStride = shape.w;
+  uint chunks = (totalTiles + 1023u) >> 10;
+  threadgroup float sm_tile[2048];
+  threadgroup float sm_topV[15 * 8];
+  threadgroup uint sm_topI[15 * 8];
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 16, false, true, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto left = [&](uint p) {
+    return tensor(x + p, extents<int, 16, 16>(), array<int, 2>{1, int(cols)});
+  };
+  auto la = left(0);
+  auto b = op.template get_right_input_cooperative_tensor<half, half, float>();
+  uint r = ((l >> 1) & 3) + ((l >> 2) & 4);
+  uint c = (l & 1) + ((l >> 2) & 2);
+  uint pitch = (cols / 256u) * 144u;
+  for (uint ch = 0u; ch < chunks; ++ch) {
+    uint tileIdx = ch * 1024u + tg * 4u + sg;
+    if (tileIdx < totalTiles) {
+      uint row = tileIdx * 32u;
+      auto acc = gg_accumulator(op, la, b);
+#pragma unroll
+      for (uint t = 0; t < acc.get_capacity(); t++)
+        acc[t] = 0;
+      for (uint col = 0; col < cols; col += 256u) {
+        device const uchar *tile =
+            w + ulong(row) * ulong(pitch) + ulong(col / 256u) * 32ul * 144ul;
+#pragma clang loop unroll_count(4)
+        for (uint j = 0; j < 8u; ++j) {
+          auto second =
+              op.template get_right_input_cooperative_tensor<half, half, float>();
+#pragma unroll
+          for (uint z = 0; z < 4u; ++z) {
+            device const uchar *meta = tile + 128u * 32u + (8u * z + r) * 16u;
+            uint4 header = uint4(*(device const packed_uint4 *)meta);
+            float2 factors = float2(as_type<half2>(header.x));
+            uint sc = j < 4u ? header.y
+                             : ((header.y >> 2) & 0x30303030u) |
+                                   (header.w & 0x0f0f0f0fu);
+            uint mn = j < 4u ? header.z
+                             : ((header.z >> 2) & 0x30303030u) |
+                                   ((header.w >> 4) & 0x0f0f0f0fu);
+            uint shift = 8u * (j & 3u);
+            float scale = factors.x * ((sc >> shift) & 63u);
+            float bias = factors.y * ((mn >> shift) & 63u);
+            uint pos = (32u * j + 8u * z + r) * 4u + c;
+            uint codes = ((device const uint *)tile)[pos];
+            ushort4 lo = ushort4(as_type<uchar4>(codes & 0x0f0f0f0fu));
+            ushort4 hi = ushort4(as_type<uchar4>((codes >> 4) & 0x0f0f0f0fu));
+            half hScale = half(scale);
+            half hNegBias = half(-bias);
+#pragma unroll
+            for (uint k = 0; k < 4u; ++k) {
+              b[4 * z + k] = fma(half(lo[k]), hScale, hNegBias);
+              second[4 * z + k] = fma(half(hi[k]), hScale, hNegBias);
+            }
+          }
+          auto s0 = left(col + j * 32u);
+          auto s1 = left(col + j * 32u + 16u);
+          op.run(s0, b, acc);
+          op.run(s1, second, acc);
+        }
+      }
+      auto dst = tensor(sm_tile + sg * 512u, extents<int, 32, 16>(),
+                        array<int, 2>{1, 32});
+      acc.store(dst);
+    } else {
+      for (uint t = 0u; t < n; ++t)
+        sm_tile[sg * 512u + t * 32u + l] = -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = sg; t < n; t += 4u) {
+      float v[4];
+      uint id[4];
+#pragma unroll
+      for (uint s = 0u; s < 4u; ++s) {
+        uint curTile = ch * 1024u + tg * 4u + s;
+        v[s] = sm_tile[s * 512u + t * 32u + l];
+        id[s] = curTile < totalTiles ? (curTile * 32u + l) : 0xFFFFFFFFu;
+      }
+      float vPrev = (ch > 0u && l < 8u) ? sm_topV[t * 8u + l] : -INFINITY;
+      uint iPrev = (ch > 0u && l < 8u) ? sm_topI[t * 8u + l] : 0xFFFFFFFFu;
+      device float *dst = a + 17u * slotStride + (t + 1u) * 8192u;
+      for (uint rank = 0u; rank < 8u; ++rank) {
+        float best = vPrev;
+        uint bestId = iPrev;
+#pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+          if (v[s] > best || (v[s] == best && id[s] < bestId)) {
+            best = v[s];
+            bestId = id[s];
+          }
+        }
+        float peak = simd_max(best);
+        uint winId = simd_min(best == peak ? bestId : 0xFFFFFFFFu);
+        if (!l) {
+          if (ch + 1u < chunks) {
+            sm_topV[t * 8u + rank] = peak;
+            sm_topI[t * 8u + rank] = winId;
+          } else {
+            dst[rank * 256u + tg] = peak;
+            dst[4096u + rank * 256u + tg] = float(winId);
+          }
+        }
+        if (iPrev == winId) vPrev = -INFINITY;
+#pragma unroll
+        for (uint s = 0u; s < 4u; ++s)
+          if (id[s] == winId) v[s] = -INFINITY;
+      }
+      if (ch + 1u == chunks && !l) {
+        for (uint rank = 8u; rank < 16u; ++rank) {
+          dst[rank * 256u + tg] = -INFINITY;
+          dst[4096u + rank * 256u + tg] = 0.f;
+        }
+      }
+    }
+    if (ch + 1u < chunks) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Fused packed Q4_K verify lm_head + 256-shard argmax for M<=16.
+// Eliminates writing and re-reading 12.9 MiB of FP32 logits per verify cycle.
+kernel void gg_verify_head_argmax_ph12(device const uchar *w [[buffer(0)]],
+                                       device half *x [[buffer(1)]],
+                                       device float *shards [[buffer(2)]],
+                                       constant uint4 &shape [[buffer(3)]],
+                                       uint tg [[threadgroup_position_in_grid]],
+                                       uint l [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint cols = shape.x;
+  uint totalTiles = shape.y >> 5;
+  uint n = shape.z;
+  uint limit = shape.w;
+  uint chunks = (totalTiles + 1023u) >> 10;
+  threadgroup float sm_tile[2048];
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 16, false, true, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto left = [&](uint p) {
+    return tensor(x + p, extents<int, 16, 16>(), array<int, 2>{1, int(cols)});
+  };
+  auto la = left(0);
+  auto b = op.template get_right_input_cooperative_tensor<half, half, float>();
+  uint r = ((l >> 1) & 3) + ((l >> 2) & 4);
+  uint c = (l & 1) + ((l >> 2) & 2);
+  uint pitch = (cols / 256u) * 144u;
+  float bestV[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+  uint bestI[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+  for (uint ch = 0u; ch < chunks; ++ch) {
+    uint tileIdx = ch * 1024u + tg * 4u + sg;
+    if (tileIdx < totalTiles) {
+      uint row = tileIdx * 32u;
+      auto acc = gg_accumulator(op, la, b);
+#pragma unroll
+      for (uint t = 0; t < acc.get_capacity(); t++)
+        acc[t] = 0;
+      for (uint col = 0; col < cols; col += 256u) {
+        device const uchar *tile =
+            w + ulong(row) * ulong(pitch) + ulong(col / 256u) * 32ul * 144ul;
+#pragma clang loop unroll_count(4)
+        for (uint j = 0; j < 8u; ++j) {
+          auto second =
+              op.template get_right_input_cooperative_tensor<half, half, float>();
+#pragma unroll
+          for (uint z = 0; z < 4u; ++z) {
+            device const uchar *meta = tile + 128u * 32u + (8u * z + r) * 16u;
+            uint4 header = uint4(*(device const packed_uint4 *)meta);
+            float2 factors = float2(as_type<half2>(header.x));
+            uint sc = j < 4u ? header.y
+                             : ((header.y >> 2) & 0x30303030u) |
+                                   (header.w & 0x0f0f0f0fu);
+            uint mn = j < 4u ? header.z
+                             : ((header.z >> 2) & 0x30303030u) |
+                                   ((header.w >> 4) & 0x0f0f0f0fu);
+            uint shift = 8u * (j & 3u);
+            float scale = factors.x * ((sc >> shift) & 63u);
+            float bias = factors.y * ((mn >> shift) & 63u);
+            uint pos = (32u * j + 8u * z + r) * 4u + c;
+            uint codes = ((device const uint *)tile)[pos];
+            ushort4 lo = ushort4(as_type<uchar4>(codes & 0x0f0f0f0fu));
+            ushort4 hi = ushort4(as_type<uchar4>((codes >> 4) & 0x0f0f0f0fu));
+            half hScale = half(scale);
+            half hNegBias = half(-bias);
+#pragma unroll
+            for (uint k = 0; k < 4u; ++k) {
+              b[4 * z + k] = fma(half(lo[k]), hScale, hNegBias);
+              second[4 * z + k] = fma(half(hi[k]), hScale, hNegBias);
+            }
+          }
+          auto s0 = left(col + j * 32u);
+          auto s1 = left(col + j * 32u + 16u);
+          op.run(s0, b, acc);
+          op.run(s1, second, acc);
+        }
+      }
+      auto dst = tensor(sm_tile + sg * 512u, extents<int, 32, 16>(),
+                        array<int, 2>{1, 32});
+      acc.store(dst);
+    } else {
+      for (uint t = 0u; t < n; ++t)
+        sm_tile[sg * 512u + t * 32u + l] = -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ti = 0u; ti < 4u; ++ti) {
+      uint t = sg + ti * 4u;
+      if (t >= n) break;
+#pragma unroll
+      for (uint s = 0u; s < 4u; ++s) {
+        uint curTile = ch * 1024u + tg * 4u + s;
+        uint curRow = curTile * 32u + l;
+        if (curTile < totalTiles && curRow < limit) {
+          float v = sm_tile[s * 512u + t * 32u + l];
+          if (v > bestV[ti] || (v == bestV[ti] && curRow < bestI[ti])) {
+            bestV[ti] = v;
+            bestI[ti] = curRow;
+          }
+        }
+      }
+    }
+    if (ch + 1u < chunks) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (uint ti = 0u; ti < 4u; ++ti) {
+    uint t = sg + ti * 4u;
+    if (t >= n) break;
+    float peak = simd_max(bestV[ti]);
+    uint winId = simd_min(bestV[ti] == peak ? bestI[ti] : 0xFFFFFFFFu);
+    if (!l) {
+      shards[t * 512u + tg] = peak;
+      ((device uint *)shards)[t * 512u + 256u + tg] = winId;
+    }
+  }
+}
+
+kernel void gg_verify_argmax_shards(device const float *shards [[buffer(0)]],
+                                    device uint *best_ids [[buffer(1)]],
+                                    uint row [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  float v = shards[row * 512u + tid];
+  uint idx = ((device const uint *)shards)[row * 512u + 256u + tid];
+  float sg_v = simd_max(v);
+  uint sg_i = simd_min(v == sg_v ? idx : 0xFFFFFFFFu);
+  threadgroup float sm_v[8];
+  threadgroup uint sm_i[8];
+  if (lane == 0u) {
+    sm_v[sg] = sg_v;
+    sm_i[sg] = sg_i;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float fv = (lane < 8u) ? sm_v[lane] : -INFINITY;
+    uint fi = (lane < 8u) ? sm_i[lane] : 0xFFFFFFFFu;
+    float best_v = simd_max(fv);
+    uint best_i = simd_min(fv == best_v ? fi : 0xFFFFFFFFu);
+    if (lane == 0u) best_ids[row] = best_i;
+  }
+}
+
 // Non-MPP fallback for single-residency SoaQ8_32 weights (e.g. target-only gg_encode).
 kernel void gg_project_soa8(device const uchar *w [[buffer(0)]],
                             device const float *x [[buffer(1)]],
@@ -1367,6 +1682,8 @@ GG_MPP(14, p14, true, true)
 GG_MPP(8, s8, false, true)
 GG_MPP(11, 11, false, true)
 GG_MPP(12, 12, false, true)
+GG_MPP(12, h12, false, false)
+GG_MPP(12, ph12, true, false)
 GG_MPP(13, 13, false, true)
 GG_MPP(14, s14, false, true)
 GG_MPP(20, 20, false, true)
@@ -1378,6 +1695,24 @@ GG_MPP(13, p13, true, true)
 GG_MPP(23, p23, true, true)
 #undef GG_MPP
 
+#define GG_MPP_M8(T, NAME, PACK, SPLIT)                                        \
+  kernel void gg_mpp_m8_##NAME(                                                \
+      device const uchar *w [[buffer(0)]], device half *x [[buffer(1)]],       \
+      device float *y [[buffer(2)]], constant uint4 &shape [[buffer(3)]],      \
+      uint2 g [[threadgroup_position_in_grid]],                                \
+      uint l [[thread_index_in_simdgroup]],                                    \
+      uint sg [[simdgroup_index_in_threadgroup]]) {                            \
+    threadgroup float partial[1024];                                           \
+    uint row = PACK && SPLIT ? gg_tile_row(g.x, shape.y)                       \
+                             : SPLIT ? g.x * 32 : g.x * 128 + sg * 32;         \
+    if (row < shape.y)                                                         \
+      gg_mpp_tile<T, PACK, SPLIT, 8>(w, x, y, shape.x, shape.y, row, l,        \
+                                     shape.z, shape.w, sg, partial, g.y * 8);  \
+  }
+GG_MPP_M8(12, p12, true, true)
+GG_MPP_M8(12, ph12, true, false)
+#undef GG_MPP_M8
+
 #define GG_MPP_PRE(T, NAME, PACK, M)                                           \
   kernel void gg_mpp_##NAME(                                                   \
       device const uchar *w [[buffer(0)]], device half *x [[buffer(1)]],       \
@@ -1385,7 +1720,7 @@ GG_MPP(23, p23, true, true)
       uint2 g [[threadgroup_position_in_grid]],                                \
       uint l [[thread_index_in_simdgroup]],                                    \
       uint sg [[simdgroup_index_in_threadgroup]]) {                            \
-    threadgroup float partial[M == 32 ? 4096 : 1];                             \
+    threadgroup float partial[M == 32 ? 4096 : 2048];                             \
     uint row = g.x * 32;                                                       \
     gg_mpp_tile<T, PACK, M == 32, M>(w, x, y, shape.x, shape.y, row, l,        \
                                     shape.z, shape.w, sg, partial, g.y * M);   \
@@ -1524,20 +1859,18 @@ kernel void gg_draft_matrix_m8(device const uint *w [[buffer(0)]],
   }
 }
 
-// Coalesced 32-row SoA M=8 MPP kernel for DFlash2 draft projections.
-kernel void gg_draft_matrix_m8_soa(device const uint *w [[buffer(0)]],
-                                   device half *x [[buffer(1)]],
-                                   device float *y [[buffer(2)]],
-                                   constant uint4 &shape [[buffer(3)]],
-                                   uint group [[threadgroup_position_in_grid]],
-                                   uint l [[thread_index_in_simdgroup]],
-                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+// Coalesced 32-row SoA M=8/M=16 MPP kernels for DFlash2 draft projections.
+template <uint M>
+inline void gg_draft_matrix_soa_impl(device const uint *w, device half *x,
+                                     device float *y, constant uint4 &shape,
+                                     threadgroup float *partial, uint group,
+                                     uint l, uint sg) {
   constexpr auto desc =
-      matmul2d_descriptor(8, 32, 16, false, true, false,
+      matmul2d_descriptor(M, 32, 16, false, true, false,
                           matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
   auto left = [&](uint p) {
-    return tensor(x + p, extents<int, 16, 8>(),
+    return tensor(x + p, extents<int, 16, M>(),
                   array<int, 2>{1, int(shape.x)});
   };
   auto a = left(0);
@@ -1573,36 +1906,58 @@ kernel void gg_draft_matrix_m8_soa(device const uint *w [[buffer(0)]],
       op.run(slice, b, acc);
     }
   }
-  threadgroup float partial[1024];
-  auto dst = tensor(partial + sg * 256u, extents<int, 32, 8>(),
+  constexpr uint stride = M * 32u;
+  auto dst = tensor(partial + sg * stride, extents<int, 32, M>(),
                     array<int, 2>{1, 32});
   acc.store(dst);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint rr = sg; rr < min(8u, shape.z); rr += 4u) {
-    float sum = partial[0u * 256u + rr * 32u + l] +
-                partial[1u * 256u + rr * 32u + l] +
-                partial[2u * 256u + rr * 32u + l] +
-                partial[3u * 256u + rr * 32u + l];
+  for (uint rr = sg; rr < min(M, shape.z); rr += 4u) {
+    float sum = partial[0u * stride + rr * 32u + l] +
+                partial[1u * stride + rr * 32u + l] +
+                partial[2u * stride + rr * 32u + l] +
+                partial[3u * stride + rr * 32u + l];
     y[rr * shape.w + row + l] = sum;
   }
 }
 
+kernel void gg_draft_matrix_m8_soa(device const uint *w [[buffer(0)]],
+                                   device half *x [[buffer(1)]],
+                                   device float *y [[buffer(2)]],
+                                   constant uint4 &shape [[buffer(3)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   uint l [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[1024];
+  gg_draft_matrix_soa_impl<8u>(w, x, y, shape, partial, group, l, sg);
+}
+
+kernel void gg_draft_matrix_m16_soa(device const uint *w [[buffer(0)]],
+                                    device half *x [[buffer(1)]],
+                                    device float *y [[buffer(2)]],
+                                    constant uint4 &shape [[buffer(3)]],
+                                    uint group [[threadgroup_position_in_grid]],
+                                    uint l [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[2048];
+  gg_draft_matrix_soa_impl<16u>(w, x, y, shape, partial, group, l, sg);
+}
+
 // Fused DFlash2 draft gate + up + SwiGLU writing directly to FP16 staging buffer
 // for down_proj (eliminates 10 dispatches + 10 barriers per draft pass).
-kernel void gg_draft_matrix_m8_soa_gu_f16(device const uint *wg [[buffer(0)]],
-                                          device const uint *wu [[buffer(1)]],
-                                          device half *x [[buffer(2)]],
-                                          device half *yHalf [[buffer(3)]],
-                                          constant uint4 &shape [[buffer(4)]],
-                                          uint group [[threadgroup_position_in_grid]],
-                                          uint l [[thread_index_in_simdgroup]],
-                                          uint sg [[simdgroup_index_in_threadgroup]]) {
+template <uint M>
+inline void gg_draft_matrix_soa_gu_f16_impl(device const uint *wg,
+                                            device const uint *wu,
+                                            device half *x, device half *yHalf,
+                                            constant uint4 &shape,
+                                            threadgroup float *pG,
+                                            threadgroup float *pU, uint group,
+                                            uint l, uint sg) {
   constexpr auto desc =
-      matmul2d_descriptor(8, 32, 16, false, true, false,
+      matmul2d_descriptor(M, 32, 16, false, true, false,
                           matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
   auto left = [&](uint p) {
-    return tensor(x + p, extents<int, 16, 8>(),
+    return tensor(x + p, extents<int, 16, M>(),
                   array<int, 2>{1, int(shape.x)});
   };
   auto a = left(0);
@@ -1636,9 +1991,8 @@ kernel void gg_draft_matrix_m8_soa_gu_f16(device const uint *wg [[buffer(0)]],
       op.run(slice, b, acc);
     }
   }
-  threadgroup float pG[1024];
-  threadgroup float pU[1024];
-  auto dstG = tensor(pG + sg * 256u, extents<int, 32, 8>(), array<int, 2>{1, 32});
+  constexpr uint stride = M * 32u;
+  auto dstG = tensor(pG + sg * stride, extents<int, 32, M>(), array<int, 2>{1, 32});
   acc.store(dstG);
 #pragma unroll
   for (uint t = 0; t < acc.get_capacity(); t++) acc[t] = 0;
@@ -1663,15 +2017,41 @@ kernel void gg_draft_matrix_m8_soa_gu_f16(device const uint *wg [[buffer(0)]],
       op.run(slice, b, acc);
     }
   }
-  auto dstU = tensor(pU + sg * 256u, extents<int, 32, 8>(), array<int, 2>{1, 32});
+  auto dstU = tensor(pU + sg * stride, extents<int, 32, M>(), array<int, 2>{1, 32});
   acc.store(dstU);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint rr = sg; rr < min(8u, shape.z); rr += 4u) {
-    float gv = pG[0u * 256u + rr * 32u + l] + pG[1u * 256u + rr * 32u + l] +
-               pG[2u * 256u + rr * 32u + l] + pG[3u * 256u + rr * 32u + l];
-    float uv = pU[0u * 256u + rr * 32u + l] + pU[1u * 256u + rr * 32u + l] +
-               pU[2u * 256u + rr * 32u + l] + pU[3u * 256u + rr * 32u + l];
+  for (uint rr = sg; rr < min(M, shape.z); rr += 4u) {
+    float gv = pG[0u * stride + rr * 32u + l] + pG[1u * stride + rr * 32u + l] +
+               pG[2u * stride + rr * 32u + l] + pG[3u * stride + rr * 32u + l];
+    float uv = pU[0u * stride + rr * 32u + l] + pU[1u * stride + rr * 32u + l] +
+               pU[2u * stride + rr * 32u + l] + pU[3u * stride + rr * 32u + l];
     yHalf[rr * shape.y + row + l] = half(gv * (1.f / (1.f + exp(-gv))) * uv);
   }
+}
+
+kernel void gg_draft_matrix_m8_soa_gu_f16(device const uint *wg [[buffer(0)]],
+                                          device const uint *wu [[buffer(1)]],
+                                          device half *x [[buffer(2)]],
+                                          device half *yHalf [[buffer(3)]],
+                                          constant uint4 &shape [[buffer(4)]],
+                                          uint group [[threadgroup_position_in_grid]],
+                                          uint l [[thread_index_in_simdgroup]],
+                                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float pG[1024];
+  threadgroup float pU[1024];
+  gg_draft_matrix_soa_gu_f16_impl<8u>(wg, wu, x, yHalf, shape, pG, pU, group, l, sg);
+}
+
+kernel void gg_draft_matrix_m16_soa_gu_f16(device const uint *wg [[buffer(0)]],
+                                           device const uint *wu [[buffer(1)]],
+                                           device half *x [[buffer(2)]],
+                                           device half *yHalf [[buffer(3)]],
+                                           constant uint4 &shape [[buffer(4)]],
+                                           uint group [[threadgroup_position_in_grid]],
+                                           uint l [[thread_index_in_simdgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float pG[2048];
+  threadgroup float pU[2048];
+  gg_draft_matrix_soa_gu_f16_impl<16u>(wg, wu, x, yHalf, shape, pG, pU, group, l, sg);
 }
 #endif

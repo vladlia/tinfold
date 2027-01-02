@@ -30,6 +30,9 @@ struct GqaBatchDescHost {
   uint32_t heads, kv_heads, head_dim, pos, m, full_layers, full_idx, kv_format;
   float scale;
   uint32_t branch;
+  uint32_t sliding_window;
+  uint32_t gate_contiguous;
+  uint32_t branch_hi;
 };
 struct QkRopeDescHost {
   uint32_t heads, kv_heads, head_dim, rotary_pairs, pos, full_layers, full_idx, kv_format;
@@ -38,6 +41,21 @@ struct QkRopeDescHost {
 struct GqaDescHost {
   uint32_t heads, kv_heads, head_dim, seq_len, full_layers, full_idx, kv_format;
   float scale;
+  uint32_t sliding_window;
+  uint32_t gate_contiguous;
+};
+struct PostNormResDescHost {
+  uint32_t width;
+  float eps;
+};
+struct LogitCapDescHost {
+  uint32_t vocab;
+  float scale;
+  float softcap;
+};
+struct QkRopeGlimmerDescHost {
+  uint32_t heads, kv_heads, head_dim, rotary_pairs, pos, m, full_layers, full_idx, kv_format, use_rope;
+  float eps;
 };
 
 static id<MTLComputePipelineState> q_pipe_rmsnorm = nil;
@@ -48,6 +66,9 @@ static id<MTLComputePipelineState> q_pipe_delta_conv_batch = nil;
 static id<MTLComputePipelineState> q_pipe_delta_rec_batch = nil;
 static id<MTLComputePipelineState> q_pipe_qk_rope = nil;
 static id<MTLComputePipelineState> q_pipe_qk_rope_batch = nil;
+static id<MTLComputePipelineState> q_pipe_post_norm_res = nil;
+static id<MTLComputePipelineState> q_pipe_logit_cap = nil;
+static id<MTLComputePipelineState> q_pipe_qk_rope_glimmer = nil;
 struct QuantAttentionPipelines {
   id<MTLComputePipelineState> scalar = nil;
   id<MTLComputePipelineState> batch = nil;
@@ -74,7 +95,8 @@ static bool ensure_decode_pipelines() {
   if (!ensure_quant_pipelines()) return false;
   if (q_pipe_rmsnorm && q_pipe_delta_conv && q_pipe_delta_rec &&
       q_pipe_delta_conv_rec && q_pipe_delta_conv_batch && q_pipe_delta_rec_batch &&
-      q_pipe_qk_rope && q_pipe_qk_rope_batch)
+      q_pipe_qk_rope && q_pipe_qk_rope_batch &&
+      q_pipe_post_norm_res && q_pipe_logit_cap && q_pipe_qk_rope_glimmer)
     return true;
   NSError *err = nil;
   auto mk = [&](NSString *name) -> id<MTLComputePipelineState> {
@@ -90,9 +112,13 @@ static bool ensure_decode_pipelines() {
   if (!q_pipe_delta_rec_batch) q_pipe_delta_rec_batch = mk(@"quant_delta_recurrence_batch");
   if (!q_pipe_qk_rope) q_pipe_qk_rope = mk(@"quant_qk_rope_store");
   if (!q_pipe_qk_rope_batch) q_pipe_qk_rope_batch = mk(@"quant_qk_rope_store_batch");
+  if (!q_pipe_post_norm_res) q_pipe_post_norm_res = mk(@"quant_post_norm_residual_add");
+  if (!q_pipe_logit_cap) q_pipe_logit_cap = mk(@"quant_logit_scale_softcap");
+  if (!q_pipe_qk_rope_glimmer) q_pipe_qk_rope_glimmer = mk(@"quant_qk_rope_store_glimmer");
   return q_pipe_rmsnorm && q_pipe_delta_conv && q_pipe_delta_rec &&
          q_pipe_delta_conv_rec && q_pipe_delta_conv_batch && q_pipe_delta_rec_batch &&
-         q_pipe_qk_rope && q_pipe_qk_rope_batch;
+         q_pipe_qk_rope && q_pipe_qk_rope_batch &&
+         q_pipe_post_norm_res && q_pipe_logit_cap && q_pipe_qk_rope_glimmer;
 }
 
 struct QuantGpuLayer {
@@ -100,13 +126,16 @@ struct QuantGpuLayer {
   size_t full_or_lin_idx = 0;
   size_t gate_h = 0, up_h = 0, down_h = 0;
   // Attention handles
-  size_t q_h = 0, k_h = 0, v_h = 0, o_h = 0;
+  size_t q_h = 0, k_h = 0, v_h = 0, o_h = 0, attn_gate_h = 0;
   // Delta handles
   size_t qkv_h = 0, z_h = 0, a_h = 0, b_h = 0, out_h = 0;
   // Byte offsets into model.vec_buf
   size_t off_in_gain = 0, off_post_gain = 0;
+  size_t off_post_attn_gain = 0, off_post_ffn_gain = 0;
   size_t off_qgain = 0, off_kgain = 0;
   size_t off_conv = 0, off_gain = 0, off_decay = 0, off_bias = 0;
+  bool is_sliding = false;
+  bool registered = false;
 };
 
 #include "tensor-kv-pool.h"
@@ -185,6 +214,12 @@ struct QuantGpuModel {
   size_t full_layers = 0, lin_layers = 0;
   double rope_ratio = 0.0;
   float eps = 1e-6f;
+  bool is_glimmer = false;
+  float post_norm_eps = 1e-8f;
+  float logit_scale = 1.0f;
+  float logit_softcap = 0.0f;
+  uint32_t sliding_window = 0;
+  size_t registered_layers = 0;
   size_t embed_h = 0, head_h = 0;
   std::vector<QuantGpuLayer> layer_list;
   std::vector<float> vec_staging;
@@ -389,6 +424,119 @@ static size_t quant_gpu_model_add_layer(const size_t d[10], const Slice s[3]) {
   return 0;
 }
 
+static size_t quant_gpu_model_create_glimmer(const size_t d[10], const Slice s[3]) {
+  size_t layers = d[0], width = d[1], ffn = d[2], vocab = d[3], heads = d[4], kv_heads = d[5];
+  size_t embed_h = d[7], head_h = d[8];
+  if (layers == 0 || width == 0 || s[0].len < 3 || s[1].len < width || s[2].len < 5) return 0;
+  pthread_mutex_lock(&gpu_lock);
+  bool gpu_ok = ensure_decode_pipelines();
+  pthread_mutex_unlock(&gpu_lock);
+  if (!gpu_ok) return 0;
+  if (@available(macOS 13.0, *)) {
+    if (device.argumentBuffersSupport < MTLArgumentBuffersTier2 ||
+        ![device supportsFamily:MTLGPUFamilyMetal3]) return 0;
+  } else return 0;
+
+  std::lock_guard<std::mutex> lock(resident_lock);
+  auto ie = quant_matrices.find(embed_h);
+  auto ih = quant_matrices.find(head_h);
+  if (ie == quant_matrices.end() || ih == quant_matrices.end()) return 0;
+  if (!ie->second.disk) gg_ensure_metal(ie->second);
+  gg_ensure_metal(ih->second);
+  if ((!ie->second.disk && !qm_has_metal(ie->second)) || !qm_has_metal(ih->second)) return 0;
+
+  size_t key = ++last_gpu_handle;
+  QuantGpuModel &m = quant_gpu_models[key];
+  m.is_glimmer = true;
+  m.layers = layers; m.width = width; m.ffn = ffn; m.vocab = vocab;
+  m.heads = heads; m.kv_heads = kv_heads;
+  m.head_dim = q_f32_bits(s[0].data[0]);
+  m.rotary_pairs = q_f32_bits(s[0].data[1]);
+  m.sliding_window = q_f32_bits(s[0].data[2]);
+  m.full_layers = layers;
+  m.lin_layers = 0;
+  m.registered_layers = 0;
+  if (m.heads == 0 || m.kv_heads == 0 || (m.heads % m.kv_heads) != 0 ||
+      m.rotary_pairs == 0 || m.rotary_pairs * 2 > m.head_dim ||
+      m.head_dim < 128 || m.head_dim > 256 || (m.head_dim & 3u) != 0 || (m.ffn & 3u) != 0) {
+    quant_gpu_models.erase(key);
+    return 0;
+  }
+  double rope_theta = double(s[2].data[0]);
+  if (rope_theta <= 0.0) {
+    quant_gpu_models.erase(key);
+    return 0;
+  }
+  m.rope_ratio = pow(rope_theta, -1.0 / double(m.rotary_pairs));
+  m.eps = s[2].data[1];
+  m.post_norm_eps = s[2].data[2];
+  m.logit_scale = s[2].data[3];
+  m.logit_softcap = s[2].data[4];
+  m.process_cap = d[9] ? d[9] : SIZE_MAX;
+  size_t recommended = [device recommendedMaxWorkingSetSize];
+  if (recommended) m.metal_cap = recommended;
+  m.disk = ie->second.disk;
+  m.embed_h = embed_h; m.head_h = head_h;
+  m.layer_list.resize(layers);
+  m.off_final_gain = q_append_vecs(m, s[1].data, width);
+  return key;
+}
+
+static size_t quant_gpu_model_add_glimmer_layer(const size_t d[10], const Slice s[3]) {
+  size_t key = d[0], li = d[1], is_sliding = d[2];
+  std::lock_guard<std::mutex> lock(resident_lock);
+  auto it = quant_gpu_models.find(key);
+  if (it == quant_gpu_models.end() || !it->second.is_glimmer || li >= it->second.layers) return 1;
+  QuantGpuModel &m = it->second;
+  if (li != m.registered_layers) return 1;
+  QuantGpuLayer &L = m.layer_list[li];
+  if (L.registered) return 1;
+  L.is_full = true;
+  L.is_sliding = (is_sliding != 0);
+  L.full_or_lin_idx = li;
+  L.gate_h = d[3]; L.up_h = d[4]; L.down_h = d[5];
+  if (s[0].len < 10 || s[1].len < 4 * m.width || s[2].len < 2 * m.head_dim) return 1;
+  auto unpack_h = [&](size_t idx) -> size_t {
+    uint64_t lo = q_f32_bits(s[0].data[idx * 2]);
+    uint64_t hi = q_f32_bits(s[0].data[idx * 2 + 1]);
+    return size_t(lo | (hi << 32));
+  };
+  auto check_qm = [&](size_t h) -> bool {
+    auto qit = quant_matrices.find(h);
+    if (qit == quant_matrices.end() || !qit->second.ready) return false;
+    gg_ensure_metal(qit->second);
+    return qm_has_metal(qit->second);
+  };
+  L.q_h = unpack_h(0); L.k_h = unpack_h(1); L.v_h = unpack_h(2);
+  L.o_h = unpack_h(3); L.attn_gate_h = unpack_h(4);
+  if (!check_qm(L.gate_h) || !check_qm(L.up_h) || !check_qm(L.down_h) ||
+      !check_qm(L.q_h) || !check_qm(L.k_h) || !check_qm(L.v_h) ||
+      !check_qm(L.o_h) || !check_qm(L.attn_gate_h)) return 1;
+  // s[1]: [attn_norm, ffn_norm, post_attn_norm, post_ffn_norm]
+  L.off_in_gain = q_append_vecs(m, s[1].data, m.width);
+  L.off_post_gain = q_append_vecs(m, s[1].data + m.width, m.width);
+  L.off_post_attn_gain = q_append_vecs(m, s[1].data + 2 * m.width, m.width);
+  L.off_post_ffn_gain = q_append_vecs(m, s[1].data + 3 * m.width, m.width);
+  L.off_qgain = q_append_vecs(m, s[2].data, m.head_dim);
+  L.off_kgain = q_append_vecs(m, s[2].data + m.head_dim, m.head_dim);
+  L.registered = true;
+  m.registered_layers++;
+  if (m.registered_layers == m.layers) {
+    size_t bytes = m.vec_staging.size() * sizeof(float);
+    if (!m.fits(bytes)) return 1;
+    pthread_mutex_lock(&gpu_lock);
+    m.vec_buf = [device newBufferWithBytes:m.vec_staging.data()
+                                    length:bytes
+                                   options:MTLResourceStorageModeShared];
+    pthread_mutex_unlock(&gpu_lock);
+    if (!m.vec_buf) return 1;
+    m.vec_bytes = bytes;
+    owned.add(bytes);
+    std::vector<float>().swap(m.vec_staging);
+  }
+  return 0;
+}
+
 static size_t quant_gpu_pool_stats(const size_t d[10], Slice dst) {
   std::lock_guard<std::mutex> lock(resident_lock);
   auto it = quant_gpu_models.find(d[0]);
@@ -533,12 +681,19 @@ static size_t quant_gpu_decode_token(const size_t d[10], Slice dst) {
   KvAppend append(m, s, 1);
   if (!append.prepare()) return 6;
   // Dequantize 1 embedding row and compute RoPE cos/sin on CPU (microseconds)
-  if (m.disk) memcpy([s.x_buf contents], staged.data(), m.width * sizeof(float));
-  else quant_dequant_row_cpu(ie->second, tok_id, (float *)[s.x_buf contents]);
+  float *x_ptr = (float *)[s.x_buf contents];
+  if (m.disk) memcpy(x_ptr, staged.data(), m.width * sizeof(float));
+  else quant_dequant_row_cpu(ie->second, tok_id, x_ptr);
+  if (m.is_glimmer) {
+    double sq = 0.0;
+    for (size_t i = 0; i < m.width; ++i) sq += double(x_ptr[i]) * double(x_ptr[i]);
+    float inv = 1.0f / sqrtf(float(sq / double(m.width)) + m.eps);
+    for (size_t i = 0; i < m.width; ++i) x_ptr[i] *= inv;
+  }
   float *cs = (float *)[s.cos_sin_buf contents];
   double freq = 1.0;
   for (size_t i = 0; i < m.rotary_pairs; ++i) {
-    double angle = double(float(pos) * float(freq));
+    double angle = m.is_glimmer ? (double(pos) * freq) : double(float(pos) * float(freq));
     cs[i] = float(cos(angle));
     cs[m.rotary_pairs + i] = float(sin(angle));
     freq *= m.rope_ratio;
@@ -576,6 +731,122 @@ static size_t quant_gpu_decode_token(const size_t d[10], Slice dst) {
       for (size_t li = 0; li < m.layers; ++li) {
         const QuantGpuLayer &L = m.layer_list[li];
 
+        if (m.is_glimmer) {
+          size_t q_w = m.heads * m.head_dim;
+          encode_quant_matrix(enc, quant_matrices.at(L.q_h), 1, s.norm_buf, 0, s.proj_buf, 0);
+          encode_quant_matrix(enc, quant_matrices.at(L.k_h), 1, s.norm_buf, 0, s.proj_buf, q_w * 4);
+          encode_quant_matrix(enc, quant_matrices.at(L.v_h), 1, s.norm_buf, 0, s.proj_buf, (q_w + kv_w) * 4);
+          encode_quant_matrix(enc, quant_matrices.at(L.attn_gate_h), 1, s.norm_buf, 0, s.proj_buf, (q_w + 2 * kv_w) * 4);
+          barrier();
+
+          QkRopeGlimmerDescHost qkd{
+              uint32_t(m.heads), uint32_t(m.kv_heads), uint32_t(m.head_dim),
+              uint32_t(m.rotary_pairs), uint32_t(pos), 1u, uint32_t(m.full_layers),
+              uint32_t(L.full_or_lin_idx), uint32_t(s.kv_format), L.is_sliding ? 1u : 0u, m.eps
+          };
+          [enc setComputePipelineState:q_pipe_qk_rope_glimmer];
+          [enc setBuffer:s.proj_buf offset:0 atIndex:0];
+          [enc setBuffer:m.vec_buf offset:L.off_qgain atIndex:1];
+          [enc setBuffer:m.vec_buf offset:L.off_kgain atIndex:2];
+          [enc setBuffer:s.cos_sin_buf offset:0 atIndex:3];
+          [enc setBuffer:s.q_rot_buf offset:0 atIndex:4];
+          [enc setBuffer:append.pool.addresses offset:0 atIndex:5];
+          [enc setBuffer:s.table offset:0 atIndex:6];
+          [enc setBytes:&qkd length:sizeof(qkd) atIndex:7];
+          [enc dispatchThreadgroups:MTLSizeMake(m.heads + m.kv_heads, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          barrier();
+
+          GqaDescHost gd{
+              uint32_t(m.heads), uint32_t(m.kv_heads), uint32_t(m.head_dim),
+              uint32_t(pos + 1), uint32_t(m.full_layers), uint32_t(L.full_or_lin_idx),
+              uint32_t(s.kv_format), attn_scale, L.is_sliding ? m.sliding_window : 0u, 1u
+          };
+          [enc setComputePipelineState:quant_attention[unsigned(s.kv_format)].scalar];
+          [enc setBuffer:s.q_rot_buf offset:0 atIndex:0];
+          [enc setBuffer:s.proj_buf offset:(q_w + 2 * kv_w) * 4 atIndex:1];
+          [enc setBuffer:append.pool.addresses offset:0 atIndex:2];
+          [enc setBuffer:s.table offset:0 atIndex:3];
+          [enc setBuffer:s.attn_buf offset:0 atIndex:4];
+          [enc setBytes:&gd length:sizeof(gd) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake(m.heads, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          barrier();
+
+          encode_quant_matrix(enc, quant_matrices.at(L.o_h), 1, s.attn_buf, 0, s.upd_buf, 0);
+          barrier();
+
+          // Post-attention sandwich norm + residual, then pre-FFN norm
+          PostNormResDescHost pnd{uint32_t(m.width), m.post_norm_eps};
+          [enc setComputePipelineState:q_pipe_post_norm_res];
+          [enc setBuffer:s.x_buf offset:0 atIndex:0];
+          [enc setBuffer:s.upd_buf offset:0 atIndex:1];
+          [enc setBuffer:m.vec_buf offset:L.off_post_attn_gain atIndex:2];
+          [enc setBytes:&pnd length:sizeof(pnd) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          barrier();
+
+          [enc setComputePipelineState:q_pipe_rmsnorm];
+          [enc setBuffer:s.x_buf offset:0 atIndex:0];
+          [enc setBuffer:m.vec_buf offset:L.off_post_gain atIndex:1];
+          [enc setBuffer:s.norm_buf offset:0 atIndex:2];
+          [enc setBytes:&rms_d length:sizeof(rms_d) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          barrier();
+
+          // FFN: separate gate + up, SwiGLU, down
+          encode_quant_matrix(enc, quant_matrices.at(L.gate_h), 1, s.norm_buf, 0, s.ffn_y_buf, 0);
+          encode_quant_matrix(enc, quant_matrices.at(L.up_h), 1, s.norm_buf, 0, s.ffn_y_buf, ffn_bytes);
+          barrier();
+          [enc setComputePipelineState:q_pipe_swiglu];
+          [enc setBuffer:s.ffn_y_buf offset:0 atIndex:0];
+          [enc setBuffer:s.ffn_y_buf offset:ffn_bytes atIndex:1];
+          [enc setBuffer:s.ffn_z_buf offset:0 atIndex:2];
+          [enc setBytes:&n_ffn length:sizeof(n_ffn) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(((n_ffn + 3u) / 4u + 255u) / 256u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          barrier();
+
+          encode_quant_matrix(enc, quant_matrices.at(L.down_h), 1, s.ffn_z_buf, 0, s.upd_buf, 0);
+          barrier();
+
+          // Post-FFN sandwich norm + residual
+          [enc setComputePipelineState:q_pipe_post_norm_res];
+          [enc setBuffer:s.x_buf offset:0 atIndex:0];
+          [enc setBuffer:s.upd_buf offset:0 atIndex:1];
+          [enc setBuffer:m.vec_buf offset:L.off_post_ffn_gain atIndex:2];
+          [enc setBytes:&pnd length:sizeof(pnd) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          barrier();
+
+          if (li + 1 < m.layers) {
+            [enc setComputePipelineState:q_pipe_rmsnorm];
+            [enc setBuffer:s.x_buf offset:0 atIndex:0];
+            [enc setBuffer:m.vec_buf offset:m.layer_list[li + 1].off_in_gain atIndex:1];
+            [enc setBuffer:s.norm_buf offset:0 atIndex:2];
+            [enc setBytes:&rms_d length:sizeof(rms_d) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+          } else if (write_logits != 0) {
+            [enc setComputePipelineState:q_pipe_rmsnorm];
+            [enc setBuffer:s.x_buf offset:0 atIndex:0];
+            [enc setBuffer:m.vec_buf offset:m.off_final_gain atIndex:1];
+            [enc setBuffer:s.norm_buf offset:0 atIndex:2];
+            [enc setBytes:&rms_d length:sizeof(rms_d) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+            encode_quant_matrix(enc, ih->second, 1, s.norm_buf, 0, s.logits_buf, 0);
+            barrier();
+            LogitCapDescHost lcd{uint32_t(m.vocab), m.logit_scale, m.logit_softcap};
+            [enc setComputePipelineState:q_pipe_logit_cap];
+            [enc setBuffer:s.logits_buf offset:0 atIndex:0];
+            [enc setBytes:&lcd length:sizeof(lcd) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake((m.vocab + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }
+          continue;
+        }
+
         if (L.is_full) {
           encode_quant_matrix(enc, quant_matrices.at(L.q_h), 1, s.norm_buf, 0, s.proj_buf, 0);
           encode_quant_matrix(enc, quant_matrices.at(L.k_h), 1, s.norm_buf, 0, s.proj_buf, q_out * 4);
@@ -603,7 +874,7 @@ static size_t quant_gpu_decode_token(const size_t d[10], Slice dst) {
           GqaDescHost gd{
               uint32_t(m.heads), uint32_t(m.kv_heads), uint32_t(m.head_dim),
               uint32_t(pos + 1), uint32_t(m.full_layers), uint32_t(L.full_or_lin_idx),
-              uint32_t(s.kv_format), attn_scale
+              uint32_t(s.kv_format), attn_scale, 0u, 0u
           };
           [enc setComputePipelineState:quant_attention[unsigned(s.kv_format)].scalar];
           [enc setBuffer:s.q_rot_buf offset:0 atIndex:0];
@@ -799,8 +1070,8 @@ static size_t quant_gpu_set_progress(const size_t d[10]) {
 static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], Slice dst) {
   size_t model_h = d[0], sess_h = d[1], count = d[2], pos = d[3], write_logits = d[4];
   if (count == 0) return 1;
-  uint32_t branch = 0;
-  if (d[5] == 2 && !GgVerify::branches(d[7], count, branch)) return 1;
+  uint32_t branch = 0, branch_hi = 0;
+  if (d[5] == 2 && !GgVerify::branches(d[7], count, branch, branch_hi)) return 1;
   if (count > 256 || s_in[0].len < count * 2) return 1;
   std::unique_lock<std::mutex> lock(resident_lock);
   std::vector<float> staged;
@@ -831,29 +1102,70 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
   auto &scratch = m.scratch;
   if (!ensure_gpu_prefill_scratch(m, scratch, count)) return 4;
 
+  if (m.is_glimmer && !m.disk && !ie->second.segs.empty() && ie->second.segs.front().mapped) {
+    static bool prefetched_emb = false;
+    if (!prefetched_emb) {
+      prefetched_emb = true;
+      auto &eseg = ie->second.segs.front();
+      size_t page = getpagesize();
+      size_t extent = (eseg.bytes + eseg.file_delta + page - 1) & ~(page - 1);
+      madvise(eseg.mapped.get(), extent, MADV_WILLNEED);
+    }
+  }
   // Dequantize `count` embedding rows and compute `count` rows of RoPE cos/sin on CPU.
   float *x_dst = (float *)[scratch.pre_x_buf contents];
   float *cs_dst = (float *)[scratch.pre_cos_sin_buf contents];
   uint32_t leavesLeft = branch;
+  size_t treeDepth[16] = {};
+  size_t rowDepths[256] = {};
+  size_t rowToks[256] = {};
+  bool treeMode = (branch_hi & 0x80000000u) != 0u;
+  uint64_t tree64 = uint64_t(branch) | (uint64_t(branch_hi) << 32);
   for (size_t r = 0; r < count; ++r) {
     size_t depth = r;
-    if (r >= count - __builtin_popcount(branch)) {
+    if (treeMode) {
+      depth = r == 0 ? 0 : treeDepth[GgVerify::treeParent(tree64, r)] + 1;
+      treeDepth[r] = depth;
+    } else if (r >= count - __builtin_popcount(branch)) {
       depth = __builtin_ctz(leavesLeft) / 4;
       leavesLeft &= leavesLeft-1;
     }
     size_t tok_id = 0;
     memcpy(&tok_id, s_in[0].data + r * 2, sizeof(size_t));
     if (tok_id >= m.vocab) return 1;
+    rowDepths[r] = depth;
+    rowToks[r] = tok_id;
+  }
+  auto prep_row = [&](size_t r) {
+    size_t tok_id = rowToks[r];
+    size_t depth = rowDepths[r];
     if (m.disk) memcpy(x_dst + r * m.width, staged.data() + r * m.width, m.width * sizeof(float));
     else quant_dequant_row_cpu(ie->second, tok_id, x_dst + r * m.width);
+    if (m.is_glimmer) {
+      float *row = x_dst + r * m.width;
+      double sq = 0.0;
+      for (size_t i = 0; i < m.width; ++i) sq += double(row[i]) * double(row[i]);
+      float inv = 1.0f / sqrtf(float(sq / double(m.width)) + m.eps);
+      for (size_t i = 0; i < m.width; ++i) row[i] *= inv;
+    }
     float *cs = cs_dst + r * 2 * m.rotary_pairs;
     double freq = 1.0;
     for (size_t i = 0; i < m.rotary_pairs; ++i) {
-      double angle = double(float(pos + depth) * float(freq));
+      double angle = m.is_glimmer ? (double(pos + depth) * freq) : double(float(pos + depth) * float(freq));
       cs[i] = float(cos(angle));
       cs[m.rotary_pairs + i] = float(sin(angle));
       freq *= m.rope_ratio;
     }
+  };
+#ifdef __APPLE__
+  if (count >= 4 && !m.disk) {
+    dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
+      prep_row(r);
+    });
+  } else
+#endif
+  {
+    for (size_t r = 0; r < count; ++r) prep_row(r);
   }
 
   size_t q_out = m.heads * 2 * m.head_dim;
@@ -900,9 +1212,31 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
       // Stage half inputs during residual normalization. Keep FP32 values
       // available for any projection that falls back to the vector path.
       static id<MTLComputePipelineState> stageNorm = nil;
+      static id<MTLComputePipelineState> glimmerStageNorm = nil;
       if (draft.features && gg_tile && !stageNorm)
         stageNorm = load_pipeline(@"quant_add_rmsnorm_stage");
+      if (m.is_glimmer && gg_tile && !glimmerStageNorm)
+        glimmerStageNorm = load_pipeline(@"quant_post_norm_res_rmsnorm_stage");
       bool stage = draft.features && gg_tile && stageNorm;
+      bool gstage = m.is_glimmer && gg_tile && glimmerStageNorm;
+      struct PostNormStageDescHost {
+        uint32_t width;
+        float post_eps;
+        float next_eps;
+      };
+      PostNormStageDescHost gsd{uint32_t(m.width), m.post_norm_eps, m.eps};
+      auto glimmer_residual = [&](size_t post_gain, size_t next_gain) {
+        [enc setComputePipelineState:glimmerStageNorm];
+        [enc setBuffer:scratch.pre_x_buf offset:0 atIndex:0];
+        [enc setBuffer:scratch.pre_upd_buf offset:0 atIndex:1];
+        [enc setBuffer:m.vec_buf offset:post_gain atIndex:2];
+        [enc setBuffer:m.vec_buf offset:next_gain atIndex:3];
+        [enc setBuffer:scratch.pre_norm_buf offset:0 atIndex:4];
+        [enc setBuffer:scratch.pre_xh_buf offset:0 atIndex:5];
+        [enc setBytes:&gsd length:sizeof(gsd) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier();
+      };
       auto residual = [&](size_t gain) {
         [enc setComputePipelineState:(stage ? stageNorm : q_pipe_add_rmsnorm)];
         [enc setBuffer:scratch.pre_x_buf offset:0 atIndex:0];
@@ -925,6 +1259,229 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
 
       for (size_t li = 0; li < m.layers; ++li) {
         const QuantGpuLayer &L = m.layer_list[li];
+        if (m.is_glimmer) {
+          if (!li || !gstage) cast_f16(scratch.pre_norm_buf, uint32_t(count * m.width));
+          size_t q_w = m.heads * m.head_dim;
+          project(L.q_h, scratch.pre_norm_buf, scratch.pre_proj_buf, 0);
+          project(L.k_h, scratch.pre_norm_buf, scratch.pre_proj_buf, count * q_w * 4);
+          project(L.v_h, scratch.pre_norm_buf, scratch.pre_proj_buf, count * (q_w + kv_w) * 4);
+          project(L.attn_gate_h, scratch.pre_norm_buf, scratch.pre_proj_buf, count * (q_w + 2 * kv_w) * 4);
+          barrier();
+
+          QkRopeGlimmerDescHost qkd{
+              uint32_t(m.heads), uint32_t(m.kv_heads), uint32_t(m.head_dim),
+              uint32_t(m.rotary_pairs), uint32_t(pos), uint32_t(count),
+              uint32_t(m.full_layers), uint32_t(L.full_or_lin_idx),
+              uint32_t(s.kv_format), L.is_sliding ? 1u : 0u, m.eps
+          };
+          static id<MTLComputePipelineState> qkRope128Bf16 = nil;
+          if (!qkRope128Bf16 && s.kv_format == KvFormat::BF16)
+            qkRope128Bf16 = load_pipeline(@"quant_qk_rope_store_glimmer_128_bf16");
+          bool useQkFast = s.kv_format == KvFormat::BF16 && m.head_dim == 128 &&
+                           m.rotary_pairs <= 64 && qkRope128Bf16;
+          [enc setComputePipelineState:(useQkFast ? qkRope128Bf16 : q_pipe_qk_rope_glimmer)];
+          [enc setBuffer:scratch.pre_proj_buf offset:0 atIndex:0];
+          [enc setBuffer:m.vec_buf offset:L.off_qgain atIndex:1];
+          [enc setBuffer:m.vec_buf offset:L.off_kgain atIndex:2];
+          [enc setBuffer:scratch.pre_cos_sin_buf offset:0 atIndex:3];
+          [enc setBuffer:scratch.pre_q_rot_buf offset:0 atIndex:4];
+          [enc setBuffer:append.pool.addresses offset:0 atIndex:5];
+          [enc setBuffer:s.table offset:0 atIndex:6];
+          [enc setBytes:&qkd length:sizeof(qkd) atIndex:7];
+          [enc dispatchThreadgroups:MTLSizeMake(m.heads + m.kv_heads, count, 1)
+              threadsPerThreadgroup:MTLSizeMake(useQkFast ? 32u : 128u, 1, 1)];
+          barrier();
+
+          GqaBatchDescHost gd{
+              uint32_t(m.heads), uint32_t(m.kv_heads), uint32_t(m.head_dim),
+              uint32_t(pos), uint32_t(count), uint32_t(m.full_layers),
+              uint32_t(L.full_or_lin_idx), uint32_t(s.kv_format), attn_scale, branch,
+              L.is_sliding ? m.sliding_window : 0u, gg_tile ? 3u : 1u, branch_hi
+          };
+          static id<MTLComputePipelineState> gqa16x128 = nil;
+          if (!gqa16x128 && s.kv_format == KvFormat::BF16)
+            gqa16x128 = load_pipeline(@"quant_gqa_attend_batch_bf16_16x128");
+          bool use16x128 = s.kv_format == KvFormat::BF16 && m.head_dim == 128 && count <= 16 && gqa16x128;
+          [enc setComputePipelineState:(use16x128 ? gqa16x128 : quant_attention[unsigned(s.kv_format)].batch)];
+          [enc setBuffer:scratch.pre_q_rot_buf offset:0 atIndex:0];
+          [enc setBuffer:scratch.pre_proj_buf offset:count * (q_w + 2 * kv_w) * 4 atIndex:1];
+          [enc setBuffer:append.pool.addresses offset:0 atIndex:2];
+          [enc setBuffer:s.table offset:0 atIndex:3];
+          [enc setBuffer:scratch.pre_attn_buf offset:0 atIndex:4];
+          [enc setBytes:&gd length:sizeof(gd) atIndex:5];
+          [enc setBuffer:(gg_tile ? scratch.pre_xh_buf : scratch.pre_attn_buf) offset:0 atIndex:6];
+          [enc dispatchThreadgroups:MTLSizeMake(m.heads, use16x128 ? 1u : (count + 31u) / 32u, 1)
+              threadsPerThreadgroup:MTLSizeMake(use16x128 ? 64u : 128u, 1, 1)];
+          barrier();
+
+          if (!gg_tile) cast_f16(scratch.pre_attn_buf, uint32_t(count * q_w));
+          project(L.o_h, scratch.pre_attn_buf, scratch.pre_upd_buf, 0);
+          barrier();
+
+          PostNormResDescHost pnd{uint32_t(m.width), m.post_norm_eps};
+          if (gstage) {
+            glimmer_residual(L.off_post_attn_gain, L.off_post_gain);
+          } else {
+            [enc setComputePipelineState:q_pipe_post_norm_res];
+            [enc setBuffer:scratch.pre_x_buf offset:0 atIndex:0];
+            [enc setBuffer:scratch.pre_upd_buf offset:0 atIndex:1];
+            [enc setBuffer:m.vec_buf offset:L.off_post_attn_gain atIndex:2];
+            [enc setBytes:&pnd length:sizeof(pnd) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+
+            [enc setComputePipelineState:q_pipe_rmsnorm];
+            [enc setBuffer:scratch.pre_x_buf offset:0 atIndex:0];
+            [enc setBuffer:m.vec_buf offset:L.off_post_gain atIndex:1];
+            [enc setBuffer:scratch.pre_norm_buf offset:0 atIndex:2];
+            [enc setBytes:&rms_d length:sizeof(rms_d) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+
+            cast_f16(scratch.pre_norm_buf, uint32_t(count * m.width));
+          }
+          project(L.gate_h, scratch.pre_norm_buf, scratch.pre_ffn_y_buf, 0);
+          project(L.up_h, scratch.pre_norm_buf, scratch.pre_ffn_y_buf, ffn_bytes);
+          barrier();
+
+          auto &down = quant_matrices.at(L.down_h);
+          auto downPipe = gg_tile && halfGate ? gg_mpp_pipeline(m, down, count, scratch.pre_xh_buf) : nil;
+          bool direct = downPipe != nil;
+          [enc setComputePipelineState:(direct ? halfGate : q_pipe_swiglu)];
+          [enc setBuffer:scratch.pre_ffn_y_buf offset:0 atIndex:0];
+          [enc setBuffer:scratch.pre_ffn_y_buf offset:ffn_bytes atIndex:1];
+          [enc setBuffer:(direct ? scratch.pre_xh_buf : scratch.pre_ffn_z_buf) offset:0 atIndex:2];
+          [enc setBytes:&n_ffn length:sizeof(n_ffn) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(((n_ffn + 3u) / 4u + 255u) / 256u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          barrier();
+
+          if (direct) {
+            gg_mpp_encode(enc, downPipe, down, count, scratch.pre_xh_buf, scratch.pre_upd_buf, 0);
+          } else {
+            cast_f16(scratch.pre_ffn_z_buf, n_ffn);
+            project(L.down_h, scratch.pre_ffn_z_buf, scratch.pre_upd_buf, 0);
+          }
+          barrier();
+
+          if (li + 1 < m.layers) {
+            if (gstage) {
+              glimmer_residual(L.off_post_ffn_gain, m.layer_list[li + 1].off_in_gain);
+              draft.tap(enc, li, scratch.pre_x_buf, count);
+            } else {
+              [enc setComputePipelineState:q_pipe_post_norm_res];
+              [enc setBuffer:scratch.pre_x_buf offset:0 atIndex:0];
+              [enc setBuffer:scratch.pre_upd_buf offset:0 atIndex:1];
+              [enc setBuffer:m.vec_buf offset:L.off_post_ffn_gain atIndex:2];
+              [enc setBytes:&pnd length:sizeof(pnd) atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              barrier();
+
+              draft.tap(enc, li, scratch.pre_x_buf, count);
+
+              [enc setComputePipelineState:q_pipe_rmsnorm];
+              [enc setBuffer:scratch.pre_x_buf offset:0 atIndex:0];
+              [enc setBuffer:m.vec_buf offset:m.layer_list[li + 1].off_in_gain atIndex:1];
+              [enc setBuffer:scratch.pre_norm_buf offset:0 atIndex:2];
+              [enc setBytes:&rms_d length:sizeof(rms_d) atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              barrier();
+            }
+          } else if (draft.verify) {
+            if (gstage) {
+              glimmer_residual(L.off_post_ffn_gain, m.off_final_gain);
+            } else {
+              [enc setComputePipelineState:q_pipe_post_norm_res];
+              [enc setBuffer:scratch.pre_x_buf offset:0 atIndex:0];
+              [enc setBuffer:scratch.pre_upd_buf offset:0 atIndex:1];
+              [enc setBuffer:m.vec_buf offset:L.off_post_ffn_gain atIndex:2];
+              [enc setBytes:&pnd length:sizeof(pnd) atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              barrier();
+
+              [enc setComputePipelineState:q_pipe_rmsnorm];
+              [enc setBuffer:scratch.pre_x_buf offset:0 atIndex:0];
+              [enc setBuffer:m.vec_buf offset:m.off_final_gain atIndex:1];
+              [enc setBuffer:scratch.pre_norm_buf offset:0 atIndex:2];
+              [enc setBytes:&rms_d length:sizeof(rms_d) atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              barrier();
+
+              cast_f16(scratch.pre_norm_buf, uint32_t(count * m.width));
+            }
+            static id<MTLComputePipelineState> verifyHeadPh12 = nil;
+            static id<MTLComputePipelineState> verifyArgmaxShards = nil;
+            if (!verifyHeadPh12 && gg_mpp_available())
+              verifyHeadPh12 = load_pipeline(@"gg_verify_head_argmax_ph12");
+            if (!verifyArgmaxShards && gg_mpp_available())
+              verifyArgmaxShards = load_pipeline(@"gg_verify_argmax_shards");
+            if (gstage && verifyHeadPh12 && verifyArgmaxShards && draft.best_ids &&
+                count <= 16 && ih->second.gg_type == 12 &&
+                ih->second.out_rows == 202048 && gg_rearrange(ih->second, m)) {
+              uint32_t vshape[4] = {uint32_t(ih->second.in_cols), uint32_t(ih->second.out_rows),
+                                    uint32_t(count), 202048u};
+              [enc setComputePipelineState:verifyHeadPh12];
+              [enc setBuffer:ih->second.segs.front().metal offset:0 atIndex:0];
+              [enc setBuffer:scratch.pre_xh_buf offset:0 atIndex:1];
+              [enc setBuffer:draft.scores offset:0 atIndex:2];
+              [enc setBytes:vshape length:sizeof(vshape) atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+              barrier();
+              [enc setComputePipelineState:verifyArgmaxShards];
+              [enc setBuffer:draft.scores offset:0 atIndex:0];
+              [enc setBuffer:draft.best_ids offset:0 atIndex:1];
+              [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+              project(m.head_h, scratch.pre_norm_buf, draft.scores, 0);
+              draft.encodeArgmax(enc, count);
+            }
+          } else if (write_logits != 0) {
+            size_t last_off = (count - 1) * m.width * sizeof(float);
+            if (gstage) {
+              [enc setComputePipelineState:glimmerStageNorm];
+              [enc setBuffer:scratch.pre_x_buf offset:last_off atIndex:0];
+              [enc setBuffer:scratch.pre_upd_buf offset:last_off atIndex:1];
+              [enc setBuffer:m.vec_buf offset:L.off_post_ffn_gain atIndex:2];
+              [enc setBuffer:m.vec_buf offset:m.off_final_gain atIndex:3];
+              [enc setBuffer:s.norm_buf offset:0 atIndex:4];
+              [enc setBuffer:scratch.pre_xh_buf offset:0 atIndex:5];
+              [enc setBytes:&gsd length:sizeof(gsd) atIndex:6];
+              [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              barrier();
+              if (!gg_mpp_project(enc, m, ih->second, 1, scratch.pre_xh_buf, s.logits_buf, 0)) {
+                encode_quant_matrix(enc, ih->second, 1, s.norm_buf, 0, s.logits_buf, 0);
+              }
+            } else {
+              [enc setComputePipelineState:q_pipe_post_norm_res];
+              [enc setBuffer:scratch.pre_x_buf offset:last_off atIndex:0];
+              [enc setBuffer:scratch.pre_upd_buf offset:last_off atIndex:1];
+              [enc setBuffer:m.vec_buf offset:L.off_post_ffn_gain atIndex:2];
+              [enc setBytes:&pnd length:sizeof(pnd) atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              barrier();
+
+              [enc setComputePipelineState:q_pipe_rmsnorm];
+              [enc setBuffer:scratch.pre_x_buf offset:last_off atIndex:0];
+              [enc setBuffer:m.vec_buf offset:m.off_final_gain atIndex:1];
+              [enc setBuffer:s.norm_buf offset:0 atIndex:2];
+              [enc setBytes:&rms_d length:sizeof(rms_d) atIndex:3];
+              [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              barrier();
+
+              encode_quant_matrix(enc, ih->second, 1, s.norm_buf, 0, s.logits_buf, 0);
+            }
+            barrier();
+            LogitCapDescHost lcd{uint32_t(m.vocab), m.logit_scale, m.logit_softcap};
+            [enc setComputePipelineState:q_pipe_logit_cap];
+            [enc setBuffer:s.logits_buf offset:0 atIndex:0];
+            [enc setBytes:&lcd length:sizeof(lcd) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake((m.vocab + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }
+          continue;
+        }
         if (!li || !stage) cast_f16(scratch.pre_norm_buf, uint32_t(count * m.width));
 
         if (L.is_full) {
@@ -955,7 +1512,7 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
           GqaBatchDescHost gd{
               uint32_t(m.heads), uint32_t(m.kv_heads), uint32_t(m.head_dim),
               uint32_t(pos), uint32_t(count), uint32_t(m.full_layers),
-              uint32_t(L.full_or_lin_idx), uint32_t(s.kv_format), attn_scale, branch
+              uint32_t(L.full_or_lin_idx), uint32_t(s.kv_format), attn_scale, branch, 0u, gg_tile ? 2u : 0u, branch_hi
           };
           [enc setComputePipelineState:quant_attention[unsigned(s.kv_format)].batch];
           [enc setBuffer:scratch.pre_q_rot_buf offset:0 atIndex:0];
@@ -964,11 +1521,12 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
           [enc setBuffer:s.table offset:0 atIndex:3];
           [enc setBuffer:scratch.pre_attn_buf offset:0 atIndex:4];
           [enc setBytes:&gd length:sizeof(gd) atIndex:5];
+          [enc setBuffer:(gg_tile ? scratch.pre_xh_buf : scratch.pre_attn_buf) offset:0 atIndex:6];
           [enc dispatchThreadgroups:MTLSizeMake(m.heads, (count + 31u) / 32u, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           barrier();
 
-          cast_f16(scratch.pre_attn_buf, uint32_t(count * m.heads * m.head_dim));
+          if (!gg_tile) cast_f16(scratch.pre_attn_buf, uint32_t(count * m.heads * m.head_dim));
           project(L.o_h, scratch.pre_attn_buf, scratch.pre_upd_buf, 0);
           barrier();
         } else {
@@ -1056,6 +1614,7 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
           residual(m.off_final_gain);
           if (!stage) cast_f16(scratch.pre_norm_buf, uint32_t(count * m.width));
           project(m.head_h, scratch.pre_norm_buf, draft.scores, 0);
+          draft.encodeArgmax(enc, count);
         } else if (write_logits != 0) {
           // Only normalize + project the final token (row count - 1)!
           size_t last_off = (count - 1) * m.width * sizeof(float);
@@ -1083,7 +1642,7 @@ static size_t quant_gpu_prefill_chunk(const size_t d[10], const Slice s_in[3], S
       }
     }
   }
-  if (ok) ok = draft.finish(s, append, s_in[0], dst, count, branch);
+  if (ok) ok = draft.finish(s, append, s_in[0], dst, count, branch, branch_hi);
   pthread_mutex_unlock(&gpu_lock);
   if (ok) append.commit();
   else if (submitted) s.poisoned = true;

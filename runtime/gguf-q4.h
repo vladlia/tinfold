@@ -136,7 +136,7 @@ std::unordered_map<size_t, bool> compactSoa;
 bool prepareDraft(Step &step, size_t index, size_t bytes) {
   if (!index || index >= buffers.size())
     return false;
-  bool wantSoa = (external == 2048 || external == 5120) && useMpp && gg_mpp_available() &&
+  bool wantSoa = (external == 2048 || external == 5120 || external == 6656) && useMpp && gg_mpp_available() &&
                  (step.p.m % 32) == 0 && (step.p.k % 64) == 0;
   if (compact.count(index)) {
     if (compact.at(index) != bytes)
@@ -197,28 +197,35 @@ bool prepareDraft(Step &step, size_t index, size_t bytes) {
 // Returns 0 on failure, 1 on standard head, 2 on fused head+shortlist (skip q4_shortlist).
 int draftMatrixHead(id<MTLComputeCommandEncoder> enc, const QuantMatrix &lm,
                     unsigned n, bool concurrent = false) {
-  if (!useMpp || !gg_mpp_available() || (lm.gg_type != 14 && lm.gg_type != 8))
+  if (!useMpp || !gg_mpp_available() || (lm.gg_type != 14 && lm.gg_type != 8 && lm.gg_type != 12))
     return 0;
   const auto &seg = lm.segs.front();
   bool isSoa = lm.gg_type == 8 && seg.layout == WeightLayout::SoaQ8_32;
+  static auto q4 = load_pipeline(@"gg_mpp_h12");
+  static auto q4p = load_pipeline(@"gg_mpp_ph12");
+  static auto q4p8 = load_pipeline(@"gg_mpp_m8_ph12");
+  static auto q4Short = load_pipeline(@"gg_draft_head_shortlist_ph12");
   static auto q6 = load_pipeline(@"gg_mpp_14");
   static auto q8 = load_pipeline(@"gg_mpp_8");
   static auto q8s = load_pipeline(@"gg_mpp_soa8");
   static auto q8m8 = load_pipeline(@"gg_mpp_m8_soa8");
   static auto q8Short = load_pipeline(@"gg_draft_head_shortlist_soa8");
-  bool useFusedShort = isSoa && n <= 7 && q8Short != nil;
-  auto pipe = lm.gg_type == 14 ? q6 : (isSoa ? (n <= 8 && q8m8 ? q8m8 : q8s) : q8);
+  bool useFusedShort = isSoa && n <= 7 && q8Short != nil && lm.out_rows == 248320;
+  bool useFusedQ4Short = lm.gg_type == 12 && seg.rearranged && n > 8 && n <= 15 &&
+                         q4Short != nil && lm.out_rows == 202048;
+  auto pipe = lm.gg_type == 12 ? (seg.rearranged ? (n <= 8 && q4p8 ? q4p8 : (q4p ? q4p : q4)) : q4) : (lm.gg_type == 14 ? q6 : (isSoa ? (n <= 8 && q8m8 ? q8m8 : q8s) : q8));
   static auto cast2d = load_pipeline(@"gg_cast_f16_2d");
   static auto cast = load_pipeline(@"quant_f32_to_f16");
-  if ((!useFusedShort && !pipe) || (!cast2d && !cast))
+  if ((!useFusedShort && !useFusedQ4Short && !pipe) || (!cast2d && !cast))
     return 0;
-  constexpr size_t scratch = 16 * 65536 * 4;
+  const auto dg = draftGeom();
+  size_t scratch = 16 * dg.slot_stride * 4;
   uint32_t width = lm.in_cols;
   uint32_t dstRows = (isSoa && n <= 8 && (useFusedShort || q8m8)) ? 8u : 16u;
   if (cast2d) {
     uint32_t cshape[] = {width, n, 8192u, dstRows};
     [enc setComputePipelineState:cast2d];
-    [enc setBuffer:work offset:(4 * 65536 + 8192) * 4 atIndex:0];
+    [enc setBuffer:work offset:(4 * dg.slot_stride + 8192) * 4 atIndex:0];
     [enc setBuffer:work offset:scratch atIndex:1];
     [enc setBytes:cshape length:sizeof(cshape) atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(((width / 4) + 63) / 64, dstRows, 1)
@@ -227,7 +234,7 @@ int draftMatrixHead(id<MTLComputeCommandEncoder> enc, const QuantMatrix &lm,
     [enc setComputePipelineState:cast];
     [enc setBytes:&width length:4 atIndex:2];
     for (unsigned i = 0; i < n; ++i) {
-      [enc setBuffer:work offset:(4 * 65536 + (i + 1) * 8192) * 4 atIndex:0];
+      [enc setBuffer:work offset:(4 * dg.slot_stride + (i + 1) * 8192) * 4 atIndex:0];
       [enc setBuffer:work offset:scratch + i * width * 2 atIndex:1];
       [enc dispatchThreadgroups:MTLSizeMake(width / 1024, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -250,8 +257,28 @@ int draftMatrixHead(id<MTLComputeCommandEncoder> enc, const QuantMatrix &lm,
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     return 2;
   }
+  if (useFusedQ4Short) {
+    uint32_t dims[] = {width, 202048u, n, uint32_t(dg.slot_stride)};
+    [enc setComputePipelineState:q4Short];
+    [enc setBuffer:seg.metal offset:0 atIndex:0];
+    [enc setBuffer:work offset:scratch atIndex:1];
+    [enc setBuffer:work offset:0 atIndex:2];
+    [enc setBytes:dims length:sizeof(dims) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return 2;
+  }
   [enc setComputePipelineState:pipe];
   [enc setBuffer:work offset:scratch atIndex:1];
+  if (lm.out_rows == 202048) {
+    uint32_t dims[] = {width, 202048u, n, 248320u};
+    [enc setBuffer:seg.metal offset:(seg.rearranged ? 0 : seg.file_delta) atIndex:0];
+    [enc setBuffer:work offset:(24 * dg.slot_stride + 248320) * 4 atIndex:2];
+    [enc setBytes:dims length:sizeof(dims) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((202048u + 127u) / 128u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return 1;
+  }
   for (unsigned part = 0; part < 2; ++part) {
     unsigned start = part ? 248000 : 0, rows = part ? 320 : 95744;
     uint32_t dims[] = {width, rows, n, 248320};
@@ -305,25 +332,27 @@ bool matrixDraft(id<MTLComputeCommandEncoder> enc, const Step &st, unsigned n,
   const auto &p = st.p;
   if (p.m % 32 || !useMpp || !gg_mpp_available())
     return false;
+  const auto dg = draftGeom();
   static auto stage = load_pipeline(@"gg_draft_stage");
   static auto project = load_pipeline(@"gg_draft_matrix");
   static auto project8 = load_pipeline(@"gg_draft_matrix_m8");
   static auto project8Soa = load_pipeline(@"gg_draft_matrix_m8_soa");
-  if (st.isSoaDraft && (n > 8 || !project8Soa))
+  static auto project16Soa = load_pipeline(@"gg_draft_matrix_m16_soa");
+  if (st.isSoaDraft && ((n <= 8 && !project8Soa) || (n > 8 && (n > 16 || !project16Soa))))
     return false;
   auto pipe = st.isSoaDraft
-                  ? project8Soa
+                  ? (n <= 8 ? project8Soa : project16Soa)
                   : ((n <= 8 && project8) ? project8 : project);
   if (!stage || !pipe)
     return false;
   if (!draftInput)
-    draftInput = allocate(16 * 25600 * 2);
+    draftInput = allocate(16 * std::max<size_t>(25600, 5 * external) * 2);
   if (!draftInput)
     return false;
-  unsigned src = p.k == 25600 ? 24 : p.x;
+  unsigned src = (p.x == 21 && p.k > 10240) ? 24 : p.x;
   if (draftLastSrc != int(src) || draftLastK != p.k) {
     [enc setComputePipelineState:stage];
-    [enc setBuffer:work offset:src * 65536 * 4 atIndex:0];
+    [enc setBuffer:work offset:src * dg.slot_stride * 4 atIndex:0];
     [enc setBuffer:draftInput offset:0 atIndex:1];
     [enc setBytes:&p.k length:4 atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake((p.k + 511) / 512, n, 1)
@@ -336,7 +365,7 @@ bool matrixDraft(id<MTLComputeCommandEncoder> enc, const Step &st, unsigned n,
   [enc setComputePipelineState:pipe];
   [enc setBuffer:st.buffers[0] offset:0 atIndex:0];
   [enc setBuffer:draftInput offset:0 atIndex:1];
-  [enc setBuffer:work offset:p.y * 65536 * 4 atIndex:2];
+  [enc setBuffer:work offset:p.y * dg.slot_stride * 4 atIndex:2];
   [enc setBytes:shape length:sizeof(shape) atIndex:3];
   [enc dispatchThreadgroups:MTLSizeMake(p.m / 32, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];

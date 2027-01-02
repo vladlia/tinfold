@@ -565,7 +565,7 @@ inline void gg_draft_tiles(constant QParams &p, device float *a, device uint *w,
   uint stride = p.k / 8;
   uint base = row * stride;
   device half2 *scales = (device half2 *)(w + p.m * stride);
-  uint src = (p.k == 25600 ? 24 : p.x) * 65536;
+  uint src = (p.x == 21 && p.k > 10240 ? 24 : p.x) * 65536;
   float2 acc[N] = {};
   for (uint j = l; j < stride; j += 32) {
     uint u = w[base + j], v = w[base + j + stride];
