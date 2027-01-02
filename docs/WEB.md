@@ -40,7 +40,7 @@ HTTP serialization
 
 ### 2. Built-In Middleware & Helpers
 
-- **`web:ratelimit`:** Sharded fixed-capacity token bucket (`24 B` buckets, `u64` monotonic ms, `refill_tokens`/`refill_window_ms` for exact sub-1/sec rates, `ratelimit.memory_bytes` startup accounting, expired-only eviction + per-shard overflow bucket, fail-closed on poisoned mutex). Includes `check_pair`/`guard_pair` (per-client + global without holding two locks) and `ratelimit.limit_owner` (`std:http` pre-body per-thread concurrency limit).
+- **`web:ratelimit`:** Sharded fixed-capacity token bucket (`32 B` buckets, `u64` monotonic ms, `refill_tokens`/`refill_window_ms` for exact sub-1/sec rates, `ratelimit.memory_bytes` startup accounting, expired-only eviction + per-shard overflow bucket, fail-closed on poisoned mutex). Includes `check_pair`/`guard_pair` (per-client + global without holding two locks) and `ratelimit.limit_owner` (`std:http` pre-body per-thread concurrency limit).
 - **`web:ip`:** `TrustedProxy` (`None`, `SingleHeader` rejecting duplicates, `RightmostXff`) and `client_ip_key` (leading zero-padded IPv4 + IPv4-mapped IPv6 `::ffff:a.b.c.d`, native IPv6 `/64` prefix).
 - **`web:cors`:** Explicit `CorsConfig` (rejects `"*"` with `allow_credentials`), explicit `OPTIONS` `cors.preflight`, `cors.install_after` (skips preflights, preserves headers on formatted errors), and `cors.append_headers` for `http.answer_with`.
 - **`web:headers`:** `SecurityHeaders`, `headers.install_after` (uses `http.res_has_header` for set-if-absent `Content-Security-Policy` and `Cache-Control`), and `headers.append_defaults` for `http.answer_with`.
