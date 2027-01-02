@@ -1,6 +1,6 @@
 # Built-In and Zero-Friction Iteration (`Iterable` and `RefIterable`)
 
-**Status:** Implemented (worktree `spec/iterable-everywhere`, Option B)  
+**Status:** Implemented (worktree `spec/iterable-everywhere`, Option B)
 **Related docs:** [Language](LANGUAGE.md#container-iteration) · [Memory and ownership](MEMORY.md) · [Strings](STRINGS.md#42-trait-implementations-and-collections) · [Design decisions](DECISIONS.md) · [Diagnostics](DIAGNOSTICS.md)
 
 ---
