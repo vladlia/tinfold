@@ -309,7 +309,7 @@ module.exports = grammar({
 
     error_variant: ($) =>
       choice(
-        seq(field('name', $._ident), '{', repeat1($.field_declaration), '}', optional(';')),
+        seq(field('name', $._ident), '{', repeat1(alias($.variant_field, $.struct_field)), '}', optional(';')),
         seq(field('name', $._ident), optional(seq(':', field('payload', $._type))), ';'),
       ),
 
@@ -407,6 +407,7 @@ module.exports = grammar({
         $.optional_type,
         $.function_type,
         $.reference_type,
+        $.dyn_type,
         $.tuple_type,
         $.parenthesized_type,
         $.array_type,
@@ -420,7 +421,20 @@ module.exports = grammar({
         seq(
           field('kind', choice('&!', '&')),
           optional(field('storage_tag', $.storage_tag)),
-          field('inner', $._base_type)
+          choice(
+            prec(1, seq('dyn', field('inner', $.named_type))),
+            field('inner', $._base_type)
+          )
+        )
+      ),
+
+    dyn_type: ($) =>
+      prec(
+        1,
+        seq(
+          'dyn',
+          field('storage_tag', $.storage_tag),
+          field('inner', $.named_type)
         )
       ),
 
