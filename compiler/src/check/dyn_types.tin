@@ -1,0 +1,399 @@
+// Stage 1 `&dyn Trait` type resolution and dyn-compatibility checks (docs/DYN-TRAITS.md).
+import _lowering "check/lowering"
+import asttype "syntax/asttype"
+import bytes "std:bytes"
+import checkdiag "check/diagnostics"
+import checklookup "check/lookup"
+import checkslots "check/slots"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import vec "std:vec"
+
+fun dyn_err(c: &!Checker, code: DiagCode, span: Span, name: Span, reason: &Slice[u8]) -> Fail {
+    d := diag.at(code, span);
+    d.a = name;
+    d.u = checkdiag.text_span(c, reason);
+    return diag.fail(c.pending, d);
+}
+
+fun is_self_bare(c: &Checker, tr: TypeRef) -> bool {
+    if tr is TypeRef.Bare(sp) {
+        return bytes.same[u8](checkslots.span_text(c, sp), c.t.names.self_type);
+    }
+    return false;
+}
+
+fun type_ref_mentions_self(c: &Checker, tr: TypeRef) -> bool {
+    match tr {
+        Bare(sp) -> {
+            return bytes.same[u8](checkslots.span_text(c, sp), c.t.names.self_type);
+        }
+        Path(p) -> {
+            if bytes.same[u8](checkslots.span_text(c, p.name), c.t.names.self_type) {
+                return true;
+            }
+            for i in 0..p.args_len {
+                if type_ref_mentions_self(c, c.type_refs[p.args_start + i]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        Container(ct) -> {
+            if idx := ct.inner {
+                return type_ref_mentions_self(c, c.type_refs[idx]);
+            }
+            return bytes.same[u8](checkslots.span_text(c, ct.name), c.t.names.self_type);
+        }
+        Opt(o) -> {
+            return type_ref_mentions_self(c, c.type_refs[o.inner]);
+        }
+        Result(r) -> {
+            return type_ref_mentions_self(c, c.type_refs[r.ok]) || type_ref_mentions_self(c, c.type_refs[r.err]);
+        }
+        Array(a) -> {
+            return type_ref_mentions_self(c, c.type_refs[a.inner]);
+        }
+        Tuple(t) -> {
+            for i in 0..t.args_len {
+                if type_ref_mentions_self(c, c.type_refs[t.args_start + i]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        Function(f) -> {
+            fd := c.fun_type_decls[f.fun_id];
+            for i in 0..fd.params_len {
+                if type_ref_mentions_self(c, c.type_refs[fd.params_start + i]) {
+                    return true;
+                }
+            }
+            return fd.has_ret && type_ref_mentions_self(c, c.type_refs[fd.ret]);
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun has_out_backing(c: &Checker, tr: TypeRef) -> bool {
+    match tr {
+        Path(p) -> {
+            for i in 0..p.backing.len {
+                sp := c.decl_param_names[p.backing.start + i];
+                if bytes.same[u8](checkslots.span_text(c, sp), b"out") {
+                    return true;
+                }
+            }
+            for i in 0..p.args_len {
+                if has_out_backing(c, c.type_refs[p.args_start + i]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        Container(ct) -> {
+            if ct.storage.end > ct.storage.start && bytes.same[u8](checkslots.span_text(c, ct.storage), b"out") {
+                return true;
+            }
+            if idx := ct.inner {
+                return has_out_backing(c, c.type_refs[idx]);
+            }
+            return false;
+        }
+        Opt(o) -> {
+            return has_out_backing(c, c.type_refs[o.inner]);
+        }
+        Result(r) -> {
+            return has_out_backing(c, c.type_refs[r.ok]) || has_out_backing(c, c.type_refs[r.err]);
+        }
+        Array(a) -> {
+            return has_out_backing(c, c.type_refs[a.inner]);
+        }
+        Tuple(t) -> {
+            for i in 0..t.args_len {
+                if has_out_backing(c, c.type_refs[t.args_start + i]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun is_self_ref_param(c: &Checker, tr: TypeRef) -> bool {
+    if tr is TypeRef.Container(ct) && (ct.kind is Ref | MutRef) {
+        if idx := ct.inner {
+            return is_self_bare(c, c.type_refs[idx]);
+        }
+        return bytes.same[u8](checkslots.span_text(c, ct.name), c.t.names.self_type);
+    }
+    return false;
+}
+
+pub fun is_mut_self_param(c: &Checker, tf: TraitFunDecl) -> bool {
+    if tf.params_len == 0 {
+        return false;
+    }
+    tr := c.params[tf.params_start].ty;
+    if tr is TypeRef.Container(ct) {
+        return ct.kind == ContainerKind.MutRef;
+    }
+    return false;
+}
+
+fun seen_add(seen: &!VecBuffer[usize], ty: TypeId) -> bool {
+    key := (@cast(usize, ty.kind) << 32) | ty.id;
+    for i in 0..seen.len {
+        if seen[i] == key {
+            return false;
+        }
+    }
+    vec.push[usize](seen, key) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+fun opaque_single_inner(c: &Checker, ty: TypeId) -> ?TypeId {
+    match ty.kind {
+        Ref -> { return c.refs[ty.id]; }
+        MutRef -> { return c.mut_refs[ty.id]; }
+        SliceU8 | MutSlice -> { return c.slices[ty.id]; }
+        Buffer -> { return c.buffers[ty.id]; }
+        Channel | Sender | Receiver | Mutex | Guard -> { return c.sync_elems[ty.id]; }
+        Thread -> { return c.threads[ty.id]; }
+        Scoped -> { return c.scoped_threads[ty.id]; }
+        Optional -> { return c.optionals[ty.id]; }
+        _ -> { return none; }
+    }
+}
+
+// Transitively detects opaque effect carriers: `FunRef`, `FunHeap`, `Any`, `DynRef`.
+fun has_opaque_carrier_walk(c: &!Checker, ty: TypeId, seen: &!VecBuffer[usize]) -> bool {
+    if ty.kind is FunRef | FunHeap | Any | DynRef {
+        return true;
+    }
+    if inner := opaque_single_inner(c, ty) {
+        return has_opaque_carrier_walk(c, inner, seen);
+    }
+    match ty.kind {
+        Array -> {
+            return c.array_defs[ty.id].len > 0 && has_opaque_carrier_walk(c, c.array_defs[ty.id].elem, seen);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            return has_opaque_carrier_walk(c, r.ok, seen) || has_opaque_carrier_walk(c, r.err, seen);
+        }
+        Struct -> {
+            if !seen_add(seen, ty) {
+                return false;
+            }
+            sd := c.struct_defs[ty.id];
+            for i in 0..sd.fields_len {
+                if has_opaque_carrier_walk(c, c.struct_fdefs[sd.fields_start + i].ty, seen) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        PayloadEnum -> {
+            if !seen_add(seen, ty) {
+                return false;
+            }
+            ud := c.enum_defs[ty.id];
+            for i in 0..ud.variants_len {
+                v := c.enum_vdefs[ud.variants_start + i];
+                if v.has_payload && has_opaque_carrier_walk(c, v.payload, seen) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+pub fun has_opaque_carrier(c: &!Checker, ty: TypeId) -> bool {
+    with arena scratch {
+        seen := vec.new[usize]();
+        return has_opaque_carrier_walk(c, ty, &!seen);
+    }
+}
+
+// Transitively detects any borrowed reference inside a return type.
+fun has_borrowed_return_walk(c: &!Checker, ty: TypeId, seen: &!VecBuffer[usize]) -> bool {
+    if ty.kind is Ref | MutRef | SliceU8 | MutSlice | Any | DynRef | FunRef {
+        return true;
+    }
+    match ty.kind {
+        Buffer -> {
+            return has_borrowed_return_walk(c, c.buffers[ty.id], seen);
+        }
+        Channel | Sender | Receiver | Mutex | Guard -> {
+            return has_borrowed_return_walk(c, c.sync_elems[ty.id], seen);
+        }
+        Optional -> {
+            return has_borrowed_return_walk(c, c.optionals[ty.id], seen);
+        }
+        Array -> {
+            return c.array_defs[ty.id].len > 0 && has_borrowed_return_walk(c, c.array_defs[ty.id].elem, seen);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            return has_borrowed_return_walk(c, r.ok, seen) || has_borrowed_return_walk(c, r.err, seen);
+        }
+        Struct -> {
+            if !seen_add(seen, ty) {
+                return false;
+            }
+            sd := c.struct_defs[ty.id];
+            for i in 0..sd.fields_len {
+                if has_borrowed_return_walk(c, c.struct_fdefs[sd.fields_start + i].ty, seen) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        PayloadEnum -> {
+            if !seen_add(seen, ty) {
+                return false;
+            }
+            ud := c.enum_defs[ty.id];
+            for i in 0..ud.variants_len {
+                v := c.enum_vdefs[ud.variants_start + i];
+                if v.has_payload && has_borrowed_return_walk(c, v.payload, seen) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ -> {
+            return false;
+        }
+    }
+}
+
+fun has_borrowed_return(c: &!Checker, ty: TypeId) -> bool {
+    with arena scratch {
+        seen := vec.new[usize]();
+        return has_borrowed_return_walk(c, ty, &!seen);
+    }
+}
+
+fun is_builtin_protocol_trait(c: &Checker, td: TraitDecl) -> bool {
+    name := checkslots.span_text(c, td.name);
+    if bytes.same[u8](name, c.t.names.drop_trait) {
+        return true;
+    }
+    return bytes.same[u8](name, c.t.names.optional.owned) || bytes.same[u8](name, c.t.names.optional.shared);
+}
+
+// Validates Stage 1 dyn-compatibility of `tid` and returns `&dyn Trait`.
+pub fun resolve_dyn_ref[L: Lowering](c: &!Checker, name: Span, inner: ?usize) -> TypeId ! Fail {
+    sp := name;
+    if idx := inner {
+        sp = asttype.path(c.type_refs[idx]);
+    }
+    tid := checklookup.find_trait(c, checkslots.span_text(c, sp)) or {
+        return diag.fail(c.pending, diag.named(DiagCode.DynNotTrait, sp));
+    };
+    check_compatible[L](c, tid, sp)?;
+    return TypeId {
+        kind = TypeKind.DynRef,
+        id = tid,
+    };
+}
+
+fun check_method_compatible[L: Lowering](c: &!Checker, td: TraitDecl, tf: TraitFunDecl, span: Span) -> void ! Fail {
+    if tf.params_len == 0 || !is_self_ref_param(c, c.params[tf.params_start].ty) {
+        return dyn_err(
+            c,
+            DiagCode.DynNotCompatible,
+            span,
+            td.name,
+            b"every method must take `&Self` or `&!Self` as parameter 0"
+        );
+    }
+    for p in 1..tf.params_len {
+        ptr := c.params[tf.params_start + p].ty;
+        if type_ref_mentions_self(c, ptr) {
+            return dyn_err(c, DiagCode.DynNotCompatible, span, td.name, b"`Self` cannot appear outside parameter 0");
+        }
+        pty := Lowering.value_type[L](c, ptr)?;
+        if has_opaque_carrier(c, pty) {
+            return dyn_err(
+                c,
+                DiagCode.DynNotCompatible,
+                span,
+                td.name,
+                b"closures, `any`, and nested `dyn` are not supported in `dyn` signatures"
+            );
+        }
+    }
+    if !tf.has_ret {
+        return;
+    }
+    if type_ref_mentions_self(c, tf.ret_ty) {
+        return dyn_err(c, DiagCode.DynNotCompatible, span, td.name, b"`Self` cannot appear in a return type");
+    }
+    if has_out_backing(c, tf.ret_ty) {
+        return dyn_err(
+            c,
+            DiagCode.DynNotCompatible,
+            span,
+            td.name,
+            b"`<out>` return storage is not supported in `dyn` yet"
+        );
+    }
+    rty := Lowering.value_type[L](c, tf.ret_ty)?;
+    if has_opaque_carrier(c, rty) {
+        return dyn_err(
+            c,
+            DiagCode.DynNotCompatible,
+            span,
+            td.name,
+            b"closures, `any`, and nested `dyn` are not supported in `dyn` signatures"
+        );
+    }
+    if has_borrowed_return(c, rty) {
+        return dyn_err(
+            c,
+            DiagCode.DynNotCompatible,
+            span,
+            td.name,
+            b"borrowed return types are not supported in `dyn` yet"
+        );
+    }
+}
+
+pub fun check_compatible[L: Lowering](c: &!Checker, tid: usize, span: Span) -> void ! Fail {
+    td := c.traits.trait_decls[tid];
+    if is_builtin_protocol_trait(c, td) {
+        return dyn_err(
+            c,
+            DiagCode.DynNotCompatible,
+            span,
+            td.name,
+            b"built-in protocol traits cannot be used with `dyn`"
+        );
+    }
+    if td.assocs_len > 0 {
+        return dyn_err(c, DiagCode.DynNotCompatible, span, td.name, b"associated types are not supported in `dyn`");
+    }
+    saved_mod := c.current_mod;
+    c.current_mod = td.module_id;
+    for i in 0..td.funs_len {
+        check_method_compatible[L](c, td, c.traits.trait_funs[td.funs_start + i], span) or (err) {
+            c.current_mod = saved_mod;
+            return err;
+        };
+    }
+    c.current_mod = saved_mod;
+}

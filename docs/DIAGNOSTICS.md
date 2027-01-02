@@ -545,6 +545,11 @@ These codes cover [closures](LANGUAGE.md#closures). Rows marked planned belong t
 | E0562 | ``disallowed operation `{a}` in flow rule`` | impure op, call, or `&!` mutation | `flow rules and queries must be pure` | `flow/impure_guard`, `flow/impure_where` |
 | E0563 | ``expected a flow relation expression in `flow.{a}` `` | `rel` argument expression | ``pass `&flow_val.rel_name` directly so the compiler can resolve its schema`` | `flow/where_detached`, `flow/new_non_flow` |
 | E0564 | `` `flow.where` requires an inline pure closure literal`` | predicate argument | none | `flow/where_non_literal` |
+| E0573 | ``bare `dyn` trait type must be behind `&`, `&!`, or `dyn<heap>` `` | the `dyn` token | none | `types/dyn_bare` |
+| E0574 | ``trait `{a}` is not dyn-compatible: {u}`` | the trait path | none | `types/dyn_not_compatible` |
+| E0575 | ``cannot coerce `{t}` to `&dyn {a}`: {u}`` | the coerced expression | none | `types/dyn_invalid_concrete` |
+| E0576 | ``cannot call `&!Self` method `{a}` on shared `&dyn {b}` `` | the method name | none | `types/dyn_mut_on_shared` |
+| E0577 | `` `{a}` is not a trait`` | the non-trait type | none | `types/dyn_not_trait` |
 | E0580 | `duplicate tensor index binder` | offending tensor token | none | `tensor/dup_binder` |
 | E0581 | `unbound tensor index` | offending tensor token | none | `tensor/unbound_index` |
 | E0582 | `tensor output index has no extent` | offending tensor token | none | `tensor/unknown_extent` |
