@@ -7,7 +7,7 @@ Tinfold separates **allocation authority** (where memory comes from), **ownershi
 ## `Copy`, Move-Only Types, and `Drop`
 
 - **Automatic `Copy`:** A struct or enum is `Copy` if and only if all of its fields/payloads are `Copy` and it has no `Drop` implementation. Programs cannot implement `Copy` manually.
-- **Move-only & linear owners:** `&!T`, `VecBuffer[T]`, `Map`, `Set`, `Queue`, `File`, `Thread`, `Mutex`, `Atomic`, and `fun<heap>` are move-only. Passing `&!T` to a function lends it.
+- **Move-only & linear owners:** `&!T`, `VecBuffer[T]`, `Map`, `Set`, `Queue`, `File`, `Worker[R]` (must be consumed via `thread.join_in`), `Mutex`, `Atomic`, and `fun<heap>` are move-only. Passing `&!T` to a function lends it.
 - **`Drop`:** Types implementing `Drop` run `Drop.drop(self)` automatically in reverse declaration order on scope exit and unwind. Inside `impl Drop for T`, `drop` must consume `self` (e.g., via `let T { ... } = self;`, `E0457`). Early destruction uses `Drop.drop(x)`.
 
 ```tin run name=drop_lifo

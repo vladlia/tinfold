@@ -9,7 +9,7 @@ Run any example from the repository root with `tinfold run <path>` (or open the 
 ## Basics (`basics/`)
 
 - [`basics/ini.tin`](basics/ini.tin) — INI parser reading [`basics/server.ini`](basics/server.ini)
-- [`basics/kv_store.tin`](basics/kv_store.tin) — in-memory key-value store with arenas and maps
+- [`basics/kv_store.tin`](basics/kv_store.tin) — in-memory key-value log with arenas and `std:col` traits
 - [`basics/panic_recovery.tin`](basics/panic_recovery.tin) — isolated worker panic recovery
 - [`basics/wc.tin`](basics/wc.tin) — word/line/byte counter (`tinfold run examples/basics/wc.tin -- README.md`)
 - [`basics/word_freq.tin`](basics/word_freq.tin) — arena-allocated word frequency counter (`tinfold run examples/basics/word_freq.tin -- README.md`)
@@ -21,15 +21,19 @@ Run any example from the repository root with `tinfold run <path>` (or open the 
 
 ## HTTP & Networking (`http/`)
 
-- [`http/http_server.tin`](http/http_server.tin) — minimal `std/http` server
+- [`http/http_server.tin`](http/http_server.tin) — minimal `std/http` server with structured `std:log` request logging
 - [`http/http_stats_server.tin`](http/http_stats_server.tin) — event-loop HTTP server with graceful shutdown and stats
-- [`http/file_server.tin`](http/file_server.tin) — static file server
+- [`http/file_server.tin`](http/file_server.tin) — static file server with TTL + LRU cache
+
+## Web Framework (`web/`)
+
+- [`web/app.tin`](web/app.tin) — canonical `libs/web` server with SSR HTML, typed JSON, security headers, request IDs, and `web:log`
 
 ## Optionals & Niche Layout (`optional/`)
 
 - [`optional/battery.tin`](optional/battery.tin) — optional values and pattern matching
 - [`optional/parents.tin`](optional/parents.tin) — chaining optional lookups
-- [`optional/votes.tin`](optional/votes.tin) — compact niche-encoded optional enums
+- [`optional/votes.tin`](optional/votes.tin) — compact niche-encoded `?bool` values
 
 ## Relational Dataflow (`flow/`)
 
