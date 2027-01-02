@@ -7,6 +7,7 @@ A snapshot of the Tinfold language, compiler, runtime, standard library, and too
 ## Language
 
 - [Language](LANGUAGE.md) — syntax, types, visibility, traits, and collection contracts.
+- [Iteration](ITERATION.md) — preloaded `Iterable`/`RefIterable`, container iterators, and `for`-loop lowering.
 - [Memory and ownership](MEMORY.md) — arenas, `Drop`, storage proofs, and borrow checking.
 - [Strings and characters](STRINGS.md) — `char`, `&str` UTF-8 views, `String<s>`, and text-borrow rules.
 - [Unified enums](ENUMS.md) — declarations, matching, ownership, representation, and reflection.
