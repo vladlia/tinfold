@@ -1,0 +1,184 @@
+// Canonical libs/web application showcasing typed routes, SSR HTML, typed JSON,
+// security headers, request-ID correlation, and canonical wide-event logging.
+// Usage: app [port] [max_requests]
+import atomic "std:atomic"
+import bytes "std:bytes"
+import env "std:env"
+import http "std:http"
+import log "std:log"
+import num "std:num"
+import proto "std:http/proto"
+import str "std:str"
+import vec "std:vec"
+import web_headers "web:headers"
+import web_html "web:html"
+import web_log "web:log"
+import web "web:web"
+
+type AppState struct {
+    hits: Atomic[usize];
+}
+
+type UserReply struct {
+    id: &str;
+    hits: usize;
+}
+
+type EchoReq struct {
+    text: &Slice[u8];
+}
+
+type EchoReply struct {
+    echo: &Slice[u8];
+}
+
+fun arg_usize(index: usize, fallback: usize) -> usize {
+    if env.arg_count() <= index {
+        return fallback;
+    }
+    raw := env.arg(index) or (_e) {
+        return fallback;
+    };
+    return num.parse_uint[usize](&raw, 10) or {
+        return fallback;
+    };
+}
+
+fun is_safe_id(id: &str) -> bool {
+    raw := str.as_bytes(id);
+    if raw.len == 0 {
+        return false;
+    }
+    for b in raw {
+        if !bytes.is_ident_continue(b) && b != b'-' {
+            return false;
+        }
+    }
+    return true;
+}
+
+fun write_bytes(out: &!VecBuffer[u8], data: &Slice[u8]) -> void ! web.WebErr {
+    vec.extend(out, data) or (_e) {
+        return web.WebErr.Internal;
+    };
+}
+
+fun handle_home(v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    decoded := web.query_decoded(v.raw, "name")?;
+    name := str.as_str(&decoded);
+    if str.len(name) == 0 {
+        name = "world";
+    }
+    out := web.html_body(res, proto.Status.Ok)?;
+    write_bytes(out, b"<!doctype html><html><body><h1>Hello, ")?;
+    web_html.escape_into(out, name) or (_e) {
+        return web.WebErr.Internal;
+    };
+    write_bytes(out, b"!</h1><p>Request ID: ")?;
+    web_html.escape_bytes_into(out, web.req_id(res)) or (_e) {
+        return web.WebErr.Internal;
+    };
+    write_bytes(out, b"</p></body></html>\n")?;
+}
+
+fun handle_healthz(_v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    web.ok_text(res, "ok\n")?;
+}
+
+fun handle_user(v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    id := web.param_raw(v.raw, "id")?;
+    if !is_safe_id(id) {
+        return web.fail(res, web.WebErr.BadRequest, "invalid user id");
+    }
+    n := atomic.add(&v.state.hits, 1) + 1;
+    reply := UserReply {
+        id,
+        hits = n,
+    };
+    web.ok_json[UserReply](res, &reply)?;
+}
+
+fun handle_echo(v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    buf := web.body_scratch(v.raw, 4096)?;
+    req := web.decode_json[EchoReq](&!buf, v.config.json_limits)?;
+    reply := EchoReply {
+        echo = req.text,
+    };
+    web.ok_json[EchoReply](res, &reply)?;
+}
+
+fun handle_boom(_v: &web.Req[AppState], res: web.Res) -> void ! web.WebErr {
+    return web.fail_internal(res, "simulated upstream timeout");
+}
+
+fun build_router(
+    r: &web.Routes[AppState],
+    root_lg: &log.Logger,
+    wcfg: &web.AppConfig,
+    sec: &web_headers.SecurityHeaders,
+) -> http.Router ! http.HttpErr {
+    router := http.router_new();
+    web_headers.install_after(&!router, sec)?;
+    id_cfg := web_log.default_request_id_config();
+    id_cfg.trust_incoming = true;
+    id_cfg.generate = true;
+    id_cfg.echo_header = true;
+    // Register request-ID echo after response-mutating `use_after` hooks (`web:headers`).
+    web_log.install_request_id(&!router, id_cfg)?;
+    wlog_cfg := web_log.default_config(wcfg);
+    wlog_cfg.trust_request_id = true;
+    web_log.install(&!router, log.scoped(root_lg, "web"), wlog_cfg)?;
+    web.get[AppState](&!router, r, "/", handle_home)?;
+    web.get[AppState](&!router, r, "/healthz", handle_healthz)?;
+    web.get[AppState](&!router, r, "/api/users/:id", handle_user)?;
+    web.post[AppState](&!router, r, "/api/echo", handle_echo)?;
+    web.get[AppState](&!router, r, "/api/boom", handle_boom)?;
+    return router;
+}
+
+fun main() {
+    port := arg_usize(0, 8080);
+    max_requests := arg_usize(1, 0);
+    root_lg := log.from_env();
+    lg := log.scoped(&root_lg, "app");
+    state := AppState {
+        hits = atomic.new[usize](0),
+    };
+    wcfg := web.default_config();
+    r := web.routes[AppState](&state, &wcfg) or (_e) {
+        log.error(&lg, "routes init failed", []);
+        env.exit(1);
+        return;
+    };
+    sec := web_headers.default_security();
+    router := build_router(&r, &root_lg, &wcfg, &sec) or (_e) {
+        log.error(&lg, "router init failed", []);
+        env.exit(1);
+        return;
+    };
+    cfg := http.default_config();
+    cfg.port = port;
+    cfg.max_requests = max_requests;
+    if max_requests > 0 {
+        cfg.max_keepalive_requests = 1;
+    }
+    srv := http.bind(cfg) or (_e) {
+        log.error(&lg, "bind failed", [log.uint("port", port)]);
+        env.exit(1);
+        return;
+    };
+    log.info(
+        &lg,
+        "listening",
+        [
+            log.str("addr", "127.0.0.1"),
+            log.uint("port", http.local_port(&srv)),
+            log.uint("max_requests", max_requests),
+        ]
+    );
+    web.serve_bound(&router, srv) or (_e) {
+        log.error(&lg, "serve failed", []);
+        env.exit(1);
+        return;
+    };
+}
