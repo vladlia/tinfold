@@ -531,6 +531,7 @@ module.exports = grammar({
 
     _if_clause: ($) =>
       choice(
+        seq('let', $._unpack_pattern, '=', field('value', $._cond_expression)),
         seq(field('binding', $._ident), ':=', field('value', $._cond_expression)),
         field('condition', $._cond_expression)
       ),
@@ -567,7 +568,7 @@ module.exports = grammar({
             'in',
             field('iterable', $._cond_expression)
           ),
-          field('condition', $._cond_expression)
+          $._if_clauses
         ),
         field('body', $.block)
       ),
@@ -745,15 +746,30 @@ module.exports = grammar({
     type_pattern: ($) =>
       seq(field('type', $._type), '(', field('binding', $._ident), ')'),
 
+    _unpack_pattern: ($) =>
+      choice(
+        seq(
+          '(',
+          field('binding', choice($._ident, '_')),
+          ',',
+          optional(
+            seq(
+              field('binding', choice($._ident, '_')),
+              repeat(seq(',', field('binding', choice($._ident, '_')))),
+              optional(',')
+            )
+          ),
+          ')'
+        ),
+        seq(field('type', $._ident), '{', commaSep($.unpack_field), '}')
+      ),
+
     let_unpack_statement: ($) =>
       seq(
         'let',
-        field('type', $._ident),
-        '{',
-        commaSep($.unpack_field),
-        '}',
+        $._unpack_pattern,
         '=',
-        field('owner', $._ident),
+        field('owner', $._expression),
         ';'
       ),
 
