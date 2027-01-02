@@ -1,0 +1,489 @@
+// Owned fixed-slot transport state for `web:blocking` (docs/BLOCKING-WEB-WORKERS.md).
+// Enforces the global K-slot conservation invariant:
+//   |FreeList| + |Reserved| + |Queued| + |Running| + |CompletedUndelivered| == K.
+import atomic "std:atomic"
+import chan "std:chan"
+import http "std:http"
+import mem "std:mem"
+import mutex "std:mutex"
+import net "std:net/loop"
+import proto "std:http/proto"
+import thread "std:thread"
+import vec "std:vec"
+import errs "error"
+
+const HEADER_FRAMING_HEADROOM: usize = 160;
+const MAX_HEADERS: usize = 64;
+
+// Configuration for the bounded blocking worker pool.
+pub type PoolConfig struct {
+    workers: usize;
+    max_outstanding: usize;
+    max_queued_bytes: usize;
+    max_reply_bytes: usize;
+    max_reply_header_bytes: usize;
+    stack_bytes: usize;
+    req_arena_bytes: usize;
+    req_arena_limit: usize;
+    waiting_ms: usize;
+    shutdown_ms: usize;
+    recovery_poll_ms: usize;
+    overload_retry_sec: u32;
+}
+
+pub fun default_config() -> PoolConfig {
+    return PoolConfig {
+        workers = 16,
+        max_outstanding = 64,
+        max_queued_bytes = 32 * 1024 * 1024,
+        max_reply_bytes = 1024 * 1024,
+        max_reply_header_bytes = 4096,
+        stack_bytes = 512 * 1024,
+        req_arena_bytes = 64 * 1024,
+        req_arena_limit = 4 * 1024 * 1024,
+        waiting_ms = 30000,
+        shutdown_ms = 5000,
+        recovery_poll_ms = 50,
+        overload_retry_sec = 1,
+    };
+}
+
+pub fun validate_config(cfg: &PoolConfig, write_buf_bytes: usize) -> void ! http.HttpErr {
+    if cfg.workers == 0 || cfg.max_outstanding == 0 || cfg.max_queued_bytes == 0
+        || cfg.waiting_ms == 0 || cfg.recovery_poll_ms == 0
+        || cfg.req_arena_bytes == 0 || cfg.req_arena_limit < cfg.req_arena_bytes {
+        return http.HttpErr.BadRequest;
+    }
+    if cfg.stack_bytes != 0 && (cfg.stack_bytes < thread.min_stack_size() || cfg.stack_bytes > 1024 * 1024 * 1024) {
+        return http.HttpErr.BadRequest;
+    }
+    if write_buf_bytes <= HEADER_FRAMING_HEADROOM
+        || cfg.max_reply_header_bytes > write_buf_bytes - HEADER_FRAMING_HEADROOM {
+        return http.HttpErr.BadRequest;
+    }
+}
+
+pub type OwnedHeader struct {
+    name_off: usize;
+    name_len: usize;
+    val_off: usize;
+    val_len: usize;
+}
+
+pub type JobRequest struct {
+    raw_bytes: VecBuffer[u8];
+    head_len: usize;
+    body_offset: usize;
+    body_len: usize;
+    keep_alive: bool;
+    head_only: bool;
+    method: proto.Method;
+    version: proto.Version;
+    req_id: [u8; 64];
+    req_id_len: usize;
+    reserved_bytes: usize;
+}
+
+pub type JobDiag struct {
+    kind: http.FinishKind;
+    web_err: ?errs.WebErr;
+    code: [u8; 32];
+    code_len: usize;
+    cause: [u8; 160];
+    cause_len: usize;
+    panic_code: ?Panic;
+    panic_line: usize;
+    panic_col: usize;
+}
+
+pub type JobResponse struct {
+    status: proto.Status;
+    headers_arena: VecBuffer[u8];
+    headers: VecBuffer[OwnedHeader];
+    body: VecBuffer[u8];
+    close_requested: bool;
+    cancelled_early: bool;
+    diag: JobDiag;
+}
+
+pub type JobData struct {
+    net_idx: usize;
+    route_idx: usize;
+    ticket: http.Ticket;
+    start_us: usize;
+    req: JobRequest;
+    res: JobResponse;
+}
+
+pub type JobSlot struct {
+    cancelled: Atomic[bool];
+    data: Mutex[JobData];
+}
+
+pub type ReplyInbox struct {
+    tx: net.NotifySender;
+    pending: Mutex[VecBuffer[usize]];
+}
+
+pub type Bridge struct {
+    cap: usize;
+    net_workers: usize;
+    next_net_idx: Atomic[usize];
+    queued_bytes: Atomic[usize];
+    max_queued_bytes: usize;
+    free_slots: Mutex[VecBuffer[usize]];
+    job_chan: Channel[usize];
+    slots: VecBuffer[JobSlot];
+    inboxes: VecBuffer[ReplyInbox];
+    receivers: VecBuffer[Mutex[?net.NotifyReceiver]];
+}
+
+pub fun empty_req() -> JobRequest {
+    return JobRequest {
+        raw_bytes = vec.new[u8]()<heap>,
+        head_len = 0,
+        body_offset = 0,
+        body_len = 0,
+        keep_alive = false,
+        head_only = false,
+        method = proto.Method.Get,
+        version = proto.Version.Http11,
+        req_id = [u8; 64] { 0; 64 },
+        req_id_len = 0,
+        reserved_bytes = 0,
+    };
+}
+
+pub fun empty_diag() -> JobDiag {
+    return JobDiag {
+        kind = http.FinishKind.Completed,
+        web_err = none,
+        code = [u8; 32] { 0; 32 },
+        code_len = 0,
+        cause = [u8; 160] { 0; 160 },
+        cause_len = 0,
+        panic_code = none,
+        panic_line = 0,
+        panic_col = 0,
+    };
+}
+
+pub fun empty_res() -> JobResponse {
+    return JobResponse {
+        status = proto.Status.Ok,
+        headers_arena = vec.new[u8]()<heap>,
+        headers = vec.new[OwnedHeader]()<heap>,
+        body = vec.new[u8]()<heap>,
+        close_requested = false,
+        cancelled_early = false,
+        diag = empty_diag(),
+    };
+}
+
+pub fun fail_closed_res(
+    kind: http.FinishKind, panic_code: ?Panic, site: PanicSite, cause_bytes: &Slice[u8],
+) -> JobResponse {
+    diag := empty_diag();
+    diag.kind = kind;
+    diag.panic_code = panic_code;
+    diag.panic_line = site.line;
+    diag.panic_col = site.column;
+    clen := cause_bytes.len;
+    if clen > 160 { clen = 160; }
+    for i in 0..clen { diag.cause[i] = cause_bytes[i]; }
+    diag.cause_len = clen;
+    // Always preserve 500 + close_requested even if fallback header allocation fails.
+    arena_buf := vec.new[u8]()<heap>;
+    hdrs := vec.new[OwnedHeader]()<heap>;
+    _a := push_owned_header(&!arena_buf, &!hdrs, b"Cache-Control", b"no-store", 256);
+    _b := push_owned_header(&!arena_buf, &!hdrs, b"X-Content-Type-Options", b"nosniff", 256);
+    return JobResponse {
+        status = proto.Status.InternalServerError,
+        headers_arena = arena_buf,
+        headers = hdrs,
+        body = vec.new[u8]()<heap>,
+        close_requested = true,
+        cancelled_early = false,
+        diag,
+    };
+}
+
+pub fun empty_ticket() -> http.Ticket {
+    return http.Ticket { loop_id = 0, conn = net.Conn { slot = 0, gen = 0 }, request = 0 };
+}
+
+pub fun empty_data() -> JobData {
+    return JobData {
+        net_idx = 0,
+        route_idx = 0,
+        ticket = empty_ticket(),
+        start_us = 0,
+        req = empty_req(),
+        res = empty_res(),
+    };
+}
+
+pub fun wipe_req(req: &!JobRequest) {
+    if req.raw_bytes.len > 0 { mem.wipe(&!req.raw_bytes[..]); }
+    mem.wipe(&!req.req_id[..]);
+}
+
+fun drop_slot(slot: JobSlot) {
+    let JobSlot{cancelled: _, data} = slot;
+    d := mutex.into_inner[JobData](data);
+    wipe_req(&!d.req);
+}
+
+fun drop_inbox(ib: ReplyInbox) {
+    let ReplyInbox{tx: _tx, pending} = ib;
+    _p := mutex.into_inner[VecBuffer[usize]](pending);
+}
+
+fun drop_receiver_box(m: Mutex[?net.NotifyReceiver]) {
+    _rx := mutex.into_inner[?net.NotifyReceiver](m);
+}
+
+pub fun free_bridge(b: Bridge) {
+    let Bridge{
+        cap: _, net_workers: _, next_net_idx: _, queued_bytes: _, max_queued_bytes: _,
+        free_slots, job_chan, slots, inboxes, receivers,
+    } = b;
+    chan.free_with[usize](job_chan, |_sid: usize| {});
+    _fs := mutex.into_inner[VecBuffer[usize]](free_slots);
+    vec.drop_with[JobSlot](slots, drop_slot);
+    vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+    vec.drop_with[Mutex[?net.NotifyReceiver]](receivers, drop_receiver_box);
+}
+
+pub fun build_bridge(cfg: &PoolConfig, net_workers: usize) -> Bridge ! http.HttpErr {
+    k := cfg.max_outstanding;
+    free_buf := vec.with_cap[usize](k)<heap> or (_e) { return http.HttpErr.OutOfMemory; };
+    for i in 0..k { push_within_cap(&!free_buf, i); }
+    slots := vec.with_cap[JobSlot](k)<heap> or (_e) { return http.HttpErr.OutOfMemory; };
+    for _i in 0..k {
+        push_within_cap(&!slots, JobSlot {
+            cancelled = atomic.new[bool](false),
+            data = mutex.new[JobData](empty_data()),
+        });
+    }
+    inboxes := vec.with_cap[ReplyInbox](net_workers)<heap> or (_e) {
+        vec.drop_with[JobSlot](slots, drop_slot);
+        return http.HttpErr.OutOfMemory;
+    };
+    receivers := vec.with_cap[Mutex[?net.NotifyReceiver]](net_workers)<heap> or (_e) {
+        vec.drop_with[JobSlot](slots, drop_slot);
+        vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+        return http.HttpErr.OutOfMemory;
+    };
+    for _n in 0..net_workers {
+        ends := net.open_notifier() or (_e) {
+            vec.drop_with[JobSlot](slots, drop_slot);
+            vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+            vec.drop_with[Mutex[?net.NotifyReceiver]](receivers, drop_receiver_box);
+            return http.HttpErr.InternalError;
+        };
+        tx := net.take_notify_sender(&!ends) or {
+            vec.drop_with[JobSlot](slots, drop_slot);
+            vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+            vec.drop_with[Mutex[?net.NotifyReceiver]](receivers, drop_receiver_box);
+            return http.HttpErr.InternalError;
+        };
+        rx := net.take_notify_receiver(&!ends) or {
+            vec.drop_with[JobSlot](slots, drop_slot);
+            vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+            vec.drop_with[Mutex[?net.NotifyReceiver]](receivers, drop_receiver_box);
+            return http.HttpErr.InternalError;
+        };
+        ib := vec.with_cap[usize](k)<heap> or (_e) {
+            vec.drop_with[JobSlot](slots, drop_slot);
+            vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+            vec.drop_with[Mutex[?net.NotifyReceiver]](receivers, drop_receiver_box);
+            return http.HttpErr.OutOfMemory;
+        };
+        push_within_cap(&!inboxes, ReplyInbox { tx, pending = mutex.new[VecBuffer[usize]](ib) });
+        push_within_cap(&!receivers, mutex.new[?net.NotifyReceiver](rx));
+    }
+    jc := chan.open[usize](k) or (_e) {
+        vec.drop_with[JobSlot](slots, drop_slot);
+        vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+        vec.drop_with[Mutex[?net.NotifyReceiver]](receivers, drop_receiver_box);
+        return http.HttpErr.OutOfMemory;
+    };
+    return Bridge {
+        cap = k,
+        net_workers,
+        next_net_idx = atomic.new[usize](0),
+        queued_bytes = atomic.new[usize](0),
+        max_queued_bytes = cfg.max_queued_bytes,
+        free_slots = mutex.new[VecBuffer[usize]](free_buf),
+        job_chan = jc,
+        slots,
+        inboxes,
+        receivers,
+    };
+}
+
+pub fun take_receiver(b: &Bridge, net_idx: usize) -> ?net.NotifyReceiver {
+    g := mutex.lock[?net.NotifyReceiver](&b.receivers[net_idx]) or (_e) { return none; };
+    defer mutex.unlock[?net.NotifyReceiver](g);
+    return mem.replace[?net.NotifyReceiver](mutex.value[?net.NotifyReceiver](&!g), none);
+}
+
+pub fun try_reserve_bytes(b: &Bridge, n: usize) -> bool {
+    for true {
+        cur := atomic.load[usize](&b.queued_bytes);
+        if cur > b.max_queued_bytes || n > b.max_queued_bytes - cur { return false; }
+        if atomic.compare_swap[usize](&b.queued_bytes, cur, cur + n) { return true; }
+    }
+    return false;
+}
+
+pub fun release_bytes(b: &Bridge, n: usize) {
+    if n == 0 { return; }
+    for true {
+        cur := atomic.load[usize](&b.queued_bytes);
+        next: usize = if cur >= n { cur - n } else { 0 };
+        if atomic.compare_swap[usize](&b.queued_bytes, cur, next) { return; }
+    }
+}
+
+pub fun pop_free_slot(b: &Bridge) -> ?usize {
+    g := mutex.lock[VecBuffer[usize]](&b.free_slots) or (_e) { return none; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    return vec.pop[usize](mutex.value[VecBuffer[usize]](&!g));
+}
+
+pub fun push_free_slot(b: &Bridge, slot_id: usize) {
+    g := mutex.lock[VecBuffer[usize]](&b.free_slots) or (_e) { return; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    push_within_cap(mutex.value[VecBuffer[usize]](&!g), slot_id);
+}
+
+pub fun retire_slot(b: &Bridge, slot_id: usize) {
+    slot := &b.slots[slot_id];
+    old_req := empty_req();
+    if true {
+        g := mutex.lock[JobData](&slot.data) or (_e) { return; };
+        defer mutex.unlock[JobData](g);
+        d := mutex.value[JobData](&!g);
+        old_req = mem.replace[JobRequest](&!d.req, empty_req());
+        d.res = empty_res();
+    }
+    reserved := old_req.reserved_bytes;
+    wipe_req(&!old_req);
+    release_bytes(b, reserved);
+    atomic.store[bool](&slot.cancelled, false);
+    push_free_slot(b, slot_id);
+}
+
+pub fun store_admitted(
+    slot: &JobSlot, net_idx: usize, route_idx: usize, ticket: http.Ticket, start_us: usize, req: JobRequest,
+) -> bool {
+    g := mutex.lock[JobData](&slot.data) or (_e) {
+        r := req;
+        wipe_req(&!r);
+        return false;
+    };
+    defer mutex.unlock[JobData](g);
+    d := mutex.value[JobData](&!g);
+    d.net_idx = net_idx;
+    d.route_idx = route_idx;
+    d.ticket = ticket;
+    d.start_us = start_us;
+    d.req = req;
+    d.res = empty_res();
+    return true;
+}
+
+pub fun checkout_req(slot: &JobSlot, net_idx_out: &!usize, route_idx_out: &!usize) -> ?JobRequest {
+    g := mutex.lock[JobData](&slot.data) or (_e) { return none; };
+    defer mutex.unlock[JobData](g);
+    d := mutex.value[JobData](&!g);
+    *net_idx_out = d.net_idx;
+    *route_idx_out = d.route_idx;
+    return mem.replace[JobRequest](&!d.req, empty_req());
+}
+
+pub fun publish_res(slot: &JobSlot, reserved_bytes: usize, res: JobResponse) {
+    g := mutex.lock[JobData](&slot.data) or (_e) { return; };
+    defer mutex.unlock[JobData](g);
+    d := mutex.value[JobData](&!g);
+    d.req.reserved_bytes = reserved_bytes;
+    d.res = res;
+}
+
+pub fun push_inbox(b: &Bridge, net_idx: usize, slot_id: usize) {
+    ib := &b.inboxes[net_idx];
+    if true {
+        g := mutex.lock[VecBuffer[usize]](&ib.pending) or (_e) { return; };
+        defer mutex.unlock[VecBuffer[usize]](g);
+        push_within_cap(mutex.value[VecBuffer[usize]](&!g), slot_id);
+    }
+    _ok := net.notify(&ib.tx);
+}
+
+pub fun drain_inbox_ids(b: &Bridge, net_idx: usize, drain_buf: &!VecBuffer[usize]) {
+    vec.clear[usize](drain_buf);
+    ib := &b.inboxes[net_idx];
+    net.reset_notifier_pending(&ib.tx);
+    g := mutex.lock[VecBuffer[usize]](&ib.pending) or (_e) { return; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    inbox := mutex.value[VecBuffer[usize]](&!g);
+    for i in 0..inbox.len {
+        push_within_cap(drain_buf, inbox[i]);
+    }
+    vec.clear[usize](inbox);
+}
+
+// Enforces both logical `len <= limit` and retained backing `cap <= limit`.
+// Compacts over-allocated buffers (e.g. `vec.ensure_cap` on `html_body`) before publication.
+pub fun compact_if_oversized(buf: &!VecBuffer[u8], limit: usize) -> bool {
+    if buf.len > limit { return false; }
+    if buf.cap <= limit { return true; }
+    exact := vec.with_cap[u8](buf.len)<heap> or (_e) { return false; };
+    for i in 0..buf.len { push_within_cap(&!exact, buf[i]); }
+    *buf = exact;
+    return true;
+}
+
+pub fun push_owned_header(
+    arena_buf: &!VecBuffer[u8],
+    hdrs: &!VecBuffer[OwnedHeader],
+    name: &Slice[u8],
+    val: &Slice[u8],
+    max_bytes: usize,
+) -> bool {
+    if hdrs.len >= MAX_HEADERS || arena_buf.len + name.len + val.len > max_bytes { return false; }
+    name_off := arena_buf.len;
+    vec.extend[u8](arena_buf, name) or (_e) { return false; };
+    val_off := arena_buf.len;
+    vec.extend[u8](arena_buf, val) or (_e) { return false; };
+    vec.push[OwnedHeader](hdrs, OwnedHeader { name_off, name_len = name.len, val_off, val_len = val.len }) or (_e) {
+        return false;
+    };
+    return true;
+}
+
+// Parses formatted `Name: Value\r\n` lines from a worker's `http.Reply.headers` into owned
+// bounded storage, enforcing `max_header_bytes` and `MAX_HEADERS`.
+pub fun extract_reply_headers(
+    raw: &Slice[u8], max_header_bytes: usize, arena_out: &!VecBuffer[u8], hdrs_out: &!VecBuffer[OwnedHeader],
+) -> bool {
+    pos: usize = 0;
+    for pos < raw.len {
+        end := pos;
+        for end < raw.len && raw[end] != b'\r' && raw[end] != b'\n' { end = end + 1; }
+        colon := pos;
+        for colon < end && raw[colon] != b':' { colon = colon + 1; }
+        if colon < end {
+            vstart := colon + 1;
+            for vstart < end && (raw[vstart] == b' ' || raw[vstart] == b'\t') { vstart = vstart + 1; }
+            if !push_owned_header(arena_out, hdrs_out, raw[pos..colon], raw[vstart..end], max_header_bytes) {
+                return false;
+            }
+        }
+        pos = end;
+        for pos < raw.len && (raw[pos] == b'\r' || raw[pos] == b'\n') { pos = pos + 1; }
+    }
+    return compact_if_oversized(arena_out, max_header_bytes);
+}
