@@ -1,0 +1,130 @@
+// Tests `web:html` escaping, `<script type="application/json">` escaping, safe href checks,
+// and `html.Template` strict startup compilation (docs/WEB.md).
+import bytes "std:bytes"
+import io "std:io"
+import json "std:json"
+import vec "std:vec"
+import html "web:html"
+
+fun assert(ok: bool, msg: &str) {
+    if !ok {
+        @panic(msg);
+    }
+}
+
+fun contains(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len > hay.len {
+        return false;
+    }
+    for i in 0..(hay.len - needle.len + 1) {
+        if bytes.same[u8](hay[i..i + needle.len], needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun test_escaping() {
+    out := vec.new[u8]();
+    html.escape_into(&!out, "a & <b> \"c\" 'd'")!;
+    assert(bytes.same[u8](&out, b"a &amp; &lt;b&gt; &quot;c&quot; &#39;d&#39;"), "html escape mismatch");
+
+    // OOM rollback leaves `out` unchanged.
+    with arena tiny(4096, 8) {
+        buf := vec.with_cap[u8](4)<tiny>!;
+        vec.extend[u8](&!buf, b"ok")!;
+        res := html.escape_into(&!buf, "<<<<<<");
+        assert(res is Err, "expected OOM on tiny arena");
+        assert(bytes.same[u8](&buf, b"ok"), "escape_into did not roll back on OOM");
+    }
+
+    // Script JSON escaping: `<` -> `\u003c`, U+2028 -> `\u2028`, U+2029 -> `\u2029`, bare `-->` preserved.
+    jout := vec.new[u8]();
+    raw := b"{\"html\":\"</ScRiPt><!--x-->\",\"ls\":\"\xe2\x80\xa8\",\"ps\":\"\xe2\x80\xa9\"}";
+    html.script_json_into(&!jout, raw)!;
+    assert(!contains(&jout, b"<"), "script_json leaked literal '<'");
+    assert(contains(&jout, b"\\u003c/ScRiPt>"), "script_json missed </ScRiPt>");
+    assert(contains(&jout, b"\\u003c!--x-->"), "script_json missed <!--");
+    assert(contains(&jout, b"\\u2028"), "script_json missed U+2028");
+    assert(contains(&jout, b"\\u2029"), "script_json missed U+2029");
+    // Escaped output must parse as valid JSON with identical decoded values.
+    doc := json.parse(&jout)!;
+    defer Drop.drop(doc);
+    assert(json.object_get(&doc, json.root(&doc), b"html") != none, "escaped script JSON failed roundtrip");
+
+    // Truncated multibyte sequence at end of slice must not panic or read OOB.
+    trunc_out := vec.new[u8]();
+    html.script_json_into(&!trunc_out, b"a\xe2\x80")!;
+    assert(bytes.same[u8](&trunc_out, b"a\xe2\x80"), "truncated utf8 handling mismatch");
+
+    // OOM rollback for script_json_into.
+    with arena tiny2(4096, 8) {
+        buf2 := vec.with_cap[u8](4)<tiny2>!;
+        vec.extend[u8](&!buf2, b"hi")!;
+        res2 := html.script_json_into(&!buf2, b"\"<<<<<<\"");
+        assert(res2 is Err, "expected OOM on script_json");
+        assert(bytes.same[u8](&buf2, b"hi"), "script_json_into did not roll back on OOM");
+    }
+}
+
+fun test_safe_href() {
+    assert(html.is_safe_href("/app"), "/app should be safe");
+    assert(html.is_safe_href("/sign-in?next=%2Fapp"), "query path should be safe");
+    assert(html.is_safe_href("#top"), "fragment should be safe");
+    assert(html.is_safe_href("https://example.com/a"), "https should be safe");
+    assert(html.is_safe_href("http://localhost:8080/"), "http should be safe");
+    assert(!html.is_safe_href(""), "empty must fail");
+    assert(!html.is_safe_href("//evil.example/x"), "protocol-relative // must fail");
+    assert(!html.is_safe_href("/\\evil.example"), "backslash open redirect must fail");
+    assert(!html.is_safe_href("javascript:alert(1)"), "javascript: must fail");
+    assert(!html.is_safe_href("data:text/html,hi"), "data: must fail");
+    assert(!html.is_safe_href("/a\nb"), "control char must fail");
+}
+
+fun expect_err(src: &Slice[u8], markers: &Slice[&str], want: html.TemplateErr, label: &str) {
+    v := vec.from[u8](src)!;
+    match html.compile(v, markers) {
+        Ok(_t) -> {
+            @panic(label);
+        }
+        Err(e) -> {
+            if e != want {
+                @panic(label);
+            }
+        }
+    }
+}
+
+fun test_templates() {
+    // Valid multi-marker template including adjacent markers and empty leading/trailing parts.
+    src := vec.from[u8](b"<!--A--><!--B-->mid<!--C-->")!;
+    tpl := html.compile(src, &Slice[&str] { "<!--A-->", "<!--B-->", "<!--C-->" })!;
+    assert(html.part_count(&tpl) == 4, "expected 4 parts");
+    assert(bytes.same[u8](html.part(&tpl, 0)!, b""), "part 0 empty");
+    assert(bytes.same[u8](html.part(&tpl, 1)!, b""), "part 1 adjacent empty");
+    assert(bytes.same[u8](html.part(&tpl, 2)!, b"mid"), "part 2 mid");
+    assert(bytes.same[u8](html.part(&tpl, 3)!, b""), "part 3 trailing empty");
+    assert(html.part(&tpl, 4) is None, "part OOB must return none");
+
+    // Zero markers yields 1 literal part (even on empty source).
+    empty_src := vec.new[u8]();
+    empty_tpl := html.compile(empty_src, &Slice[&str] {})!;
+    assert(html.part_count(&empty_tpl) == 1 && bytes.same[u8](html.part(&empty_tpl, 0)!, b""), "zero markers failed");
+
+    // Error cases: invalid UTF-8, empty marker, duplicate marker name, missing, duplicate in src,
+    // self-overlapping (`aaa` in `aaaa`), out-of-order.
+    expect_err(b"\xff\xfe", &Slice[&str] {}, html.TemplateErr.InvalidUtf8, "expected InvalidUtf8");
+    expect_err(b"hi", &Slice[&str] { "" }, html.TemplateErr.InvalidMarker, "expected InvalidMarker empty");
+    expect_err(b"ab", &Slice[&str] { "a", "a" }, html.TemplateErr.InvalidMarker, "expected InvalidMarker dup");
+    expect_err(b"hello", &Slice[&str] { "<!--X-->" }, html.TemplateErr.MissingMarker, "expected MissingMarker");
+    expect_err(b"X and X", &Slice[&str] { "X" }, html.TemplateErr.DuplicateMarker, "expected DuplicateMarker");
+    expect_err(b"aaaa", &Slice[&str] { "aaa" }, html.TemplateErr.DuplicateMarker, "expected self-overlap DuplicateMarker");
+    expect_err(b"B then A", &Slice[&str] { "A", "B" }, html.TemplateErr.OutOfOrderMarker, "expected OutOfOrderMarker");
+}
+
+fun main() {
+    test_escaping();
+    test_safe_href();
+    test_templates();
+    io.println("ok")!;
+}

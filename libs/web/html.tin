@@ -1,0 +1,223 @@
+// HTML text escaping, `<script type="application/json">` escaping, safe href checks,
+// and startup pre-split HTML templates (docs/WEB.md).
+import bytes "std:bytes"
+import std_html "std:html"
+import str "std:str"
+import vec "std:vec"
+
+// Why `html.compile` rejected a template shell or marker list.
+pub type TemplateErr error {
+    InvalidUtf8;
+    InvalidMarker;
+    MissingMarker;
+    DuplicateMarker;
+    OutOfOrderMarker;
+    OutOfMemory;
+}
+
+type Span struct {
+    start: usize;
+    end: usize;
+}
+
+// Startup-compiled HTML shell split on markers into literal spans (non-self-referential).
+pub type Template struct {
+    priv buf: VecBuffer[u8];
+    priv spans: VecBuffer[Span];
+}
+
+// Appends HTML-escaped raw UTF-8 bytes (`& < > " '`) into `out`, rolling back `out` on `AllocErr`.
+// Safe ONLY for HTML text nodes and properly quoted ordinary attribute values — NOT for
+// `<script>`, `<style>`, unquoted attributes, `href`/`src` URL schemes, or event handlers.
+pub fun escape_bytes_into(out: &!VecBuffer[u8], raw: &Slice[u8]) -> void ! AllocErr {
+    start := out.len;
+    std_html.escape_text(out, raw) or (err) {
+        vec.truncate[u8](out, start);
+        return err;
+    };
+}
+
+// Appends HTML-escaped UTF-8 `text` (`& < > " '`) into `out`, rolling back `out` on `AllocErr`.
+pub fun escape_into(out: &!VecBuffer[u8], text: &str) -> void ! AllocErr {
+    return escape_bytes_into(out, str.as_bytes(text));
+}
+
+// Appends already-valid UTF-8 RFC 8259 JSON safely inside `<script type="application/json">`.
+// Bulk-copies clean runs and replaces `<` with `\u003c`, U+2028 with `\u2028`, and
+// U+2029 with `\u2029`. Rolls back `out` on `AllocErr`.
+pub fun script_json_into(out: &!VecBuffer[u8], raw_json: &Slice[u8]) -> void ! AllocErr {
+    initial := out.len;
+    script_json_runs(out, raw_json) or (err) {
+        vec.truncate[u8](out, initial);
+        return err;
+    };
+}
+
+type ScriptEsc struct {
+    advance: usize;
+    seq: &<static>Slice[u8];
+}
+
+fun script_escape_at(raw_json: &Slice[u8], i: usize) -> ?ScriptEsc {
+    b := raw_json[i];
+    if b == b'<' {
+        return ScriptEsc { advance = 1, seq = b"\\u003c" };
+    }
+    if b == 0xe2 && i + 2 < raw_json.len && raw_json[i + 1] == 0x80 {
+        if raw_json[i + 2] == 0xa8 {
+            return ScriptEsc { advance = 3, seq = b"\\u2028" };
+        }
+        if raw_json[i + 2] == 0xa9 {
+            return ScriptEsc { advance = 3, seq = b"\\u2029" };
+        }
+    }
+    return none;
+}
+
+fun script_json_runs(out: &!VecBuffer[u8], raw_json: &Slice[u8]) -> void ! AllocErr {
+    run_start: usize = 0;
+    i: usize = 0;
+    for i < raw_json.len {
+        if esc := script_escape_at(raw_json, i) {
+            if i > run_start {
+                vec.extend[u8](out, raw_json[run_start..i])?;
+            }
+            vec.extend[u8](out, esc.seq)?;
+            i = i + esc.advance;
+            run_start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if run_start < raw_json.len {
+        vec.extend[u8](out, raw_json[run_start..])?;
+    }
+}
+
+// Returns `true` if `url` is safe for `<a href="...">` or local redirects: allows single-leading-`/`
+// relative paths (rejecting `//` and `/\`), `#` fragments, and `http://`/`https://` URLs,
+// while rejecting empty strings, control characters, and `javascript:`/`data:` schemes.
+pub fun is_safe_href(url: &str) -> bool {
+    raw := str.as_bytes(url);
+    if raw.len == 0 {
+        return false;
+    }
+    for b in raw {
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+    }
+    if raw[0] == b'#' {
+        return true;
+    }
+    if raw[0] == b'/' {
+        if raw.len >= 2 && (raw[1] == b'/' || raw[1] == b'\\') {
+            return false;
+        }
+        return true;
+    }
+    return bytes.starts_with[u8](raw, b"https://") || bytes.starts_with[u8](raw, b"http://");
+}
+
+fun find_from(hay: &Slice[u8], needle: &Slice[u8], start: usize) -> ?usize {
+    if needle.len == 0 || start > hay.len || needle.len > hay.len - start {
+        return none;
+    }
+    limit := hay.len - needle.len + 1;
+    for i in start..limit {
+        if bytes.same[u8](hay[i..i + needle.len], needle) {
+            return i;
+        }
+    }
+    return none;
+}
+
+fun validate_markers(markers: &Slice[&str]) -> void ! TemplateErr {
+    for i in 0..markers.len {
+        mi := str.as_bytes(markers[i]);
+        if mi.len == 0 {
+            return TemplateErr.InvalidMarker;
+        }
+        for j in (i + 1)..markers.len {
+            if bytes.same[u8](mi, str.as_bytes(markers[j])) {
+                return TemplateErr.InvalidMarker;
+            }
+        }
+    }
+}
+
+// Compiles `src` once at startup by splitting on `markers`.
+// Validates UTF-8, rejects empty/duplicate marker names, and requires each marker to appear
+// exactly once in strict declared order without overlap. Consumes `src` even on error.
+pub fun compile(src: VecBuffer[u8], markers: &Slice[&str]) -> Template ! TemplateErr {
+    if str.from_utf8(&src) is Err {
+        return TemplateErr.InvalidUtf8;
+    }
+    validate_markers(markers)?;
+    // Check occurrence counts (`MissingMarker` / `DuplicateMarker`) for all markers before
+    // enforcing order/overlap (`OutOfOrderMarker`) for deterministic error precedence.
+    hay: &Slice[u8] = &src;
+    positions := vec.with_cap[usize](markers.len) or (_e) {
+        return TemplateErr.OutOfMemory;
+    };
+    for i in 0..markers.len {
+        m := str.as_bytes(markers[i]);
+        pos := find_from(hay, m, 0) or {
+            return TemplateErr.MissingMarker;
+        };
+        if find_from(hay, m, pos + 1) is Some {
+            return TemplateErr.DuplicateMarker;
+        }
+        vec.push[usize](&!positions, pos) or (_e) {
+            return TemplateErr.OutOfMemory;
+        };
+    }
+    spans := vec.with_cap[Span](markers.len + 1) or (_e) {
+        return TemplateErr.OutOfMemory;
+    };
+    cursor: usize = 0;
+    for i in 0..markers.len {
+        pos := positions[i];
+        if pos < cursor {
+            return TemplateErr.OutOfOrderMarker;
+        }
+        vec.push[Span](&!spans, Span { start = cursor, end = pos }) or (_e) {
+            return TemplateErr.OutOfMemory;
+        };
+        cursor = pos + str.as_bytes(markers[i]).len;
+    }
+    vec.push[Span](&!spans, Span { start = cursor, end = hay.len }) or (_e) {
+        return TemplateErr.OutOfMemory;
+    };
+    return Template {
+        buf = src,
+        spans,
+    };
+}
+
+// Number of static literal parts (`markers.len + 1`).
+pub fun part_count(tpl: &Template) -> usize {
+    return tpl.spans.len;
+}
+
+// Returns static literal part `idx`, or `none` if `idx >= part_count(tpl)`.
+pub fun part(tpl: &Template, idx: usize) -> ?&Slice[u8] {
+    if idx >= tpl.spans.len {
+        return none;
+    }
+    sp := tpl.spans[idx];
+    return tpl.buf[sp.start..sp.end];
+}
+
+// Appends static literal part `idx` into `out` (panic-free for deferred event-loop handlers).
+// Returns `MissingMarker` if `idx >= part_count(tpl)` or `OutOfMemory` on allocation failure.
+pub fun write_part(out: &!VecBuffer[u8], tpl: &Template, idx: usize) -> void ! TemplateErr {
+    chunk := part(tpl, idx) or {
+        return TemplateErr.MissingMarker;
+    };
+    start := out.len;
+    vec.extend[u8](out, chunk) or (_e) {
+        vec.truncate[u8](out, start);
+        return TemplateErr.OutOfMemory;
+    };
+}

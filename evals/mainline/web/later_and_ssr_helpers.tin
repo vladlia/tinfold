@@ -1,0 +1,275 @@
+// End-to-end tests for `web:later` (`fail`, `answer_html`, `answer_redirect`), synchronous SSR
+// helpers (`html`, `ok_html`, `html_bytes`, `html_body`, `redirect_bytes`, `raw_json_bytes`,
+// `set_header_bytes`, `serve_file_under`), `with_on_error`, `check_no_authorization`, and
+// automatic `HEAD` -> `GET` fallback (immediate and deferred).
+import bytes "std:bytes"
+import fs "std:fs"
+import http "std:http"
+import proto "std:http/proto"
+import io "std:io"
+import net "std:net"
+import loop "std:net/loop"
+import str "std:str"
+import thread "std:thread"
+import vec "std:vec"
+import temp "support/temp_path"
+import auth "web:auth"
+import headers "web:headers"
+import html "web:html"
+import later "web:later"
+import web "web:web"
+
+type AppState struct {
+    static_root: VecBuffer[u8];
+}
+
+type User struct {
+    name: &str;
+}
+
+type LoopState struct {
+    sec: headers.SecurityHeaders;
+    sec_pub: headers.SecurityHeaders;
+}
+
+fun assert(ok: bool, msg: &str) {
+    if !ok {
+        @panic(msg);
+    }
+}
+
+fun contains(hay: &Slice[u8], needle: &Slice[u8]) -> bool {
+    if needle.len > hay.len {
+        return false;
+    }
+    for i in 0..(hay.len - needle.len + 1) {
+        if bytes.same[u8](hay[i..i + needle.len], needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun send_raw(port: usize, req_bytes: &Slice[u8]) -> VecBuffer[u8] {
+    conn := net.connect(b"127.0.0.1", port)!;
+    defer net.close_stream(conn);
+    net.write_all(&conn, req_bytes)!;
+    out := vec.with_cap[u8](4096)!;
+    tmp := vec.with_cap[u8](1024)!;
+    for true {
+        vec.clear[u8](&!tmp);
+        n := net.read(&conn, &!tmp) or (_e) { break; };
+        if n == 0 { break; }
+        vec.extend[u8](&!out, &tmp)!;
+    }
+    return out;
+}
+
+fun html_on_error(
+    _req: &http.Request,
+    res: &!http.Response,
+    err: web.WebErr,
+    _meta: web.ErrorMeta,
+) -> void ! http.HttpErr {
+    if err == web.WebErr.Unauthorized {
+        http.res_status(res, proto.Status.TemporaryRedirect);
+        http.res_header(res, b"Location", b"/login")?;
+        http.res_header(res, b"Cache-Control", b"no-store")?;
+        return;
+    }
+    http.res_status(res, proto.Status.Forbidden);
+    return http.res_bytes(res, b"text/html; charset=utf-8", b"<h1>denied</h1>");
+}
+
+fun require_cookie(req: &web.Req[AppState], meta: &!web.ErrorMeta) -> User ! web.WebErr {
+    v := web.cookie_unique(req.raw, "sid")? or {
+        return web.reject_meta(meta, web.WebErr.Unauthorized, "no_session", "login required", 0);
+    };
+    return User { name = v };
+}
+
+fun event_program(seat: loop.Seat[http.Site[LoopState]]) -> usize {
+    site := http.site[LoopState](&seat);
+    h := http.join[LoopState](seat) or (_e) { return 1; };
+    defer http.close_thread(h);
+    st := site.app;
+    for !http.is_done(&h) {
+        http.wait(&!h) or (_e) { return 1; };
+        for true {
+            ev := http.next(&!h, site.router) or { break; };
+            match ev {
+                http.Event.Later(lat) -> {
+                    t := lat.ticket;
+                    tag := lat.tag;
+                    if tag == 1 {
+                        // Deferred HTML with default `no-store` fallback + custom header
+                        if body := http.later_reply(&!h, t) {
+                            vec.extend[u8](body, b"<p>deferred-ok</p>")!;
+                        }
+                        extra := [proto.Header; 1] {
+                            proto.Header { name = b"X-Custom", value = b"yes" },
+                        };
+                        consumed := later.answer_html(&!h, t, proto.Status.Ok, &st.sec, extra[..]);
+                        assert(consumed, "tag 1 ticket not consumed");
+                        // Double answer on consumed ticket must return false
+                        assert(!later.answer_html(&!h, t, proto.Status.Ok, &st.sec, &Slice[proto.Header] {}), "double answer");
+                    } else if tag == 2 {
+                        // Forbidden header in `extra` MUST clear partial private body and return 500 no-store
+                        if body := http.later_reply(&!h, t) {
+                            vec.extend[u8](body, b"SECRET_PRIVATE_DATA")!;
+                        }
+                        bad_extra := [proto.Header; 1] {
+                            proto.Header { name = b"Connection", value = b"close" },
+                        };
+                        _c := later.answer_html(&!h, t, proto.Status.Ok, &st.sec, bad_extra[..]);
+                    } else if tag == 3 {
+                        // Deferred redirect clears partial body and sends 303 + Location + no-store
+                        if body := http.later_reply(&!h, t) {
+                            vec.extend[u8](body, b"LEAKED_BODY")!;
+                        }
+                        _c := later.answer_redirect(
+                            &!h,
+                            t,
+                            proto.Status.SeeOther,
+                            b"/sign-in?next=%2Fapp",
+                            &st.sec,
+                            &Slice[proto.Header] {},
+                        );
+                    } else if tag == 4 {
+                        // Deferred JSON via `later.answer_json` with public cache override
+                        if body := http.later_reply(&!h, t) {
+                            vec.extend[u8](body, b"{\"pub\":1}")!;
+                        }
+                        _c := later.answer_json(&!h, t, proto.Status.Ok, &st.sec_pub, &Slice[proto.Header] {});
+                    }
+                }
+                http.Event.Stop -> {}
+                _ -> {}
+            }
+        }
+    }
+    return 0;
+}
+
+fun main() {
+    dir := vec.new[u8]();
+    temp.push_path(&!dir, b"web-ssr");
+    assert(fs.temp_dir(&dir), "temp_dir failed");
+    hello_path := fs.join(&dir, b"hello.txt");
+    fs.write_file(&hello_path, b"static-file-ok")!;
+
+    state := AppState { static_root = dir };
+    cfg := web.default_config();
+    router := http.router_new();
+    r := web.routes(&state, &cfg)!;
+
+    // 1. Sync HTML streaming via `html_body`, `set_header_bytes`, `raw_json_bytes`, `redirect_bytes`
+    web.get(&!router, &r, "/page") |_req, res| {
+        web.set_header_bytes(res, "X-Bytes", b"abc123")?;
+        buf := web.html_body(res, proto.Status.Ok)?;
+        vec.extend[u8](buf, b"<h1>") or (_e) { return web.WebErr.Internal; };
+        html.escape_into(buf, "A&B") or (_e) { return web.WebErr.Internal; };
+        vec.extend[u8](buf, b"</h1>") or (_e) { return web.WebErr.Internal; };
+    }!;
+
+    web.get(&!router, &r, "/raw-json") |_req, res| {
+        web.raw_json_bytes(res, proto.Status.Ok, b"{\"ok\":true}")?;
+    }!;
+
+    web.get(&!router, &r, "/go") |_req, res| {
+        web.redirect_bytes(res, proto.Status.Found, b"/dest?a=1")?;
+    }!;
+
+    web.get(&!router, &r, "/static/:name") |req, res| {
+        name := web.param_raw(req.raw, "name")?;
+        if !web.serve_file_under(res, &req.state.static_root, str.as_bytes(name), "public", 1024)? {
+            return web.WebErr.NotFound;
+        }
+    }!;
+
+    // 2. Hybrid per-group `with_on_error` + `check_no_authorization` + inherited `auth.group`
+    browser_base := web.with_on_error(&r, html_on_error);
+    pages := web.group(&browser_base, "/app", |v, m| web.check_no_authorization(v.raw, m))!;
+    auth_pages := auth.group(&pages, "/dash", require_cookie)!;
+    auth.get(&!router, &auth_pages, "") |_req, res, u| {
+        web.ok_html(res, u.name)?;
+    }!;
+
+    // Root API auth group keeps default JSON error formatter!
+    api_auth := auth.group(&r, "/api/dash", require_cookie)!;
+    auth.get(&!router, &api_auth, "") |_req, res, u| {
+        web.ok_text(res, u.name)?;
+    }!;
+
+    // 3. Deferred routes (for `web:later` + deferred `HEAD`)
+    web.get(&!router, &r, "/later/ok") |_req, res| { web.later(res, 1); }!;
+    web.get(&!router, &r, "/later/bad") |_req, res| { web.later(res, 2); }!;
+    web.get(&!router, &r, "/later/redir") |_req, res| { web.later(res, 3); }!;
+    web.get(&!router, &r, "/later/pub") |_req, res| { web.later(res, 4); }!;
+
+    hcfg := http.default_config();
+    hcfg.port = 0;
+    hcfg.workers = 1;
+    hcfg.max_requests = 13;
+    srv := http.bind(hcfg)!;
+    port := http.local_port(&srv);
+
+    lstate := LoopState {
+        sec = headers.default_security(),
+        sec_pub = headers.security_from_str("nosniff", "DENY", "no-referrer", "", "", "public, max-age=60"),
+    };
+
+    with workers wg {
+        client := thread.spawn_in[usize, u8](&!wg, port, |p| {
+            // 1. GET /page (html_body + set_header_bytes)
+            r1 := send_raw(p, b"GET /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r1, b"200 OK") && contains(&r1, b"X-Bytes: abc123") && contains(&r1, b"<h1>A&amp;B</h1>"), "r1");
+
+            // 2. HEAD /page (automatic HEAD -> GET fallback, empty wire body, Content-Length: 16)
+            r2 := send_raw(p, b"HEAD /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r2, b"200 OK") && contains(&r2, b"Content-Length: 16") && !contains(&r2, b"<h1>"), "r2");
+
+            // 3. raw_json_bytes + redirect_bytes
+            r3 := send_raw(p, b"GET /raw-json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r3, b"200 OK") && contains(&r3, b"{\"ok\":true}"), "r3");
+            r4 := send_raw(p, b"GET /go HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r4, b"302 Found") && contains(&r4, b"Location: /dest?a=1"), "r4");
+
+            // 4. serve_file_under hit + miss
+            r5 := send_raw(p, b"GET /static/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r5, b"200 OK") && contains(&r5, b"static-file-ok"), "r5");
+            r6 := send_raw(p, b"GET /static/missing.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r6, b"404 Not Found"), "r6");
+
+            // 5. Hybrid with_on_error: /app/dash without cookie -> 307 /login; with Authorization -> 403 HTML;
+            //    /api/dash without cookie -> 401 JSON
+            r7 := send_raw(p, b"GET /app/dash HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r7, b"307 Temporary Redirect") && contains(&r7, b"Location: /login"), "r7");
+            r8 := send_raw(p, b"GET /app/dash HTTP/1.1\r\nHost: localhost\r\nAuthorization: \r\nConnection: close\r\n\r\n");
+            assert(contains(&r8, b"403 Forbidden") && contains(&r8, b"<h1>denied</h1>"), "r8");
+            r9 := send_raw(p, b"GET /api/dash HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r9, b"401 Unauthorized") && contains(&r9, b"\"code\":\"no_session\""), "r9");
+
+            // 6. Deferred HTML + default no-store + HEAD deferred fallback
+            r10 := send_raw(p, b"HEAD /later/ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r10, b"200 OK") && contains(&r10, b"Cache-Control: no-store") && contains(&r10, b"X-Custom: yes") && !contains(&r10, b"deferred-ok"), "r10");
+
+            // 7. Deferred forbidden header clears partial private body and returns 500 no-store
+            r11 := send_raw(p, b"GET /later/bad HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r11, b"500 Internal Server Error") && contains(&r11, b"Cache-Control: no-store") && !contains(&r11, b"SECRET_PRIVATE_DATA"), "r11");
+
+            // 8. Deferred redirect clears partial body + 303 See Other + Location + no-store
+            r12 := send_raw(p, b"GET /later/redir HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r12, b"303 See Other") && contains(&r12, b"Location: /sign-in?next=%2Fapp") && !contains(&r12, b"LEAKED_BODY"), "r12");
+
+            // 9. Deferred JSON + public Cache-Control override
+            r13 := send_raw(p, b"GET /later/pub HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            assert(contains(&r13, b"200 OK") && contains(&r13, b"Content-Type: application/json; charset=utf-8") && contains(&r13, b"Cache-Control: public, max-age=60") && contains(&r13, b"{\"pub\":1}"), "r13");
+            return 0;
+        })!;
+        web.serve_with[LoopState](&router, srv, &lstate, event_program)!;
+        _done := thread.join_in(client)!;
+    }
+
+    io.println("ok")!;
+}
