@@ -89,17 +89,23 @@ A by-value `match` consumes a linear enum even on a unit arm. Bind every linear 
 
 Matching a shared or mutable reference projects references to the payload or its fields without consuming the enum. A reference field gains another reference layer. A mutable match gives the guard shared references and the selected body mutable ones. A borrowed match may omit linear fields. Projections retain the storage lifetime and invalidation constraints of the source, including every possible origin across alternatives.
 
-### Struct destructuring
+### Destructuring
 
 ```tin
-let Pair{left, right} = pair;
+let (a, b) = pair;
+let (first, _) = next_step()?;
+let (only,) = single();
+let Pair{left, right} = make_pair();
 let Pair{left, _} = pair;
 let Pair{right: _, left: first} = pair;
 ```
 
-Use a flat, exhaustive pattern on an intact owned local in the struct's defining module. The nominal type must match, with generic arguments inferred from the owner. Destructuring consumes the whole value without calling its destructor. Named bindings preserve field types, scopes, and embedded borrows, and register cleanup in declaration order.
+Use a flat, exhaustive `let` pattern to unpack a tuple (in any module) or a nominal struct (in its defining module) from any owned expression. Nested patterns and `..` rest patterns are not supported.
 
-Account for every field exactly once. A bare `_` takes the field at that position and requires declaration order throughout the pattern. Named fields, including `field: _`, can be reordered in patterns without a bare hole. Either hole may discard a non-linear field. A linear field must be bound even if it implements `Drop`.
+- **Evaluation and ownership.** The RHS expression is evaluated before any pattern bindings enter scope. A `Copy` local on the RHS is copied and remains usable; a move-only or linear local is moved (requiring an intact whole value and invalidating conflicting loans). Destructuring a struct consumes the value without calling its outer destructor.
+- **Tuple patterns.** `let (a, b) = expr;` requires a tuple of matching arity (1-tuples require a trailing comma: `let (a,) = expr;`). Each position is an identifier or `_`.
+- **Struct patterns.** `let Pair{...} = expr;` requires a matching nominal struct (with generic arguments inferred from the RHS) in its defining module. Account for every field exactly once. A bare `_` takes the field at that position and requires declaration order throughout the pattern. Named fields, including `field: _`, can be reordered in patterns without a bare hole.
+- **Holes and cleanup.** A `_` hole may discard any non-linear element or field (including non-linear move-only values such as arena-backed buffers). A linear element or field must be bound even if it implements `Drop` (E0460). Bound locals preserve element/field types, storage scopes, and embedded borrows, and register cleanup in declaration order (running in reverse order at scope exit or unwind).
 
 ### Containers and files
 

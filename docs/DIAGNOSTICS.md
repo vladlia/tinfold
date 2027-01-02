@@ -371,7 +371,7 @@ Functions, import bindings, types, and traits share the names declared in their 
 | E0491 | `integer literal does not fit the bit field` | the declaration or field use | [Bit fields](BIT-FIELDS.md) | `bits/diag_bit_literal`, `bits/diag_inline_literal` |
 | E0492 | `bits values do not support destructuring, generated fields or Drop` | the declaration or field use | [Bit fields](BIT-FIELDS.md) | `bits/diag_bit_operation` |
 | E0450 | `returned elements do not preserve their declared storage` | return value | none | `names/container_nested_return` |
-| E0452 | ``unpack requires an owned struct, found `{type}``` | source binding | none | `names/unpack_owner`, `names/unpack_borrowed` |
+| E0452 | ``unpack requires an owned struct, found `{type}``` | RHS expression | [Destructuring](MEMORY.md#destructuring) | `names/unpack_owner`, `names/unpack_borrowed`, `ownership/diag_names_unpack_tuple_as_struct` |
 | E0453 | ``unpack of `{type}` is only allowed in its defining module`` | source binding | none | `names/unpack_module` |
 | E0454 | ``unpack of `{type}` omits field `{field}``` | source binding | none | `names/unpack_missing` |
 | E0455 | ``Drop requires `fun drop(self: Self)``` | method name | none | `names/invalid_drop` |
@@ -379,7 +379,9 @@ Functions, import bindings, types, and traits share the names declared in their 
 | E0457 | `the destructor must consume its receiver before running other code` | method | none | `names/direct_drop` |
 | E0458 | ``pattern `{name}` cannot destructure a value of type `{type}``` | pattern type | none | `names/unpack_type` |
 | E0459 | `a pattern with a positional hole must use declaration order` | pattern | none | `names/unpack_order` |
-| E0460 | ``a hole cannot discard a linear field of type `{type}``` | hole | none | `names/unpack_linear_hole` |
+| E0460 | ``a hole cannot discard a linear field of type `{type}``` | hole | [Destructuring](MEMORY.md#destructuring) | `names/unpack_linear_hole`, `ownership/diag_names_tuple_unpack_linear_hole` |
+| E0940 | ``tuple unpack requires a tuple, found `{type}``` | RHS expression | [Destructuring](MEMORY.md#destructuring) | `ownership/diag_names_tuple_unpack_owner`, `ownership/diag_names_tuple_unpack_borrowed` |
+| E0941 | ``tuple pattern has {n} positions, but `{type}` has {m} elements`` | tuple pattern | [Destructuring](MEMORY.md#destructuring) | `ownership/diag_names_tuple_unpack_arity` |
 | E0461 | ``insertion of `{type}` requires Drop for unwind cleanup`` | insertion | none | `names/chunked_push_needs_drop`, `names/map_insert_needs_drop`, `names/map_owned_needs_drop`, `names/queue_push_needs_drop`, `names/vec_push_needs_drop` |
 | E0462 | ``owned type `{type}` needs Drop while a later expression can exit`` | later expression | none | `names/staged_manual_argument` |
 | E0468 | `` `{name}` is private `` | primary: the qualified type, with its declaration as secondary | none | `names/namespace_private` |
