@@ -37,11 +37,12 @@ HTTP serialization
   - Arena-backed decoded text (`param_decoded`, `query_decoded`, `query_req_decoded`, `form_decoded`) returns `String<out>`; `query_decoded_into` and `form_decoded_into` write into caller-owned buffers (avoiding arena retention for secrets). For query/redirect component percent-encoding, use `std:url.encode` (component encoding only; validate redirect targets independently).
   - Typed JSON uses `web.body_scratch` + `web.decode_json[T]` (explicit positive `json.Limits`; `AllocFailed` → `500`, `LimitExceeded`/`NestingTooDeep` → `413`, syntax → `400`) and `web.ok_json[T]` streaming directly into `http.res_body` via `codec.to_json[T]`.
   - Direct HTML, byte-slice, and static helpers: `web.html`/`ok_html`/`html_bytes`/`html_body` (zero intermediate page buffer), `web.raw_json_bytes`, `web.redirect_bytes` (`301`/`302`/`303`/`307`/`308`), `web.set_header_bytes`, `web.serve_file_under` (synchronous I/O over a trusted symlink-free tree; `false` on miss/unsafe path; `PayloadTooLarge` on size cap), and `web.later`.
-- **Inline error metadata (`ErrorMeta`):** `web.fail`, `web.fail_code`, `web.fail_retry`, and `web.reject_meta` store UTF-8 `code` (≤32 B), `msg` (≤96 B), and `retry_after_sec` inline (zero heap allocs, no dangling borrows). `http.res_reset` clears headers, body, and `res_later` before `on_error`. Use `web.with_on_error` to attach browser HTML/redirect error formatters to page subtrees while API routes keep JSON errors (`web.not_found` uses the group's `on_error` but remains router-global).
+- **Inline error metadata (`ErrorMeta`):** `web.fail`, `web.fail_code`, `web.fail_retry`, and `web.reject_meta` store UTF-8 `code` (≤32 B), `msg` (≤96 B), and `retry_after_sec` inline (zero heap allocs, no dangling borrows). Private internal-only `cause` (≤160 B, set via `web.fail_internal`, `web.fail_cause`, `web.set_cause`, or `web.reject_internal`, and read explicitly via `web.meta_cause`) is never sent to clients by `default_on_error`; all `WebErr` dispatch sites encode `(err, code, cause)` into `http.res_set_app_note` before `http.res_reset` clears headers, body, and `res_later` for `on_error`. Use `web.with_on_error` to attach browser HTML/redirect error formatters to page subtrees while API routes keep JSON errors (`web.not_found` uses the group's `on_error` but remains router-global).
 - **Server lifecycle & event-loop apps:** `web.serve`, `web.serve_bound` (after `http.bind` + `http.local_port`), and `web.serve_with` (for `res_later` / `std:http/client` event-loop apps). Co-located background tasks use lexical `with workers` in `main` with a single `defer { thread.cancel(...); _ := thread.join_in(...); }`.
 
 ### 2. Built-In Middleware & Helpers
 
+- **`web:log`:** Canonical wide-event JSON access & error logging over `std:log` + `http.use_finish_boxed` ([LOGGING.md](LOGGING.md)): finish-only `web_log.install` (preserves `std:http`'s `answer_directly` fast path, logs `status`, `duration_us`, `response_body_bytes`, `method`, `req_id`, `web_err`/`code`/`cause`, `http_err`, `panic`/`file`/`line`/`col`, `route`, `client_ip`, and bounded `path`/`query` in anti-DoS priority order; skips fast non-error `/healthz` and `skip_paths`, warns on `slow_ms`) plus separate opt-in `web_log.install_request_id` (`use_before_boxed` + optional `echo_header` guarded by `http.res_can_fit_header`; handlers read `web.req_id(res)`).
 - **`web:html`:** `html.escape_into` / `html.escape_bytes_into` (wraps `std:html.escape_text` with `AllocErr` rollback; safe for HTML text nodes and quoted attributes only), `html.script_json_into` (bulk-copy `<` → `\u003c`, U+2028/U+2029 escaping for `<script type="application/json">` with `AllocErr` rollback), `html.is_safe_href`, and startup pre-split `html.Template` (`compile` using unique comment markers such as `<!--SSR:TITLE-->`, `part_count`, `part -> ?&Slice[u8]`, `write_part`).
 - **`web:later`:** Stack-bounded (64-header, zero-heap-assembly) fail-closed deferred replies: `later.fail` (clears partial `later_reply` body + `500` + `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`), `later.answer_html`, `later.answer_json`, and `later.answer_redirect` (`301`/`302`/`303`/`307`/`308`). Rejects CR/LF/NUL, framing/hop-by-hop/duplicate headers, and blank overrides via `later.fail`; falls back to `Cache-Control: no-store` when neither `extra` nor `sec.cache_control` sets caching. Return `bool` means **ticket consumed** (never retry after `true`). Inspect `http.later_head` and copy request-derived bytes before calling `later_reply` / `answer_*`.
 - **`web:ratelimit`:** Sharded fixed-capacity token bucket (`32 B` buckets, `u64` monotonic ms, `refill_tokens`/`refill_window_ms` for exact sub-1/sec rates, `ratelimit.memory_bytes` startup accounting, expired-only eviction + per-shard overflow bucket, fail-closed on poisoned mutex). Includes `check_pair`/`guard_pair` (per-client + global without holding two locks) and `ratelimit.limit_owner` (`std:http` pre-body per-thread concurrency limit).
@@ -62,6 +63,7 @@ HTTP serialization
 | `libs/web/ratelimit.tin` | Sharded fixed-memory `Limiter`, `check_pair`, `guard`, `memory_bytes`, `limit_owner` |
 | `libs/web/cors.tin` | `CorsConfig`, `preflight`, `install_after`, `append_headers` |
 | `libs/web/headers.tin` | `SecurityHeaders`, `install_after`, `append_defaults`, `push_defaults_into` |
+| `libs/web/log.tin` | Canonical wide-event `install`, opt-in `install_request_id`, defensive `app_note` decoding |
 | `libs/web/html.tin` | `escape_into`, `escape_bytes_into`, `script_json_into`, `is_safe_href`, startup pre-split `Template` |
 | `libs/web/later.tin` | Stack-bounded fail-closed deferred replies (`fail`, `answer_html`, `answer_json`, `answer_redirect`) |
 | `libs/web/res.tin` | Sync HTML/JSON/redirect/static/header response helpers and `later` |
@@ -70,7 +72,7 @@ HTTP serialization
 
 ## Gotchas / Limits
 
-- **Fixed bounds:** `MAX_GUARDS = 4`, `MAX_PREFIX_BYTES = 128`, `MAX_CODE_BYTES = 32`, `MAX_MSG_BYTES = 96`, `ratelimit.MAX_BURST = 4_000_000`, `ratelimit.MAX_WINDOW_MS = 2_592_000_000` (30 days), `later.MAX_HEADERS = 64`.
+- **Fixed bounds:** `MAX_GUARDS = 4`, `MAX_PREFIX_BYTES = 128`, `MAX_CODE_BYTES = 32`, `MAX_MSG_BYTES = 96`, `MAX_CAUSE_BYTES = 160`, `ratelimit.MAX_BURST = 4_000_000`, `ratelimit.MAX_WINDOW_MS = 2_592_000_000` (30 days), `later.MAX_HEADERS = 64`.
 - **Deferred replies (`http.answer_with`):** `std:http` does not run `http.use_after` on `answer_with`; use `web:later` (`answer_html`/`answer_json`/`answer_redirect`/`fail`) or call `headers.append_defaults` + `cors.append_headers`. Use per-call client timeouts when enforcing SSR deadlines on quiet event loops.
 - **Sync vs deferred `Cache-Control`:** `web:later` falls back to `Cache-Control: no-store` when neither `extra` nor `sec.cache_control` sets caching; synchronous `web.html*` relies on `headers.install_after` or explicit `web.no_store(res)` (`http.res_reset` still clears partial `web.html_body` output on `WebErr`).
 - **`http.limit_owner` is per network thread:** With `workers = N`, one owner may hold up to `N * most` in-flight requests server-wide.
@@ -80,6 +82,7 @@ HTTP serialization
 ## Related Docs
 
 - [HTTP/1.1 (`std:http`)](HTTP.md)
+- [Structured logging (`std:log` & `web:log`)](LOGGING.md)
 - [JSON, bytes, and SHA-2](JSON.md)
 - [Strings and characters](STRINGS.md)
 - [Unified multi-threading](MULTITHREADING.md)

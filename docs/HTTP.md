@@ -335,12 +335,18 @@ pub fun use_before(
     hook: &fun(&Request, &!Response) -> bool ! HttpErr,
 ) -> void ! HttpErr
 
+pub fun use_before_boxed(
+    r: &!Router,
+    boxed: fun<heap>(&Request, &!Response) -> bool ! HttpErr,
+) -> void ! HttpErr
+
 pub fun use_after(
     r: &!Router,
     hook: &fun(&Request, &!Response) -> void ! HttpErr,
 ) -> void ! HttpErr
 
 pub fun use_finish(r: &!Router, hook: &fun(&FinishInfo) -> void) -> void ! HttpErr
+pub fun use_finish_boxed(r: &!Router, boxed: fun<heap>(&FinishInfo) -> void) -> void ! HttpErr
 ```
 
 `Router` is linear and implements automatic cleanup via synthesized `Drop` (freeing its heap route table, owned pattern segments, middleware hook lists, and stored `fun<heap>` closures).
@@ -360,7 +366,7 @@ pub fun use_finish(r: &!Router, hook: &fun(&FinishInfo) -> void) -> void ! HttpE
 
 #### Observing immediate replies
 
-Register `http.use_finish(&!r, observe)?` with a function taking `&http.FinishInfo`. Each observer runs once after the router builds an immediate reply, before socket writes. It receives the method, the path without the query (borrowed only during the call), the numeric status, and monotonic `duration_us` from the final dispatch attempt through reply construction. This excludes time waiting for a body or a place, observer work and socket writes. For a failed chunked body the timer starts when the decoder reports the failure.
+Register `http.use_finish(&!r, observe)?` (or `http.use_finish_boxed` for capturing closures) with a function taking `&http.FinishInfo`. Each observer runs once after the router builds an immediate reply, before socket writes. It receives the method, the path without the query, the raw `query`, the matched `route` pattern (empty for `405`/`404`/`Screened`), parsed request `headers` (borrowed only during the call), numeric `status`, intended wire `response_body_bytes`, monotonic `duration_us` from the final dispatch attempt through reply construction, `kind`, `err`, `panic_code`/`panic_site` (when `kind == Panicked`), and two private per-request `Reply` slots (`req_id`, opaque `app_note`) set via `res_set_request_id`/`res_set_app_note` and read via `res_request_id`. Both private slots are preserved across `res_reset` and `mem.wipe`-cleared at the start of every new request. Middleware adding optional response headers can pre-check `http.res_can_fit_header(res, name, value)` (which enforces `MAX_RESPONSE_HEADERS`, framing headroom, and `use_light` body budget). `duration_us` excludes time waiting for a body or a place, observer work and socket writes. For a failed chunked body the timer starts when the decoder reports the failure.
 
 | `FinishKind` | When it occurs |
 | --- | --- |
