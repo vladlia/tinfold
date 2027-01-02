@@ -1,3 +1,4 @@
+import error_payloads "check/error_payloads"
 import indexfact "check/index_fact"
 import paniccatch "check/panic_catch"
 import checkprobe "check/probe"
@@ -125,6 +126,12 @@ impl Lowering for Lowerer {
     fun prepare(c: &!Checker, value: TypedPlace, span: Span, guarded: bool) -> ?DropCleanup ! Fail {
         return prepare_drop(c, value, span, guarded);
     }
+    fun prepare_init(c: &!Checker, v: TypedPlace, span: Span, guarded: bool, live: bool) -> ?DropCleanup ! Fail {
+        return prepare_drop_init(c, v, span, guarded, live);
+    }
+    fun register_drop_at(c: &!Checker, binding: usize) -> void ! Fail { return register_drop(c, binding); }
+    fun register_cleanup_drop(c: &!Checker, cleanup: DropCleanup) -> void ! Fail { return register_defer(c, Deferred.Drop(cleanup)); }
+    fun run_defers_to(c: &!Checker, base: usize) -> void ! Fail { return run_defers(c, base); }
     fun stage_pending(c: &!Checker, value: TypedPlace, span: Span) -> TypedPlace ! Fail {
         if !ctype.is_linear(c, value.ty) { return value; }
         tmp := checkslots.alloc_slot(c, value.ty);
@@ -585,6 +592,16 @@ type EvalMode enum[u8] {
 }
 
 fun eval_constant(c: &!Checker, expr_id: usize, expected: ?TypeId, span: Span, mode: EvalMode) -> ConstVal ! Fail {
+    ct_saved := ct_query.enter_comptime_shadows(c);
+    res := eval_constant_body(c, expr_id, expected, span, mode) or (err) {
+        ct_query.leave_comptime_shadows(c, ct_saved);
+        return err;
+    };
+    ct_query.leave_comptime_shadows(c, ct_saved);
+    return res;
+}
+
+fun eval_constant_body(c: &!Checker, expr_id: usize, expected: ?TypeId, span: Span, mode: EvalMode) -> ConstVal ! Fail {
     n_locals := vec.new[LocalSlot]();
     n_insts := vec.new[MirCell]();
     identities := vec.new[BackingFact]();
@@ -958,11 +975,12 @@ fun resolve_path_type(
 fun resolve_result_type(c: &!Checker, ok_ref: TypeRef, err_ref: TypeRef, allow_void: bool, allow_mut_out: bool) -> TypeId ! Fail {
     ok := resolve_typed_result_ctx(c, ok_ref, allow_void, allow_mut_out)?;
     err := resolve_value_type(c, err_ref)?;
-    if err.kind != TypeKind.Error {
+    if !error_payloads.is_error_type(c, err) {
         return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ResultErrorNotError, asttype.name(err_ref), err));
     }
     coerce.forbid_scope_type(c, ok, asttype.name(ok_ref))?;
     coerce.forbid_scope_type(c, err, asttype.name(err_ref))?;
+    ensure_layout(c, err)?;
     return typeintern.intern_result(c, ok, err);
 }
 
@@ -1095,27 +1113,17 @@ fun declared_sig(c: &!Checker, f: &FunDecl) -> FunSig ! Fail {
 
 fun register_types(c: &!Checker) -> void ! Fail {
     for i in 0..c.enum_decls.len {
-        checkslots.grow_push[EnumDef](c, c.enum_defs, enums.empty_def(c.enum_decls[i].name, i, 0, 0));
+        def := enums.empty_def(c.enum_decls[i].name, i, 0, 0);
+        def.is_error = c.enum_decls[i].is_error;
+        checkslots.grow_push[EnumDef](c, c.enum_defs, def);
     }
     for i in 0..c.error_decls.len {
         ed := c.error_decls[i];
-        checkslots.grow_push[ErrorDef](
-            c,
-            c.error_defs,
-            ErrorDef {
-                name = ed.name,
-                variants_start = ed.variants_start,
-                variants_len = ed.variants_len,
-            }
-        );
+        checkslots.grow_push[ErrorDef](c, c.error_defs, ErrorDef {
+            name = ed.name, variants_start = ed.variants_start, variants_len = ed.variants_len,
+        });
         for j in 0..ed.variants_len {
-            checklookup.add_sym(
-                c,
-                SymKind.ErrorVariant,
-                c.t.errors.len + i,
-                c.error_variants[ed.variants_start + j],
-                j
-            )?;
+            checklookup.add_sym(c, SymKind.ErrorVariant, c.t.errors.len + i, c.error_variants[ed.variants_start + j], j)?;
         }
     }
     for i in 0..c.struct_decls.len {
@@ -1304,11 +1312,13 @@ fun inline_payload(c: &!Checker, decl: usize, owner: EnumDef) -> TypeId ! Fail {
 
 fun lay_out_payload_enum(c: &!Checker, i: usize, ud: EnumDecl) -> void ! Fail {
     udef := c.enum_defs[i];
+    udef.is_error = ud.is_error;
     repr := c.enum_defs[udef.decl].repr;
     if repr.kind == TypeKind.Enum {
         registration.register_enum[Lowerer](c, repr.id)?;
     }
     udef.repr = repr;
+    c.enum_defs[i] = udef;
     checkslots.grow_push[QueryEntry](
         c,
         c.query_stack,
@@ -1340,6 +1350,10 @@ fun lay_out_payload_enum(c: &!Checker, i: usize, ud: EnumDecl) -> void ! Fail {
         }
         coerce.forbid_scope_type(c, pty, vd.name)?;
         ensure_layout(c, pty)?;
+        if ud.is_error {
+            error_payloads.validate_payload[Lowerer](c, i, vd, pty)?;
+            if error_payloads.is_single_heap_pin(c, vd) { pty = scoped_fields.pin_heap[Lowerer](c, pty)?; }
+        }
         max_align = num.max[usize](max_align, typeintern.type_align(c, pty));
         max_size = num.max[usize](max_size, typeintern.type_width(c, pty));
         if ctype.is_linear(c, pty) {
@@ -1361,13 +1375,8 @@ fun lay_out_payload_enum(c: &!Checker, i: usize, ud: EnumDecl) -> void ! Fail {
     udef.is_linear = linear;
     udef.is_move_only = move_only;
     c.enum_defs[i] = udef;
-    if _drop := find_drop_impl(
-        c,
-        TypeId {
-            kind = TypeKind.PayloadEnum,
-            id = i,
-        }
-    ) {
+    if _drop := find_drop_impl(c, TypeId { kind = TypeKind.PayloadEnum, id = i }) {
+        if ud.is_error { return error_payloads.forbid_error_drop(c, ud.name, i); }
         udef.is_linear = true;
         udef.is_move_only = true;
         c.enum_defs[i] = udef;
@@ -1694,7 +1703,7 @@ fun register_drop_init(c: &!Checker, binding: usize, init_live: bool) -> void ! 
     };
     if cleanup := prepare_drop_init(c, value, slot.name, true, init_live)? {
         cleanup.binding = binding;
-        slot.drop_flag = cleanup.flag;
+        if existing := slot.drop_flag { cleanup.flag = existing; } else { slot.drop_flag = cleanup.flag; }
         c.locals[binding] = slot;
         register_defer(c, Deferred.Drop(cleanup))?;
     }
@@ -3629,14 +3638,7 @@ fun walk_gen_struct_for(
                     ct_saved := c.comptime_locals.len;
                     fb_saved := c.field_bindings.len;
                     if iname := cf.index_name {
-                        checkslots.grow_push[ComptimeLocal](
-                            c,
-                            c.comptime_locals,
-                            ComptimeLocal {
-                                name = iname,
-                                val = ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx),
-                            }
-                        );
+                        ct_query.push_comptime_local(c, iname, ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx));
                     }
                     checkslots.grow_push[FieldBinding](
                         c,
@@ -4497,15 +4499,17 @@ fun lower_field_target_shared(c: &!Checker, e: usize) -> indexing.IndexedValue !
     res := field_val(poison_place());
     match chunked.at[Expr](c.exprs, e) {
         Var(vname) -> {
-            if idx := checklookup.find_local(c, vname) {
-                slot := c.locals[idx];
-                avail.check_initialized(c, &slot, vname)?;
-                return field_val(
-                    TypedPlace {
-                        place = slot.place,
-                        ty = slot.ty,
-                    }
-                );
+            if ct_query.find_comptime_local(c, vname) is None {
+                if idx := checklookup.find_local(c, vname) {
+                    slot := c.locals[idx];
+                    avail.check_initialized(c, &slot, vname)?;
+                    return field_val(
+                        TypedPlace {
+                            place = slot.place,
+                            ty = slot.ty,
+                        }
+                    );
+                }
             }
             res = field_val(lower_expr(c, e, none)?);
         }
@@ -5009,7 +5013,7 @@ fun lower_try_expr(c: &!Checker, u: UnaryExpr, expected: ?TypeId) -> TypedPlace 
         }
         _cp := checkslots.emit_inst(c, cp);
     }
-    emit_fn_return(c, ret_place, u.span)?;
+    emit_fn_return_with(c, ret_place, u.span, true)?;
     br.imm = c.fn_inst_count;
     checkemit.patch_inst(c, br_ok, br);
     if rdef.ok.kind == TypeKind.Void {
@@ -5111,6 +5115,8 @@ fun lower_or_block(c: &!Checker, ob: OrBlockExpr, expected: ?TypeId) -> TypedPla
             );
             checklookup.push_local(c, avail.live_slot(ob.binding, rdef.err, err_place));
             operators.record_binding_local(c, ob.binding, rdef.err);
+        } else {
+            error_payloads.drop_linear_err[Lowerer](c, rdef.err, val.place.offset + rdef.payload_offset, ob.span)?;
         }
         c.returned = false;
         lower_fallback(c, ob, saved_locals)?;
@@ -5255,6 +5261,11 @@ fun lower_panic_catch(c: &!Checker, call: CallExpr, arity: usize) -> TypedPlace 
 fun lower_place_addr(c: &!Checker, expr_id: usize) -> PlaceAddr ! Fail {
     match chunked.at[Expr](c.exprs, expr_id) {
         Var(name) -> {
+            if ct_query.find_comptime_local(c, name) is Some {
+                if place := sharedvalues.constant[Lowerer](c, name, name)? {
+                    return place;
+                }
+            }
             idx := checklookup.find_local(c, name) or {
                 if place := sharedvalues.constant[Lowerer](c, name, name)? {
                     return place;
@@ -6015,6 +6026,9 @@ fun lower_enum_tag(c: &!Checker, call: CallExpr, expected: ?TypeId) -> TypedPlac
     repr := mir.prim(TypeKind.Void);
     match ty.kind {
         Enum | PayloadEnum -> {
+            if error_payloads.is_error_type(c, ty) {
+                return diag.fail(c.pending, checkdiag.builtin_arg(c, call, b"an enum or reference to an enum", value.ty));
+            }
             repr = c.enum_defs[ty.id].repr;
         }
         _ -> {
@@ -6025,15 +6039,7 @@ fun lower_enum_tag(c: &!Checker, call: CallExpr, expected: ?TypeId) -> TypedPlac
     if indirect {
         placeemit.emit_load_ptr(c, dst, value.place.offset, 0);
     } else {
-        placeemit.emit_copy(
-            c,
-            dst.offset,
-            MirPlace {
-                offset = value.place.offset,
-                width = dst.width,
-                is_ptr = false,
-            }
-        );
+        placeemit.emit_copy(c, dst.offset, MirPlace { offset = value.place.offset, width = dst.width, is_ptr = false });
     }
     return coerce.wrap_if_needed(
         c,
@@ -6161,7 +6167,7 @@ fun lower_noncall(c: &!Checker, expr: Expr, expected: ?TypeId) -> TypedPlace ! F
         Closure(ce) -> {
             return lower_closure(c, ce, expected);
         }
-        Clauses(_) | CondBind(_) -> {
+        Clauses(_) | CondBind(_) | CondUnpack(_) -> {
             return diag.fail(c.pending, diag.bare(DiagCode.Internal));
         }
         Error(_sp) -> {
@@ -6248,6 +6254,11 @@ fun lower_noncall(c: &!Checker, expr: Expr, expected: ?TypeId) -> TypedPlace ! F
             );
         }
         Borrow(span) -> {
+            if ct_query.find_comptime_local(c, span) is Some {
+                if place := sharedvalues.constant[Lowerer](c, span, span)? {
+                    return addresses.finish_shared_borrow(c, place, expected, span);
+                }
+            }
             idx := checklookup.find_local(c, span) or {
                 if place := sharedvalues.constant[Lowerer](c, span, span)? {
                     return addresses.finish_shared_borrow(c, place, expected, span);
@@ -6497,8 +6508,10 @@ fun map_entry(c: &!Checker, prior: TypedPlace, add: usize, start: usize, span: S
 }
 
 fun lower_local_stmt(c: &!Checker, stmt: LocalStmt, stmt_id: usize) -> void ! Fail {
-    if existing := checklookup.find_local(c, stmt.name) {
-        return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, stmt.name, c.locals[existing].name));
+    if existing := callscope.find_local_binding(c, stmt.name) {
+        if !c.locals[existing].is_arena {
+            return diag.fail(c.pending, diag.duplicate(DiagCode.DuplicateLocal, stmt.name, c.locals[existing].name));
+        }
     }
     init_expr := stmt.expr or {
         local_ty := resolve_value_type(c, stmt.ty)?;
@@ -6777,6 +6790,9 @@ fun lower_multi_assign_stmt(c: &!Checker, stmt: MultiAssignStmt) -> void ! Fail 
 }
 
 fun lower_field_assign_stmt(c: &!Checker, stmt: FieldAssignStmt) -> void ! Fail {
+    if ct_query.find_comptime_local(c, stmt.target) is Some {
+        return diag.fail(c.pending, diag.named(DiagCode.InvalidAssignTarget, stmt.target));
+    }
     idx := checklookup.find_local(c, stmt.target) or {
         return diag.fail(c.pending, diag.named(DiagCode.UnknownName, stmt.target));
     };
@@ -7527,6 +7543,9 @@ fun lower_cond_with_bindings(
         CondBind(binding) -> {
             return clauses.lower_binding[Lowerer](c, binding, saved, fail_jmps, fail_joined, fail_fell);
         }
+        CondUnpack(u) -> {
+            return clauses.lower_unpack[Lowerer](c, u, saved, fail_jmps, fail_joined, fail_fell);
+        }
         Clauses(b) -> {
             fell := lower_cond_with_bindings(c, b.left, saved, fail_jmps, fail_joined, fail_fell)?;
             return lower_bound_conjunct(c, b.right, saved, fail_jmps, fail_joined, fell);
@@ -7554,20 +7573,21 @@ fun lower_cond_with_bindings(
     return fell;
 }
 
+fun lower_cond_checked(
+    c: &!Checker, cond: usize, saved: usize, j: &!VecBuffer[usize], f: &!VecBuffer[LocalSlot]
+) -> bool ! Fail {
+    prev := clauses.begin_cond(c, cond);
+    fell := lower_cond_with_bindings(c, cond, saved, j, f, false) or (err) { c.cond_state = prev; return err; };
+    clauses.check_tested(c, cond, saved, fell, prev)?;
+    return fell;
+}
+
 fun lower_if_is_stmt(c: &!Checker, stmt: IfStmt) -> void ! Fail {
     saved := c.local_count;
     fail_jmps := vec.new[usize]();
-    fail_joined := vec.with_cap[LocalSlot](saved) or {
-        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
-    };
-    joined := vec.with_cap[LocalSlot](saved) or {
-        return diag.fail(c.pending, diag.bare(DiagCode.Internal));
-    };
-    fail_fell := lower_cond_with_bindings(c, stmt.cond, saved, &!fail_jmps, &!fail_joined, false)?;
-    if !fail_fell && c.local_count > saved && clauses.only_bindings(c, stmt.cond) {
-        slot := c.locals[saved];
-        return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.IfBindNotOptional, slot.name, slot.ty));
-    }
+    fail_joined := vec.with_cap[LocalSlot](saved) or { return diag.fail(c.pending, diag.bare(DiagCode.Internal)); };
+    joined := vec.with_cap[LocalSlot](saved) or { return diag.fail(c.pending, diag.bare(DiagCode.Internal)); };
+    fail_fell := lower_cond_checked(c, stmt.cond, saved, &!fail_jmps, &!fail_joined)?;
     if !fail_fell {
         _f := conditions.join_cond_fail(c, saved, &!fail_joined, false)?;
     }
@@ -7650,23 +7670,9 @@ fun lower_comptime_for_iter(c: &!Checker, stmt: ComptimeForStmt, loop_idx: usize
     iter_saved := c.local_count;
     ct_saved := c.comptime_locals.len;
     if iname := stmt.index_name {
-        checkslots.grow_push[ComptimeLocal](
-            c,
-            c.comptime_locals,
-            ComptimeLocal {
-                name = iname,
-                val = ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx),
-            }
-        );
+        ct_query.push_comptime_local(c, iname, ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx));
     }
-    checkslots.grow_push[ComptimeLocal](
-        c,
-        c.comptime_locals,
-        ComptimeLocal {
-            name = stmt.item_name,
-            val = item_val,
-        }
-    );
+    ct_query.push_comptime_local(c, stmt.item_name, item_val);
     c.returned = false;
     lower_block(c, stmt.body_start, stmt.body_len) or (err) {
         clauses.pop_comptime_locals(c, ct_saved);
@@ -7744,14 +7750,7 @@ fun lower_comptime_for_fields(c: &!Checker, stmt: ComptimeForStmt, call: CallExp
         ct_saved := c.comptime_locals.len;
         fb_saved := c.field_bindings.len;
         if iname := stmt.index_name {
-            checkslots.grow_push[ComptimeLocal](
-                c,
-                c.comptime_locals,
-                ComptimeLocal {
-                    name = iname,
-                    val = ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx),
-                }
-            );
+            ct_query.push_comptime_local(c, iname, ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx));
         }
         checkslots.grow_push[FieldBinding](
             c,
@@ -7810,14 +7809,7 @@ fun lower_comptime_for_variants(c: &!Checker, stmt: ComptimeForStmt, call: CallE
         ct_saved := c.comptime_locals.len;
         vb_saved := c.variant_bindings.len;
         if iname := stmt.index_name {
-            checkslots.grow_push[ComptimeLocal](
-                c,
-                c.comptime_locals,
-                ComptimeLocal {
-                    name = iname,
-                    val = ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx),
-                }
-            );
+            ct_query.push_comptime_local(c, iname, ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx));
         }
         checkslots.grow_push[VariantBinding](
             c,
@@ -8242,7 +8234,7 @@ fun lower_for_while_stmt(c: &!Checker, stmt: ForWhileStmt) -> void ! Fail {
     fail_joined := vec.with_cap[LocalSlot](saved) or {
         return diag.fail(c.pending, diag.bare(DiagCode.Internal));
     };
-    fail_fell := lower_cond_with_bindings(c, stmt.cond, saved, &!fail_jmps, &!fail_joined, false)?;
+    fail_fell := lower_cond_checked(c, stmt.cond, saved, &!fail_jmps, &!fail_joined)?;
     lower_bound_block(c, stmt.body_start, stmt.body_len, saved)?;
     if !c.returned {
         ownership.check_consumed(c, saved, none)?;
@@ -8347,6 +8339,10 @@ fun run_result_defers(c: &!Checker, pending: DropCleanup) -> void ! Fail {
 // re-emitting them) and jumps into the normal-return defer ladder, or returns
 // directly when no defer is pending.
 fun emit_fn_return(c: &!Checker, val: MirPlace, exit: Span) -> void ! Fail {
+    return emit_fn_return_with(c, val, exit, false);
+}
+
+fun emit_fn_return_with(c: &!Checker, val: MirPlace, exit: Span, known_err: bool) -> void ! Fail {
     ownership.check_manual_return(c, exit)?;
     c.cur_span = exit;
     if val.width > 0 {
@@ -8357,21 +8353,7 @@ fun emit_fn_return(c: &!Checker, val: MirPlace, exit: Span) -> void ! Fail {
     }
     if c.defer_count == c.fn_defer_base {
         ownership.check_consumed(c, 0, exit)?;
-        _idx := checkslots.emit_inst(
-            c,
-            MirInst {
-                op = MirOp.Return,
-                bin_op = BinOp.Add,
-                dst_off = 0,
-                dst_width = val.width,
-                lhs_off = val.offset,
-                rhs_off = 0,
-                imm = 0,
-                callee = 0,
-                args_start = 0,
-                args_len = 0,
-            }
-        );
+        _idx := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Return, 0, val.width, val.offset));
         return;
     }
     c.no_emit = true;
@@ -8381,18 +8363,21 @@ fun emit_fn_return(c: &!Checker, val: MirPlace, exit: Span) -> void ! Fail {
     };
     c.no_emit = false;
     c.cur_span = exit;
-    if pending := prepare_drop(
-        c,
-        TypedPlace {
-            place = val,
-            ty = c.ret_ty,
-        },
-        exit,
-        false
-    )? {
+    if pending := prepare_drop(c, TypedPlace { place = val, ty = c.ret_ty }, exit, false)? {
         run_result_defers(c, pending)?;
         _ret := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Return, 0, val.width, val.offset));
         return;
+    }
+    if c.ret_ty.kind == TypeKind.Result && ctype.is_linear(c, c.result_defs[c.ret_ty.id].err) {
+        if known_err || identity.get(c, val.offset, identity.error_result_key()) == 1 {
+            err_tp := error_payloads.err_payload_place(c, val, c.result_defs[c.ret_ty.id]);
+            if pending := prepare_drop(c, err_tp, exit, false)? {
+                run_result_defers(c, pending)?;
+                _ret := checkslots.emit_inst(c, checkslots.dst_inst(MirOp.Return, 0, val.width, val.offset));
+                return;
+            }
+        }
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.StagedNeedsDrop, exit, c.ret_ty));
     }
     if val.width > 0 {
         placeemit.emit_copy(c, c.fn_ret_slot.offset, val);
@@ -8419,7 +8404,7 @@ fun lower_bound_block(c: &!Checker, start: usize, len: usize, first: usize) -> v
     base := c.defer_count;
     top := c.unwind_top;
     for i in first..c.local_count {
-        register_drop(c, i)?;
+        register_drop_init(c, i, avail.is_live(&c.locals[i]))?;
     }
     lower_block(c, start, len)?;
     if !c.returned && c.defer_count > base {
@@ -8453,18 +8438,14 @@ fun lower_if_is_expr(c: &!Checker, ie: IfExpr, expected: ?TypeId) -> TypedPlace 
         return diag.fail(c.pending, diag.bare(DiagCode.Internal));
     };
     fail_jmps := vec.new[usize]();
-    fail_fell := lower_cond_with_bindings(c, ie.cond, saved, &!fail_jmps, &!fail_joined, false)?;
-    if !fail_fell && c.local_count > saved && clauses.only_bindings(c, ie.cond) {
-        slot := c.locals[saved];
-        return diag.fail(c.pending, checkdiag.member_of(c, DiagCode.IfBindNotOptional, slot.name, slot.ty));
-    }
+    fail_fell := lower_cond_checked(c, ie.cond, saved, &!fail_jmps, &!fail_joined)?;
     if !fail_fell {
         _f := conditions.join_cond_fail(c, saved, &!fail_joined, false)?;
     }
     base := c.defer_count;
     top := c.unwind_top;
     for i in saved..c.local_count {
-        register_drop(c, i)?;
+        register_drop_init(c, i, avail.is_live(&c.locals[i]))?;
     }
     then_val := lower_expr(c, ie.then_expr, coerce.value_expected(c, expected))?;
     dst := checkslots.alloc_slot(c, then_val.ty);
@@ -8959,14 +8940,7 @@ fun walk_gen_match_for(
                     ct_saved := c.comptime_locals.len;
                     vb_saved := c.variant_bindings.len;
                     if iname := cf.index_name {
-                        checkslots.grow_push[ComptimeLocal](
-                            c,
-                            c.comptime_locals,
-                            ComptimeLocal {
-                                name = iname,
-                                val = ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx),
-                            }
-                        );
+                        ct_query.push_comptime_local(c, iname, ct_query.scalar_const(mir.prim(TypeKind.Usize), 8, idx));
                     }
                     checkslots.grow_push[VariantBinding](
                         c,
