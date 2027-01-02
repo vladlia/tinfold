@@ -88,7 +88,7 @@ Both compilers use the command name `tinfold`. The seed hosts the compiler, and 
 
 ## 8. Panics and recovery
 
-Expected failures such as out of memory and I/O errors are error codes: in `T ! E`, `E` must be an `error` type (E0538). Rich failure context travels via an explicit output slot (`&!Pending`), a union return value, or caller-owned `*_pending` optionals rather than by value on the error channel. A panic traps, reports, and unwinds to a worker or thread entry boundary. Cleanup runs in reverse registration order. A double panic ends the process. [Runtime design](RUNTIME.md#panics-and-recovery)
+Expected failures such as out of memory and I/O errors travel on the error channel `T ! E`, where `E` must be an `error` type (E0538). Flat `error` declarations remain 2-byte `u16` codes (`0..65535`); payload `error` declarations may carry borrow-free (except `<static>`), `<heap>`-or-value, acyclic, `DropSafe` variant data ([Payload error types](ERROR-PAYLOADS.md)). Explicit output slots (`&!Pending`, `libs/web`'s `ErrorMeta`) and caller-owned `*_pending` optionals remain supported idioms for zero-allocation edges and oversized single-boundary diagnostics. A panic traps, reports, and unwinds to a worker or thread entry boundary. Cleanup runs in reverse registration order. A double panic ends the process. [Runtime design](RUNTIME.md#panics-and-recovery)
 
 ## 9. Memory and threads
 

@@ -1,0 +1,127 @@
+// Portable pipe-backed cross-thread MPSC wakeup notifier for std:net/loop
+// (docs/BLOCKING-WEB-WORKERS.md §3.1).
+enable @internals
+
+import _drop "std:drop"
+import atomic "std:atomic"
+import bytes "std:bytes"
+import mem "std:mem"
+import vec "std:vec"
+import api "std:net/loop/api"
+import io "std:net/loop/io"
+
+const CLOSED_FD: usize = 18446744073709551615;
+
+@internal
+fun close_fd(fd: usize) {
+    if fd != CLOSED_FD {
+        @sys_close(fd);
+    }
+}
+
+// Sendable, linear write end of a loop notifier. Shareable via `&NotifySender`.
+pub type NotifySender struct {
+    priv write_fd: usize;
+    priv pending: Atomic[bool];
+}
+
+impl Drop for NotifySender {
+    fun drop(self: Self) {
+        let NotifySender{write_fd, pending: _} = self;
+        close_fd(write_fd);
+    }
+}
+
+// Linear read end of a loop notifier. Adopt into a `net.Loop` via `adopt_notifier`;
+// if dropped without adoption (or if adoption fails), its descriptor is closed.
+pub type NotifyReceiver struct {
+    priv read_fd: usize;
+}
+
+impl Drop for NotifyReceiver {
+    fun drop(self: Self) {
+        let NotifyReceiver{read_fd} = self;
+        close_fd(read_fd);
+    }
+}
+
+// Pair of notifier ends returned by `open_notifier`.
+pub type NotifierEnds struct {
+    sender: ?NotifySender;
+    receiver: ?NotifyReceiver;
+}
+
+// Opens a portable pipe-backed notifier pair (`FD_CLOEXEC | O_NONBLOCK` on both ends,
+// with `SIGPIPE` suppressed).
+@internal
+pub fun open_notifier() -> NotifierEnds ! api.LoopErr {
+    with arena tmp(128) {
+        raw := vec.alloc[u8](16)<tmp> or (_e) {
+            return api.LoopErr.OutOfMemory;
+        };
+        raw[0] = 1;
+        if !@sys_loop_pipe(&!raw[0..16]) {
+            return api.LoopErr.OpenFailed;
+        }
+        return NotifierEnds {
+            sender = NotifySender {
+                write_fd = bytes.read_u64_le(&raw, 8),
+                pending = atomic.new[bool](false),
+            },
+            receiver = NotifyReceiver {
+                read_fd = bytes.read_u64_le(&raw, 0),
+            },
+        };
+    }
+}
+
+pub fun take_notify_sender(ends: &!NotifierEnds) -> ?NotifySender {
+    return mem.replace[?NotifySender](&!ends.sender, none);
+}
+
+pub fun take_notify_receiver(ends: &!NotifierEnds) -> ?NotifyReceiver {
+    return mem.replace[?NotifyReceiver](&!ends.receiver, none);
+}
+
+// Adopts `rx` into `s` as a read-only nonblocking connection. Closes `rx` on failure.
+@internal
+pub fun adopt_notifier(s: &!LoopState, rx: NotifyReceiver) -> api.Conn ! api.LoopErr {
+    let NotifyReceiver{read_fd} = rx;
+    return io.adopt(s, read_fd, api.AdoptMode.Read) or (err) {
+        if read_fd != CLOSED_FD {
+            @sys_close(read_fd);
+        }
+        return err;
+    };
+}
+
+// Coalesced, EINTR-safe wakeup signal. Returns `false` if the write failed (e.g. receiver closed).
+@internal
+pub fun notify(tx: &NotifySender) -> bool {
+    if atomic.swap[bool](&tx.pending, true) {
+        return true;
+    }
+    one := [u8; 1] { 1 };
+    for true {
+        n := @sys_loop_write(tx.write_fd, one[0..1]);
+        if n > 0 || n == -1 {
+            return true;
+        }
+        if n == -3 {
+            continue;
+        }
+        atomic.store[bool](&tx.pending, false);
+        return false;
+    }
+    return false;
+}
+
+// Clears the coalescing flag BEFORE locking/draining the consumer's inbox (SeqCst).
+pub fun reset_notifier_pending(tx: &NotifySender) {
+    atomic.store[bool](&tx.pending, false);
+}
+
+// Acknowledges a `Received` event from an adopted notifier connection.
+pub fun drain_notifier_bytes(s: &!LoopState, _conn: api.Conn, r: api.Received) {
+    io.wipe_received(s, r);
+}

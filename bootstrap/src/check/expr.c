@@ -272,6 +272,11 @@ static bool lower_borrow(Lowerer *l, Text name, Type expected, Span span,
         }
         case TK_MUT_REF: {
             Type inner = type_inner(&l->st->types, loc.ty);
+            if (expected != TYPE_NONE &&
+                type_kind(&l->st->types, expected) == TK_MUT_REF &&
+                type_inner(&l->st->types, expected) == inner) {
+                return l_wrap_if_needed(l, loc.place, loc.ty, expected, span, out_p, out_ty);
+            }
             if (type_kind(&l->st->types, inner) == TK_BUFFER) {
                 Type elem_ty = type_inner(&l->st->types, inner);
                 Place buf_tmp = l_alloc_place(l, inner);

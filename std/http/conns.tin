@@ -7,6 +7,7 @@ import process "std:process"
 import vec "std:vec"
 import chunks "std:http/chunks"
 import input "std:http/input"
+import wire "std:http/proto"
 import reply "std:http/reply"
 import ht "std:http/types"
 
@@ -58,9 +59,13 @@ pub type Client struct {
     keep: bool;
     ended: bool;
     paused: bool;
-    // A request that is answered later: its size, body and reply's shape.
+    // A request that is answered later: its size, body, method, req_id, and reply's shape.
     later_size: usize;
     later_body: usize;
+    later_method: wire.Method;
+    later_req_id: [u8; 64];
+    later_req_id_len: usize;
+    later_gone_status: wire.Status;
     http10: bool;
     head_only: bool;
     // Who owns the request in progress, if `owning`, or the last one. A place that the client
@@ -82,6 +87,8 @@ pub type Ticket struct {
 pub type LaterRequest struct {
     ticket: Ticket;
     tag: usize;
+    route_id: ?usize;
+    is_blocking: bool;
 }
 
 // What a network thread reports to the program.
@@ -114,8 +121,9 @@ pub type Http struct {
     news: VecBuffer[HttpEvent];
     news_at: usize;
     now_ms: usize;
-    // When the server began to stop.
+    // When the server began to stop, and its absolute shutdown cutoff.
     stop_ms: usize;
+    stop_deadline_ms: usize;
     open: usize;
     // A client waits for a slot, so the next one that becomes idle is closed.
     crowded: bool;
@@ -124,27 +132,12 @@ pub type Http struct {
 
 fun no_client() -> Client {
     return Client {
-        gen = 0,
-        phase = Phase.Free,
-        need = 0,
-        served = 0,
-        since_ms = 0,
-        moved_ms = 0,
-        started = false,
-        turn = 0,
-        waited_ms = 0,
-        due_ms = none,
-        sent = 0,
-        keep = true,
-        ended = false,
-        paused = false,
-        later_size = 0,
-        later_body = 0,
-        http10 = false,
-        head_only = false,
-        owner = 0,
-        owning = false,
-        chunk = chunks.no_server_state(),
+        gen = 0, phase = Phase.Free, need = 0, served = 0, since_ms = 0, moved_ms = 0,
+        started = false, turn = 0, waited_ms = 0, due_ms = none, sent = 0, keep = true,
+        ended = false, paused = false, later_size = 0, later_body = 0, later_method = wire.Method.Get,
+        later_req_id = [u8; 64] { 0; 64 }, later_req_id_len = 0, later_gone_status = wire.Status.RequestTimeout,
+        http10 = false, head_only = false,
+        owner = 0, owning = false, chunk = chunks.no_server_state(),
     };
 }
 
@@ -179,22 +172,9 @@ fun open_with_mode(loop: net.Loop, cfg: ht.Limits, builtin: bool) -> Http ! Allo
     let Parts{clients, sent, rests, again, out, news} = parts;
     now_ms := process.clock_ms();
     return Http {
-        loop,
-        limits = cfg,
-        clients,
-        input = sent,
-        queued = 0,
-        next_turn = 0,
-        rests,
-        again,
-        out,
-        news,
-        news_at = 0,
-        now_ms,
-        stop_ms = 0,
-        open = 0,
-        crowded = false,
-        stopping = false,
+        loop, limits = cfg, clients, input = sent, queued = 0, next_turn = 0, rests, again,
+        out, news, news_at = 0, now_ms, stop_ms = 0, stop_deadline_ms = 0, open = 0,
+        crowded = false, stopping = false,
     };
 }
 
@@ -236,8 +216,10 @@ fun open_parts(slots: usize, again_cap: usize, news_cap: usize, cfg: &ht.Limits)
 
 // Frees the state and closes the loop.
 pub fun close(h: Http) {
-    let Http{loop, limits: _, clients: _c, input: _i, queued: _, next_turn: _, rests: _r, again: _a,
-        out: _o, news: _n, news_at: _, now_ms: _, stop_ms: _, open: _, crowded: _, stopping: _} = h;
+    let Http{
+        loop, limits: _, clients: _c, input: _i, queued: _, next_turn: _, rests: _r, again: _a,
+        out: _o, news: _n, news_at: _, now_ms: _, stop_ms: _, stop_deadline_ms: _, open: _, crowded: _, stopping: _
+    } = h;
     net.close(loop);
 }
 
@@ -353,11 +335,22 @@ pub fun is_new(h: &Http, slot: usize) -> bool {
     return c.served == 0 && h.now_ms - c.since_ms < NEW_MS;
 }
 
-// When the time of a client in its phase is over, or `none` while it waits for the program.
+fun clamp_due(a: ?usize, b: ?usize) -> ?usize {
+    if va := a {
+        if vb := b { return ht.least(va, vb); }
+        return va;
+    }
+    return b;
+}
+
+// When the time of a client in its phase is over, or `none` while it waits without a limit.
 pub fun deadline(h: &Http, slot: usize) -> ?usize {
     c := h.clients[slot];
     if c.phase == Phase.Waiting {
-        return none;
+        normal: ?usize = none;
+        if h.limits.waiting_ms > 0 { normal = c.since_ms + h.limits.waiting_ms; }
+        if h.stopping { return clamp_due(normal, h.stop_deadline_ms); }
+        return normal;
     }
     if c.phase == Phase.Queued {
         return c.since_ms + h.limits.wait_ms;
@@ -371,10 +364,6 @@ pub fun deadline(h: &Http, slot: usize) -> ?usize {
     if c.phase == Phase.Head {
         return c.since_ms + patience(h.crowded, h.limits.head_ms, SLOW_MS);
     }
-    if h.stopping {
-        // An answer that comes later than the stop has its own time.
-        return num.max[usize](h.stop_ms, c.since_ms) + STOP_MS;
-    }
     stalls_at := h.now_ms + h.limits.stall_ms;
     if c.phase == Phase.Body {
         // It holds a slot and a place. The time before it got the place doesn't count.
@@ -382,7 +371,11 @@ pub fun deadline(h: &Http, slot: usize) -> ?usize {
         moved_ms := num.max[usize](c.moved_ms, c.since_ms);
         stalls_at = moved_ms + patience(others_wait, h.limits.stall_ms, SLOW_MS);
     }
-    return ht.least(stalls_at, c.since_ms + h.limits.transfer_ms);
+    normal_due := ht.least(stalls_at, c.since_ms + h.limits.transfer_ms);
+    if h.stopping {
+        return ht.least(normal_due, h.stop_deadline_ms);
+    }
+    return normal_due;
 }
 
 // Prepares the slot of a new client.
@@ -424,36 +417,35 @@ pub fun finish(h: &!Http, conn: net.Conn) {
     net.finish(&!h.loop, conn);
 }
 
-// Closes a client at once. If it waits for an answer, the program gets `Gone`.
+pub fun is_waiting_shutdown_cutoff(h: &Http, slot: usize) -> bool {
+    if !h.stopping { return false; }
+    c := h.clients[slot];
+    if h.limits.waiting_ms > 0 {
+        normal_due := c.since_ms + h.limits.waiting_ms;
+        if normal_due < h.stop_deadline_ms && normal_due <= h.now_ms { return false; }
+    }
+    return true;
+}
 pub fun abort(h: &!Http, conn: net.Conn) {
     if h.clients[conn.slot].phase == Phase.Waiting {
+        h.clients[conn.slot].later_gone_status = wire.Status.RequestTimeout;
         report(h, HttpEvent.Gone(ticket_of(h, conn)));
     }
     h.crowded = false;
     enter(h, conn, Phase.Closing);
     net.abort(&!h.loop, conn);
 }
-
-// Frees the part of a reply that a client still had to take.
 pub fun drop_rest(h: &!Http, slot: usize) {
-    if slot >= vec.len[VecBuffer[u8]](&h.rests) {
-        return;
-    }
+    if slot >= vec.len[VecBuffer[u8]](&h.rests) { return; }
     rests := &!h.rests;
     _old := mem.replace[VecBuffer[u8]](&!rests[slot], vec.new[u8]()<heap>);
 }
-
-// Ends the count of the client's request for its owner, once it is answered or gone.
-// The owner stays, since the client may still hold a place while the rest of its reply goes out.
-pub fun release_owner(h: &!Http, slot: usize) {
-    h.clients[slot].owning = false;
-}
-
-// The loop has closed this connection.
+pub fun release_owner(h: &!Http, slot: usize) { h.clients[slot].owning = false; }
 pub fun closed(h: &!Http, conn: net.Conn) {
     slot := conn.slot;
     release_owner(h, slot);
     if h.clients[slot].phase == Phase.Waiting {
+        h.clients[slot].later_gone_status = wire.Status.RequestTimeout;
         report(h, HttpEvent.Gone(ticket_of(h, conn)));
     }
     input.clear(&!h.input, slot);
@@ -464,10 +456,26 @@ pub fun closed(h: &!Http, conn: net.Conn) {
     h.crowded = false;
 }
 
-// Closes clients without a request. The others get their replies first.
+// Re-arms an existing client's deadline on shutdown without ever extending `existing_due`.
+fun clamp_existing_for_stop(h: &!Http, conn: net.Conn) {
+    slot := conn.slot;
+    existing := h.clients[slot].due_ms;
+    normal := deadline(h, slot);
+    next := clamp_due(existing, normal);
+    h.clients[slot].due_ms = next;
+    if at := next {
+        net.set_deadline(&!h.loop, conn, at);
+    } else {
+        net.clear_deadline(&!h.loop, conn);
+    }
+}
+
+// Closes clients without a request. Active waiting/replying/closing clients are clamped
+// to the single absolute `stop_deadline_ms` without extending any shorter existing deadline.
 pub fun stop(h: &!Http) {
     h.stopping = true;
     h.stop_ms = h.now_ms;
+    h.stop_deadline_ms = h.now_ms + h.limits.shutdown_ms;
     for i in 0..vec.len[Client](&h.clients) {
         c := h.clients[i];
         conn := net.Conn {
@@ -476,11 +484,14 @@ pub fun stop(h: &!Http) {
         };
         if c.phase is Idle | Head | Body | Queued {
             finish(h, conn);
+        } else if c.phase == Phase.Waiting {
+            h.clients[i].keep = false;
+            clamp_existing_for_stop(h, conn);
         } else if c.phase == Phase.Replying {
             h.clients[i].keep = false;
-            enter(h, conn, Phase.Replying);
+            clamp_existing_for_stop(h, conn);
         } else if c.phase == Phase.Closing {
-            enter(h, conn, Phase.Closing);
+            clamp_existing_for_stop(h, conn);
         }
     }
 }

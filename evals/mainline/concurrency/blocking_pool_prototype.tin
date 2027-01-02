@@ -1,0 +1,525 @@
+// Phase 0 ownership prototype for fixed-slot blocking worker pool (docs/BLOCKING-WEB-WORKERS.md).
+// Verifies sendable JobRequest/JobResponse/JobSlot, K-slot conservation, FreeList backpressure,
+// checkout-run-restore panic isolation (zero infrastructure mutex poisoning), secret wiping,
+// double-buffered ReplyInbox, and recursive worker startup/shutdown.
+import atomic "std:atomic"
+import chan "std:chan"
+import fmt "std:fmt"
+import io "std:io"
+import mem "std:mem"
+import mutex "std:mutex"
+import panic "std:panic"
+import thread "std:thread"
+import vec "std:vec"
+import worker "std:worker"
+
+type OwnedHeader struct {
+    name_off: usize;
+    name_len: usize;
+    val_off: usize;
+    val_len: usize;
+}
+
+type JobRequest struct {
+    raw_bytes: VecBuffer[u8];
+    body_offset: usize;
+    body_len: usize;
+    req_id: [u8; 64];
+    req_id_len: usize;
+    reserved_bytes: usize;
+    should_panic: bool;
+}
+
+type JobDiag struct {
+    panicked: bool;
+    status: u16;
+    cause: [u8; 64];
+    cause_len: usize;
+}
+
+type JobResponse struct {
+    status: u16;
+    headers_arena: VecBuffer[u8];
+    headers: VecBuffer[OwnedHeader];
+    body: VecBuffer[u8];
+    diag: JobDiag;
+}
+
+type JobData struct {
+    net_idx: usize;
+    job_id: usize;
+    req: JobRequest;
+    res: JobResponse;
+}
+
+type JobSlot struct {
+    cancelled: Atomic[bool];
+    data: Mutex[JobData];
+}
+
+type ReplyInbox struct {
+    pending: Mutex[VecBuffer[usize]];
+}
+
+type Bridge struct {
+    cap: usize;
+    queued_bytes: Atomic[usize];
+    max_queued_bytes: usize;
+    free_slots: Mutex[VecBuffer[usize]];
+    job_chan: Channel[usize];
+    slots: VecBuffer[JobSlot];
+    inboxes: VecBuffer[ReplyInbox];
+}
+
+fun empty_req() -> JobRequest {
+    return JobRequest {
+        raw_bytes = vec.new[u8]()<heap>,
+        body_offset = 0,
+        body_len = 0,
+        req_id = [u8; 64] { 0; 64 },
+        req_id_len = 0,
+        reserved_bytes = 0,
+        should_panic = false,
+    };
+}
+
+fun empty_diag() -> JobDiag {
+    return JobDiag {
+        panicked = false,
+        status = 0,
+        cause = [u8; 64] { 0; 64 },
+        cause_len = 0,
+    };
+}
+
+fun empty_res() -> JobResponse {
+    return JobResponse {
+        status = 0,
+        headers_arena = vec.new[u8]()<heap>,
+        headers = vec.new[OwnedHeader]()<heap>,
+        body = vec.new[u8]()<heap>,
+        diag = empty_diag(),
+    };
+}
+
+fun panic_res() -> JobResponse {
+    return JobResponse {
+        status = 500,
+        headers_arena = vec.new[u8]()<heap>,
+        headers = vec.new[OwnedHeader]()<heap>,
+        body = vec.new[u8]()<heap>,
+        diag = JobDiag { panicked = true, status = 500, cause = [u8; 64] { 0; 64 }, cause_len = 0 },
+    };
+}
+
+fun empty_data() -> JobData {
+    return JobData {
+        net_idx = 0,
+        job_id = 0,
+        req = empty_req(),
+        res = empty_res(),
+    };
+}
+
+fun drop_slot(slot: JobSlot) {
+    let JobSlot{cancelled: _, data} = slot;
+    _d := mutex.into_inner[JobData](data);
+}
+
+fun drop_inbox(ib: ReplyInbox) {
+    let ReplyInbox{pending} = ib;
+    _p := mutex.into_inner[VecBuffer[usize]](pending);
+}
+
+fun free_bridge(b: Bridge) {
+    let Bridge{cap: _, queued_bytes: _, max_queued_bytes: _, free_slots, job_chan, slots, inboxes} = b;
+    chan.free_with[usize](job_chan, |_sid: usize| {});
+    _fs := mutex.into_inner[VecBuffer[usize]](free_slots);
+    vec.drop_with[JobSlot](slots, drop_slot);
+    vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+}
+
+fun try_reserve_bytes(b: &Bridge, n: usize) -> bool {
+    for true {
+        cur := atomic.load[usize](&b.queued_bytes);
+        if cur > b.max_queued_bytes || n > b.max_queued_bytes - cur {
+            return false;
+        }
+        if atomic.compare_swap[usize](&b.queued_bytes, cur, cur + n) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun release_bytes(b: &Bridge, n: usize) {
+    if n == 0 {
+        return;
+    }
+    for true {
+        cur := atomic.load[usize](&b.queued_bytes);
+        next: usize = if cur >= n { cur - n } else { 0 };
+        if atomic.compare_swap[usize](&b.queued_bytes, cur, next) {
+            return;
+        }
+    }
+}
+
+fun pop_free_slot(b: &Bridge) -> ?usize {
+    g := mutex.lock[VecBuffer[usize]](&b.free_slots) or (_e) { return none; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    return vec.pop[usize](mutex.value[VecBuffer[usize]](&!g));
+}
+
+fun push_free_slot(b: &Bridge, slot_id: usize) {
+    g := mutex.lock[VecBuffer[usize]](&b.free_slots) or (_e) { return; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    push_within_cap(mutex.value[VecBuffer[usize]](&!g), slot_id);
+}
+
+fun retire_slot(b: &Bridge, slot_id: usize) {
+    slot := &b.slots[slot_id];
+    old_req := empty_req();
+    if true {
+        g := mutex.lock[JobData](&slot.data) or (_e) { return; };
+        defer mutex.unlock[JobData](g);
+        d := mutex.value[JobData](&!g);
+        old_req = mem.replace[JobRequest](&!d.req, empty_req());
+        d.res = empty_res();
+    }
+    reserved := old_req.reserved_bytes;
+    wipe_req(&!old_req);
+    release_bytes(b, reserved);
+    atomic.store[bool](&slot.cancelled, false);
+    push_free_slot(b, slot_id);
+}
+
+type RunArg struct {
+    req: JobRequest;
+    cancel: &Atomic[bool];
+}
+
+fun wipe_req(req: &!JobRequest) {
+    if req.raw_bytes.len > 0 {
+        mem.wipe(&!req.raw_bytes[..]);
+    }
+    mem.wipe(&!req.req_id[..]);
+}
+
+fun run_job_body(arg: RunArg) -> JobResponse {
+    let RunArg{req, cancel} = arg;
+    defer wipe_req(&!req);
+    if atomic.load[bool](cancel) {
+        return JobResponse {
+            status = 499,
+            headers_arena = vec.new[u8]()<heap>,
+            headers = vec.new[OwnedHeader]()<heap>,
+            body = vec.new[u8]()<heap>,
+            diag = JobDiag { panicked = false, status = 499, cause = [u8; 64] { 0; 64 }, cause_len = 0 },
+        };
+    }
+    if req.should_panic {
+        @panic("simulated handler panic");
+    }
+    with arena req_arena(4096, 65536) {
+        tmp := vec.with_cap[u8](64)<req_arena> or (_e) { return empty_res(); };
+        vec.extend[u8](&!tmp, b"ok:") or (_e) { return empty_res(); };
+        vec.extend[u8](&!tmp, &req.raw_bytes) or (_e) { return empty_res(); };
+        body := vec.with_cap[u8](tmp.len)<heap> or (_e) { return empty_res(); };
+        vec.extend[u8](&!body, &tmp) or (_e) { return empty_res(); };
+        return JobResponse {
+            status = 200,
+            headers_arena = vec.new[u8]()<heap>,
+            headers = vec.new[OwnedHeader]()<heap>,
+            body,
+            diag = JobDiag { panicked = false, status = 200, cause = [u8; 64] { 0; 64 }, cause_len = 0 },
+        };
+    }
+}
+
+fun checkout_req(slot: &JobSlot, net_idx_out: &!usize) -> ?JobRequest {
+    g := mutex.lock[JobData](&slot.data) or (_e) { return none; };
+    defer mutex.unlock[JobData](g);
+    d := mutex.value[JobData](&!g);
+    *net_idx_out = d.net_idx;
+    return mem.replace[JobRequest](&!d.req, empty_req());
+}
+
+fun publish_res(slot: &JobSlot, reserved: usize, res: JobResponse) {
+    g := mutex.lock[JobData](&slot.data) or (_e) { return; };
+    defer mutex.unlock[JobData](g);
+    d := mutex.value[JobData](&!g);
+    d.req.reserved_bytes = reserved;
+    d.res = res;
+}
+
+fun push_inbox(b: &Bridge, net_idx: usize, slot_id: usize) {
+    ib := &b.inboxes[net_idx];
+    g := mutex.lock[VecBuffer[usize]](&ib.pending) or (_e) { return; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    push_within_cap(mutex.value[VecBuffer[usize]](&!g), slot_id);
+}
+
+fun exec_isolated(req: JobRequest, cancel: &Atomic[bool]) -> JobResponse {
+    site := PanicSite { file = b"", line = 0, column = 0 };
+    return worker.run[RunArg, JobResponse](
+        RunArg { req, cancel },
+        &!site,
+        run_job_body,
+    ) or (_p) {
+        return panic_res();
+    };
+}
+
+fun worker_main(b: &Bridge) -> usize {
+    rx := chan.receiver(&b.job_chan);
+    defer chan.release_receiver(rx);
+    handled: usize = 0;
+    for true {
+        slot_id := chan.recv(&rx) or { break; };
+        slot := &b.slots[slot_id];
+        net_idx: usize = 0;
+        local_req := checkout_req(slot, &!net_idx) or { continue; };
+        reserved := local_req.reserved_bytes;
+        res := exec_isolated(local_req, &slot.cancelled);
+        publish_res(slot, reserved, res);
+        push_inbox(b, net_idx, slot_id);
+        handled = handled + 1;
+    }
+    return handled;
+}
+
+fun store_admitted(slot: &JobSlot, net_idx: usize, job_id: usize, req: JobRequest) -> bool {
+    g := mutex.lock[JobData](&slot.data) or (_e) {
+        r := req;
+        if r.raw_bytes.len > 0 { mem.wipe(&!r.raw_bytes[..]); }
+        return false;
+    };
+    defer mutex.unlock[JobData](g);
+    d := mutex.value[JobData](&!g);
+    d.net_idx = net_idx;
+    d.job_id = job_id;
+    d.req = req;
+    return true;
+}
+
+fun admit_job(b: &Bridge, tx: &Sender[usize], net_idx: usize, job_id: usize, payload: &Slice[u8], should_panic: bool, pre_cancel: bool) -> ?usize {
+    slot_id := pop_free_slot(b) or { return none; };
+    if !try_reserve_bytes(b, payload.len) {
+        push_free_slot(b, slot_id);
+        return none;
+    }
+    buf := vec.with_cap[u8](payload.len)<heap> or (_e) {
+        release_bytes(b, payload.len);
+        push_free_slot(b, slot_id);
+        return none;
+    };
+    vec.extend[u8](&!buf, payload) or (_e) {
+        release_bytes(b, payload.len);
+        push_free_slot(b, slot_id);
+        return none;
+    };
+    slot := &b.slots[slot_id];
+    atomic.store[bool](&slot.cancelled, pre_cancel);
+    req := JobRequest {
+        raw_bytes = buf,
+        body_offset = 0,
+        body_len = payload.len,
+        req_id = [u8; 64] { b'r'; 64 },
+        req_id_len = 4,
+        reserved_bytes = payload.len,
+        should_panic,
+    };
+    if !store_admitted(slot, net_idx, job_id, req) {
+        release_bytes(b, payload.len);
+        push_free_slot(b, slot_id);
+        return none;
+    }
+    if returned := chan.send(tx, slot_id) {
+        retire_slot(b, returned);
+        return none;
+    }
+    return slot_id;
+}
+
+type Totals struct {
+    ok_200: usize;
+    panic_500: usize;
+    cancel_499: usize;
+    exhausted: usize;
+}
+
+fun swap_inbox(b: &Bridge, net_idx: usize, drain_buf: &!VecBuffer[usize]) {
+    ib := &b.inboxes[net_idx];
+    g := mutex.lock[VecBuffer[usize]](&ib.pending) or (_e) { return; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    inbox := mutex.value[VecBuffer[usize]](&!g);
+    for i in 0..inbox.len {
+        push_within_cap(drain_buf, inbox[i]);
+    }
+    vec.clear[usize](inbox);
+}
+
+fun record_status(slot: &JobSlot, totals: &!Totals) {
+    g := mutex.lock[JobData](&slot.data) or (_e) { return; };
+    defer mutex.unlock[JobData](g);
+    d := mutex.value[JobData](&!g);
+    if d.res.status == 200 {
+        totals.ok_200 = totals.ok_200 + 1;
+    } else if d.res.status == 500 && d.res.diag.panicked {
+        totals.panic_500 = totals.panic_500 + 1;
+    } else if d.res.status == 499 {
+        totals.cancel_499 = totals.cancel_499 + 1;
+    }
+}
+
+fun drain_inbox(b: &Bridge, net_idx: usize, drain_buf: &!VecBuffer[usize], totals: &!Totals) -> usize {
+    vec.clear[usize](drain_buf);
+    swap_inbox(b, net_idx, drain_buf);
+    count := drain_buf.len;
+    for i in 0..count {
+        slot_id := drain_buf[i];
+        record_status(&b.slots[slot_id], totals);
+        retire_slot(b, slot_id);
+    }
+    vec.clear[usize](drain_buf);
+    return count;
+}
+
+fun run_with_workers(
+    rem: usize,
+    g: &!Workers,
+    b: &Bridge,
+    totals: &!Totals,
+) -> usize {
+    if rem == 0 {
+        tx := chan.sender(&b.job_chan);
+        defer chan.release_sender(tx);
+        drain_buf := vec.with_cap[usize](b.cap)<heap> or (_e) { return 0; };
+        in_flight: usize = 0;
+        for j in 0..12 {
+            should_panic := (j == 2 || j == 7);
+            pre_cancel := (j == 4);
+            for true {
+                if _sid := admit_job(b, &tx, 0, j, b"secret-body", should_panic, pre_cancel) {
+                    in_flight = in_flight + 1;
+                    break;
+                }
+                in_flight = in_flight - drain_inbox(b, 0, &!drain_buf, totals);
+            }
+            if in_flight >= 3 {
+                for in_flight > 1 {
+                    in_flight = in_flight - drain_inbox(b, 0, &!drain_buf, totals);
+                }
+            }
+        }
+        for in_flight > 0 {
+            in_flight = in_flight - drain_inbox(b, 0, &!drain_buf, totals);
+        }
+        // Explicitly verify FreeList exhaustion: hold all K slots without draining, then K+1 fails immediately.
+        held := vec.with_cap[usize](b.cap)<heap> or (_e) {
+            chan.close(&b.job_chan);
+            return 0;
+        };
+        for _i in 0..b.cap {
+            if sid := pop_free_slot(b) {
+                push_within_cap(&!held, sid);
+            }
+        }
+        if _none := admit_job(b, &tx, 0, 99, b"over", false, false) {
+        } else {
+            totals.exhausted = totals.exhausted + 1;
+        }
+        for i in 0..held.len {
+            push_free_slot(b, held[i]);
+        }
+        // Explicitly close job channel BEFORE recursive frames join workers.
+        chan.close(&b.job_chan);
+        return 0;
+    }
+    h := thread.spawn_in_with_stack[&Bridge, usize](g, b, 256 * 1024, worker_main) or (_e) {
+        chan.close(&b.job_chan);
+        return 0;
+    };
+    sub := run_with_workers(rem - 1, g, b, totals);
+    n := thread.join_in(h) or (_p) { return sub; };
+    return sub + n;
+}
+
+fun put_line(label: &Slice[u8], n: usize) {
+    out := vec.with_cap[u8](64)<heap> or (_e) { return; };
+    vec.extend[u8](&!out, label) or (_e) { return; };
+    fmt.push_dec[usize](&!out, n);
+    vec.push[u8](&!out, b'\n') or (_e) { return; };
+    io.write_stdout(&out) or (_e) { return; };
+}
+
+fun free_len(b: &Bridge) -> usize {
+    g := mutex.lock[VecBuffer[usize]](&b.free_slots) or (_e) { return 0; };
+    defer mutex.unlock[VecBuffer[usize]](g);
+    return mutex.value[VecBuffer[usize]](&!g).len;
+}
+
+fun build_bridge(k: usize) -> ?Bridge {
+    free_buf := vec.with_cap[usize](k)<heap> or (_e) { return none; };
+    for i in 0..k {
+        push_within_cap(&!free_buf, i);
+    }
+    slots := vec.with_cap[JobSlot](k)<heap> or (_e) { return none; };
+    for _i in 0..k {
+        push_within_cap(&!slots, JobSlot {
+            cancelled = atomic.new[bool](false),
+            data = mutex.new[JobData](empty_data()),
+        });
+    }
+    inboxes := vec.with_cap[ReplyInbox](1)<heap> or (_e) {
+        vec.drop_with[JobSlot](slots, drop_slot);
+        return none;
+    };
+    ib := vec.with_cap[usize](k)<heap> or (_e) {
+        vec.drop_with[JobSlot](slots, drop_slot);
+        vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+        return none;
+    };
+    push_within_cap(&!inboxes, ReplyInbox { pending = mutex.new[VecBuffer[usize]](ib) });
+    jc := chan.open[usize](k) or (_e) {
+        vec.drop_with[JobSlot](slots, drop_slot);
+        vec.drop_with[ReplyInbox](inboxes, drop_inbox);
+        return none;
+    };
+    return Bridge {
+        cap = k,
+        queued_bytes = atomic.new[usize](0),
+        max_queued_bytes = 4096,
+        free_slots = mutex.new[VecBuffer[usize]](free_buf),
+        job_chan = jc,
+        slots,
+        inboxes,
+    };
+}
+
+fun quiet_panic(_r: PanicReport) {}
+
+fun main() {
+    panic.set_reporter(quiet_panic);
+    defer panic.clear_reporter();
+    b := build_bridge(4) or { return; };
+    totals := Totals { ok_200 = 0, panic_500 = 0, cancel_499 = 0, exhausted = 0 };
+    handled: usize = 0;
+    if true {
+        with workers pool {
+            defer chan.close(&b.job_chan);
+            handled = run_with_workers(2, &!pool, &b, &!totals);
+        }
+    }
+    free_after := free_len(&b);
+    qb_after := atomic.load[usize](&b.queued_bytes);
+    free_bridge(b);
+    put_line(b"handled=", handled);
+    put_line(b"ok_200=", totals.ok_200);
+    put_line(b"panic_500=", totals.panic_500);
+    put_line(b"cancel_499=", totals.cancel_499);
+    put_line(b"exhausted=", totals.exhausted);
+    put_line(b"free_after=", free_after);
+    put_line(b"queued_bytes=", qb_after);
+}

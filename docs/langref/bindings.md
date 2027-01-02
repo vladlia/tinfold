@@ -31,7 +31,7 @@ fun main() {
 <a id="let-destructuring"></a>
 ## Destructuring Bindings (`let`)
 
-`let` destructures flat tuples (`let (a, b) = expr;`, 1-tuples `let (x,) = expr;`) and structs (`let Pair { first, second } = expr;`) from any RHS expression:
+`let` destructures flat tuples (`let (a, b) = expr;`, 1-tuples `let (x,) = expr;`) and structs (`let Pair { first, second } = expr;`) from any RHS expression, both as statements and as `if` / `for` condition-list clauses (`if let (k, v) = opt, k != "" { ... }`):
 
 - **Wildcard holes (`_`):** Any position or field may be `_` to ignore a `Copy` element. `_` cannot discard a linear/move-only field (including `VecBuffer[u8]`).
 - **Exhaustiveness & scope:** Tuple arity must match exactly; struct unpacking is restricted to its defining module and must cover every field once with no duplicates. A borrowed tuple (`&(A, B)`) cannot be unpacked as an owned tuple.
@@ -40,6 +40,7 @@ fun main() {
 
 ```tin run name=let_destructure
 import io "std:io"
+import str "std:str"
 
 type Pair struct {
     first: usize;
@@ -61,10 +62,12 @@ fun main() {
     let Pair{first, second} = make_pair();
     let (q, r) = divmod(17, 5);
     let (_, only_rem) = divmod(10, 3);
-    io.printf("{} {} {} {}\n", [first + second, q, r, only_rem])!;
+    if let (k, v) = str.split_once("port=8080", "="), k == "port" {
+        io.printf("{} {} {} {} {}\n", [first + second, q, r, only_rem, v])!;
+    }
 }
 ```
 
 ```output
-13 3 2 1
+13 3 2 1 8080
 ```

@@ -6,7 +6,7 @@ This document describes the streaming JSON codec (`std:json`, `std:json/reader`,
 
 ### Types and limits (`std:json`)
 
-- `JsonErr`: `UnexpectedEof`, `InvalidToken`, `InvalidEscape`, `InvalidNumber`, `NestingTooDeep`, `LimitExceeded`, `MissingField`, `AllocFailed`.
+- `JsonErr`: `UnexpectedEof`, `InvalidToken`, `InvalidEscape`, `InvalidNumber`, `NestingTooDeep`, `LimitExceeded`, `MissingField`, `UnknownField`, `AllocFailed`.
 - `Limits`: configurable bounds for streaming decoding (`0` disables a limit):
   - `max_depth` (default `128`): maximum nesting of objects and arrays (enforced in skipped unknown fields and `Raw` values as well).
   - `max_string` (default `1_048_576`): maximum decoded byte length of any JSON string.
@@ -39,7 +39,11 @@ Low-level RFC 8259 streaming primitives operating directly on the caller's mutab
 - `to_json[T](val: &T, out: &!VecBuffer[u8]) -> void ! AllocErr`:
   - Encodes `bool`, all signed/unsigned integers (exact 64-bit), `f32`/`f64` (shortest round-tripping decimal via `std:json/float` using binary32/binary64 boundaries), `&Slice[u8]`, `&str`, `json.Raw`, `?T` (omitted when `none` in struct fields; `null` at top level), `VecBuffer[T]`, `&Slice[T]`, `Map[K, V]` (for `&Slice[u8]`, `&str`, and integer keys), structs (including non-Copy fields via `@field_ref`), and enums (fieldless and payload, including non-Copy payloads).
   - Unsupported types fail compilation with `E0724` (`type cannot be written as JSON` / `type cannot be read from JSON`) instead of writing `null`. Structs with more than 256 fields also fail compilation with `E0724`.
-- Extension traits: `JsonEncode`, `JsonDecode`, `JsonRead`, `JsonReadInto`, and `JsonDefault` on `std:json/codec`.
+- `decode_scoped[T]<src>(buf: &!<src>Slice[u8]) -> T ! JsonErr where src outlives out` and `decode_scoped_with`:
+  - Decode structs with nested `VecBuffer` / `Map` fields directly into the caller's selected arena (`out`) without hitting `E0437`, enforcing at the call site that `buf` outlives `out`.
+- Declarative wire-format metadata (`std:json/meta` — `JsonMeta`, `TypeMeta`, `Case`, `EnumTag`):
+  - Opt-in comptime-evaluated `impl jmeta.JsonMeta for T` supporting `rename_all` (`Camel`, `Snake`, `Kebab`, `Pascal`, `ScreamingSnake`), per-field `rename`, `skip`, `default_missing`, `deny_unknown` (returning `JsonErr.UnknownField`), variant renaming, and `EnumTag.Adjacent` / `EnumTag.Internal` tagged enums decoded over a non-mutating key/string scanner (`std:json/skip.string_equals_ro`).
+- Extension traits: `JsonEncode`, `JsonDecode`, `JsonRead`, `JsonReadInto`, `JsonDefault` on `std:json/codec`, and `JsonMeta` on `std:json/meta`.
 - Legacy DOM entry points `from_json` and `from_json_val` remain available for existing callers.
 
 ### Performance vs Rust `serde_json 1.0.157` (Apple M5, `--release`, median of 5 runs)
@@ -59,7 +63,6 @@ Release binary size: **212 KiB** (`std:json` + `std:json/codec`) vs **558 KiB** 
 
 Remaining gaps:
 
-- Nested `VecBuffer` fields inside structs decoded via `codec.decode` hit `E0437` because `JsonRead for VecBuffer[T]` calls unqualified `vec.new[T]()`; `json_typed` therefore keeps `json.Raw` for `tags` (verbatim raw slice encoding/decoding).
 - `Limits` uses `0 = disabled`, which differs from `docs/CODING-GUIDELINES.md` §4.2's default-limit convention (kept for compatibility until an API-wide decision).
 - macOS `arm64` uses portable 8-byte SWAR (`scan_words[64]`) because `asm_vectors.tin` lacks NEON `cmgt`/`cmhi`/`shrn`; `linux-x64` uses SSE2 16-byte blocks (`AVX2` 32-byte scanning is deferred until profiling shows a win over SSE2 on representative plain runs).
 - `decode_into` still mutates a caller-provided copy of the input buffer for in-place unescaping; read-only zero-copy decoding (`decode_ro_into` / `parse_borrowed`) is deferred.

@@ -1,0 +1,369 @@
+// Validation of payload `error` variant types (docs/ERROR-PAYLOADS.md).
+import _lowering "check/lowering"
+import ast_handles "check/ast_handles"
+import backing "check/backing"
+import checkdiag "check/diagnostics"
+import checkslots "check/slots"
+import coverage "check/drop_coverage"
+import ct_query "check/comptime_query"
+import ctype "check/properties"
+import diag "diagnostics/diagnostic"
+import mir "mir"
+import ownership "check/ownership"
+import tables "tables"
+import typeintern "check/intern"
+import vec "std:vec"
+
+fun is_static_tag(c: &Checker, tag: Span) -> bool {
+    if tag.end == 0 {
+        return false;
+    }
+    if st := tables.find_return_storage(checkslots.span_text(c, tag)) {
+        return st == ReturnStorage.Static;
+    }
+    return false;
+}
+
+// Whether a direct `TypeRef` carries an explicit `<static>` slice/str annotation.
+fun is_static_slice_ref(c: &Checker, tref: TypeRef) -> bool {
+    if tref is TypeRef.Container(ct) && (ct.kind is Slice | Ref) {
+        return is_static_tag(c, ct.storage);
+    }
+    return false;
+}
+
+fun is_forbidden_kind(k: TypeKind) -> bool {
+    return k is Ref | MutRef | MutSlice | Any | Fun | FunRef | FunHeap | DynRef | DynMutRef | DynHeap
+        | Atomic | Mutex | Guard | Scope | Scoped | Thread | Channel | Sender | Receiver;
+}
+
+fun already_seen(seen: &VecBuffer[usize], key: usize) -> bool {
+    for i in 0..seen.len {
+        if seen[i] == key {
+            return true;
+        }
+    }
+    return false;
+}
+
+fun type_key(ty: TypeId) -> usize {
+    return (@cast(usize, ty.kind) << 32) | ty.id;
+}
+
+fun fail_payload(c: &!Checker, span: Span, ty: TypeId) -> void ! Fail {
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ErrorPayloadInvalid, span, ty));
+}
+
+fun check_type[L: Lowering](
+    c: &!Checker,
+    err_id: usize,
+    ty: TypeId,
+    tref: ?TypeRef,
+    in_heap: bool,
+    span: Span,
+    seen: &!VecBuffer[usize]
+) -> void ! Fail {
+    if ty.kind == TypeKind.PayloadEnum && ty.id == err_id {
+        return ct_query.report_cycle(c, QueryKind.EnumDecl, err_id, span);
+    }
+    if is_forbidden_kind(ty.kind) {
+        return fail_payload(c, span, ty);
+    }
+    ast_handles.reject(c, ty, span)?;
+    if ty.kind == TypeKind.SliceU8 {
+        return check_static_slice[L](c, err_id, ty, tref, span, seen);
+    }
+    if ty.kind == TypeKind.Buffer {
+        if !in_heap && c.buffer_scopes[ty.id] != Backing.Heap {
+            return fail_payload(c, span, ty);
+        }
+        return check_type[L](c, err_id, c.buffers[ty.id], none, false, span, seen);
+    }
+    if ctype.is_linear(c, ty) {
+        if coverage.resolve[L](c, ty) is Destructor.Absent {
+            return fail_payload(c, span, ty);
+        }
+    } else if ctype.is_move_only(c, ty) {
+        return fail_payload(c, span, ty);
+    }
+    k := type_key(ty);
+    if already_seen(seen, k) {
+        return;
+    }
+    checkslots.grow_push[usize](c, seen, k);
+    heap_here := in_heap;
+    if r := tref {
+        if backing.field_pinned_heap(c, r) {
+            heap_here = true;
+        }
+    }
+    return check_compound[L](c, err_id, ty, heap_here, span, seen);
+}
+
+fun check_static_slice[L: Lowering](
+    c: &!Checker,
+    err_id: usize,
+    ty: TypeId,
+    tref: ?TypeRef,
+    span: Span,
+    seen: &!VecBuffer[usize]
+) -> void ! Fail {
+    if r := tref {
+        if is_static_slice_ref(c, r) {
+            elem := c.slices[ty.id];
+            if elem.kind != TypeKind.Str {
+                return check_type[L](c, err_id, elem, none, false, span, seen);
+            }
+            return;
+        }
+    }
+    return fail_payload(c, span, ty);
+}
+
+fun check_compound[L: Lowering](
+    c: &!Checker,
+    err_id: usize,
+    ty: TypeId,
+    in_heap: bool,
+    span: Span,
+    seen: &!VecBuffer[usize]
+) -> void ! Fail {
+    match ty.kind {
+        Array -> {
+            return check_type[L](c, err_id, c.array_defs[ty.id].elem, none, in_heap, span, seen);
+        }
+        Optional -> {
+            return check_type[L](c, err_id, c.optionals[ty.id], none, in_heap, span, seen);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            check_type[L](c, err_id, r.ok, none, in_heap, span, seen)?;
+            return check_type[L](c, err_id, r.err, none, in_heap, span, seen);
+        }
+        Struct -> {
+            return check_struct[L](c, err_id, ty.id, in_heap, span, seen);
+        }
+        PayloadEnum -> {
+            return check_enum[L](c, err_id, ty.id, in_heap, span, seen);
+        }
+        _ -> {}
+    }
+}
+
+fun check_struct[L: Lowering](
+    c: &!Checker,
+    err_id: usize,
+    sid: usize,
+    in_heap: bool,
+    span: Span,
+    seen: &!VecBuffer[usize]
+) -> void ! Fail {
+    sd := c.struct_defs[sid];
+    sdecl := c.struct_decls[sd.decl];
+    for i in 0..sd.fields_len {
+        fdef := c.struct_fdefs[sd.fields_start + i];
+        ftref: ?TypeRef = none;
+        if !sd.is_tuple && i < sdecl.fields_len {
+            ftref = c.struct_fields[sdecl.fields_start + i].ty;
+        }
+        check_type[L](c, err_id, fdef.ty, ftref, in_heap, span, seen)?;
+    }
+}
+
+fun check_enum[L: Lowering](
+    c: &!Checker,
+    err_id: usize,
+    eid: usize,
+    in_heap: bool,
+    span: Span,
+    seen: &!VecBuffer[usize]
+) -> void ! Fail {
+    ed := c.enum_defs[eid];
+    edecl := c.enum_decls[ed.decl];
+    for i in 0..ed.variants_len {
+        vd := c.enum_vdefs[ed.variants_start + i];
+        if !vd.has_payload {
+            continue;
+        }
+        vtref: ?TypeRef = none;
+        if i < edecl.variants_len {
+            match c.enum_variants[edecl.variants_start + i].payload {
+                Single(ref_id) -> {
+                    vtref = c.type_refs[ref_id];
+                }
+                _ -> {}
+            }
+        }
+        check_type[L](c, err_id, vd.payload, vtref, in_heap, span, seen)?;
+    }
+}
+
+// Whether `ty` is a nominal `error` type (flat 2-byte code or payload error).
+pub fun is_error_type(c: &Checker, ty: TypeId) -> bool {
+    return ty.kind == TypeKind.Error || (ty.kind == TypeKind.PayloadEnum && c.enum_defs[ty.id].is_error);
+}
+
+fun check_heap_struct(
+    c: &!Checker,
+    sid: usize,
+    in_heap: bool,
+    span: Span,
+    seen: &!VecBuffer[usize]
+) -> void ! Fail {
+    sd := c.struct_defs[sid];
+    sdecl := c.struct_decls[sd.decl];
+    for i in 0..sd.fields_len {
+        fheap := in_heap;
+        if !sd.is_tuple && i < sdecl.fields_len {
+            if backing.field_pinned_heap(c, c.struct_fields[sdecl.fields_start + i].ty) {
+                fheap = true;
+            }
+        }
+        check_heap_walk(c, c.struct_fdefs[sd.fields_start + i].ty, fheap, span, seen)?;
+    }
+}
+
+fun variant_pinned_heap(c: &!Checker, edecl: EnumDecl, i: usize) -> bool {
+    if i >= edecl.variants_len {
+        return false;
+    }
+    if c.enum_variants[edecl.variants_start + i].payload is VariantPayload.Single(ref_id) {
+        return backing.field_pinned_heap(c, c.type_refs[ref_id]);
+    }
+    return false;
+}
+
+fun check_heap_enum(
+    c: &!Checker,
+    eid: usize,
+    in_heap: bool,
+    span: Span,
+    seen: &!VecBuffer[usize]
+) -> void ! Fail {
+    ed := c.enum_defs[eid];
+    edecl := c.enum_decls[ed.decl];
+    for i in 0..ed.variants_len {
+        vd := c.enum_vdefs[ed.variants_start + i];
+        if vd.has_payload {
+            vheap := in_heap || variant_pinned_heap(c, edecl, i);
+            check_heap_walk(c, vd.payload, vheap, span, seen)?;
+        }
+    }
+}
+
+// Verifies every owning buffer transitively reachable in `ty` is `<heap>`-backed.
+fun check_heap_walk(c: &!Checker, ty: TypeId, in_heap: bool, span: Span, seen: &!VecBuffer[usize]) -> void ! Fail {
+    if ty.kind == TypeKind.Buffer {
+        sc := c.buffer_scopes[ty.id];
+        if sc != Backing.Heap && !(in_heap && sc == Backing.Parameter) {
+            return fail_payload(c, span, ty);
+        }
+        return check_heap_walk(c, c.buffers[ty.id], false, span, seen);
+    }
+    k := type_key(ty);
+    if already_seen(seen, k) {
+        return;
+    }
+    checkslots.grow_push[usize](c, seen, k);
+    match ty.kind {
+        Array -> {
+            return check_heap_walk(c, c.array_defs[ty.id].elem, in_heap, span, seen);
+        }
+        Optional -> {
+            return check_heap_walk(c, c.optionals[ty.id], in_heap, span, seen);
+        }
+        Result -> {
+            r := c.result_defs[ty.id];
+            check_heap_walk(c, r.ok, in_heap, span, seen)?;
+            return check_heap_walk(c, r.err, in_heap, span, seen);
+        }
+        Struct -> {
+            return check_heap_struct(c, ty.id, in_heap, span, seen);
+        }
+        PayloadEnum -> {
+            return check_heap_enum(c, ty.id, in_heap, span, seen);
+        }
+        _ -> {}
+    }
+}
+
+pub fun check_heap_backing(c: &!Checker, ty: TypeId, span: Span) -> void ! Fail {
+    with arena scratch {
+        seen := vec.new[usize]()<scratch>;
+        return check_heap_walk(c, ty, false, span, &!seen);
+    }
+}
+
+pub fun err_payload_place(c: &!Checker, val: MirPlace, rdef: ResultDef) -> TypedPlace {
+    return TypedPlace {
+        place = MirPlace {
+            offset = val.offset + rdef.payload_offset,
+            width = typeintern.type_width(c, rdef.err),
+            is_ptr = checkslots.is_ptr_type(rdef.err),
+        },
+        ty = rdef.err,
+    };
+}
+
+pub fun forbid_error_drop(c: &!Checker, name: Span, id: usize) -> void ! Fail {
+    ty := TypeId { kind = TypeKind.PayloadEnum, id };
+    return diag.fail(c.pending, checkdiag.typed(c, DiagCode.ErrorDropForbidden, name, ty));
+}
+
+pub fun drop_linear_err[L: Lowering](c: &!Checker, ety: TypeId, err_off: usize, span: Span) -> void ! Fail {
+    if !ctype.is_linear(c, ety) {
+        return;
+    }
+    err_val := TypedPlace {
+        place = MirPlace {
+            offset = err_off,
+            width = typeintern.type_width(c, ety),
+            is_ptr = checkslots.is_ptr_type(ety),
+        },
+        ty = ety,
+    };
+    if cleanup := Lowering.prepare[L](c, err_val, span, false)? {
+        ownership.emit_drop(c, cleanup);
+    }
+}
+
+pub fun stage_or_dst[L: Lowering](
+    c: &!Checker,
+    dst: MirPlace,
+    expected: TypeId,
+    err_ty: ?TypeId,
+    has_binding: bool,
+    span: Span
+) -> ?MirPlace ! Fail {
+    ety := err_ty or { return none; };
+    if !has_binding || !ctype.is_linear(c, ety) || !ctype.is_linear(c, expected) {
+        return none;
+    }
+    dst_tp := TypedPlace { place = dst, ty = expected };
+    dc := Lowering.prepare_init[L](c, dst_tp, span, true, false)? or {
+        return diag.fail(c.pending, checkdiag.typed(c, DiagCode.StagedNeedsDrop, span, expected));
+    };
+    Lowering.register_cleanup_drop[L](c, dc)?;
+    return dc.flag;
+}
+
+pub fun is_single_heap_pin(c: &!Checker, vd: EnumVariantDecl) -> bool {
+    if vd.payload is VariantPayload.Single(ref_id) {
+        return backing.field_pinned_heap(c, c.type_refs[ref_id]);
+    }
+    return false;
+}
+
+pub fun validate_payload[L: Lowering](c: &!Checker, err_id: usize, vd: EnumVariantDecl, pty: TypeId) -> void ! Fail {
+    tref: ?TypeRef = none;
+    match vd.payload {
+        Single(ref_id) -> {
+            tref = c.type_refs[ref_id];
+        }
+        _ -> {}
+    }
+    with arena scratch {
+        seen := vec.new[usize]()<scratch>;
+        return check_type[L](c, err_id, pty, tref, false, vd.name, &!seen);
+    }
+}

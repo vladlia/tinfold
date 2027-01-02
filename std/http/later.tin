@@ -1,13 +1,93 @@
 // Requests that a program answers after their handlers returned (docs/HTTP.md, section 7).
 import mem "std:mem"
 import net "std:net/loop"
+import process "std:process"
 import vec "std:vec"
 import cs "std:http/conns"
 import engine "std:http/engine"
+import finish "std:http/finish"
 import input "std:http/input"
 import reply "std:http/reply"
 import wire "std:http/proto"
 import ht "std:http/types"
+
+// Why a deferred (`res_later`) answer terminated.
+pub type TerminalReason enum[u8] {
+    Completed = 0;
+    FramingFallback = 1;
+    TimedOut = 2;
+    Overloaded = 3;
+    ShuttingDown = 4;
+    ClientGone = 5;
+}
+
+// Structured outcome of a deferred answer for exact terminal logging.
+pub type DeferredOutcome struct {
+    consumed: bool;
+    final_status: wire.Status;
+    intended_body_bytes: usize;
+    reason: TerminalReason;
+}
+
+// Owned metadata produced by `snapshot_later` alongside copied head+decoded-body bytes.
+pub type LaterSnapshot struct {
+    head_len: usize;
+    body_offset: usize;
+    body_len: usize;
+    keep_alive: bool;
+    head_only: bool;
+    method: wire.Method;
+    version: wire.Version;
+    req_id: [u8; 64];
+    req_id_len: usize;
+}
+
+// Whether `t` still refers to a live waiting request on `h`.
+pub fun is_waiting(h: &cs.Http, t: cs.Ticket) -> bool {
+    return cs.is_waiting(h, t);
+}
+
+// Total byte length (`head + decoded body`) that `snapshot_later` will copy for `t`, or `none`.
+pub fun later_snapshot_size(h: &cs.Http, t: cs.Ticket) -> ?usize {
+    if !cs.is_waiting(h, t) {
+        return none;
+    }
+    return h.clients[t.conn.slot].later_size;
+}
+
+// Copies the head and already-decoded body of waiting request `t` into `dst` and returns
+// its owned metadata. Returns `none` if `t` is no longer waiting or `dst` cannot grow.
+pub fun snapshot_later(h: &cs.Http, t: cs.Ticket, dst: &!VecBuffer[u8]) -> ?LaterSnapshot {
+    if !cs.is_waiting(h, t) {
+        return none;
+    }
+    c := h.clients[t.conn.slot];
+    data := input.data(&h.input, t.conn.slot);
+    vec.clear[u8](dst);
+    vec.extend[u8](dst, data[0..c.later_size]) or (_e) {
+        return none;
+    };
+    return LaterSnapshot {
+        head_len = c.later_body,
+        body_offset = c.later_body,
+        body_len = c.later_size - c.later_body,
+        keep_alive = c.keep,
+        head_only = c.head_only,
+        method = c.later_method,
+        version = if c.http10 { wire.Version.Http10 } else { wire.Version.Http11 },
+        req_id = c.later_req_id,
+        req_id_len = c.later_req_id_len,
+    };
+}
+
+// The request ID preserved when `t` entered `Phase.Waiting`, or empty if none/gone.
+pub fun later_req_id(h: &cs.Http, t: cs.Ticket) -> &Slice[u8] {
+    if !cs.is_waiting(h, t) {
+        return b"";
+    }
+    c := &h.clients[t.conn.slot];
+    return (&c.later_req_id)[0..c.later_req_id_len];
+}
 
 // The body of a request that waits for its answer.
 pub fun later_body(h: &cs.Http, t: cs.Ticket) -> ?&Slice[u8] {
@@ -46,6 +126,31 @@ pub fun waited_ms(h: &cs.Http, t: cs.Ticket) -> usize {
     return h.clients[t.conn.slot].waited_ms;
 }
 
+// Stages an exact-capacity reply body buffer into `h.rests[t.conn.slot]` (no geometric over-growth).
+pub fun set_later_reply_exact(h: &!cs.Http, t: cs.Ticket, body: &Slice[u8]) -> bool {
+    if !cs.is_waiting(h, t) {
+        return false;
+    }
+    exact := vec.with_cap[u8](body.len)<heap> or (_e) {
+        return false;
+    };
+    vec.extend[u8](&!exact, body) or (_e) {
+        return false;
+    };
+    cs.ensure_rest(h, t.conn.slot);
+    rests := &!h.rests;
+    _old := mem.replace[VecBuffer[u8]](&!rests[t.conn.slot], exact);
+    return true;
+}
+
+// Terminal status recorded when `t` emitted `Gone` (504 timeout, 503 shutdown cutoff, or 408 disconnect).
+pub fun gone_status(h: &cs.Http, t: cs.Ticket) -> wire.Status {
+    if t.conn.slot >= h.clients.len {
+        return wire.Status.RequestTimeout;
+    }
+    return h.clients[t.conn.slot].later_gone_status;
+}
+
 // Where the program puts the body of its answer. It may do so in pieces.
 pub fun later_reply(h: &!cs.Http, t: cs.Ticket) -> ?&!VecBuffer[u8] {
     if !cs.is_waiting(h, t) {
@@ -56,52 +161,126 @@ pub fun later_reply(h: &!cs.Http, t: cs.Ticket) -> ?&!VecBuffer[u8] {
     return &!rests[t.conn.slot];
 }
 
-fun add_headers(out: &!ht.Reply, status: wire.Status, headers: &Slice[wire.Header]) -> bool {
+type HeaderMeta struct {
+    ok: bool;
+    has_connection: bool;
+    close_requested: bool;
+}
+
+fun add_headers(out: &!ht.Reply, status: wire.Status, headers: &Slice[wire.Header]) -> HeaderMeta {
     res := ht.make_response(status, out);
     for i in 0..headers.len {
         ht.res_header(&!res, headers[i].name, headers[i].value) or (_e) {
-            return false;
+            return HeaderMeta { ok = false, has_connection = false, close_requested = false };
         };
     }
-    return true;
+    return HeaderMeta {
+        ok = true,
+        has_connection = res.has_connection,
+        close_requested = res.close_requested,
+    };
 }
 
-fun build_answer(h: &!cs.Http, slot: usize, status: wire.Status, headers: &Slice[wire.Header]) -> bool {
+type BuiltAnswer struct {
+    keep: bool;
+    final_status: wire.Status;
+    intended_body_bytes: usize;
+    reason: TerminalReason;
+}
+
+fun build_answer(
+    h: &!cs.Http,
+    slot: usize,
+    status: wire.Status,
+    headers: &Slice[wire.Header],
+    close_requested: bool,
+) -> BuiltAnswer {
     c := h.clients[slot];
     reply.reset_request(&!h.out);
     if slot < vec.len[VecBuffer[u8]](&h.rests) {
         rests := &!h.rests;
         h.out.body = mem.replace[VecBuffer[u8]](&!rests[slot], vec.new[u8]()<heap>);
     }
+    meta := add_headers(&!h.out, status, headers);
+    want_close := close_requested || meta.close_requested;
     shape := reply.Shape {
         version = if c.http10 {
             wire.Version.Http10
         } else {
             wire.Version.Http11
         },
-        keep = c.keep && !h.stopping,
+        keep = c.keep && !h.stopping && !want_close,
         head_only = c.head_only,
     };
-    if add_headers(&!h.out, status, headers) && reply.finish(&!h.out, shape, status, true) {
-        return shape.keep;
+    add_conn := !meta.has_connection || (!shape.keep && !meta.close_requested);
+    if meta.ok && reply.finish(&!h.out, shape, status, add_conn) {
+        return BuiltAnswer {
+            keep = shape.keep,
+            final_status = status,
+            intended_body_bytes = finish.body_bytes_for(shape.head_only, status, h.out.body.len),
+            reason = TerminalReason.Completed,
+        };
     }
     shape.keep = false;
     reply.build_status(&!h.out, shape, wire.Status.InternalServerError);
-    return false;
+    return BuiltAnswer {
+        keep = false,
+        final_status = wire.Status.InternalServerError,
+        intended_body_bytes = finish.body_bytes_for(shape.head_only, wire.Status.InternalServerError, h.out.body.len),
+        reason = TerminalReason.FramingFallback,
+    };
+}
+
+// Sends what is in `later_reply` with full deadline/framing validation and returns a structured
+// `DeferredOutcome`. Honors `Connection: close` and `close_requested`.
+pub fun answer_with_outcome(
+    h: &!cs.Http,
+    t: cs.Ticket,
+    status: wire.Status,
+    headers: &Slice[wire.Header],
+    close_requested: bool,
+) -> DeferredOutcome {
+    if !cs.is_waiting(h, t) {
+        return DeferredOutcome {
+            consumed = false,
+            final_status = status,
+            intended_body_bytes = 0,
+            reason = TerminalReason.ClientGone,
+        };
+    }
+    now := process.clock_ms();
+    if now > h.now_ms {
+        h.now_ms = now;
+    }
+    if cs.is_overdue(h, t.conn) {
+        is_shutdown := cs.is_waiting_shutdown_cutoff(h, t.conn.slot);
+        head_only := h.clients[t.conn.slot].head_only;
+        engine.timeout_waiting(h, t.conn);
+        st := if is_shutdown { wire.Status.ServiceUnavailable } else { wire.Status.GatewayTimeout };
+        return DeferredOutcome {
+            consumed = true,
+            final_status = st,
+            intended_body_bytes = finish.body_bytes_for(head_only, st, wire.status_reason(st).len),
+            reason = if is_shutdown { TerminalReason.ShuttingDown } else { TerminalReason.TimedOut },
+        };
+    }
+    slot := t.conn.slot;
+    built := build_answer(h, slot, status, headers, close_requested);
+    input.drop_first(&!h.input, slot, h.clients[slot].later_size);
+    cs.enter(h, t.conn, cs.Phase.Idle);
+    engine.send_reply(h, t.conn, built.keep);
+    push_within_cap(&!h.again, t.conn);
+    return DeferredOutcome {
+        consumed = true,
+        final_status = built.final_status,
+        intended_body_bytes = built.intended_body_bytes,
+        reason = built.reason,
+    };
 }
 
 // Sends what is in `later_reply`. Returns `false` if the client has gone.
 pub fun answer_with(h: &!cs.Http, t: cs.Ticket, status: wire.Status, headers: &Slice[wire.Header]) -> bool {
-    if !cs.is_waiting(h, t) {
-        return false;
-    }
-    slot := t.conn.slot;
-    keep := build_answer(h, slot, status, headers);
-    input.drop_first(&!h.input, slot, h.clients[slot].later_size);
-    cs.enter(h, t.conn, cs.Phase.Idle);
-    engine.send_reply(h, t.conn, keep);
-    push_within_cap(&!h.again, t.conn);
-    return true;
+    return answer_with_outcome(h, t, status, headers, false).consumed;
 }
 
 // Sends what is in `later_reply`. Returns `false` if the client has gone. An empty
