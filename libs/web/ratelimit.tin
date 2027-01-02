@@ -77,6 +77,10 @@ fun is_power_of_two(n: usize) -> bool {
     return n > 0 && (n & (n - 1)) == 0;
 }
 
+// Maximum refill window (30 days in ms) so `r * rate_milli` and `from_r * window_ms`
+// never overflow `u64` (2.592e9 * 4e9 = 1.0368e19 < u64::MAX).
+pub const MAX_WINDOW_MS: u64 = 2592000000;
+
 fun validate_cfg(cfg: &Config) -> bool {
     if !is_power_of_two(cfg.shards) {
         return false;
@@ -87,7 +91,10 @@ fun validate_cfg(cfg: &Config) -> bool {
     if cfg.burst == 0 || cfg.burst > MAX_BURST {
         return false;
     }
-    if cfg.refill_tokens == 0 || cfg.refill_window_ms == 0 {
+    if cfg.refill_tokens == 0 || cfg.refill_tokens > MAX_BURST {
+        return false;
+    }
+    if cfg.refill_window_ms == 0 || cfg.refill_window_ms > MAX_WINDOW_MS {
         return false;
     }
     return true;
@@ -188,38 +195,60 @@ fun hash_key(seed: u64, key: &Slice[u8]) -> u64 {
     return h ^ (h >> 31);
 }
 
-// Computes refilled `tokens_milli` for `b` at `now`, never moving `last_ms` backwards.
-fun refilled_tokens(lim: &Limiter, b: &Bucket, now: u64) -> u32 {
-    if now <= b.last_ms {
-        return b.tokens_milli;
-    }
-    elapsed := now - b.last_ms;
-    max_milli := @cast(u64, lim.max_tokens_milli);
-    if @cast(u64, b.tokens_milli) >= max_milli {
-        return lim.max_tokens_milli;
-    }
-    rate_milli := @cast(u64, lim.refill_tokens) * 1000;
-    // Cap elapsed to avoid u64 multiplication overflow before saturating to `max_milli`.
-    max_elapsed := max_milli * lim.refill_window_ms / rate_milli + lim.refill_window_ms;
-    capped := elapsed;
-    if capped > max_elapsed {
-        capped = max_elapsed;
-    }
-    added := (capped * rate_milli) / lim.refill_window_ms;
-    total := @cast(u64, b.tokens_milli) + added;
-    if total >= max_milli {
-        return lim.max_tokens_milli;
-    }
-    return @cast(u32, total);
+type RefillResult struct {
+    tokens_milli: u32;
+    last_ms: u64;
 }
 
-fun retry_after_for(lim: &Limiter, tokens_milli: u32) -> u32 {
+// Computes refilled `tokens_milli` and exact credited `last_ms` without overflow or
+// losing fractional refill progress across frequent checks.
+fun refilled_state(lim: &Limiter, b: &Bucket, now: u64) -> RefillResult {
+    if now <= b.last_ms {
+        return RefillResult { tokens_milli = b.tokens_milli, last_ms = b.last_ms };
+    }
+    max_milli := @cast(u64, lim.max_tokens_milli);
+    cur := @cast(u64, b.tokens_milli);
+    if cur >= max_milli {
+        return RefillResult { tokens_milli = lim.max_tokens_milli, last_ms = now };
+    }
+    elapsed := now - b.last_ms;
+    need := max_milli - cur;
+    rate_milli := @cast(u64, lim.refill_tokens) * 1000;
+    win := lim.refill_window_ms;
+    full_windows := elapsed / win;
+    rem_ms := elapsed % win;
+    windows_for_need := (need + rate_milli - 1) / rate_milli;
+    if full_windows >= windows_for_need {
+        return RefillResult { tokens_milli = lim.max_tokens_milli, last_ms = now };
+    }
+    from_q := full_windows * rate_milli;
+    from_r := (rem_ms * rate_milli) / win;
+    added := from_q + from_r;
+    if added >= need {
+        return RefillResult { tokens_milli = lim.max_tokens_milli, last_ms = now };
+    }
+    if added == 0 {
+        return RefillResult { tokens_milli = b.tokens_milli, last_ms = b.last_ms };
+    }
+    credited_ms := full_windows * win + (from_r * win) / rate_milli;
+    return RefillResult {
+        tokens_milli = @cast(u32, cur + added),
+        last_ms = b.last_ms + credited_ms,
+    };
+}
+
+fun retry_after_for(lim: &Limiter, tokens_milli: u32, uncredited_ms: u64) -> u32 {
     if tokens_milli >= 1000 {
         return 0;
     }
     need_milli := @cast(u64, 1000 - tokens_milli);
     rate_milli := @cast(u64, lim.refill_tokens) * 1000;
     wait_ms := (need_milli * lim.refill_window_ms + rate_milli - 1) / rate_milli;
+    if uncredited_ms < wait_ms {
+        wait_ms = wait_ms - uncredited_ms;
+    } else {
+        wait_ms = 1;
+    }
     secs := (wait_ms + 999) / 1000;
     if secs == 0 {
         return 1;
@@ -232,26 +261,35 @@ fun retry_after_for(lim: &Limiter, tokens_milli: u32) -> u32 {
 
 fun apply_bucket(lim: &Limiter, b: &!Bucket, key_hash: u64, now: u64, deduct: bool) -> Decision {
     tokens: u32 = lim.max_tokens_milli;
+    credited_last := now;
     if (b.flags & FLAG_USED) != 0 {
-        tokens = refilled_tokens(lim, b, now);
+        refilled := refilled_state(lim, b, now);
+        tokens = refilled.tokens_milli;
+        credited_last = refilled.last_ms;
     }
     if tokens < 1000 {
-        if deduct && (b.flags & FLAG_USED) != 0 && now > b.last_ms {
+        if deduct && (b.flags & FLAG_USED) != 0 && credited_last > b.last_ms {
             b.tokens_milli = tokens;
-            b.last_ms = now;
+            b.last_ms = credited_last;
+        }
+        uncredited: u64 = 0;
+        if now > credited_last {
+            uncredited = now - credited_last;
         }
         return Decision {
             allowed = false,
             remaining = 0,
-            retry_after_sec = retry_after_for(lim, tokens),
+            retry_after_sec = retry_after_for(lim, tokens, uncredited),
         };
     }
     next_tokens := tokens - 1000;
     if deduct {
         b.key_hash = key_hash;
         b.tokens_milli = next_tokens;
-        if (b.flags & FLAG_USED) == 0 || now > b.last_ms {
+        if (b.flags & FLAG_USED) == 0 {
             b.last_ms = now;
+        } else if credited_last > b.last_ms {
+            b.last_ms = credited_last;
         }
         b.flags = FLAG_USED;
     }
@@ -294,7 +332,7 @@ fun run_shard(lim: &Limiter, key: &Slice[u8], now: u64, deduct: bool) -> Decisio
         if b.key_hash == h {
             return apply_bucket(lim, &!sh.buckets[idx], h, now, deduct);
         }
-        if first_reusable is None && refilled_tokens(lim, b, now) >= lim.max_tokens_milli {
+        if first_reusable is None && refilled_state(lim, b, now).tokens_milli >= lim.max_tokens_milli {
             first_reusable = idx;
         }
     }
